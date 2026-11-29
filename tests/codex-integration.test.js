@@ -110,7 +110,7 @@ for (const version of ['1.4.3-test.1', '1.4.3-test.2']) test(`local ${version} m
     assert.equal(isKnownPriorTemplate(`${text}\n# User edit\n`), false);
   }
 });
-const DELIVERABLE_VERSION = '1.9.4';
+const DELIVERABLE_VERSION = '1.9.5';
 
 test('the 1.5.0 template allow-list keeps the PUBLISHED bytes, not the edited working-tree text', () => {
   const released = Object.freeze([
@@ -153,7 +153,7 @@ for (const ending of ['LF', 'CRLF']) test(`the installed test.2 ${ending} compan
     assert.deepEqual(refreshed.changed, ['agent', 'legacyAgent']);
     assert.deepEqual(refreshed.refused, []);
     assert.equal(refreshed.status.agent.state, 'installed');
-    assert.match(readFileSync(fixture.skillPath, 'utf8'), /^<!-- dsh-taskbridge-version: 1\.9\.4 -->$/mu);
+    assert.match(readFileSync(fixture.skillPath, 'utf8'), /^<!-- dsh-taskbridge-version: 1\.9\.5 -->$/mu);
     assert.equal(existsSync(fixture.legacyAgentPath), false, 'untouched legacy agent must be retired');
     assert.equal(readFileSync(fixture.configPath, 'utf8'), config);
   } finally {
@@ -4148,7 +4148,7 @@ test('the installed 1.5.1-test.1 bytes are a real, enumerated prior build', () =
   // The published 1.5.0 identities are NOT removed by adding the test build.
   assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '1.5.0'
     && entry.sha256 === '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b'), true);
-  // The published 1.9.0–1.9.3 native skill digests (LF and CRLF) are registered for seamless upgrade,
+  // The published 1.9.0–1.9.4 native skill digests (LF and CRLF) are registered for seamless upgrade,
   // and unpublished local test/preview builds are never added to KNOWN_SKILL_TEMPLATES.
   assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.0'
     && entry.sha256 === '203e686fe12ee4827ea9c5bab404997f641a8f45d45daa37efc776b7e9620d71'), true);
@@ -4166,9 +4166,13 @@ test('the installed 1.5.1-test.1 bytes are a real, enumerated prior build', () =
     && entry.sha256 === '2b195109056f36b38b0797e196f71832b9f45ed211ecc5ec48339ed8a60104ac'), true);
   assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.3'
     && entry.sha256 === '57f7ce378a40a9f0b9f32c8f3dc170fe0de788db46e41441e2ce3fbcdee92d00'), true);
+  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.4'
+    && entry.sha256 === '5d98f8f7cd8addf81882057d5ac4bb9607912c811483e5fec30f795469214db0'), true);
+  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.4'
+    && entry.sha256 === 'c1e1fcdd414c4dcf64f8c458629ccf46f193f0611267b5f845b1c45e421f8667'), true);
   assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => /-(?:test|pre|preview)/iu.test(entry.version)), false);
   // The public version matches this formal release; historical identity registration is separate.
-  assert.equal(DELIVERABLE_VERSION, '1.9.4');
+  assert.equal(DELIVERABLE_VERSION, '1.9.5');
 });
 
 test('an untouched 1.5.1-test.1 install (LF and CRLF) migrates to native skill, idempotently', async () => {

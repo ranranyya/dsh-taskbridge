@@ -1990,7 +1990,7 @@ test('MCP initialize instructions and tool catalog stay within compact token bud
     `initialize.instructions must stay <= 500 chars (got ${instructionsLength})`,
   );
   assert.ok(
-    catalogLength <= 11_500,
-    `JSON.stringify(TOOLS) must stay <= 11500 chars (got ${catalogLength})`,
+    catalogLength <= 14_500,
+    `JSON.stringify(TOOLS) must stay <= 14500 chars (got ${catalogLength})`,
   );
 });

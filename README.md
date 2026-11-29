@@ -40,7 +40,7 @@ Stay inside **Codex** or **Antigravity** to inspect repositories, design module 
 - **True Git `worktree` parallel isolation + one-click safe sync back:** Tasks run in clean isolated Git worktrees by default (with cross-subtask reuse), **never touching your active branch or uncommitted drafts**; accepted diffs sync back to your workspace after zero-destruction conflict prechecks without auto-committing.
 - **Silent long waits & per-call fingerprint approvals:** Wait `20–60 minutes` in a single call with zero polling loops; watch live DSH sessions in the sidebar, and approve any out-of-sandbox command one call at a time against its exact argument fingerprint.
 
-> **Current Release `1.9.4`:** Shrinks the MCP handshake instructions and 11-tool catalog context by **75%–87%** (`45.5K → 11.4K` chars, cutting cold-start Turn 1 input to `~18.1K` tokens), adds Windows + Linux GitHub Actions CI, removes dead zero-call client components, and cleans unpublished test/preview template hashes; see [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) and [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md).
+> **Current Release `1.9.5`:** Tightens worker sandbox escalation budgets (cutting repeated `git status`/probe permission loops by up to 80% on dirty/multi-module repos), hard-pins Codex Code Mode long waits to `yield_time_ms: 1200000` with inlined routine `permission`/`question` fast-paths, adds just-in-time multi-stage spec loading and Antigravity ownership digest self-healing, and delivers `14/14` full-score pass across Antigravity (`+36.42%` effective / `+18.21%` total savings, `T5` `+53.37%`) and Codex (`-37.2%` output tokens vs. baseline); see [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) and [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md).
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.en.svg" width="100%" alt="DSH TaskBridge four-layer architecture: host adapters, shared dispatch core, bounded MCP protocol, and DSH execution engine" />
@@ -58,7 +58,7 @@ Open **Plugins → Add plugin** in DSH, enter the package name, and enable it:
 dsh-taskbridge
 ```
 
-> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-1.9.4.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
+> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-1.9.5.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
 
 ### 2. Pick Your Worker Model
 
@@ -209,7 +209,7 @@ Edit tiny single-file tweaks directly in the host. Delegate multi-file features,
 
 ## Documentation & Feedback
 
-- [简体中文完整文档](README.zh-CN.md) · [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](docs/releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](docs/releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](docs/releases/1.9.0.zh.md)
+- [简体中文完整文档](README.zh-CN.md) · [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](docs/releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](docs/releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](docs/releases/1.9.0.zh.md)
 - [Codex integration](docs/codex-integration.md) · [Antigravity integration](docs/antigravity-integration.md) · [Claude roadmap](docs/claude-code.md) · [Silent waiting](docs/silent-wait.md)
 - [Workspace isolation](docs/workspace-contract.md) · [Conversation placement](docs/conversation-placement.md) · [Runtime compatibility](docs/runtime-compatibility.md) · [Plugin market](docs/plugin-market.md) · [Legacy migration](docs/taskbridge-upgrade.md)
 
@@ -236,18 +236,18 @@ Report issues or suggestions on [GitHub Issues](https://github.com/ranranyya/dsh
 
 DSH installs plugins as profile bundles (`$DSH_HOME/profiles/<name>`). Do not mix Desktop and CLI profile management:
 
-1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-1.9.4.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
+1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-1.9.5.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
 2. **CLI Web Profile (Non-Desktop only):**
 
 ```bash
 # Install into a CLI profile (e.g., web)
-dsh plugin --profile web add ./dsh-taskbridge-1.9.4.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-1.9.5.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # Launch DSH
 dsh --profile web
 ```
 
-> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.4.tgz`) with a temporary `DSH_HOME`.
+> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.5.tgz`) with a temporary `DSH_HOME`.
 
 ### 3. Settings & Local Switch
 
@@ -293,7 +293,7 @@ Before delivering a prompt, TaskBridge applies native DSH session permissions an
 
 ```bash
 # Upgrade or roll back on a CLI web profile
-dsh plugin --profile web add ./dsh-taskbridge-1.9.4.tgz
+dsh plugin --profile web add ./dsh-taskbridge-1.9.5.tgz
 dsh plugin --profile web remove dsh-taskbridge
 
 # Repository development & verification

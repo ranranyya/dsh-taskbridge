@@ -2,8 +2,9 @@
 
 **Let Codex and Antigravity focus on architecture planning and final review — delegate heavy coding and test loops to DeepSeek Harness (DSH) in isolated Git worktrees.**
 
-> **Version `1.9.4` · Native one-click integration for Codex and Antigravity. Claude Code / Claude Desktop support is planned for 2.0.**  
-> `1.9.4` shrinks the MCP handshake instructions and 11-tool catalog context by **75%–87%** (`45.5K → 11.4K` chars) with zero schema or runtime breakage (guarded by automated budget tests), removes dead zero-call client components, and cleans unpublished test/preview template hashes; see [1.9.4 Release Notes (ZH)](releases/1.9.4.zh.md).
+> **Version `1.9.5` · Native one-click integration for Codex and Antigravity. Claude Code / Claude Desktop support is planned for 2.0.**
+>
+> `1.9.5` tightens worker sandbox escalation budgets, hard-pins Codex Code Mode long waits to `yield_time_ms: 1200000` with inlined routine permission/question fast-paths, adds just-in-time multi-stage spec loading and Antigravity ownership digest self-healing, and passes `14/14` paired dual-host benchmarks at `100/100`; see [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md).
 
 [简体中文](INTRODUCTION.zh.md) · [Quick Start](#quick-start) · [Benchmark Results & Token Savings](#benchmark-results--token-savings) · [Why TaskBridge](#why-taskbridge) · [Key Capabilities](#key-capabilities) · [How It Works](#how-it-works) · [FAQ](#faq) · [Changelog](../CHANGELOG.md)
 
@@ -147,7 +148,7 @@ Edit tiny one-file tweaks directly in the host. Delegate multi-file features, te
 
 ## Documentation & Feedback
 
-- [1.9.4 Release Notes (ZH)](releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](releases/1.9.0.zh.md) · [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude roadmap](claude-code.md)
+- [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](releases/1.9.0.zh.md) · [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude roadmap](claude-code.md)
 - [Silent waiting](silent-wait.md) · [Workspace isolation](workspace-contract.md) · [Conversation placement](conversation-placement.md)
 - [Runtime compatibility](runtime-compatibility.md) · [Plugin market](plugin-market.md) · [Legacy migration](taskbridge-upgrade.md)
 

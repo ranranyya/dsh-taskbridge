@@ -2,8 +2,9 @@
 
 **让 Codex 与 Antigravity 专注架构规划与验收把关，把重度写代码和跑测试交给 DeepSeek Harness（DSH）在独立 Git worktree 中并行干活。**
 
-> **当前版本 `1.9.4` · 已原生支持 Codex 与 Antigravity 一键集成；Claude Code / Claude Desktop 接入计划于 2.0 上线。**  
-> 本次 `1.9.4` 零破坏将 MCP 握手与工具目录上下文直降 **75%–87%**（`45.5K → 11.4K` 字符，新增上限锁测），同步清理前端零调用死组件与内部未发布测试哈希，详见 [1.9.4 更新说明](releases/1.9.4.zh.md)。
+> **当前版本 `1.9.5` · 已原生支持 Codex 与 Antigravity 一键集成；Claude Code / Claude Desktop 接入计划于 2.0 上线。**
+>
+> 本次 `1.9.5` 收敛 Worker 沙箱提权风暴、固化 Codex Code Mode `yield_time_ms: 1200000` 强制长等待并内联常规权限/提问快车道、优化多阶段按需读档与 Antigravity 所有权摘要自愈，双端基准 `14/14` 全满分通过；详见 [1.9.5 更新说明](releases/1.9.5.zh.md)。
 
 [English](INTRODUCTION.md) · [快速上手](#快速上手) · [双端基准测试与省流实测](#双端基准测试与省流实测) · [为什么选择 TaskBridge](#为什么选择-taskbridge) · [核心能力](#核心能力) · [设置与机制](#设置与机制) · [常见问题](#常见问题) · [更新日志](../CHANGELOG.md)
 
@@ -150,7 +151,7 @@ dsh-taskbridge
 
 ## 更多文档与反馈
 
-- [1.9.4 更新说明](releases/1.9.4.zh.md) · [1.9.3 更新说明](releases/1.9.3.zh.md) · [1.9.2 更新说明](releases/1.9.2.zh.md) · [1.9.1 更新说明](releases/1.9.1.zh.md) · [1.9.0 更新说明](releases/1.9.0.zh.md) · [Codex 集成契约](codex-integration.md) · [Antigravity 集成契约](antigravity-integration.md) · [Claude 接入规划](claude-code.md)
+- [1.9.5 更新说明](releases/1.9.5.zh.md) · [1.9.4 更新说明](releases/1.9.4.zh.md) · [1.9.3 更新说明](releases/1.9.3.zh.md) · [1.9.2 更新说明](releases/1.9.2.zh.md) · [1.9.1 更新说明](releases/1.9.1.zh.md) · [1.9.0 更新说明](releases/1.9.0.zh.md) · [Codex 集成契约](codex-integration.md) · [Antigravity 集成契约](antigravity-integration.md) · [Claude 接入规划](claude-code.md)
 - [静默等待说明](silent-wait.md) · [工作区与隔离](workspace-contract.md) · [会话放置与续接](conversation-placement.md)
 - [运行时兼容性](runtime-compatibility.md) · [插件发现与更新](plugin-market.md) · [旧名称迁移](taskbridge-upgrade.md)
 

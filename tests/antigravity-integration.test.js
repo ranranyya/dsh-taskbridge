@@ -2,7 +2,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +12,7 @@ import {
   ANTIGRAVITY_ACTIONS,
   ANTIGRAVITY_MCP_SERVER_NAME,
   ANTIGRAVITY_PLUGIN_NAME,
+  KNOWN_PRIOR_ANTIGRAVITY_FILES,
   readAntigravityStatus,
   refreshManagedAntigravityPlugin,
   renderAntigravityManifest,
@@ -427,4 +429,72 @@ test('antigravity subagent omits call_mcp_tool from tools frontmatter (auto-inje
   assert.match(skill, /不要读取 `delegate_status`/u);
   assert.match(skill, /无需重复调用 `delegate_result`/u);
   assert.match(agent, /不要用 `read_file` 通读目标仓库的业务源码或测试文件/u);
+});
+
+test('startup refresh self-heals stale ownership digests for installed files without touching plugin files or user edits', async () => {
+  const fx = tempEnv();
+  try {
+    const installed = await runAntigravityAction('install', { antigravityHome: fx.agyHome, env: fx.env, version: '1.9.4' });
+    assert.equal(installed.status.ready, true);
+
+    const ownershipKey = createHash('sha256').update(resolve(fx.agyHome), 'utf8').digest('hex');
+    const ownershipPath = join(fx.dshHome, 'data', 'dsh-delegate', 'antigravity-plugin-ownership', `${ownershipKey}.json`);
+    const originalRecord = JSON.parse(readFileSync(ownershipPath, 'utf8'));
+    const currentSkillDigest = originalRecord.files['skills/dsh-taskbridge/SKILL.md'];
+    const staleDigest = 'fcafaf1fcd90844e08d70676051c85187b00cecfd557637860292c3596e795b3';
+    assert.notEqual(currentSkillDigest, staleDigest);
+
+    // Simulate stale 1.9.2 SKILL.md ownership alongside already-current installed files.
+    const staleRecord = {
+      ...originalRecord,
+      files: {
+        ...originalRecord.files,
+        'skills/dsh-taskbridge/SKILL.md': staleDigest,
+      },
+    };
+    writeFileSync(ownershipPath, `${JSON.stringify(staleRecord, null, 2)}\n`);
+
+    const healed = await refreshManagedAntigravityPlugin({ antigravityHome: fx.agyHome, env: fx.env, version: '1.9.4' });
+    assert.deepEqual(healed.changed, []);
+    assert.deepEqual(healed.refused, []);
+    assert.equal(healed.status.plugin.state, 'installed');
+    const afterHeal = JSON.parse(readFileSync(ownershipPath, 'utf8'));
+    assert.equal(afterHeal.files['skills/dsh-taskbridge/SKILL.md'], currentSkillDigest);
+
+    // Repeated refresh when ownership is already in sync does not rewrite the record.
+    const mtimeBefore = statSync(ownershipPath).mtimeMs;
+    await new Promise((r) => setTimeout(r, 20));
+    const noop = await refreshManagedAntigravityPlugin({ antigravityHome: fx.agyHome, env: fx.env, version: '1.9.4' });
+    assert.deepEqual(noop.changed, []);
+    assert.equal(statSync(ownershipPath).mtimeMs, mtimeBefore);
+
+    // When another file (plugin.json) is outdated and SKILL.md ownership is stale, refresh updates both.
+    writeFileSync(ownershipPath, `${JSON.stringify(staleRecord, null, 2)}\n`);
+    const upgraded = await refreshManagedAntigravityPlugin({ antigravityHome: fx.agyHome, env: fx.env, version: '1.9.5' });
+    assert.deepEqual(upgraded.changed, ['plugin']);
+    assert.deepEqual(upgraded.refused, []);
+    const afterUpgrade = JSON.parse(readFileSync(ownershipPath, 'utf8'));
+    assert.equal(afterUpgrade.files['skills/dsh-taskbridge/SKILL.md'], currentSkillDigest);
+    assert.equal(
+      JSON.parse(readFileSync(join(fx.agyHome, 'plugins', ANTIGRAVITY_PLUGIN_NAME, 'plugin.json'), 'utf8')).version,
+      '1.9.5',
+    );
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('KNOWN_PRIOR_ANTIGRAVITY_FILES includes published 1.9.3/1.9.4 SKILL.md and 1.9.0–1.9.4 agent digests', () => {
+  assert.ok(
+    KNOWN_PRIOR_ANTIGRAVITY_FILES['skills/dsh-taskbridge/SKILL.md'].includes(
+      '2f55cc3cb2d849fd29d56c7acd7017a33a765bd72f66187482a7f741e4636884',
+    ),
+    'published 1.9.3 / 1.9.4 SKILL.md LF digest must be registered for seamless upgrade',
+  );
+  assert.ok(
+    KNOWN_PRIOR_ANTIGRAVITY_FILES['agents/dsh-taskbridge.md'].includes(
+      'bce0331fdb204aec61dcf8d7397bd5e9849264dfec2194906fa6cbf216c7bead',
+    ),
+    'published 1.9.0–1.9.4 agents/dsh-taskbridge.md LF digest must be registered for seamless upgrade',
+  );
 });

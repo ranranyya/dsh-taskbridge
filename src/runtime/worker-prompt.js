@@ -39,7 +39,13 @@ export function buildWorkerPrompt(input) {
   lines.push('- Ask for extra permission only for the one complete, bounded command that genuinely needs it, and say '
     + 'which error it resolves. A permission granted for one call never covers a later call, and it never widens '
     + 'the sandbox permanently.');
-  lines.push('- Run one combined test command (on Windows prefer `node --test` or `npm.cmd test` over `npm.ps1`) and '
+  lines.push('- If the workspace sandbox blocks shell commands from starting (e.g. a directory ACL error), complete all '
+    + 'code inspection, search, and edits using native file tools. Never request elevated shell access for ad-hoc '
+    + 'probes, inline one-liners, `git status`/`git diff` checks, or incremental per-file test loops; request extra '
+    + 'permission at most once after all edits are complete for one combined build/test command.');
+  lines.push('- Run one combined test command (on Windows prefer `node --test` or `npm.cmd test` over `npm.ps1`; if a '
+    + 'multi-process test runner hits a sandbox pipe/IPC error, prefer its built-in single-process/in-process mode such '
+    + 'as `--runInBand` or `--test-isolation=none`) and '
     + 'read its stdout/stderr and real exit code directly. Do NOT create `.cache/` or temporary log files inside the '
     + 'workspace; if any temporary probe file is ever created, remove those untracked temporary files before finishing '
     + 'so the delivery diff contains only intended task changes. Do not re-run a test merely to change a filter, a '
@@ -47,13 +53,17 @@ export function buildWorkerPrompt(input) {
   lines.push('- A missing dependency is a fact to verify, not a reason to re-run the suite: check whether the module '
     + 'exists before concluding the test failed, and never use extra permission to paper over a module-not-found '
     + 'error.');
-  lines.push('- Fix a failing test before running the suite again. Report the tests you actually ran, their exit '
+  lines.push('- Fix a failing test before running the suite again. Never mark required tests as skipped/ignored or '
+    + 'weaken assertions to hide a sandbox or environment failure; if a check cannot run under the ordinary sandbox, '
+    + 'request one bounded permission for the combined suite or report the unexecuted check plainly in your summary. '
+    + 'Report the tests you actually ran, their exit '
     + 'codes and their counts; if the worktree cannot provide a dependency, say so plainly instead of retrying.');
   lines.push('');
   lines.push('## Completion');
   lines.push('- Before delivery, do one self-review. For implementation tasks, review your diff, new files, and test results '
     + 'for missed requirements, out-of-scope edits, and gaps in required checks. '
-    + 'Fix concrete in-scope issues and rerun affected checks.');
+    + 'Fix concrete in-scope issues and rerun affected checks. On a follow-up continuation, confirm your fixes did not '
+    + 'break previously passing interfaces, input validation, or tests.');
   lines.push('- For verification-only tasks, check findings against the evidence and keep the work read-only.');
   lines.push('- Summarize work, changed files, checks and results, and gaps. Do not claim checks you did not run.');
   lines.push('You cannot approve your own work; the host decides acceptance.');

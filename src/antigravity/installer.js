@@ -601,7 +601,7 @@ async function classifyMcpFile({ mcpPath, desired, recordedDigest }) {
  * `outdated` and upgraded cleanly even if the local ownership sidecar is absent,
  * while any operator-edited file still classifies as `modified` and is preserved.
  */
-const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
+export const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
   'skills/dsh-taskbridge/SKILL.md': Object.freeze([
     // Published 1.8.0 SKILL.md (LF)
     '9e83135ece937dbc0b73f5098509daac2fe4b973fe4dcd2ed75186745cf3cfee',
@@ -611,12 +611,16 @@ const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
     '0a3f0e10cb627de8a8b5c02d92352226d233291294599ea8b824bb250b9ea2ab',
     // Published 1.9.2 SKILL.md (LF)
     'fcafaf1fcd90844e08d70676051c85187b00cecfd557637860292c3596e795b3',
+    // Published 1.9.3 / 1.9.4 SKILL.md (LF)
+    '2f55cc3cb2d849fd29d56c7acd7017a33a765bd72f66187482a7f741e4636884',
   ]),
   'agents/dsh-taskbridge.md': Object.freeze([
     // Published 1.8.0 agents/dsh-taskbridge.md (LF)
     'df1418abe2c58c535734ecf6619bd027ca251d2dd6043cec9f41561d8e0a432b',
     // Published 1.8.1 agents/dsh-taskbridge.md (LF)
     'cadb5f5f4de640c89b924a75f53a09d38ee68df22086b5aa4aa516192970055b',
+    // Published 1.9.0–1.9.4 agents/dsh-taskbridge.md (LF)
+    'bce0331fdb204aec61dcf8d7397bd5e9849264dfec2194906fa6cbf216c7bead',
   ]),
 });
 
@@ -1015,14 +1019,44 @@ export async function refreshManagedAntigravityPlugin(options = {}) {
   const changed = [];
   const refused = [];
 
+  if (before.plugin.state === ANTIGRAVITY_PLUGIN_STATES.conflict) {
+    return { changed, refused, status: before };
+  }
+
+  // Self-heal missing or stale ownership digests for already-installed managed files
+  // so subsequent upgrades never misclassify untouched files whose contents matched
+  // an earlier release without requiring a rewrite.
+  let ownershipNeedsSync = false;
+  for (const key of PLUGIN_FILE_KEYS) {
+    if (before.plugin.files?.[key]?.state === 'installed') {
+      const currentDigest = digestLf(templates.files[key]);
+      if (nextDigests[key] !== currentDigest) {
+        nextDigests[key] = currentDigest;
+        ownershipNeedsSync = true;
+      }
+    }
+  }
+  if (before.mcp.state === ANTIGRAVITY_MCP_STATES.configured) {
+    const existingMcp = await inspectFileSafe(paths.mcpPath);
+    if (existingMcp.kind === 'file') {
+      const currentMcpDigest = digestLf(existingMcp.contents);
+      if (nextDigests[MCP_FILE_KEY] !== currentMcpDigest) {
+        nextDigests[MCP_FILE_KEY] = currentMcpDigest;
+        ownershipNeedsSync = true;
+      }
+    }
+  }
+
   // Never create a fresh installation on startup. Upgrade only provably existing
   // managed plugin files (per-file when another file was customized by the user).
   const pluginEntries = Object.values(before.plugin.files ?? {});
-  const hasOutdatedPluginFile = before.plugin.state !== ANTIGRAVITY_PLUGIN_STATES.conflict
-    && pluginEntries.some((entry) => entry?.state === 'outdated');
+  const hasOutdatedPluginFile = pluginEntries.some((entry) => entry?.state === 'outdated');
   const hasExistingManagedPlugin = before.plugin.state === ANTIGRAVITY_PLUGIN_STATES.outdated || hasOutdatedPluginFile;
   const hasExistingStaleMcp = before.mcp.state === ANTIGRAVITY_MCP_STATES.outdated && before.mcp.movedScript !== true;
   if (!hasExistingManagedPlugin && !hasExistingStaleMcp) {
+    if (ownershipNeedsSync) {
+      await writeOwnershipRecord(before.realAntigravityHome, paths.pluginDir, nextDigests, env);
+    }
     return { changed, refused, status: before };
   }
 
@@ -1061,7 +1095,7 @@ export async function refreshManagedAntigravityPlugin(options = {}) {
     await applyMcpWrite({ before, desiredMcp, paths, nextDigests, changed, refused });
   }
 
-  if (changed.length > 0) {
+  if (changed.length > 0 || ownershipNeedsSync) {
     await writeOwnershipRecord(before.realAntigravityHome, paths.pluginDir, nextDigests, env);
   }
   return { changed, refused, status: await readAntigravityStatus(options) };

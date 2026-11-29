@@ -279,7 +279,8 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_status',
     title: 'Delegation status',
-    description: 'Check if DSH delegation is enabled.',
+    description: 'Check if DeepSeek Harness (DSH) delegation is enabled ({ ok, delegation, connection, grants }). '
+      + 'Call once per dispatch chain; use delegate_preflight for Git readiness.',
     // A pure read of the plane's own posture: no task, no grant, no write.
     annotations: Object.freeze({
       title: 'Delegation status',
@@ -297,8 +298,10 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_submit',
     title: 'Submit delegated task',
-    description: 'Submit a task to DSH for an authorized source repository (Git checkout/worktree). '
-      + 'Omit continueFromTaskId for a NEW task conversation; set it for a follow-up.',
+    description: 'Submit a task to DeepSeek Harness (DSH) for an authorized source repository (Git checkout/worktree); '
+      + 'non-idempotent ({ ok, task } with taskId, or wait state + submitReceipt when wait: true). '
+      + 'Omit continueFromTaskId for a NEW task conversation; set it for a follow-up, or reuseWorktreeFromTaskId for a fresh session (exclusive). '
+      + 'Prefer autoPreflight: true, wait: true to save 2 turns (on submitted: true with waitError, call delegate_wait — never resubmit); use delegate_preflight for read-only checks.',
     // It creates work, so it is not a read; it is not destructive of anything the
     // operator already has, and repeating it creates ANOTHER task (never idempotent).
     annotations: Object.freeze({
@@ -346,17 +349,17 @@ export const TOOLS = Object.freeze([
         },
         allowShared: {
           type: 'boolean',
-          description: 'Allow dirty shared root with autoPreflight.',
+          description: 'Allow dirty shared root (requires autoPreflight: true).',
         },
         wait: {
           type: 'boolean',
-          description: 'Wait in-call after submit (default false).',
+          description: 'Prefer true: wait in-call after submit (default false).',
         },
         waitSeconds: {
           type: 'integer',
           minimum: MIN_WAIT_SECONDS,
           maximum: MAX_WAIT_SECONDS,
-          description: 'Wait seconds with wait:true (default 3600).',
+          description: 'Wait seconds (requires wait: true; default 3600).',
         },
         goalDescription: {
           type: 'string',
@@ -369,7 +372,7 @@ export const TOOLS = Object.freeze([
           type: 'string',
           minLength: 1,
           maxLength: 256,
-          description: 'Optional plan-... nodeId.',
+          description: 'Optional plan- nodeId.',
         },
         parentNodeId: {
           type: 'string',
@@ -385,7 +388,9 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_result',
     title: 'Read task result',
-    description: 'Read task snapshot, diff, and review. Page omitted notes/summaries via offset/limit.',
+    description: 'Read task snapshot, diff, evidence, and review ({ ok, task }). '
+      + 'Truncated fields set noteOmitted/completionSummaryOmitted; page via reviewNoteOffset or completionSummaryOffset separately (never combine both; *Limit requires its *Offset). '
+      + 'Call once after delegate_wait ends (set includeDiff: false when reviewing locally); use delegate_wait while running and delegate_review for acceptance.',
     // A read of a stored task: no work is created, changed or cancelled.
     annotations: Object.freeze({
       title: 'Read task result',
@@ -422,7 +427,7 @@ export const TOOLS = Object.freeze([
         },
         includeDiff: {
           type: 'boolean',
-          description: 'Include patchText (default true).',
+          description: 'Include patchText (default true; false when reviewing locally).',
         },
       },
       required: ['taskId'],
@@ -432,8 +437,9 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_wait',
     title: 'Wait for a task to need you',
-    description: 'Wait via delegate_wait({ taskId }) until actionable or wait-limit (actionable: false — call again). '
-      + 'Internal 25 seconds cadence is not a polling rate; heartbeats are hidden. On client tool timeout, never submit a duplicate.',
+    description: 'Block via delegate_wait({ taskId }) until actionable or 3600s wait-limit, returning { ok, actionable, terminal, reason, task } (actionable: false — call again). '
+      + 'Internal 25 seconds cadence is not a polling rate; heartbeats are hidden. On client tool timeout, never submit a duplicate. '
+      + 'Use for live runs; use delegate_result once ended and delegate_status for switch posture.',
     // A LONG read, and that is the point: `readOnlyHint` is what tells a
     // concurrency-aware client this call may be held for an hour without being a
     // mutating operation. A serialising host still ignores it; the independent
@@ -475,7 +481,9 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_cancel',
     title: 'Cancel task',
-    description: 'Stop one submitted task.',
+    description: 'Stop one queued or running task ({ ok, task } in state "cancelled"). '
+      + 'Stops worker execution only without deleting or reverting workspace files; no-op if already cancelled. '
+      + 'Use to abort active work; use delegate_result for finished tasks.',
     // It stops running work: destructive of the run (never of the workspace), and a
     // second call on an already-cancelled task changes nothing.
     annotations: Object.freeze({
@@ -497,7 +505,9 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_permission_decide',
     title: 'Decide a paused permission request',
-    description: 'Decide paused permission request (allow-once needs fingerprint).',
+    description: 'Settle one paused worker permission request ("allow-once" with matching fingerprint, or "reject"), resuming the worker without widening sandbox settings or grants. '
+      + 'Single-use (replays refused); returns settled state, or continues waiting with decisionReceipt when waitAfterDecision: true. '
+      + 'Use on reason "permission"; use delegate_question_answer for worker questions.',
     // It does not read and it does not write a configuration: it settles ONE paused
     // call. A repeated decision for the same request is refused, so it is not
     // idempotent — the second call is a different outcome by design.
@@ -533,7 +543,7 @@ export const TOOLS = Object.freeze([
         },
         waitAfterDecision: {
           type: 'boolean',
-          description: 'Optional, default false; continue waiting in-call (new requests NOT inherited).',
+          description: 'Optional, default false; prefer true to continue waiting in-call (new requests NOT inherited).',
         },
       },
       required: ['taskId', 'requestId', 'decision'],
@@ -543,7 +553,9 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_question_answer',
     title: 'Answer a question a delegated worker asked',
-    description: 'Answer one paused worker question. This tool does NOT grant access and is not an approval.',
+    description: 'Answer one paused worker question batch and resume the worker ({ ok, answer }, or wait state + answerReceipt when waitAfterAnswer: true); single-use. '
+      + 'This tool does NOT grant access and is not an approval. '
+      + 'Use on reason "question"; use delegate_permission_decide for approvals.',
     // It settles ONE paused question. It cannot read a configuration, create work or grant
     // anything, and a second answer to the same question is refused — so it is not
     // idempotent by design.
@@ -586,7 +598,7 @@ export const TOOLS = Object.freeze([
         },
         waitAfterAnswer: {
           type: 'boolean',
-          description: 'Default false; continue waiting in-call.',
+          description: 'Prefer true: continue waiting in-call (default false).',
         },
       },
       required: ['taskId', 'requestId', 'answers'],
@@ -596,7 +608,9 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_review',
     title: 'Record the host review of a delivered task',
-    description: 'Record final host review (accepted/changes-requested) with note (<=8000 cp).',
+    description: 'Record final host review ("accepted" or "changes-requested" + note) on a delivered task. '
+      + 'Pure review leaves files untouched (identical replay idempotent; conflict refused); applyToSource: true (requires "accepted") syncs worktree to sourcePath without committing; receiptOnly: true returns compact { ok, taskId, reviewPersistence, sourceSync }. '
+      + 'Use after delegate_result; use delegate_permission_decide mid-run.',
     // It records a conclusion on an existing task. It can neither read a workspace nor
     // start, stop or re-configure anything, and a replayed identical decision changes
     // nothing — but a DIFFERENT second decision is a refusal, so it is not fully
@@ -632,11 +646,11 @@ export const TOOLS = Object.freeze([
         },
         applyToSource: {
           type: 'boolean',
-          description: 'Sync accepted worktree to sourcePath (default false).',
+          description: 'Sync accepted worktree to sourcePath (default false; requires "accepted").',
         },
         receiptOnly: {
           type: 'boolean',
-          description: 'Receipt only (default false).',
+          description: 'Prefer true: compact receipt without full snapshot (default false).',
         },
       },
       required: ['taskId', 'decision', 'note'],
@@ -646,7 +660,8 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_plan',
     title: 'Manage multi-level task plan tree',
-    description: 'Create, update, review, get, or list durable plan-... nodes.',
+    description: 'Manage durable task-plan hierarchy nodes (IDs prefixed "plan-"): mutating "create" (top-level title OR 1..32 nodes batch, never both; in nodes[], parentKey and parentNodeId are exclusive; requires delegation enabled), "update" (nodeId + changed fields; parentNodeId immutable), and "review" (nodeId + decision + note); read-only "get" (nodeId) and "list" (optional workspacePath) return { ok, node/nodes, tree }. '
+      + 'Use for multi-packet plans; use delegate_submit to run tasks and delegate_review for task runs.',
     annotations: Object.freeze({
       title: 'Manage multi-level task plan tree',
       readOnlyHint: false,
@@ -666,13 +681,13 @@ export const TOOLS = Object.freeze([
           type: 'string',
           minLength: 1,
           maxLength: 256,
-          description: 'Target plan-... id.',
+          description: 'Target plan- id.',
         },
         parentNodeId: {
           type: 'string',
           minLength: 1,
           maxLength: 256,
-          description: 'Optional parent plan/task id.',
+          description: 'Optional parent id (create only).',
         },
         workspacePath: {
           type: 'string',
@@ -712,12 +727,12 @@ export const TOOLS = Object.freeze([
         },
         nodes: {
           type: 'array',
-          description: `Batch of 1..${MAX_PLAN_BATCH} nodes for create.`,
+          description: `Batch of 1..${MAX_PLAN_BATCH} nodes for create (omit top-level title/goalDescription).`,
           items: {
             type: 'object',
             properties: {
               key: { type: 'string', minLength: 1, maxLength: 64, description: 'Batch item key.' },
-              parentKey: { type: 'string', minLength: 1, maxLength: 64, description: 'Parent batch key.' },
+              parentKey: { type: 'string', minLength: 1, maxLength: 64, description: 'Parent batch key (exclusive with parentNodeId).' },
               parentNodeId: { type: 'string', minLength: 1, maxLength: 256, description: 'Stored parent plan/task id.' },
               title: { type: 'string', minLength: 1, maxLength: PLAN_TITLE_MAX_CHARS, codePointLength: true, description: 'Node title.' },
               goalDescription: { type: 'string', maxLength: MAX_TASK_DESCRIPTION_CHARS, codePointLength: true, description: 'Optional goal.' },
@@ -735,7 +750,8 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_preflight',
     title: 'Inspect workspace before dispatch',
-    description: 'Read-only git inspection returning worktree/shared/block recommendation.',
+    description: 'Inspect a directory with read-only Git checks before dispatch (works when delegation is disabled), returning { ok, isolation, reason, decisionRequired, facts }: "worktree" (clean root), "shared" (dirty root only with allowShared: true), or "block" (non-root, no commits, or dirty root needing decision). '
+      + 'Use before delegate_submit; use delegate_status for switch posture.',
     // A read-only measurement of a directory: nothing is created or changed.
     annotations: Object.freeze({
       title: 'Inspect workspace before dispatch',
@@ -750,7 +766,7 @@ export const TOOLS = Object.freeze([
         workspacePath: { type: 'string', description: 'Absolute path to inspect.' },
         allowShared: {
           type: 'boolean',
-          description: 'Allow dirty shared root.',
+          description: 'Allow dirty shared root (default false).',
         },
       },
       required: ['workspacePath'],
@@ -760,7 +776,8 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_metrics',
     title: 'Read this MCP session\'s accounting',
-    description: 'Read-only in-memory census of this MCP process (host model stats are "not-integrated").',
+    description: 'Read this MCP process\'s in-memory census ({ ok, metrics }: tool-call counts, wait reasons/durations, decision counts, returned UTF-8 bytes; host model stats are "not-integrated"). '
+      + 'Use for session diagnostics; use delegate_status or delegate_result for tasks.',
     annotations: Object.freeze({
       title: 'Read this MCP session\'s accounting',
       readOnlyHint: true,

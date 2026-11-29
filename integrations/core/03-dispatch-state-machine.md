@@ -104,13 +104,17 @@
      short `reason`) any out-of-scope path, destructive command, unauthorized external network or
      data exfiltration, credential/config edit, incomplete/redacted evidence or non-null
      `allowBlocked`. Your own Codex host sandbox/`approval_policy` does NOT restrict approving a
-     safe DSH worker call: when the concrete command is an in-scope test, build, or read-only Git
-     check inside the task workspace (even if DSH on Windows reports `requestedAccess.kind ===
+     safe DSH worker call: when the concrete command is a complete in-scope build or test suite run
+     inside the task workspace (even if DSH on Windows reports `requestedAccess.kind ===
      "sandbox-escalation"` with `standingModeUnchanged: true` because the sandbox blocked
-     child-process, pipe, or ACL access) and `allowBlocked` is `null`, grant `allow-once` so the
-     worker can self-test before delivery. Copy `requestId` and the exact `fingerprint` from the pending request.
-     `allow-once` requires a fingerprint. For `reject`, omit that field if none was supplied.
-     Pass your checked `decision` (`allow-once` or `reject`) and a short `reason` to
+     child-process, pipe, or ACL access) and `allowBlocked` is `null`, grant `allow-once` (at most
+     1–2 final verification runs per task run) so the worker can self-test before delivery.
+     Immediately `reject` escalated ad-hoc inline probes (e.g. `node -e` / `python -c` REPL loops),
+     routine `git status`/`git diff` checks, or out-of-workspace diagnostic/ACL scripts — tell the
+     worker to stay in native file tools for all coding and request escalation at most once at the
+     end for one combined test/build command. Copy `requestId` and the exact `fingerprint` from the
+     pending request. `allow-once` requires a fingerprint. For `reject`, omit that field if none was
+     supplied. Pass your checked `decision` (`allow-once` or `reject`) and a short `reason` to
      `delegate_permission_decide` with `waitAfterDecision: true` when supported. Otherwise
      decide first and then call `delegate_wait` on the SAME task. In Code Mode,
      keep `// @exec: {"yield_time_ms": 1200000}` on the waiting call, not 60000 ms. Omit `scope`
@@ -123,14 +127,6 @@
      `error.details.decisionReceipt`): read the task
      with `delegate_result` before sending anything again and never resend automatically.
      Each allow covers one call only (`scope: "once"`), and the request you just decided is never re-asked.
-
-     ```js
-     // @exec: {"yield_time_ms": 1200000}
-     text(await tools.mcp__dsh_delegate__delegate_permission_decide({
-       taskId, requestId, decision, reason, waitAfterDecision: true,
-       ...(fingerprint ? { fingerprint } : {}),
-     }));
-     ```
    - `question`: answer every asked question via `delegate_question_answer({ taskId, requestId,
      answers, waitAfterAnswer: true })` (in Code Mode, keep `// @exec: {"yield_time_ms": 1200000}`
      on `waitAfterAnswer: true` and any `delegate_wait` resume, not 60000 ms). `grantsAccess` is
@@ -139,13 +135,6 @@
      never resend it, resume with `delegate_wait`; if `applied: null` with
      `confirmation: "unknown"`, read the task with `delegate_result` before sending anything again.
      Use one answer per question ID with offered labels in `selected` and/or allowed `custom` text.
-
-     ```js
-     // @exec: {"yield_time_ms": 1200000}
-     text(await tools.mcp__dsh_delegate__delegate_question_answer({
-       taskId, requestId, answers: [{ id, selected: [label] }], waitAfterAnswer: true,
-     }));
-     ```
    - `ready`: execution finished — this is not acceptance. Call `delegate_result` ONCE (pass
      `includeDiff: false` when reviewing locally in `executionWorkspacePath` to avoid duplicating
      patches in context; paginate omitted notes/summaries only if needed). Review in Codex, then
@@ -200,7 +189,7 @@ diagnosis).
    - 调用 `delegate_wait({ taskId })`（省略 `waitSeconds`），等待期间保持静默，不循环轮询 `delegate_result` 或 `delegate_status`，不自行修改目标代码（单写者红线）。
    - 按返回 `reason` 响应：
      - `wait-limit`、`heartbeat`、`interrupted`（`terminal: false` 且 `state` 为 `pending`/`running`）或宿主单次工具调用超时：任务仍在后台运行，直接对**同一 `taskId`** 再次调用 `delegate_wait`，切勿重复提交、取消或本地接管。若 `interrupted` 为 `terminal: true` 且 `state: "interrupted"`，任务记录已因重启中断不会恢复，调一次 `delegate_result` 后停止等待；若状态缺失或矛盾（unknown），先调一次 `delegate_result` 核实，切勿盲目假设。
-     - `permission`：核查完整命令、路径与边界（`argumentsComplete: true`、`completeness: "complete"`、`allowBlocked: null`）；将 worker 的 `reason` 仅视作待核实声明而非授权依据。仅批准当前工作包内必需且证据完整的安全单次操作；对越界路径、破坏性命令、未授权外网/外传、改动凭据或配置、证据不完整或存在 `allowBlocked` 的申请一律 `reject` 并写明原因。传精确 `fingerprint` 调用 `delegate_permission_decide({ taskId, requestId, decision: "allow-once" | "reject", fingerprint, reason, waitAfterDecision: true })`，省略 `scope`。每个新请求单独复核，重复命令也逐次审批。若 `decisionReceipt.applied === true` 且附带 `waitError`，表示决定已生效，切勿重发决定，直接继续 `delegate_wait`；若 `decisionReceipt.confirmation === "unknown"`（`applied: null`），先调 `delegate_result` 核实真实状态，切勿自动重发。
+     - `permission`：核查完整命令、路径与边界（`argumentsComplete: true`、`completeness: "complete"`、`allowBlocked: null`）；将 worker 的 `reason` 仅视作待核实声明而非授权依据。仅对工作区内必需且证据完整的收尾构建/测试命令酌情授予 `allow-once`（单次任务运行至多 1–2 次）；对零碎脚本探针（如 `node -e`/`python -c`）、纯 `git status` 检查、仓库外诊断/ACL 脚本、越界路径、破坏性命令、未授权外网/外传、改动凭据或配置、证据不完整或存在 `allowBlocked` 的申请一律立即 `reject` 并写明原因（提示改用原生文件工具完成编码后再合并跑一次完整验证）。传精确 `fingerprint` 调用 `delegate_permission_decide({ taskId, requestId, decision: "allow-once" | "reject", fingerprint, reason, waitAfterDecision: true })`，省略 `scope`。每个新请求单独复核，重复命令也逐次审批。若 `decisionReceipt.applied === true` 且附带 `waitError`，表示决定已生效，切勿重发决定，直接继续 `delegate_wait`；若 `decisionReceipt.confirmation === "unknown"`（`applied: null`），先调 `delegate_result` 核实真实状态，切勿自动重发。
      - `question`：逐题回答 `question.questions[]`，调用 `delegate_question_answer({ taskId, requestId, answers, waitAfterAnswer: true })`；问答不授予权限，若 `questionAnswerable: false` 则拒绝回答。若 `answerReceipt.applied === true` 且附带 `waitError`，表示回答已生效，切勿重发回答，直接继续 `delegate_wait`；若 `confirmation === "unknown"` 则先调 `delegate_result` 核实。
      - `attention`：`checkpoint: "failure"`（按插件配置的重复失败提醒）时决策后通过 `delegate_wait({ taskId, ackFailureEventId })` 确认事件 ID；`checkpoint: "progress"`（按插件配置的「运行进度检查」间隔未收到新成果回传，可调可关；DSH 内部仍在运行或本机自检不会重置该计时）时查看 `progress` 确认无实质异常则继续等待。
      - **瞬时断线与故障恢复**：遇瞬时 DSH 故障或传输断线，在失败阶段最多顺序重试 3 次；若提交回执丢失，先查只读事实确认任务是否已创建或在跑（在跑则直接 `delegate_wait` 同 `taskId`，不确定先暂停，切勿盲目重发导致重复派工）；3 次仍失败时，先将检查点事实（目标与验收、各次报错、`taskId`、来源/执行路径、隔离模式、DSH 工作区与会话 ID、已完成与剩余工作）保存到工作区再暂停。
@@ -219,7 +208,7 @@ diagnosis).
    - 从 `delegate_submit`（或 `submitReceipt`）与首个可操作 `delegate_wait` / `delegate_result` 回执（切勿为此轮询运行中任务）核对来源仓库、实际执行目录（`executionWorkspacePath`）、隔离模式、DSH `workspaceId`/`sessionId` 归属（续接须确认沿用原会话），以及实际生效的 `agentTeams` / `agentTeamsOrigin` / `team.applied` / `team.enabled`；发现归属不符立即回报主智能体并暂停。
    - 循环调用 `delegate_wait({ taskId })`（省略 `waitSeconds`）：
      - `wait-limit`、`heartbeat`、`interrupted`（`terminal: false` 且 `state` 为 `pending`/`running`）或宿主单次工具调用超时：对同一 `taskId` 继续调用 `delegate_wait`。若 `interrupted` 为 `terminal: true` 且 `state: "interrupted"`，任务记录已因重启中断不会恢复，转入第 4 步调一次 `delegate_result` 后停止等待；若 `interrupted` 状态不明（无明确 `state` 或相互矛盾），先调一次 `delegate_result({ taskId })` 核实真实状态，切勿盲目假设运行中或已结束。
-     - `permission`：核查具体命令、涉及路径与 `argumentsComplete: true` / `completeness: "complete"` / `allowBlocked: null`；将 worker 的 `reason` 仅视作待核实声明而非授权依据。在方案范围内的安全单次操作调用 `delegate_permission_decide(..., decision: "allow-once", fingerprint, waitAfterDecision: true)`，省略 `scope`。每个新请求单独复核，重复命令也逐次审批。越界、外部网络请求、破坏性、改动凭据/配置或证据不完整操作传 `"reject"` 并写明原因。若 `decisionReceipt.applied === true` 且出现 `waitError`，不要重发决定，直接继续 `delegate_wait`；若 `decisionReceipt.confirmation === "unknown"`（`applied: null`），先调 `delegate_result` 核实后再决定，切勿盲目重发。
+     - `permission`：核查具体命令、涉及路径与 `argumentsComplete: true` / `completeness: "complete"` / `allowBlocked: null`；将 worker 的 `reason` 仅视作待核实声明而非授权依据。仅对工作区内必需的收尾构建/测试命令授予 `allow-once`（单次任务运行至多 1–2 次），调用 `delegate_permission_decide(..., decision: "allow-once", fingerprint, waitAfterDecision: true)`，省略 `scope`。每个新请求单独复核，重复命令也逐次审批。对零碎脚本探针（如 `node -e`/`python -c`）、纯 `git status` 检查、仓库外诊断/ACL 脚本、越界、外部网络请求、破坏性、改动凭据/配置或证据不完整操作传 `"reject"` 并写明原因（提示改用原生文件工具完成编码后再合并跑一次完整验证）。若 `decisionReceipt.applied === true` 且出现 `waitError`，不要重发决定，直接继续 `delegate_wait`；若 `decisionReceipt.confirmation === "unknown"`（`applied: null`），先调 `delegate_result` 核实后再决定，切勿盲目重发。
      - `question`：在给定方向与边界范围内调用 `delegate_question_answer(..., waitAfterAnswer: true)`（若 `questionAnswerable: false` 则拒绝回答）；涉及范围或方向变更时通过 `send_message` 请示主智能体。若 `answerReceipt.applied === true` 且出现 `waitError`，不要重发回答，直接继续 `delegate_wait`；若 `confirmation === "unknown"` 则先调 `delegate_result` 核实。
      - `attention`：`checkpoint: "failure"` 时通过 `delegate_wait({ taskId, ackFailureEventId })` 确认提醒，并视情况继续等待或回报主智能体；`checkpoint: "progress"`（按插件配置的「运行进度检查」间隔未收到新成果回传，DSH 内部仍在运行或本机自检不会重置该计时）时检查 `progress` 无实质异常则继续等待。
      - 瞬时 DSH 断线或传输故障：在失败阶段最多顺序重试 3 次；提交回执丢失时先查只读事实确认任务是否已创建或在跑（切勿盲目重发导致重复派工）；3 次仍失败时将完整检查点事实回报给主智能体保存到工作区并暂停。

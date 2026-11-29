@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { INTEGRATION_TARGETS, renderAllIntegrations } from '../scripts/build-integrations.mjs';
 import { readCodexStatus, useDirectoryClassifier } from '../src/codex/installer.js';
 import { createMcpServer } from '../src/mcp/server.js';
+import { buildWorkerPrompt } from '../src/runtime/worker-prompt.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -76,7 +77,18 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   assert.match(agy, /隔离工作树收官与自动写回（`worktree` 模式）/u);
   assert.match(agy, /applyToSource: true/u);
   assert.match(agy, /严禁宿主端另起脚本拷贝、打补丁或回 `sourcePath` 重跑测试/u);
+  assert.match(agy, /各子模块详细规范在派发对应子包前按需读取/u);
+  assert.match(agy, /无异常跳过用例/u);
   assert.match(agySub, /不要用 `read_file` 通读目标仓库的业务源码或测试文件/u);
+  assert.match(agySub, /原样拷贝 `taskId`/u);
+
+  // Universal worker-prompt guardrails (sandbox escalation budget, no silent skip, anti-regression)
+  const workerPrompt = buildWorkerPrompt({ taskId: 't-u', prompt: 'Implement change', workspacePath: '/repo', isolation: 'shared' });
+  assert.match(workerPrompt, /blocks shell commands from starting/u);
+  assert.match(workerPrompt, /request extra permission at most once after all edits are complete/u);
+  assert.match(workerPrompt, /single-process\/in-process mode/u);
+  assert.match(workerPrompt, /Never mark required tests as skipped\/ignored/u);
+  assert.match(workerPrompt, /On a follow-up continuation, confirm your fixes did not break/u);
 });
 
 test('Codex reads a bounded entry and loads the existing event rules on demand', () => {
@@ -94,6 +106,7 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
   const waitSection = entry.split('## WAIT & EVENTS')[1].split('\n## ')[0].replace(/\s+/gu, ' ');
   assert.match(waitSection, /In Code Mode, set a long outer yield before the first call that waits/u);
   assert.ok(waitSection.includes('`// @exec: {"yield_time_ms": 1200000}`'));
+  assert.match(waitSection, /never self-downgrade to a 60000 ms short yield/u);
   assert.match(waitSection, /`functions\.wait` on the same `cell_id` with the same long `yield_time_ms`/u);
   assert.match(entry, /`ready`: execution finished/u);
   assert.match(entry, /`reviewPersistence\.durable === true`/u);
@@ -106,12 +119,14 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
   assert.match(localVerifySection, /Report `sourceSync` \(`applied`, `reason`, `conflictingPaths`\) and `executionWorkspacePath`\./u);
   const p0Section = entry.split('## P0: COMMANDER-OWNED PLANNING AND WORK PACKETS')[1].split('\n## ')[0].replace(/\s+/gu, ' ');
   assert.match(p0Section, /Batch read-only inspection of key entry files, specs and existing contracts into 1–2 combined reads/u);
-  assert.match(p0Section, /Object\.hasOwn/u);
-  assert.match(p0Section, /exact default semantics per spec/u);
-  assert.match(p0Section, /os\.tmpdir\(\)/u);
+  assert.match(p0Section, /load each packet's detailed specification just-in-time/u);
+  assert.match(p0Section, /explicit default and validation semantics/u);
+  assert.match(p0Section, /OS temporary directories/u);
   assert.match(entry, /Codex's own `approval_policy` never forbids granting `allow-once`/u);
+  assert.match(entry, /Immediately `reject` ad-hoc inline probes/u);
+  assert.match(entry, /waitAfterDecision: true/u);
+  assert.match(entry, /waitAfterAnswer: true/u);
   assert.match(reference, /Your own Codex host sandbox\/`approval_policy` does NOT restrict approving/u);
-  assert.doesNotMatch(entry, /waitAfterDecision: true/u);
   assert.match(reference, /waitAfterDecision: true/u);
   assert.match(reference, /`question`: answer/u);
   assert.match(reference, /`interrupted`: the wait itself was cut off/u);

@@ -14,7 +14,9 @@ description: >-
 # DSH TaskBridge — Codex Native Skill
 
 Read this entry in full. Open [the reference]({{CODEX_REFERENCE_FILE}}) only for multi-stage or
-parallel planning, a dirty source, an explicit teams choice, task reuse, or a non-`ready` event.
+parallel planning, a dirty source, an explicit teams choice, task reuse, non-routine wait events
+(`attention`, `failed`, `cancelled`, `interrupted`, client timeout), or receipt recovery
+(`waitError` / `confirmation: "unknown"`).
 
 {{CORE:01-activation-and-redlines:codex}}
 
@@ -58,20 +60,42 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
 
 - Prefer a direct blocking MCP call when Codex exposes one. In Code Mode, set a long outer yield
   before the first call that waits, and keep it for every continuation, including waits after a
-  permission decision or a question answer. Where supported and allowed by the host, start the
-  `functions.exec` script with `// @exec: {"yield_time_ms": 1200000}`. Prefer a supported yield
-  that covers the full MCP wait when the host offers one.
+  permission decision or a question answer: ALWAYS start every waiting `functions.exec` script
+  with `// @exec: {"yield_time_ms": 1200000}` — never self-downgrade to a 60000 ms short yield.
 - If Code Mode returns `Script running with cell ID`, keep the existing MCP call active. If the
   host offers automatic continuation, let the tool layer resume it. Otherwise call
-  `functions.wait` on the same `cell_id` with the same long `yield_time_ms`. Keep waiting for the
-  MCP answer or agreed deadline. If the host requires short yields and model-driven continuation,
-  tell the operator once that waiting will wake the model at each yield.
+  `functions.wait` on the same `cell_id` with the same long `yield_time_ms` (`1200000`, never
+  `60000`). Keep waiting for the MCP answer or agreed deadline.
 
 {{CORE:03-dispatch-state-machine:codex-wait-reasons:entry}}
+- `permission` (routine fast-path — no need to read the reference unless `waitError` or
+  `confirmation: "unknown"` occurs): inspect complete arguments (`argumentsComplete: true`,
+  `allowBlocked: null`); Codex's own `approval_policy` never forbids granting `allow-once` to a
+  safe, complete in-scope build/test command (at most 1–2 final verification runs per task run).
+  Immediately `reject` ad-hoc inline probes (e.g. `node -e` / `python -c`), routine `git status`
+  checks, out-of-workspace scripts, destructive/network/credential ops, or incomplete evidence,
+  telling the worker to use native file tools and batch one final build/test run. Copy `requestId`
+  and exact `fingerprint` (`allow-once` requires `fingerprint`; omit `scope`):
 
-Read the complete matching reference section for a client timeout, `attention`, `permission` (note:
-Codex's own `approval_policy` never forbids granting `allow-once` to a safe in-scope worker test/Git
-command with `allowBlocked: null`), `question`, `failed`, `cancelled`, or `interrupted`. Use its
+  ```js
+  // @exec: {"yield_time_ms": 1200000}
+  text(await tools.mcp__dsh_delegate__delegate_permission_decide({
+    taskId, requestId, decision, reason, waitAfterDecision: true,
+    ...(fingerprint ? { fingerprint } : {}),
+  }));
+  ```
+- `question` (routine fast-path when `questionAnswerable !== false`): answer every asked `id`
+  with offered labels in `selected` and/or allowed `custom` text (`grantsAccess` is always false):
+
+  ```js
+  // @exec: {"yield_time_ms": 1200000}
+  text(await tools.mcp__dsh_delegate__delegate_question_answer({
+    taskId, requestId, answers: [{ id, selected: [label] }], waitAfterAnswer: true,
+  }));
+  ```
+
+Read the complete matching reference section for a client timeout, `attention`, `failed`,
+`cancelled`, `interrupted`, or receipt recovery (`waitError` / `confirmation: "unknown"`). Use its
 control section for an explicit inspection or stop request during a blocking wait.
 
 {{CORE:03-dispatch-state-machine:codex-single-writer}}

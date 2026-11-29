@@ -40,7 +40,7 @@
 - **独立 Git `worktree` 真并行隔离 + 验收后一键零破坏写回**：默认在干净隔离工作树中并行开发（支持跨子包接力复用），**绝不污染当前分支或未提交草稿**；终局验收通过后自动完成冲突预检并安全写回主工作区（绝不自动 `git commit`）。
 - **静默长等免轮询 + 敏感操作逐次指纹审批**：单次调用最长静默等待 20–60 分钟、零轮询空转；DSH 原生界面全程实时可见，超出工作区写边界的命令按真实参数指纹逐次交由宿主审批。
 
-> **当前正式版 `1.9.4`**：零破坏将 MCP 握手与工具目录上下文直降 **75%–87%**（`45.5K → 11.4K` 字符，冷启动首轮输入压至约 `18.1K` tokens），新增 Windows + Linux 双端公开 GitHub Actions CI，同步清理客户端零调用死组件与未公开发布测试哈希并补登 `1.9.3` 无感升级哈希；详见 [1.9.4 更新说明](docs/releases/1.9.4.zh.md) 与 [1.9.3 更新说明](docs/releases/1.9.3.zh.md)。
+> **当前正式版 `1.9.5`**：收敛 Worker 沙箱提权风暴（多模块/脏工作区冗余审批锐减至 1–3 次）、固化 Codex Code Mode 全链路 `yield_time_ms: 1200000` 长等待并内联常规权限/提问快车道、优化多阶段按需读档与 Antigravity 所有权摘要自愈，并补登 `1.9.4` 正式版无感升级哈希；双端 7 题基准 `14/14` 满分通过（Antigravity 有效省流 `+36.42%` / 总省流 `+18.21%` / `T5` `+53.37%`，Codex 输出省 `-37.2%`）。详见 [1.9.5 更新说明](docs/releases/1.9.5.zh.md) 与 [1.9.4 更新说明](docs/releases/1.9.4.zh.md)。
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.zh.png" width="100%" alt="DSH TaskBridge 四层架构：宿主适配层、共享派工内核、有界 MCP 协议与 DSH 执行引擎" />
@@ -222,7 +222,7 @@ dsh-taskbridge
 
 ## 更多文档
 
-- [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
+- [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
 - [静默等待说明](docs/silent-wait.md) · [工作区与隔离](docs/workspace-contract.md) · [会话放置与续接](docs/conversation-placement.md)
 - [运行时兼容性](docs/runtime-compatibility.md) · [插件发现与更新](docs/plugin-market.md) · [旧名称迁移](docs/taskbridge-upgrade.md)
 
@@ -268,7 +268,7 @@ Desktop 侧的包操作只能交给应用完成——不要在 Desktop 的正式
 
    ```bash
    npm pack
-   #    → dsh-taskbridge-1.9.4.tgz
+   #    → dsh-taskbridge-1.9.5.tgz
    ```
 
 2. 使用本地包时，通过 **添加插件**入口选择下载或生成的 `.tgz`（或本仓库目录）完成安装。
@@ -282,7 +282,7 @@ Desktop 侧的包操作只能交给应用完成——不要在 Desktop 的正式
 
 ```bash
 # 装进一个 profile（例：web）
-dsh plugin --profile web add ./dsh-taskbridge-1.9.4.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-1.9.5.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # 启动（首次启动会自动把插件 bundle 追加到 dsh.profile.bundles）
 dsh --profile web
@@ -295,7 +295,7 @@ dsh --profile web
 ### 说明与注意
 
 - **不要装进你正在用的正式 profile 做试验。** 建议先用一次性 profile：
-  `dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.4.tgz`，再把
+  `dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.5.tgz`，再把
   `DSH_HOME` 指向临时目录做隔离验证。该命令同样只用于 CLI profile。
 - 该包声明了 `@deepseek-ai/dsh-*` 的 peer，若你的包管理器默认自动安装 peer，
   安装过程会尝试解析这些版本。可显式关闭：`npm_config_auto_install_peers=false`
@@ -720,7 +720,7 @@ Codex 托管规则（1.1.0–1.8.x 为子智能体文件，1.9.0 起升级为原
 # 不要在 Desktop 的正式 profile 下执行下面的 CLI 命令。
 
 # CLI web profile 的升级：换成本地新包或（将来）新版本
-dsh plugin --profile web add ./dsh-taskbridge-1.9.4.tgz
+dsh plugin --profile web add ./dsh-taskbridge-1.9.5.tgz
 
 # 导出：界面里"导出非敏感配置"按钮，或用只读 API
 #   GET /api/dsh-delegate/settings
