@@ -16,6 +16,7 @@
 <p align="center">
   <a href="https://github.com/ranranyya/dsh-taskbridge/actions/workflows/ci.yml"><img src="https://github.com/ranranyya/dsh-taskbridge/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://www.npmjs.com/package/dsh-taskbridge"><img src="https://img.shields.io/npm/v/dsh-taskbridge?label=npm&color=CB3837" alt="npm version" /></a>
+  <a href="https://glama.ai/mcp/servers/ranranyya/dsh-taskbridge"><img src="https://glama.ai/mcp/servers/ranranyya/dsh-taskbridge/badges/score.svg" alt="Glama MCP server score" /></a>
   <img src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20macOS%20%7C%20Linux-0078D4" alt="Windows | macOS | Linux" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-5FA04E?logo=nodedotjs&logoColor=white" alt="Node.js >= 24" />
   <img src="https://img.shields.io/badge/%E5%AE%BF%E4%B8%BB-Codex%20%7C%20Antigravity-0F766E" alt="Codex | Antigravity" />
