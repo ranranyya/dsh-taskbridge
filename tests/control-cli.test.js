@@ -100,8 +100,9 @@ function mockClient(answers, options = {}) {
 // 1. The command line
 // ---------------------------------------------------------------------------
 
-test('the control CLI has exactly two verbs and refuses everything else', () => {
-  assert.deepEqual([...CONTROL_ACTIONS].sort(), ['cancel', 'status']);
+test('the control CLI accepts only the declared scope-bound verbs', () => {
+  assert.deepEqual([...CONTROL_ACTIONS].sort(), ['cancel', 'pause-run', 'prereview', 'reconcile', 'resume-run', 'retire-unconfirmed',
+    'reverify', 'review-material', 'status']);
   const cases = [
     [[], 'CONTROL_ARGS_INVALID'],
     [['status'], 'CONTROL_ARGS_INVALID'],
@@ -221,6 +222,18 @@ test('cancel stops exactly the named task and reports its state', async () => {
     'one cancel, one task id');
   assert.equal(outcome.output.state, 'cancelled');
   assert.equal(outcome.output.task.cancelledBy, 'connection');
+});
+
+test('reverify sends a candidate to the scoped retry route', async () => {
+  const candidate = 'f'.repeat(64);
+  const { call, seen } = mockClient({ reverify: () => ({ ok: true, status: 'blocked' }) });
+  const outcome = await runControl(['reverify', 'task-2'], {
+    callExecution: call, stdin: Readable.from([JSON.stringify({ candidate, onHost: true })]),
+  });
+  assert.equal(outcome.exitCode, EXIT.ok);
+  assert.equal(outcome.output.status, 'blocked');
+  assert.deepEqual(seen.map(({ route, payload }) => [route, JSON.parse(JSON.stringify(payload))]),
+    [['reverify', { taskId: 'task-2', candidate }]]);
 });
 
 // ---------------------------------------------------------------------------
@@ -999,8 +1012,8 @@ test('the executable refuses an unknown verb with exit 2 and writes its usage to
   }
   assert.equal(result.status, 0);
   assert.match(result.stdout, /Usage: dsh-delegate-control <status\|cancel> <taskId>/u);
-  assert.equal(result.stdout.includes('submit'), true, 'the usage states what it cannot do');
-  assert.match(result.stdout, /cannot submit/u);
+  assert.match(result.stdout, /pause-run <runId>/u);
+  assert.match(result.stdout, /resume-run <runId> <pauseId>/u);
 });
 
 test('a discovery file that does not exist is an honest refusal, not a hang', async () => {

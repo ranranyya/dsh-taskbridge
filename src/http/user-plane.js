@@ -605,6 +605,24 @@ export function userPlaneRoutes(deps) {
       },
     },
     {
+      path: `${USER_PLANE_PREFIX}/tasks/verify-on-host`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const body = await readJsonRequest(request);
+        const { taskId, candidate } = body;
+        if (Object.keys(body).some((key) => key !== 'taskId' && key !== 'candidate')
+          || typeof taskId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/u.test(taskId)
+          || typeof candidate !== 'string' || !/^[0-9a-f]{64}$/u.test(candidate)) {
+          throw new HttpError(400, 'HOST_VERIFICATION_INVALID', 'taskId and the approved candidate digest are required');
+        }
+        const result = await deps.engine.verifyOnHost({
+          taskId, candidate, connectionId: USER_PLANE_PLAN_CONNECTION_ID, signal: request.signal,
+        });
+        return jsonResponse(200, { ok: true, ...result });
+      },
+    },
+    {
       path: `${USER_PLANE_PREFIX}/tasks/cancel`,
       methods: ['POST'],
       requestBody: BODY_MODE,

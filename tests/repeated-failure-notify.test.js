@@ -239,6 +239,40 @@ async function loopbackFixture(options = {}) {
 // The end-to-end defect: response generated, answer lost, retry must recover
 // ---------------------------------------------------------------------------
 
+test('persistent native pytest failure ends the task and leaves a terminal blocker on the wait path', async () => {
+  const fixture = await loopbackFixture();
+  const { engine, task, client } = fixture;
+  try {
+    const waiting = client('observe', { taskId: task.taskId, waitMs: 1000 }, { retry: false });
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const callId = `pytest-${attempt}`;
+      engine.onExecutionEvent(task, {
+        type: 'tool/call',
+        data: { name: 'pwsh', callId, arguments: '{"command":"python -m pytest -q --tb=short tests"}' },
+      });
+      engine.onExecutionEvent(task, {
+        type: 'job/settled',
+        data: { toolCall: { callId }, status: 'completed', detail: 'exit code: 1' },
+      });
+      engine.onExecutionEvent(task, {
+        type: 'tool/result',
+        data: { message: { toolCallId: callId, isError: false, content: [
+          { type: 'text', text: 'FAILED tests/test_sample.py::test_example - AssertionError\n1 failed in 0.2s' },
+        ] } },
+      });
+    }
+    await task.settled;
+    await waiting;
+    const observed = await client('observe', { taskId: task.taskId, waitMs: 1 }, { retry: false });
+    assert.equal(observed.reason, 'failed');
+    assert.equal(task.error.code, 'JOB_LOCAL_EXECUTION_BLOCKED');
+    assert.equal(task.error.details.repeats, 5);
+    assert.ok(task.diff);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test('a lost observe answer does not lose the reminder: the retry and every later failure get the same eventId', async () => {
   const f = await loopbackFixture({ dropResponses: 1 });
   try {

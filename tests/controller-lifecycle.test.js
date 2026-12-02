@@ -37,6 +37,7 @@ import {
   fakeAgents,
   fakeSessionController,
   fakeWorkspaceController,
+  isolatePluginHomes,
   makeTempDir,
   nativePolicyServices,
   validSettings,
@@ -153,18 +154,13 @@ async function mountWithoutControllers(options = {}) {
 
   ctx.llm = new LlmRuntime(ctx);
 
-  const previousHome = process.env.DSH_HOME;
-  const previousCodexHome = process.env.CODEX_HOME;
-  process.env.DSH_HOME = directory;
-  process.env.CODEX_HOME = join(directory, 'codex-home');
+  const restoreHomes = isolatePluginHomes(directory);
   let published = null;
   ctx.provide = (serviceName, value) => { published = value; };
   try {
     await apply(ctx, { dataDir: directory });
   } finally {
-    process.env.DSH_HOME = previousHome;
-    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = previousCodexHome;
+    restoreHomes();
   }
 
   return {
@@ -598,6 +594,15 @@ test('continueFromTaskId continues that task thread through the real engine', as
 
     const worker = sessionController.agents.get(root.execution.conversation.sessionId);
     assert.equal(worker.followups.length, 3, 'each submission drives one worker turn');
+    assert.match(worker.followups[0].content[0].text, /## Checks and extra permissions/u, 'first turn keeps full rules');
+    assert.match(worker.followups[0].content[0].text, /## Working rules/u);
+    for (let i = 1; i < worker.followups.length; i += 1) {
+      const text = worker.followups[i].content[0].text;
+      assert.match(text, /^Continue as the delegated worker in this session\./u);
+      assert.match(text, /Continuing from: task-/u);
+      assert.match(text, /## Working rules/u, 'continuation retains Working rules for small-model focus');
+      assert.doesNotMatch(text, /## Checks and extra permissions/u, 'continuation omits verbose checks section');
+    }
     for (const message of worker.followups) {
       const completion = message.content[0].text.split('\n## Completion\n').at(-1);
       assert.match(completion, /Before delivery, do one self-review/u);

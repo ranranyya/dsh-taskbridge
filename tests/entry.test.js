@@ -20,6 +20,7 @@ import assert from 'node:assert/strict';
 
 import { useDirectoryClassifier } from '../src/codex/installer.js';
 import * as entry from '../src/index.js';
+import { isolatePluginHomes } from './helpers/fakes.js';
 
 // Plugin startup refreshes a byte-exact shipped Codex agent, and that read inspects
 // `$CODEX_HOME` through {@link useDirectoryClassifier} territory: on Windows the
@@ -194,10 +195,7 @@ async function applyWithRealRuntime(options = {}) {
   };
   ctx.llm = new LlmRuntime(ctx);
 
-  const previousHome = process.env.DSH_HOME;
-  const previousCodexHome = process.env.CODEX_HOME;
-  process.env.DSH_HOME = directory;
-  process.env.CODEX_HOME = options.codexHome ?? join(directory, 'codex-home');
+  const restoreHomes = isolatePluginHomes(directory, options);
   let published = null;
   ctx.provide = (serviceName, value) => { published = value; };
   try {
@@ -205,9 +203,7 @@ async function applyWithRealRuntime(options = {}) {
       dataDir: directory,
     });
   } finally {
-    process.env.DSH_HOME = previousHome;
-    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = previousCodexHome;
+    restoreHomes();
   }
 
   return { published, llm: ctx.llm, routes, directory, ctx, effects };
@@ -416,15 +412,53 @@ test('the plugin restores the persisted local MCP switch at startup', async () =
 
 test('the plugin publishes its active loopback port for the standalone MCP client', async () => {
   const { cleanup } = await import('./helpers/fakes.js');
-  const { readRuntimeEndpoint, resolveEndpointDiscoveryPath } = await import('../src/runtime/endpoint-discovery.js');
+  const { ENDPOINT_DISCOVERY_FILE, readRuntimeEndpoint } = await import('../src/runtime/endpoint-discovery.js');
+  const { join } = await import('node:path');
   const { directory } = await applyWithRealRuntime();
   try {
-    const endpoint = await readRuntimeEndpoint(resolveEndpointDiscoveryPath({ DSH_HOME: directory }));
+    const endpoint = await readRuntimeEndpoint(join(directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE));
     assert.equal(endpoint.host, '127.0.0.1');
     assert.equal(endpoint.port, 3210);
     assert.equal(endpoint.processId, process.pid);
   } finally {
     await cleanup(directory);
+  }
+});
+
+test('a second activation cannot refresh another Antigravity installation', async () => {
+  const { cleanup } = await import('./helpers/fakes.js');
+  const { readRuntimeEndpoint, ENDPOINT_DISCOVERY_FILE } = await import('../src/runtime/endpoint-discovery.js');
+  const { readFile, readdir } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const first = await applyWithRealRuntime();
+  let second;
+  try {
+    const restoreHomes = isolatePluginHomes(first.directory);
+    let installed;
+    try {
+      installed = await first.published.deps.antigravity.run('install');
+    } finally {
+      restoreHomes();
+    }
+    assert.deepEqual(installed.refused, []);
+    assert.equal(installed.status.ready, true);
+    const { antigravityHome, pluginDir } = installed.status;
+    const files = (await readdir(pluginDir, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name)).sort();
+    const bytes = (paths) => Promise.all(paths.map((path) => readFile(path)));
+    const before = await bytes(files);
+    second = await applyWithRealRuntime({ antigravityHome });
+    assert.deepEqual(await bytes(files), before);
+    const again = await second.published.deps.antigravity.refreshManagedIntegration({ startupTarget: { home: antigravityHome } });
+    assert.deepEqual(again.changed, []);
+    assert.equal(again.refused[0]?.code, 'ANTIGRAVITY_RUNTIME_TARGET_CONFLICT');
+    assert.deepEqual(await bytes(files), before);
+    const firstEndpoint = await readRuntimeEndpoint(join(first.directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE));
+    const secondEndpoint = await readRuntimeEndpoint(join(second.directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE));
+    assert.notEqual(firstEndpoint.instanceId, secondEndpoint.instanceId);
+  } finally {
+    await cleanup(first.directory);
+    if (second !== undefined) await cleanup(second.directory);
   }
 });
 
@@ -647,12 +681,7 @@ test('user-plane routes serve 200 immediately while Codex startup refresh is sti
   };
   ctx.llm = new LlmRuntime(ctx);
 
-  const previousHome = process.env.DSH_HOME;
-  const previousCodexHome = process.env.CODEX_HOME;
-  const previousAgyHome = process.env.ANTIGRAVITY_CONFIG_DIR;
-  process.env.DSH_HOME = directory;
-  process.env.CODEX_HOME = codexHome;
-  process.env.ANTIGRAVITY_CONFIG_DIR = join(directory, 'agy-home');
+  const restoreHomes = isolatePluginHomes(directory, { codexHome });
 
   try {
     const applyPromise = entry.apply(ctx, { dataDir: directory });
@@ -682,11 +711,7 @@ test('user-plane routes serve 200 immediately while Codex startup refresh is sti
   } finally {
     releaseClassifier();
     useDirectoryClassifier(defaultClassify);
-    process.env.DSH_HOME = previousHome;
-    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = previousCodexHome;
-    if (previousAgyHome === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
-    else process.env.ANTIGRAVITY_CONFIG_DIR = previousAgyHome;
+    restoreHomes();
     await cleanup(directory);
     rmSync(directory, { recursive: true, force: true });
   }

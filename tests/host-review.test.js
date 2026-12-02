@@ -628,9 +628,8 @@ test('the MCP catalog advertises delegate_review with a closed schema, and its r
   assert.ok(review !== undefined, 'delegate_review must be advertised');
   assert.deepEqual(
     Object.keys(review.inputSchema.properties).sort(),
-    ['applyToSource', 'completionSummary', 'decision', 'note', 'receiptOnly', 'taskId'],
+    ['candidate', 'completionSummary', 'decision', 'note', 'receiptOnly', 'taskId'],
   );
-  assert.equal(review.inputSchema.properties.applyToSource.type, 'boolean');
   assert.equal(review.inputSchema.properties.receiptOnly.type, 'boolean');
   assert.deepEqual(review.inputSchema.required, ['taskId', 'decision', 'note']);
   assert.equal(review.inputSchema.additionalProperties, false);
@@ -724,12 +723,12 @@ test('receipt-only host review sends the same write and returns the current pers
     ok: true, taskId: 't1', reviewPersistence: persistence,
   });
 
-  // When `applyToSource: true` returns `sourceSync`, receiptOnly preserves it alongside reviewPersistence.
+  // When an accepted worktree review returns `sourceSync`, receiptOnly preserves it alongside reviewPersistence.
   const sourceSync = { applied: true, reason: 'synced', changedFiles: ['src/a.js'], conflictingPaths: [] };
   const serverWithSync = createMcpServer({
     async callExecution(route, payload) {
       assert.equal(route, 'review');
-      assert.equal(payload.applyToSource, true);
+      assert.deepEqual(payload, args);
       return {
         ok: true,
         task: { taskId: 't1' },
@@ -742,7 +741,7 @@ test('receipt-only host review sends the same write and returns the current pers
   await serverWithSync.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   const syncRes = await serverWithSync.handle({
     jsonrpc: '2.0', id: 2, method: 'tools/call',
-    params: { name: 'delegate_review', arguments: { ...args, receiptOnly: true, applyToSource: true } },
+    params: { name: 'delegate_review', arguments: { ...args, receiptOnly: true } },
   });
   assert.equal(syncRes.result.isError, undefined);
   assert.deepEqual(JSON.parse(syncRes.result.content[0].text), {

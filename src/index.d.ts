@@ -109,6 +109,17 @@ export interface DelegateRouteOptions {
 export interface DelegateSubmitRequest {
   workspacePath: string;
   prompt: string;
+  requestId?: string;
+  verificationPlan?: {
+    argv: string[];
+    cwd?: string;
+    timeoutSeconds?: number;
+    minPassed?: number;
+    maxSkipped?: number;
+  }[];
+  verifiedParent?: boolean;
+  /** Marks a manually coordinated intermediate worktree stage at submission. */
+  intermediateStage?: boolean;
   title?: string;
   goalDescription?: string;
   continueFromTaskId?: string;
@@ -513,7 +524,7 @@ export type DelegateObserveReason =
 /** Compact task summary one observation returns (carries summary length/omission flag, no prose). */
 export interface DelegateObservationSummary {
   taskId: string;
-  state: 'pending' | 'running' | 'awaiting-host-review' | 'failed' | 'cancelled' | 'interrupted';
+  state: 'pending' | 'running' | 'awaiting-host-verification' | 'awaiting-host-review' | 'failed' | 'cancelled' | 'interrupted';
   phase: string;
   createdAt: number | null;
   startedAt: number | null;
@@ -591,7 +602,6 @@ export interface DelegateReviewRequest {
   /** Optional completion summary (<= 2000 code points, redacted, part of review identity). */
   completionSummary?: string;
   /** Optional (only valid with `accepted`): safely sync an isolated worktree back to `sourcePath` without committing. */
-  applyToSource?: boolean;
   /** Optional: return only `taskId`, `reviewPersistence`, and optional `sourceSync`. */
   receiptOnly?: boolean;
 }
@@ -624,7 +634,7 @@ export interface DelegateReviewResult {
   /** Null until persistence is confirmed; a timed-out write may still finish. */
   hostAcceptance: DelegateHostAcceptance | null;
   reviewPersistence: DelegateReviewPersistence;
-  /** Present only when `applyToSource: true` was requested on an `accepted` review. */
+  /** Automatic writeback receipt for a final accepted worktree delivery. */
   sourceSync?: DelegateSourceSyncResult;
 }
 

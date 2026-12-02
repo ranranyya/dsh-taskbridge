@@ -52,7 +52,7 @@ export const MAX_OBSERVE_WAIT_MS = 25_000;
  * the old body shape and the old answer shape (no `failureAck` field), and its
  * absence never acknowledges anything.
  */
-const OBSERVE_FIELDS = Object.freeze(['taskId', 'waitMs', 'ackFailureEventId']);
+const OBSERVE_FIELDS = Object.freeze(['taskId', 'waitMs', 'ackFailureEventId', 'progressAware']);
 
 /**
  * Build a node-style handler for the execution plane.
@@ -69,6 +69,11 @@ export function createExecutionHandler(deps) {
     ['GET /tasks', listTasks],
     ['POST /tasks/get', getTask],
     ['POST /tasks/cancel', cancelTask],
+    ['POST /runs/pause', pauseRun],
+    ['POST /runs/resume', resumeRun],
+    ['POST /runs/observe', observeRun],
+    ['POST /runs/material', runMaterial],
+    ['POST /runs/prereview', runPrereview],
     // A bounded long-poll read. It creates, settles and authorizes nothing: it
     // reports what a task looks like now, or returns when something about it that a
     // host must act on changes. Read availability follows `/tasks/get` exactly, so
@@ -86,11 +91,12 @@ export function createExecutionHandler(deps) {
     ['POST /tasks/question', answerQuestion],
     // The commander's DELIVERY REVIEW of one finished task. It is the only write that
     // records `hostAcceptance`, and it is narrow on purpose: it decides no permission,
-    // changes no switch/provider/model/isolation/credential and creates no task. Pure
-    // review recording stays answerable with the switch off; optional `applyToSource: true`
-    // (only valid with `decision: "accepted"`) additionally syncs an isolated worktree back
-    // to `sourcePath` without committing, gated by the switch and zero-destruction conflict checks.
+    // changes no switch/provider/model/isolation/credential and creates no task. Review
+    // recording stays answerable with the switch off. Final accepted worktree reviews sync
+    // to `sourcePath` without committing, subject to the switch and conflict prechecks.
     ['POST /tasks/review', recordHostReview],
+    ['POST /tasks/reverify', reverifyDelivery],
+    ['POST /tasks/reconcile', reconcileSubmission],
     ['POST /plans', managePlans],
     // Read-only workspace inspection for a dispatcher: the facts and the isolation
     // recommendation that used to be discovered only when a job admitted. It is a
@@ -143,7 +149,8 @@ export function createExecutionHandler(deps) {
         // conclusion about an already-finished result, so it stays answerable with the
         // switch off, exactly like reading or cancelling a task. Reads, cancel and
         // preflight are equally unaffected.
-        const gated = key === 'POST /tasks' || key === 'POST /tasks/permission' || key === 'POST /tasks/question';
+        const gated = key === 'POST /tasks' || key === 'POST /tasks/permission' || key === 'POST /tasks/question'
+          || key === 'POST /runs/resume' || key === 'POST /runs/prereview' || key === 'POST /tasks/reverify';
         if (gated && deps.engine.posture().authorized !== true) {
           sendJson(res, 403, {
             ok: false,
@@ -215,6 +222,8 @@ export function authenticateRequest(deps, req) {
 }
 
 async function status({ res, connection, deps }) {
+  const workerRoute = deps.engine.authorizationMode === 'switch' && typeof deps.engine.knownWorkerRoute === 'function'
+    ? await deps.engine.knownWorkerRoute().catch(() => null) : null;
   sendJson(res, 200, {
     ok: true,
     connection: { connectionId: connection.connectionId, label: connection.label },
@@ -225,6 +234,7 @@ async function status({ res, connection, deps }) {
       return grant.kind === 'session' ? true : grant.consumedAt === null;
     }),
     delegation: deps.engine.posture(),
+    ...(workerRoute ? { workerRoute } : {}),
   });
 }
 
@@ -278,8 +288,39 @@ async function submitTask({ req, res, connection, deps }) {
     ...(body.planNodeId === undefined ? {} : { planNodeId: body.planNodeId }),
     ...(body.parentNodeId === undefined ? {} : { parentNodeId: body.parentNodeId }),
   };
+  const executionFields = {
+    ...(body.requestId === undefined ? {} : { requestId: body.requestId }),
+    ...(body.runId === undefined ? {} : { runId: body.runId }),
+    ...(body.verificationPlan === undefined ? {} : { verificationPlan: body.verificationPlan }),
+    ...(body.verifiedParent === undefined ? {} : { verifiedParent: body.verifiedParent }),
+    ...(body.intermediateStage === undefined ? {} : { intermediateStage: body.intermediateStage }),
+  };
+  let preflightResult;
+  if (body.autoPreflight === true && !continueFromTaskId && !reuseWorktreeFromTaskId) {
+    executionFields.autoPreflight = true;
+    executionFields.allowShared = body.allowShared === true;
+    executionFields.prepareSubmission = async (request) => {
+      preflightResult = await preflightWorkspace({ runGit: deps.runGit }, request);
+      if (preflightResult?.ok !== true || !['shared', 'worktree'].includes(preflightResult.isolation)) {
+        throw new HttpError(409, 'JOB_AUTO_PREFLIGHT_BLOCKED', 'workspace preflight blocked submission');
+      }
+      if (preflightResult.isolation === 'shared' && request.overrides?.isolation === undefined) {
+        return { ...request, overrides: { ...request.overrides, isolation: 'shared' } };
+      }
+      return request;
+    };
+  }
+  async function start(request) {
+    try {
+      const task = await deps.engine.start({ ...request, ...executionFields });
+      sendJson(res, 202, { ok: true, task, ...(preflightResult ? { preflight: preflightResult } : {}) });
+    } catch (error) {
+      if (error?.code !== 'JOB_AUTO_PREFLIGHT_BLOCKED') throw error;
+      sendJson(res, 200, { ok: true, submitted: false, preflight: preflightResult });
+    }
+  }
   if (deps.engine.authorizationMode === 'switch') {
-    const task = await deps.engine.start({
+    await start({
       connectionId: connection.connectionId,
       workspacePath: body.workspacePath,
       prompt: body.prompt,
@@ -290,14 +331,13 @@ async function submitTask({ req, res, connection, deps }) {
       ...hierarchyFields,
       ...goalField,
     });
-    sendJson(res, 202, { ok: true, task });
     return;
   }
   const authorization = body.authorization === 'session' ? 'session' : 'task';
   if (authorization === 'task' && typeof body.grantId !== 'string') {
     throw new HttpError(400, 'GRANT_ID_REQUIRED', 'grantId is required for a single-task submission');
   }
-  const task = await deps.engine.start({
+  await start({
     // The connection identity comes from the verified token, never from the body.
     connectionId: connection.connectionId,
     grantId: body.grantId,
@@ -311,7 +351,51 @@ async function submitTask({ req, res, connection, deps }) {
     ...hierarchyFields,
     ...goalField,
   });
-  sendJson(res, 202, { ok: true, task });
+}
+
+async function pauseRun({ req, res, connection, deps }) {
+  const { runId } = await readJsonBody(req);
+  const receipt = await deps.engine.pauseRun(connection.connectionId, runId);
+  sendJson(res, 200, { ok: true, ...receipt });
+}
+
+async function resumeRun({ req, res, connection, deps }) {
+  const { runId, pauseId } = await readJsonBody(req);
+  const receipt = await deps.engine.resumeRun(connection.connectionId, runId, pauseId);
+  sendJson(res, 200, { ok: true, ...receipt });
+}
+
+function runCoordinator(deps) {
+  if (!deps.runCoordinator) throw new HttpError(503, 'JOB_RUN_UNAVAILABLE', 'managed runs are unavailable');
+  return deps.runCoordinator;
+}
+
+async function observeRun({ req, res, connection, deps }) {
+  const body = await readJsonBody(req);
+  if (!Number.isInteger(body.waitMs) || body.waitMs < 1 || body.waitMs > MAX_OBSERVE_WAIT_MS
+    || (body.ackFailureEventId !== undefined && (typeof body.ackFailureEventId !== 'string'
+      || body.ackFailureEventId.length < 1 || body.ackFailureEventId.length > 64))) {
+    throw new HttpError(400, 'JOB_RUN_WAIT_INVALID', 'run observation requires a bounded wait and optional failure acknowledgement');
+  }
+  const abandonment = createAbandonment(req, res);
+  try {
+    const result = await runCoordinator(deps).observe(connection.connectionId, body, body.waitMs, abandonment.signal);
+    if (!abandonment.abandoned() && isWritable(res)) sendJson(res, 200, { ok: true, ...result });
+  } finally {
+    abandonment.dispose();
+  }
+}
+
+async function runMaterial({ req, res, connection, deps }) {
+  const { runId, eventId } = await readJsonBody(req);
+  const material = await runCoordinator(deps).material(connection.connectionId, runId, eventId);
+  sendJson(res, 200, { ok: true, ...material });
+}
+
+async function runPrereview({ req, res, connection, deps }) {
+  const body = await readJsonBody(req);
+  const result = await runCoordinator(deps).prereview(connection.connectionId, body);
+  sendJson(res, 200, { ok: true, ...result });
 }
 
 async function listTasks({ res, connection, deps }) {
@@ -480,7 +564,7 @@ async function answerQuestion({ req, res, connection, deps }) {
   });
   sendJson(res, 200, { ok: true, ...result });
 }
-const REVIEW_FIELDS = Object.freeze(['taskId', 'decision', 'note', 'completionSummary', 'applyToSource']);
+const REVIEW_FIELDS = Object.freeze(['taskId', 'decision', 'note', 'completionSummary', 'candidate']);
 
 /**
  * Longest review note the route will even read, in Unicode code points.
@@ -541,18 +625,8 @@ async function recordHostReview({ req, res, connection, deps }) {
       unit: summary.refusal.unit,
     });
   }
-  if (body.applyToSource !== undefined && typeof body.applyToSource !== 'boolean') {
-    throw new HttpError(400, 'REVIEW_APPLY_INVALID', 'applyToSource must be a boolean', { field: 'applyToSource' });
-  }
-  if (body.applyToSource === true && body.decision !== 'accepted') {
-    throw new HttpError(400, 'REVIEW_APPLY_INVALID', 'applyToSource requires decision: "accepted"', {
-      field: 'applyToSource',
-      decision: body.decision,
-    });
-  }
   // The canonical value is sent only when there is one, so `undefined` means "stated none".
   const summaryField = summary.value === null ? {} : { completionSummary: summary.value };
-  const applyField = body.applyToSource === undefined ? {} : { applyToSource: body.applyToSource };
   let result;
   try {
     result = await deps.engine.recordHostReview({
@@ -561,8 +635,8 @@ async function recordHostReview({ req, res, connection, deps }) {
       taskId: body.taskId,
       decision: body.decision,
       note,
+      ...(body.candidate === undefined ? {} : { candidate: body.candidate }),
       ...summaryField,
-      ...applyField,
     });
   } catch (error) {
     // A finished task read back from durable history (after a restart) is reviewed through
@@ -571,8 +645,29 @@ async function recordHostReview({ req, res, connection, deps }) {
     result = await deps.engine.recordHistoricalReview({
       taskId: body.taskId,
       connectionId: connection.connectionId,
-    }, body.decision, redactText(note), null, summary.value ?? undefined, body.applyToSource === undefined ? undefined : { applyToSource: body.applyToSource });
+    }, body.decision, redactText(note), null, summary.value ?? undefined, {
+      candidate: body.candidate,
+    });
   }
+  sendJson(res, 200, { ok: true, ...result });
+}
+
+async function reverifyDelivery({ req, res, connection, deps }) {
+  const { taskId, candidate, verificationPlan } = await readJsonBody(req);
+  const abandonment = createAbandonment(req, res);
+  try {
+    const result = await deps.engine.reverifyDelivery({
+      taskId, candidate, verificationPlan, connectionId: connection.connectionId, signal: abandonment.signal,
+    });
+    if (!abandonment.abandoned() && isWritable(res)) sendJson(res, 200, { ok: true, ...result });
+  } finally {
+    abandonment.dispose();
+  }
+}
+
+async function reconcileSubmission({ req, res, connection, deps }) {
+  const { taskId, confirmation } = await readJsonBody(req);
+  const result = await deps.engine.reconcileSubmission(connection.connectionId, taskId, confirmation);
   sendJson(res, 200, { ok: true, ...result });
 }
 
@@ -632,6 +727,9 @@ async function observeTask({ req, res, connection, deps }) {
     }
     waitMs = Math.min(body.waitMs, MAX_OBSERVE_WAIT_MS);
   }
+  if (body.progressAware !== undefined && typeof body.progressAware !== 'boolean') {
+    throw new HttpError(400, 'OBSERVE_PROGRESS_INVALID', 'progressAware must be a boolean');
+  }
 
   const abandonment = createAbandonment(req, res);
   try {
@@ -640,6 +738,7 @@ async function observeTask({ req, res, connection, deps }) {
       connectionId: connection.connectionId,
       waitMs,
       signal: abandonment.signal,
+      ...(body.progressAware === true ? { progressAware: true } : {}),
       // The exact event the caller observed and now acknowledges. Ownership is
       // proven by the connection above; the eventId binding is the engine's.
       ...(ackFailureEventId === undefined ? {} : { ackFailureEventId }),
@@ -695,6 +794,7 @@ async function historyObservation(deps, taskId, connection) {
       taskId: view.taskId,
       state: view.state,
       phase: view.phase,
+      ...(typeof row.nativeStopped === 'boolean' ? { nativeStopped: row.nativeStopped } : {}),
       title: view.title ?? null,
       createdAt: view.createdAt ?? null,
       startedAt: view.startedAt ?? null,
@@ -728,6 +828,7 @@ async function historyObservation(deps, taskId, connection) {
 
 /** The observation reason of a stored terminal state. */
 const HISTORY_REASON = Object.freeze({
+  'awaiting-host-verification': 'needs-verification',
   'awaiting-host-review': 'ready',
   failed: 'failed',
   cancelled: 'cancelled',
@@ -816,6 +917,7 @@ async function preflight({ req, res, deps }) {
 }
 
 const PLAN_ALLOWED_FIELDS = Object.freeze({
+  'start-run': Object.freeze(['action', 'run']),
   create: Object.freeze(['action', 'title', 'goalDescription', 'parentNodeId', 'workspacePath', 'nodes']),
   update: Object.freeze(['action', 'nodeId', 'title', 'goalDescription', 'workspacePath', 'parentNodeId']),
   review: Object.freeze(['action', 'nodeId', 'decision', 'note', 'completionSummary']),
@@ -837,6 +939,12 @@ async function managePlans({ req, res, connection, deps }) {
         field: key,
       });
     }
+  }
+
+  if (action === 'start-run') {
+    const result = await runCoordinator(deps).start(connection.connectionId, body.run);
+    sendJson(res, 200, { ok: true, ...result });
+    return;
   }
 
   if (action === 'create' || action === 'update') {

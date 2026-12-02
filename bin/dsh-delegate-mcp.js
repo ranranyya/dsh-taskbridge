@@ -12,13 +12,22 @@
 
 import { fileURLToPath } from 'node:url';
 
-import { createMcpServer, serveStdio, DEFAULT_REQUEST_TIMEOUT_MS, McpError } from '../src/mcp/server.js';
+import {
+  createMcpServer,
+  serveStdio,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_WAIT_SECONDS,
+  DEFAULT_WAIT_SECONDS_ENV_VAR,
+  MIN_WAIT_SECONDS,
+  MAX_WAIT_SECONDS,
+  McpError,
+} from '../src/mcp/server.js';
 import { readRuntimeEndpoint, resolveEndpointDiscoveryPath } from '../src/runtime/endpoint-discovery.js';
 
 /**
  * Read the endpoint configuration for the local DSH instance.
  * @param {Record<string, string | undefined>} env - process environment.
- * @returns {{ baseUrl: string | null, discoveryFile: string, timeoutMs: number }} configuration.
+ * @returns {{ baseUrl: string | null, discoveryFile: string, timeoutMs: number, defaultWaitSeconds: number }} configuration.
  */
 export function readConfig(env) {
   const configuredUrl = (env.DSH_DELEGATE_BASE_URL ?? '').trim();
@@ -37,10 +46,18 @@ export function readConfig(env) {
   }
   const raw = Number(env.DSH_DELEGATE_TIMEOUT_MS);
   const timeoutMs = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 600_000) : DEFAULT_REQUEST_TIMEOUT_MS;
+  const rawWait = (env[DEFAULT_WAIT_SECONDS_ENV_VAR] ?? '').trim();
+  const parsedWait = rawWait === '' ? NaN : Number(rawWait);
+  const defaultWaitSeconds = Number.isInteger(parsedWait)
+    && parsedWait >= MIN_WAIT_SECONDS
+    && parsedWait <= MAX_WAIT_SECONDS
+    ? parsedWait
+    : DEFAULT_WAIT_SECONDS;
   return {
     baseUrl,
     discoveryFile: resolveEndpointDiscoveryPath(env),
     timeoutMs,
+    defaultWaitSeconds,
   };
 }
 
@@ -62,6 +79,13 @@ const ROUTES = Object.freeze({
   submit: Object.freeze({ method: 'POST', path: '/tasks' }),
   result: Object.freeze({ method: 'POST', path: '/tasks/get' }),
   cancel: Object.freeze({ method: 'POST', path: '/tasks/cancel' }),
+  pauseRun: Object.freeze({ method: 'POST', path: '/runs/pause' }),
+  resumeRun: Object.freeze({ method: 'POST', path: '/runs/resume' }),
+  observeRun: Object.freeze({ method: 'POST', path: '/runs/observe' }),
+  runMaterial: Object.freeze({ method: 'POST', path: '/runs/material' }),
+  runPrereview: Object.freeze({ method: 'POST', path: '/runs/prereview' }),
+  reverify: Object.freeze({ method: 'POST', path: '/tasks/reverify' }),
+  reconcile: Object.freeze({ method: 'POST', path: '/tasks/reconcile' }),
   // A bounded long-poll read used by `delegate_wait`. Spelled out like every other
   // route: it is the one call a long wait repeats, so a guessed path would 404 on
   // the only mechanism a host has to follow a task without polling `result`.
@@ -157,7 +181,7 @@ export function createExecutionClient(config, options = {}) {
     // gets exactly one attempt. A caller may also opt out of the retry for its own
     // call (`context.retry === false`): only an explicit `false` disables it, so a
     // caller that passes no context keeps the default MCP policy untouched.
-    const retryable = route === 'observe' && context?.retry !== false;
+    const retryable = (route === 'observe' || route === 'observeRun') && context?.retry !== false;
     const delays = retryable ? ENDPOINT_RETRY_DELAYS_MS : [];
     let spent = 0;
     for (let attempt = 0; ; attempt += 1) {
@@ -264,7 +288,10 @@ async function main() {
     return;
   }
   const server = createMcpServer({
+    progressAware: true,
     callExecution: createExecutionClient(config),
+    defaultWaitSeconds: config.defaultWaitSeconds,
+    runId: process.env.DSH_DELEGATE_RUN_ID || undefined,
     logger: { warn: (...args) => process.stderr.write(`dsh-delegate-mcp: ${args.join(' ')}\n`) },
   });
   // One bounded diagnostics line on the way out, on STDERR (stdout is the protocol

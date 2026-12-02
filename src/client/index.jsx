@@ -757,7 +757,7 @@ function PresetsCard({ store, snapshot }) {
                   onClick={() => {
                     setEditingPath(path);
                     setOverridePath(path);
-                    setOverrideJson(`${JSON.stringify(block, null, 2)}\n`);
+                    setOverrideJson(`${JSON.stringify(block.worker ? { worker: block.worker } : {}, null, 2)}\n`);
                     setOverrideError('');
                   }}
                 >
@@ -1377,6 +1377,62 @@ function OpenTaskSession({ store, taskId }) {
   );
 }
 
+function TaskVerification({ store, task }) {
+  const [running, setRunning] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+  const verification = task.execution?.verification;
+  const pending = task.state === 'awaiting-host-verification';
+  const plan = verification?.hostVerification?.plan;
+  const candidate = task.diff?.candidate?.digest;
+  if (!pending && verification?.source !== 'host'
+    && !verification?.checks?.some((check) => check.sandboxEnforcement === 'partial')) return null;
+
+  async function verify() {
+    setRunning(true);
+    setFeedback(null);
+    try {
+      const result = await store.verifyOnHost(task.taskId, candidate);
+      if (result.status === 'stale') setFeedback('复验期间候选或检查输入发生变化。');
+      if (result.status === 'blocked') setFeedback('宿主复验仍受阻，原因见检查结果。');
+    } catch (error) {
+      setFeedback(describeError(error));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <div className="dshdg-card" data-dshdg-host-verification="">
+      <h4>登记验收</h4>
+      {(verification?.checks ?? []).map((check, index) => (
+        <p key={index}>
+          <code>{check.command}</code>{' · '}
+          {check.status === 'passed' ? '通过' : check.status === 'failed' ? '失败' : '受阻'}
+          {Number.isInteger(check.passed) ? ' · 通过 ' + check.passed + ' 项' : ''}
+          {check.sandboxEnforcement === 'partial' ? ' · 部分隔离' : ''}
+          {check.diagnostic ? ' · ' + check.diagnostic : ''}
+        </p>
+      ))}
+      {pending && Array.isArray(plan) && candidate ? (
+        <>
+          <p>确认后，以下登记检查会在 DSH Desktop 当前用户权限下运行。</p>
+          <p className="dshdg-mono">{task.executionWorkspacePath}</p>
+          <p className="dshdg-mono">{candidate}</p>
+          <ul>
+            {plan.map((check, index) => (
+              <li key={index}><code>{JSON.stringify(check.argv)}</code>{' · '}{check.cwd}</li>
+            ))}
+          </ul>
+          <button type="button" disabled={running} onClick={() => { void verify(); }}>
+            {running ? '正在复验…' : '确认运行宿主复验'}
+          </button>
+        </>
+      ) : null}
+      {feedback ? <p role="status">{feedback}</p> : null}
+    </div>
+  );
+}
+
 /**
  * One task's details: effective config, diff, evidence, usage, review outcome.
  * @param {object} props - `store`, `task`.
@@ -1427,6 +1483,7 @@ function TaskDetail({ store, task }) {
       </div>
       <p className="dshdg-muted">{outcome.note}</p>
       <OpenTaskSession key={task.taskId} store={store} taskId={task.taskId} />
+      <TaskVerification key={'verification-' + task.taskId} store={store} task={task} />
 
       <div className="dshdg-card" data-dshdg-task-progress="">
         <h4>进展</h4>

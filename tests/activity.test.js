@@ -81,6 +81,24 @@ function taskRecord(overrides = {}) {
   };
 }
 
+test('progress-aware observes defer for confirmed checks, ignore duplicate statuses and surface a real stall once', async () => {
+  const { monitor, clock } = monitorFixture({ attentionSeconds: 40 * 60 });
+  const observe = () => monitor.observe({ waitMs: 1, progressAware: true });
+  clock.advance(39 * 60_000);
+  monitor.noteVerifiedProgress('check-1');
+  const first = monitor.shortProgress();
+  clock.advance(2 * 60_000);
+  monitor.noteVerifiedProgress('check-1');
+  assert.deepEqual(monitor.shortProgress(), first);
+  assert.equal((await observe()).reason, 'heartbeat');
+  clock.advance(40 * 60_000);
+  monitor.activeCheck = { callId: 'active', deadlineAt: clock.now() + 100 };
+  assert.equal((await observe()).reason, 'heartbeat');
+  clock.advance(100);
+  assert.equal((await observe()).reason, 'attention');
+  assert.equal((await observe()).reason, 'heartbeat');
+});
+
 /**
  * Build a monitor over a task and a controllable clock.
  *
@@ -174,6 +192,34 @@ function toolResult(callId = 'call-1', body = 'SECRET TOOL OUTPUT') {
     data: { turn: 1, step: 1, message: { role: 'tool', toolCallId: callId, content: [{ type: 'text', text: body }] } },
   };
 }
+
+test('native pytest exit status steers repeated failures locally and stops only after persistent failure', () => {
+  const stages = [];
+  const monitor = new TaskMonitor(taskRecord(), {
+    selfCheckSeconds: 0,
+    attentionSeconds: 0,
+    repeatFailureThreshold: 3,
+    onTestStall: (stage, facts) => stages.push([stage, facts.repeats, facts.exitCode]),
+  });
+  const testRun = (id, exitCode, caseName) => {
+    monitor.onEvent(toolCall('pwsh', id, '{"command":"python -m pytest -q --tb=short tests"}'));
+    monitor.onEvent({
+      type: 'job/settled',
+      data: { toolCall: { callId: id }, status: 'completed', detail: `exit code: ${exitCode}` },
+    });
+    monitor.onEvent(toolResult(id, caseName ? `FAILED tests/test_math.py::${caseName} - AssertionError\n=== 1 failed, 3 passed in 0.2s ===` : '4 passed'));
+  };
+  try {
+    for (let index = 0; index < 3; index += 1) testRun(`first-${index}`, 1, 'test_a');
+    assert.deepEqual(stages, [['steer', 3, 1]]);
+    testRun('recovered', 0);
+    for (let index = 0; index < 6; index += 1) testRun(`second-${index}`, 1, 'test_b');
+    assert.deepEqual(stages, [['steer', 3, 1], ['steer', 3, 1], ['stop', 5, 1]]);
+    assert.equal(monitor.claimFailureReport(), null);
+  } finally {
+    monitor.dispose();
+  }
+});
 
 /**
  * A native `tool/result` that the harness marks as FAILED.

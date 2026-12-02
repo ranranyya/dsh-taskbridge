@@ -8,13 +8,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { lstatSync, readFileSync, writeFileSync } from 'node:fs';
-import { access, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { Session, SessionId } from '@deepseek-ai/dsh-session';
 
 import { JobEngine, JOB_CODES } from '../src/jobs/engine.js';
 import { HistoryStore } from '../src/jobs/history.js';
+import { ExecutionControl } from '../src/jobs/execution-control.js';
+import { RunCoordinator } from '../src/jobs/run-coordinator.js';
+import { userPlaneRoutes } from '../src/http/user-plane.js';
 import { PlanStore } from '../src/jobs/plan-store.js';
 import { CLEANUP_CODES, cleanupOverview, runCleanup, runOrphanCleanup } from '../src/jobs/record-cleanup.js';
 import { WorktreeManager } from '../src/workspace/worktrees.js';
@@ -42,15 +45,16 @@ import {
   validSettings,
 } from './helpers/fakes.js';
 
-async function initGitRepo(dir) {
+async function initGitRepo(dir, files = {}) {
   const git = createGitRunner({ timeoutMs: 20000 });
   const exec = async (args) => {
     const res = await git(dir, args);
     assert.equal(res.code, 0, `git ${args.join(' ')}: ${res.stderr}`);
   };
   await exec(['init', '-q', '.']);
-  await writeFile(join(dir, 'README.md'), '# test6 fixture\n');
-  await exec(['add', 'README.md']);
+  const contents = { 'README.md': '# test6 fixture\n', ...files };
+  for (const [path, text] of Object.entries(contents)) await writeFile(join(dir, path), text);
+  await exec(['add', ...Object.keys(contents)]);
   await exec([
     '-c', 'user.name=TaskBridge Test',
     '-c', 'user.email=test@example.invalid',
@@ -60,17 +64,17 @@ async function initGitRepo(dir) {
   return git;
 }
 
-async function createWorktreeEngineFixture({ onTurn, wrapSettings }) {
-  const root = await makeTempDir();
+async function createWorktreeEngineFixture({ onTurn, wrapSettings, files, sandbox, isolation = 'worktree', parentDir, managedRun }) {
+  const root = parentDir ? await mkdtemp(join(await realpath(parentDir), 'taskbridge-host-verification-')) : await makeTempDir();
   const dataDir = join(root, 'data');
   await mkdir(dataDir, { recursive: true });
   const sourceDir = join(root, 'repo');
   await mkdir(sourceDir, { recursive: true });
   const sourcePath = await realpath(sourceDir);
-  const runGit = await initGitRepo(sourcePath);
+  const runGit = await initGitRepo(sourcePath, files);
   const worktrees = new WorktreeManager({ runGit }, { rootDir: join(root, 'trees') });
   const settings = new SettingsService(dataDir);
-  await settings.replace(validSettings({ worker: { isolation: 'worktree', maxParallelism: 2 } }));
+  await settings.replace(validSettings({ worker: { isolation, maxParallelism: 2 } }));
   const engineSettings = typeof wrapSettings === 'function' ? wrapSettings(settings) : settings;
   const auth = new AuthorizationRegistry();
   const history = new HistoryStore(dataDir);
@@ -116,7 +120,7 @@ async function createWorktreeEngineFixture({ onTurn, wrapSettings }) {
   const agents = fakeAgents({ respond: { text: 'unused' } });
   const presets = fakeAgentPresets();
   const tools = fakeToolRegistry({ global: ['read'] });
-  const engine = new JobEngine({
+  const deps = {
     authorizationMode: 'switch',
     allowLegacyProviderRoutes: true,
     settings: engineSettings,
@@ -135,7 +139,11 @@ async function createWorktreeEngineFixture({ onTurn, wrapSettings }) {
     workspaces,
     sessionController,
     policyServices: () => defaultPolicyServices,
-  });
+    getSandbox: () => sandbox,
+    ...(managedRun ? { executionControl: new ExecutionControl(dataDir) } : {}),
+  };
+  const engine = new JobEngine(deps);
+  if (managedRun) deps.runCoordinator = new RunCoordinator({ ...deps, engine });
   engine.setDelegationEnabled(true);
   async function waitReady(taskId, connectionId = 'local-mcp') {
     const obs = await engine.observeTask(taskId, { connectionId, waitMs: 10_000 });
@@ -143,8 +151,296 @@ async function createWorktreeEngineFixture({ onTurn, wrapSettings }) {
     if (record?.settled !== undefined) await record.settled;
     return engine.get(taskId, { connectionId }) ?? obs.task;
   }
-  return { root, sourcePath, runGit, worktrees, settings, history, plans, sessionStore, workspaces, sessionController, engine, waitReady };
+  return { root, sourcePath, runGit, worktrees, settings, history, plans, sessionStore, workspaces, sessionController, engine, waitReady,
+    coordinator: deps.runCoordinator };
 }
+
+const VERIFIED_FIXTURE_CHECK = { argv: ['node', '--test', 'value.test.cjs'], minPassed: 1, maxSkipped: 0 };
+const FIXTURE_SOURCE = "module.exports = 'before';\n";
+const FIXTURE_DELIVERY = "module.exports = 'after';\n";
+
+async function verificationFixture(t, isolation, { expectedValue = 'after', wrapCheck, afterTest = '', managedRun } = {}) {
+  const fx = await createWorktreeEngineFixture({
+    isolation,
+    managedRun,
+    parentDir: process.env.TASKBRIDGE_HOST_VERIFICATION_TEST_ROOT,
+    files: {
+      'value.cjs': FIXTURE_SOURCE,
+      'value.test.cjs': "const test = require('node:test');\n"
+        + "const assert = require('node:assert/strict');\n"
+        + "test('value', () => assert.equal(require('./value.cjs'), " + JSON.stringify(expectedValue) + '));\n'
+        + afterTest,
+    },
+    sandbox: {
+      async confine(argv, policy) {
+        if (wrapCheck) return wrapCheck(argv, policy);
+        if (isolation === 'shared') {
+          throw Object.assign(new Error('SetNamedSecurityInfoW failed (Win32 5)'), { code: 'SANDBOX_PREPARATION_FAILED' });
+        }
+        return { argv, enforcement: 'partial' };
+      },
+    },
+    onTurn({ cwd }) {
+      writeFileSync(join(cwd, 'value.cjs'), FIXTURE_DELIVERY);
+      return { text: 'changed value' };
+    },
+  });
+  t.after(async () => {
+    fx.coordinator?.dispose();
+    await fx.engine.dispose();
+    await cleanup(fx.root);
+  });
+  const route = userPlaneRoutes({ engine: fx.engine }).find((entry) => entry.path.endsWith('/tasks/verify-on-host'));
+  const callHost = (body) => route.fetch(new Request('http://localhost' + route.path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }));
+  const start = async (verificationPlan = [VERIFIED_FIXTURE_CHECK]) => {
+    const { taskId } = await fx.engine.start({
+      workspacePath: fx.sourcePath, prompt: 'Change the value', verificationPlan,
+    });
+    return await fx.waitReady(taskId);
+  };
+  return { ...fx, start, callHost };
+}
+
+for (const isolation of ['shared', 'worktree']) {
+  test('operator host verification resumes a ' + isolation + ' delivery after a native sandbox block', async (t) => {
+    const fx = await verificationFixture(t, isolation, isolation === 'worktree' ? {
+      wrapCheck: (argv) => ({ argv, enforcement: 'unconfirmed' }),
+    } : undefined);
+    const task = await fx.start();
+    const { taskId } = task;
+    const candidate = task.diff.candidate.digest;
+    assert.equal(task.state, 'awaiting-host-verification');
+    assert.equal(task.execution.outcome, 'completed');
+    assert.equal(task.execution.verification.checks[0].exitCode, null);
+    assert.equal((await fx.engine.observeTask(taskId, { connectionId: 'local-mcp', waitMs: 5 })).reason, 'needs-verification');
+    const [stored] = await new HistoryStore(join(fx.root, 'data')).load();
+    assert.equal(stored.nativeStopped, true);
+    assert.equal(stored.diff.candidate.digest, candidate);
+    assert.deepEqual(stored.execution.verification.hostVerification.plan[0].argv, VERIFIED_FIXTURE_CHECK.argv);
+    const review = {
+      taskId, connectionId: 'local-mcp', candidate,
+      decision: 'accepted', note: 'verified fixture',
+    };
+    await assert.rejects(() => fx.engine.recordHostReview(review), { code: JOB_CODES.reviewNotReviewable });
+    await assert.rejects(() => fx.engine.start({
+      workspacePath: fx.sourcePath, prompt: 'Unsafe early continuation', continueFromTaskId: taskId,
+    }), { code: 'JOB_HOST_VERIFICATION_REQUIRED' });
+    await assert.rejects(() => fx.callHost({ taskId, candidate, verificationPlan: [] }), { code: 'HOST_VERIFICATION_INVALID' });
+    await assert.rejects(() => fx.callHost({ taskId, candidate: '0'.repeat(64) }), { code: 'JOB_CANDIDATE_DRIFT' });
+    assert.equal(await readFile(join(fx.sourcePath, 'value.cjs'), 'utf8'),
+      isolation === 'shared' ? FIXTURE_DELIVERY : FIXTURE_SOURCE);
+
+    const verification = await (await fx.callHost({ taskId, candidate })).json();
+    assert.equal(verification.status, 'passed', JSON.stringify(verification));
+    assert.equal(verification.checks[0].exitCode, 0);
+    assert.equal(verification.checks[0].passed, 1);
+    assert.equal(fx.engine.get(taskId).state, 'awaiting-host-review');
+    const afterReload = (await new HistoryStore(join(fx.root, 'data')).load()).find((row) => row.taskId === taskId);
+    assert.equal(afterReload.execution.verification.source, 'host');
+    assert.equal(afterReload.execution.verification.snapshot, candidate);
+    assert.equal(afterReload.execution.verification.nativeChecks[0].exitCode, null);
+    assert.equal((await (await fx.callHost({ taskId, candidate })).json()).repeated, true);
+    const file = join(task.executionWorkspacePath, 'value.cjs');
+    await writeFile(file, FIXTURE_SOURCE);
+    await assert.rejects(() => fx.engine.recordHostReview(review), { code: 'JOB_CANDIDATE_DRIFT' });
+    if (isolation === 'worktree') {
+      await assert.rejects(() => fx.engine.start({
+        workspacePath: fx.sourcePath, prompt: 'Reuse the drifted delivery', reuseWorktreeFromTaskId: taskId,
+      }), { code: 'JOB_CANDIDATE_DRIFT' });
+    }
+    await writeFile(file, FIXTURE_DELIVERY);
+    await assert.rejects(() => fx.engine.recordHostReview({ ...review, candidate: undefined }),
+      { code: 'JOB_REVIEW_CANDIDATE_REQUIRED' });
+    const accepted = await fx.engine.recordHostReview(review);
+    assert.equal(accepted.sourceSync?.applied, isolation === 'worktree' ? true : undefined);
+    assert.equal((await readFile(join(fx.sourcePath, 'value.cjs'), 'utf8')).replace(/\r\n/gu, '\n'), FIXTURE_DELIVERY);
+  });
+}
+
+test('a native retry checks the same candidate and original argv once eligible confinement is available', async (t) => {
+  let eligible = false;
+  const availableEnforcement = process.platform === 'win32' ? 'partial' : 'full';
+  const calls = [];
+  const fx = await verificationFixture(t, 'worktree', {
+    wrapCheck(argv, policy) {
+      calls.push({ argv, policy });
+      // The fake wrapper uses an invalid executable if the unconfirmed result is ever launched.
+      return eligible ? { argv, enforcement: availableEnforcement } : { argv: ['fixture-must-not-start'], enforcement: 'unconfirmed' };
+    },
+  });
+  const task = await fx.start();
+  const candidate = task.diff.candidate.digest;
+  const request = { taskId: task.taskId, candidate, connectionId: 'local-mcp' };
+  await assert.rejects(() => fx.engine.reverifyDelivery({ ...request, candidate: '0'.repeat(64) }), { code: 'JOB_CANDIDATE_DRIFT' });
+  await assert.rejects(() => fx.engine.reverifyDelivery({ ...request, verificationPlan: [VERIFIED_FIXTURE_CHECK] }),
+    { code: 'JOB_VERIFICATION_PLAN_INVALID' });
+
+  const blocked = await fx.engine.reverifyDelivery({ ...request, source: 'host', onHost: true });
+  assert.equal(blocked.status, 'blocked');
+  assert.equal(blocked.state, 'awaiting-host-verification');
+  assert.equal(blocked.checks[0].sandboxEnforcement, 'unconfirmed');
+  assert.equal(blocked.checks[0].blockReason, 'sandbox-confinement');
+  assert.equal(blocked.checks[0].exitCode, null);
+
+  eligible = true;
+  const result = await fx.engine.reverifyDelivery(request);
+  assert.equal(result.status, 'passed', JSON.stringify(result));
+  assert.equal(result.state, 'awaiting-host-review');
+  assert.equal(result.checks[0].exitCode, 0);
+  assert.equal(result.checks[0].sandboxEnforcement, availableEnforcement);
+  assert.equal((await fx.engine.observeTask(task.taskId, { connectionId: 'local-mcp', waitMs: 5 })).reason, 'ready');
+  assert.equal((await fx.engine.reverifyDelivery(request)).repeated, true);
+  assert.equal(calls.length, 3);
+  const session = await fx.sessionStore.get(task.taskId);
+  for (const call of calls) {
+    assert.deepEqual(call.argv, VERIFIED_FIXTURE_CHECK.argv);
+    assert.equal(call.policy.workspaceRoot, task.executionWorkspacePath);
+    assert.equal(call.policy.sessionId, session.sessionId);
+  }
+  const [stored] = await new HistoryStore(join(fx.root, 'data')).load();
+  assert.equal(stored.diff.candidate.digest, candidate);
+  assert.equal(stored.execution.verification.source, 'native');
+  assert.equal(stored.execution.verification.snapshot, candidate);
+  assert.equal(stored.execution.verification.checks[0].sandboxEnforcement, availableEnforcement);
+  assert.equal(stored.execution.verification.nativeChecks[0].sandboxEnforcement, 'unconfirmed');
+});
+
+test('a native denial on retry cannot be sent to host verification', async (t) => {
+  let checking = false;
+  const fx = await verificationFixture(t, 'shared', {
+    wrapCheck(argv) {
+      if (!checking) return { argv, enforcement: 'partial' };
+      return { argv: [process.execPath, '-e', 'console.error("fixture sandbox denial"); process.exitCode = 1;'],
+        enforcement: 'full', denialSignatures: ['fixture sandbox denial'] };
+    },
+  });
+  const task = await fx.start();
+  const request = { taskId: task.taskId, candidate: task.diff.candidate.digest };
+  checking = true;
+  const result = await fx.engine.reverifyDelivery({ ...request, connectionId: 'local-mcp' });
+  assert.equal(result.checks[0].blockReason, 'sandbox-denied');
+  assert.equal(result.state, 'failed');
+  assert.equal(fx.engine.get(task.taskId).execution.verification.hostVerification, undefined);
+  await assert.rejects(() => fx.callHost(request), { code: JOB_CODES.reviewNotReviewable });
+});
+
+const WINDOWS_PILOT_CHECK = { ...VERIFIED_FIXTURE_CHECK, argv: ['node', '--test', '--test-isolation=none', 'value.test.cjs'] };
+
+test('Windows worktrees reuse the verified candidate and sync only after final managed acceptance',
+  { skip: process.platform !== 'win32' }, async (t) => {
+    const fx = await verificationFixture(t, 'worktree', { managedRun: true });
+    const owner = 'local-mcp';
+    const { nodes } = await fx.plans.create({ connectionId: owner, workspacePath: fx.sourcePath,
+      nodes: [{ title: 'Goal', key: 'root' }, { title: 'A', parentKey: 'root' }, { title: 'B', parentKey: 'root' }] });
+    const runId = 'windows-unattended';
+    await fx.coordinator.start(owner, { runId, planId: nodes[0].nodeId, workspacePath: fx.sourcePath,
+      flash: true, stages: nodes.slice(1).map(({ nodeId }) => ({ nodeId, prompt: 'Change the value', verificationPlan: [WINDOWS_PILOT_CHECK] })),
+      integrationChecks: [WINDOWS_PILOT_CHECK] });
+    const event = await fx.coordinator.observe(owner, { runId }, 30_000);
+    assert.equal(event.reason, 'needs-prereview', JSON.stringify(event));
+    assert.equal(event.prereview.kind, 'final');
+    assert.equal(event.stage, 2);
+    const rows = await fx.history.load();
+    assert.equal(rows.length, 2);
+    assert.equal(new Set(rows.map((row) => row.executionWorkspacePath)).size, 1);
+    for (const row of rows) {
+      const verification = row.execution.verification;
+      assert.equal(verification.snapshot, row.diff.candidate.digest);
+      for (const check of verification.checks) {
+        assert.deepEqual(check.argv, WINDOWS_PILOT_CHECK.argv);
+        assert.equal(check.exitCode, 0);
+        assert.equal(check.passed, 1);
+        assert.equal(check.sandboxEnforcement, 'partial');
+      }
+    }
+    const material = await fx.coordinator.material(owner, runId, event.prereview.eventId);
+    assert.equal(material.candidate, event.candidate);
+    await fx.coordinator.prereview(owner, { runId, ...event.prereview, key: material.key, verdict: 'pass', findings: [] });
+    const ready = await fx.coordinator.observe(owner, { runId }, 1000);
+    assert.equal(ready.reason, 'ready');
+    const review = { connectionId: owner, decision: 'accepted', note: 'Verified integration candidate' };
+    const intermediate = rows.find(({ taskId }) => taskId !== ready.taskId);
+    await assert.rejects(() => fx.engine.recordHostReview({ ...review, taskId: intermediate.taskId }),
+      { code: 'JOB_RUN_FINAL_REVIEW_REQUIRED' });
+    const sourceFile = join(fx.sourcePath, 'value.cjs');
+    assert.equal((await readFile(sourceFile, 'utf8')).replace(/\r\n/gu, '\n'), FIXTURE_SOURCE);
+    const acceptance = await fx.engine.recordHostReview({ ...review, taskId: ready.taskId, candidate: ready.candidate });
+    assert.equal(acceptance.sourceSync.applied, true);
+    assert.equal((await readFile(sourceFile, 'utf8')).replace(/\r\n/gu, '\n'), FIXTURE_DELIVERY);
+  });
+
+test('Windows test failures block acceptance, while shared ACL preparation failures allow host verification',
+  { skip: process.platform !== 'win32' }, async (t) => {
+    const negative = await verificationFixture(t, 'worktree', { expectedValue: 'unreachable' });
+    const failed = await negative.start([WINDOWS_PILOT_CHECK]);
+    assert.equal(failed.state, 'failed');
+    assert.equal(failed.execution.verification.checks[0].failed, 1);
+    assert.equal(failed.execution.verification.checks[0].exitCode, 1);
+    assert.equal(failed.execution.verification.hostVerification, undefined);
+
+    const shared = await verificationFixture(t, 'shared');
+    const blocked = await shared.start([WINDOWS_PILOT_CHECK]);
+    assert.equal(blocked.state, 'awaiting-host-verification');
+    assert.equal(blocked.execution.verification.checks[0].blockReason, 'sandbox-preparation');
+    assert.equal(blocked.execution.verification.checks[0].exitCode, null);
+    assert.ok(blocked.execution.verification.hostVerification);
+  });
+
+test('a Windows policy refusal stays blocked without a host fallback', { skip: process.platform !== 'win32' }, async (t) => {
+  let launched = false;
+  const fx = await verificationFixture(t, 'worktree', { wrapCheck() { launched = true; } });
+  const task = await fx.start([{ argv: ['node', '-e', '1'] }]);
+  assert.equal(launched, false);
+  assert.equal(task.state, 'failed');
+  assert.equal(task.execution.verification.checks[0].blockReason, 'policy');
+  assert.equal(task.execution.verification.hostVerification, undefined);
+});
+
+test('an explicit reverify accepts partial confinement in the original Windows worktree',
+  { skip: process.platform !== 'win32' }, async (t) => {
+    const fx = await verificationFixture(t, 'worktree');
+    const task = await fx.start([WINDOWS_PILOT_CHECK]);
+    const result = await fx.engine.reverifyDelivery({
+      taskId: task.taskId, connectionId: 'local-mcp', verificationPlan: [WINDOWS_PILOT_CHECK],
+    });
+    assert.equal(result.status, 'passed');
+    assert.equal(result.checks[0].sandboxEnforcement, 'partial');
+  });
+
+test('a confirmed native check failure remains failed beside a sandbox block', async (t) => {
+  const fx = await verificationFixture(t, 'worktree', {
+    expectedValue: 'unreachable',
+    wrapCheck(argv) {
+      return { argv, enforcement: argv.at(-1) === 'value.test.cjs' ? 'full' : 'unconfirmed' };
+    },
+  });
+  const task = await fx.start([VERIFIED_FIXTURE_CHECK, { argv: ['node', '--test', 'other.test.cjs'] }]);
+  assert.equal(task.state, 'failed');
+  assert.equal(task.execution.verification.status, 'failed');
+  assert.deepEqual(task.execution.verification.checks.map((check) => check.status), ['failed', 'blocked']);
+  assert.equal(task.execution.verification.hostVerification, undefined);
+});
+
+test('a failed host check ends the verification gate without publishing a passing receipt', async (t) => {
+  const fx = await verificationFixture(t, 'shared', { expectedValue: 'unreachable' });
+  const task = await fx.start();
+  const result = await (await fx.callHost({ taskId: task.taskId, candidate: task.diff.candidate.digest })).json();
+  assert.equal(result.status, 'failed');
+  assert.equal(result.checks[0].exitCode, 1);
+  assert.equal(fx.engine.get(task.taskId).error.code, 'JOB_VERIFICATION_FAILED');
+});
+
+test('a host check that changes the candidate cannot publish a passing receipt', async (t) => {
+  const fx = await verificationFixture(t, 'shared', {
+    afterTest: "require('node:fs').writeFileSync('README.md', 'changed by fixture');\n",
+  });
+  const task = await fx.start();
+  const result = await (await fx.callHost({ taskId: task.taskId, candidate: task.diff.candidate.digest })).json();
+  assert.equal(result.status, 'stale');
+  assert.equal(fx.engine.get(task.taskId).state, 'awaiting-host-verification');
+});
 
 test('reuseWorktreeFromTaskId reuses upstream isolated worktree with a fresh DSH Session and keeps source clean', async () => {
   let callIndex = 0;
@@ -180,6 +476,7 @@ test('reuseWorktreeFromTaskId reuses upstream isolated worktree with a fresh DSH
       title: 'Domain 1',
       prompt: 'Build Domain 1',
       planNodeId: d1Node.nodeId,
+      intermediateStage: true,
     });
     const done1 = await fx.waitReady(t1.taskId);
     assert.equal(done1.state, 'awaiting-host-review');
@@ -822,7 +1119,7 @@ test('worker-prompt, layered rules, and Antigravity test5 upgrade recognition al
   const codex = codexRuleText().replace(/\s+/gu, ' ');
   assert.match(codex, /reuseWorktreeFromTaskId/u);
   assert.match(codex, /fingerprint/u);
-  assert.doesNotMatch(codex, /task-command/u);
+  assert.match(codex, /task-command/u);
   assert.match(codex, /includeDiff: false/u);
   assert.match(codex, /Do NOT invent adversarial out-of-spec fuzz probes/u);
   assert.match(codex, /returns `submitted: true` with `waitError`/u);

@@ -31,7 +31,7 @@
 
 import { mkdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import z from '@deepseek-ai/schemastery';
 
@@ -41,6 +41,7 @@ import { AuthorizationRegistry } from './auth/grants.js';
 import { bindAllowsExternalConnections } from './auth/fence.js';
 import { JobEngine } from './jobs/engine.js';
 import { HistoryStore } from './jobs/history.js';
+import { ExecutionControl } from './jobs/execution-control.js';
 import { PlanStore } from './jobs/plan-store.js';
 import { TaskDisplayStore } from './jobs/task-display.js';
 import { WorkspaceLocks } from './workspace/locks.js';
@@ -56,7 +57,8 @@ import { createExecutionHandler, EXECUTION_PREFIX } from './http/execution-plane
 import { wrapUserPlaneRoutes } from './http/user-plane.js';
 import { diagnostic } from './runtime/agent-runner.js';
 import { ensureWorkspace, SessionStore, liveControllerAccessor } from './runtime/session-placement.js';
-import { publishRuntimeEndpoint, resolveDefaultEndpointDiscoveryPath } from './runtime/endpoint-discovery.js';
+import { ENDPOINT_DISCOVERY_FILE, publishRuntimeEndpoint } from './runtime/endpoint-discovery.js';
+import { RunCoordinator } from './jobs/run-coordinator.js';
 import { resolveCodexActionSeam } from './codex/seam.js';
 import { resolveAntigravityActionSeam } from './antigravity/seam.js';
 import { configureDelegatedSession, policyServicesOf } from './runtime/sandbox.js';
@@ -112,6 +114,7 @@ export const Config = z.object({
 export async function apply(ctx, config = {}) {
   const logger = ctx.logger;
   const dataDir = await resolveDataDir(ctx, config);
+  const discoveryFile = resolve(dataDir, ENDPOINT_DISCOVERY_FILE);
   // Re-read THIS build's manifest on every activation.
   //
   // A host can replace the installed package on disk while this module stays loaded (a
@@ -251,6 +254,8 @@ export async function apply(ctx, config = {}) {
     worktrees,
     registerWorktreeWorkspace,
     history,
+    executionControl: new ExecutionControl(dataDir),
+    getSandbox: () => ctx.get('sandbox', false),
     plans,
     taskDisplay,
     providerRegistry,
@@ -262,6 +267,7 @@ export async function apply(ctx, config = {}) {
     // Agent creation and MCP registration remain explicit settings-page actions.
     codex: resolveCodexActionSeam({
       version: pluginVersion,
+      discoveryFile,
       // The automatic upgrade's protected backup location, inside this activation's own
       // data directory: never the package, never the Codex home, never a user home. The
       // seam supplies it to a caller that does not pass one, so the unattended MCP write
@@ -270,6 +276,7 @@ export async function apply(ctx, config = {}) {
     }),
     antigravity: resolveAntigravityActionSeam({
       version: pluginVersion,
+      discoveryFile,
     }),
     configureDelegatedSession,
     // `ctx.sandboxPolicy` and `ctx.approval` own the two facts the delegated
@@ -411,6 +418,8 @@ export async function apply(ctx, config = {}) {
 
   const engine = new JobEngine(deps);
   deps.engine = engine;
+  deps.runCoordinator = new RunCoordinator(deps);
+  await deps.runCoordinator.recover();
   deps.describeRuntime = () => ({
     plugin: name,
     version: pluginVersion,
@@ -459,7 +468,7 @@ export async function apply(ctx, config = {}) {
     ctx.effect(() => dispose);
     try {
       const endpointLease = await publishRuntimeEndpoint({
-        filePath: resolveDefaultEndpointDiscoveryPath(),
+        filePath: discoveryFile,
         host: ctx.webServer?.host,
         port: ctx.webServer?.port,
       });
@@ -484,6 +493,7 @@ export async function apply(ctx, config = {}) {
 
   // ---- stop everything on unload ------------------------------------------
   ctx.effect(() => async () => {
+    deps.runCoordinator.dispose();
     await engine.dispose();
     // History is flushed before the store is closed so a task that finished during
     // teardown is still durable. The session map is flushed on the same terms.
@@ -658,6 +668,8 @@ function createPermissionBridgeFactory(options) {
       return new PermissionBridge({
         taskId: request?.taskId,
         connectionId: request?.connectionId,
+        workspacePath: request?.workspacePath ?? null,
+        isolation: request?.isolation ?? null,
         timeoutMs: PERMISSION_DEFAULT_TIMEOUT_MS,
         // BOTH halves of redaction: the scalar patterns AND the key-aware predicate.
         // The second one is what stops `{"apiKey":"…"}` being published verbatim,
@@ -670,6 +682,7 @@ function createPermissionBridgeFactory(options) {
         createUserMessage: approvalFeedbackMessage,
         onPending: request?.onPending,
         onSettled: request?.onSettled,
+        onBlocked: request?.onBlocked,
         logger: options?.logger ?? null,
       });
     } catch (error) {

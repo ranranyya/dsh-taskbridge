@@ -1,7 +1,7 @@
 // Safe, zero-destruction worktree-to-source synchronization.
 //
 // Called ONLY after a durable `accepted` host review when the host explicitly passes
-// `applyToSource: true` on a `worktree`-isolated task.
+// a final accepted review on a `worktree`-isolated task.
 //
 // Guarantees enforced before a single byte of `sourcePath` is mutated:
 //  1. Both `sourcePath` and `executionPath` are real directories held under exclusive
@@ -10,15 +10,15 @@
 //  3. Every touched relative path (tracked diff + untracked files) is validated against
 //     traversal, `.git/` internals, Windows ADS/drive syntax, symlinks (on disk AND in Git
 //     mode `120000`), submodules (`160000`), and `isSensitivePath`.
-//  4. Idempotency: if `sourcePath` already matches every changed/deleted file in
-//     `executionPath` byte-for-byte, the sync answers `already-synced` without failing.
-//  5. Conflict precheck: any overlapping uncommitted edit in `sourcePath`, any untracked
+//  4. Idempotency: skip changes already present in `sourcePath`. If all match, return
+//     `already-synced`. Match tracked files using Git content and modes.
+//  5. Conflict precheck: any overlapping edit with a different final state, any untracked
 //     collision with different content, or any `git apply --check` failure aborts with
 //     ZERO bytes modified in `sourcePath` and returns the bounded `conflictingPaths` list.
 //  6. Never stages (`git add`), commits (`git commit`), stashes, or pushes.
 
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { lstat, mkdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, win32 } from 'node:path';
 
@@ -52,6 +52,8 @@ export const SOURCE_SYNC_REASONS = Object.freeze({
   delegationDisabled: 'delegation-disabled',
   reviewNotDurable: 'review-not-durable',
   baselineMissing: 'baseline-missing',
+  verifiedSnapshotMissing: 'verified-snapshot-missing',
+  reviewedSnapshotChanged: 'reviewed-snapshot-changed',
   pathUnavailable: 'path-unavailable',
   tooManyChanges: 'too-many-changes',
   patchTooLarge: 'patch-too-large',
@@ -60,6 +62,7 @@ export const SOURCE_SYNC_REASONS = Object.freeze({
 });
 
 const SHA_RE = /^[0-9a-f]{40}$/iu;
+const UNMERGED_STATUS = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
 function samePath(left, right) {
   if (process.platform === 'win32') {
@@ -345,6 +348,111 @@ async function readHead(gitExec, cwd) {
   return { ok: true, head: head.stdout.toString('utf8').trim() };
 }
 
+function sha256(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function syncDigest(patch, buffers) {
+  const files = [...buffers.keys()].sort().map((path) => {
+    const { bytes, mode } = buffers.get(path);
+    return [path, mode, sha256(bytes)];
+  });
+  return sha256(JSON.stringify([sha256(patch), files]));
+}
+
+function entryPaths({ path, from }) {
+  return from === null ? [path] : [from, path];
+}
+
+function gitPathKey(path) {
+  return process.platform === 'win32' ? path.toLowerCase() : path;
+}
+
+async function hashTrackedFiles(gitExec, root, paths) {
+  if (paths.length === 0) return new Map();
+  // Git accepts C-quoted paths on stdin. This avoids shell and command-line length limits.
+  const input = Buffer.from(paths.map((path) => JSON.stringify(path) + '\n').join(''));
+  const result = await gitExec(root, ['hash-object', '--stdin-paths'], { input });
+  if (!result.ok || result.code !== 0) return null;
+  const hashes = result.stdout.toString('ascii').trim().split('\n').map((hash) => hash.trim());
+  if (hashes.length !== paths.length || hashes.some((hash) => !SHA_RE.test(hash))) return null;
+  return new Map(paths.map((path, index) => [path, hashes[index]]));
+}
+
+async function matchingTrackedPaths(gitExec, realSource, realExec, baseHead, entries, possibleMatches, execInspect, sourceInspect, sourceStatusByPath) {
+  const matched = new Set();
+  if (possibleMatches.length === 0) return matched;
+  const paths = new Set(possibleMatches.flatMap(entryPaths));
+  const sourceDiff = await gitExec(realSource, ['diff', '--raw', '-z', '--no-ext-diff', '--no-renames', baseHead]);
+  if (!sourceDiff.ok || sourceDiff.code !== 0) return matched;
+  const sourceModes = new Map(parseRawDiffZ(sourceDiff.stdout.toString('utf8')).map((entry) => [entry.path, entry.newMode]));
+
+  const oldModes = new Map();
+  const finalModes = new Map();
+  for (const { status, path, from, oldMode, newMode } of entries) {
+    oldModes.set(from ?? path, oldMode);
+    if (from !== null) {
+      oldModes.set(path, '000000');
+      if (status.startsWith('R')) finalModes.set(from, '000000');
+    }
+  }
+  for (const { path, newMode } of entries) finalModes.set(path, newMode);
+
+  const existing = [];
+  for (const path of paths) {
+    const source = sourceInspect.get(path);
+    const execution = execInspect.get(path);
+    if (!source?.ok || !execution?.ok || UNMERGED_STATUS.has(sourceStatusByPath.get(gitPathKey(path)))) continue;
+    const mode = finalModes.get(path) ?? oldModes.get(path);
+    if (mode === '000000') {
+      if (!source.stat && !execution.stat) matched.add(path);
+      continue;
+    }
+    if (!source.stat || !execution.stat) continue;
+    const sourceMode = sourceModes.get(path) ?? (oldModes.get(path) === '000000'
+      ? ((source.stat.mode & 0o100) !== 0 ? '100755' : '100644')
+      : oldModes.get(path));
+    if (mode === sourceMode) existing.push(path);
+  }
+  const [sourceHashes, executionHashes] = await Promise.all([
+    hashTrackedFiles(gitExec, realSource, existing),
+    hashTrackedFiles(gitExec, realExec, existing),
+  ]);
+  if (sourceHashes && executionHashes) {
+    for (const path of existing) {
+      if (sourceHashes.get(path) === executionHashes.get(path)) matched.add(path);
+    }
+  }
+  return matched;
+}
+
+/** Fingerprint the exact patch and untracked bytes that a review may later apply. */
+export async function captureSyncDigest(cwd, baseHead, gitExec = runGitBinary) {
+  if (!SHA_RE.test(baseHead)) throw new Error('invalid delivery baseline');
+  const [patch, status] = await Promise.all([
+    gitExec(cwd, ['diff', '--binary', '--no-ext-diff', baseHead], { maxBytes: SOURCE_SYNC_LIMITS.maxPatchBytes }),
+    gitExec(cwd, ['status', '--porcelain=v1', '-z', '--untracked-files=all']),
+  ]);
+  if (!patch.ok || patch.code !== 0 || !status.ok || status.code !== 0) throw new Error('delivery patch is unavailable');
+  const entries = parseStatusZ(status.stdout.toString('utf8'), SOURCE_SYNC_LIMITS.maxFiles);
+  if (entries.truncated) throw new Error('delivery has too many changed paths');
+  let total = 0;
+  const buffers = new Map();
+  for (const { path, code } of entries.entries) {
+    if (code !== '??') continue;
+    const parts = safeSegments(path);
+    if (parts === null || isSensitivePath(path)) throw new Error('delivery contains an unsafe path');
+    const info = await inspectPathChain(cwd, parts);
+    if (!info.ok || !info.stat || (total += info.stat.size) > SOURCE_SYNC_LIMITS.maxUntrackedTotalBytes) {
+      throw new Error('delivery file cannot be fingerprinted');
+    }
+    const bytes = await readFile(info.target);
+    if (bytes.length !== info.stat.size) throw new Error('delivery file changed while fingerprinting');
+    buffers.set(path, { bytes, mode: info.stat.mode & 0o777 });
+  }
+  return syncDigest(patch.stdout, buffers);
+}
+
 /**
  * Synchronize an accepted isolated worktree's changes back into `sourcePath`.
  * @param {object} request - `{ sourcePath, executionPath, baseHead, locks?, taskId?, gitExec? }`.
@@ -468,6 +576,12 @@ export async function syncWorktreeToSource(request) {
     const touchedPaths = [...touchedSet].sort();
 
     if (touchedPaths.length === 0 && allRawDiffEntries.length === 0) {
+      if (request.expectedDigest && request.expectedDigest !== syncDigest(Buffer.alloc(0), new Map())) {
+        return syncOutcome({ applied: false, reason: SOURCE_SYNC_REASONS.reviewedSnapshotChanged });
+      }
+      if (typeof request.confirmCandidate === 'function' && !await request.confirmCandidate(realExec)) {
+        return syncOutcome({ applied: false, reason: SOURCE_SYNC_REASONS.reviewedSnapshotChanged });
+      }
       return syncOutcome({ applied: true, reason: SOURCE_SYNC_REASONS.noChanges, changedFiles: [] });
     }
     if (touchedPaths.length > SOURCE_SYNC_LIMITS.maxFiles) {
@@ -543,8 +657,6 @@ export async function syncWorktreeToSource(request) {
     }
 
     // 4. Read untracked file buffers (bounded), generate tracked patch, and check idempotency.
-    const untrackedSet = new Set(untrackedPaths);
-    const trackedPaths = touchedPaths.filter((rel) => !untrackedSet.has(rel));
     const untrackedBuffers = new Map();
     let totalUntrackedBytes = 0;
     let untrackedAllMatch = true;
@@ -583,11 +695,11 @@ export async function syncWorktreeToSource(request) {
       }
     }
 
+    const diffArgs = ['diff', '--binary', '--no-ext-diff', baseHead];
+    const diffOptions = { maxBytes: SOURCE_SYNC_LIMITS.maxPatchBytes };
     let trackedPatch = Buffer.alloc(0);
     if (rawDiffEntries.length > 0) {
-      const diffRes = await gitExec(realExec, ['diff', '--binary', '--no-ext-diff', baseHead], {
-        maxBytes: SOURCE_SYNC_LIMITS.maxPatchBytes,
-      });
+      const diffRes = await gitExec(realExec, diffArgs, diffOptions);
       if (!diffRes.ok) {
         return syncOutcome({
           applied: false,
@@ -605,60 +717,54 @@ export async function syncWorktreeToSource(request) {
       trackedPatch = diffRes.stdout;
     }
 
-    // Check tracked idempotency via Git's own diff (respects repo `core.autocrlf` cleanly)
-    // plus staged-new files that exist untracked in `sourcePath` after a prior sync.
-    let trackedAllMatch = rawDiffEntries.length === 0;
-    if (!trackedAllMatch && conflictingPaths.length === 0 && trackedPaths.length > 0) {
-      let everyTrackedMatches = true;
-      const sourceTrackedDiff = await gitExec(
-        realSource,
-        ['diff', '--binary', '--no-ext-diff', baseHead, '--', ...trackedPaths],
-        { maxBytes: SOURCE_SYNC_LIMITS.maxPatchBytes },
-      );
-      if (sourceTrackedDiff.ok && sourceTrackedDiff.code === 0 && sourceTrackedDiff.stdout.equals(trackedPatch)) {
-        trackedAllMatch = true;
-      } else {
-        // Fallback for newly staged files (`A`) in executionPath that became untracked in sourcePath
-        // after `git apply` (not staged in sourcePath, so `git diff baseHead` in source omits them).
-        const normalizeText = (buf) => (buf.includes(0) ? buf : Buffer.from(buf.toString('utf8').replace(/\r\n/gu, '\n'), 'utf8'));
-        for (const rel of trackedPaths) {
-          const eInfo = execInspect.get(rel);
-          const sInfo = sourceInspect.get(rel);
-          if (!eInfo || !sInfo || !sInfo.ok) { everyTrackedMatches = false; break; }
-          if (eInfo.stat === null) {
-            if (sInfo.stat !== null) { everyTrackedMatches = false; break; }
-          } else {
-            if (sInfo.stat === null) { everyTrackedMatches = false; break; }
-            const [eBuf, sBuf] = await Promise.all([readFile(eInfo.target), readFile(sInfo.target)]);
-            if (!eBuf.equals(sBuf) && !normalizeText(eBuf).equals(normalizeText(sBuf))) {
-              everyTrackedMatches = false;
-              break;
-            }
-          }
-        }
-        trackedAllMatch = everyTrackedMatches;
-      }
+    if (request.expectedDigest && request.expectedDigest !== syncDigest(trackedPatch, untrackedBuffers)) {
+      return syncOutcome({ applied: false, reason: SOURCE_SYNC_REASONS.reviewedSnapshotChanged });
     }
+    // 5. Skip complete changes already present in the source, including both sides of a rename.
+    const sourceStatusByPath = new Map();
+    for (const { path, from, code } of sourceStatus.entries) {
+      sourceStatusByPath.set(gitPathKey(path), code);
+      if (from !== null) sourceStatusByPath.set(gitPathKey(from), code);
+    }
+    const isSourceDirty = (path) => sourceStatusByPath.has(gitPathKey(path));
+    const possibleMatches = rawDiffEntries.filter((entry) => entryPaths(entry).some(isSourceDirty)
+      || ((entry.oldMode === '000000' || entry.from !== null) && sourceInspect.get(entry.path)?.stat));
+    const matching = await matchingTrackedPaths(gitExec, realSource, realExec, baseHead, rawDiffEntries,
+      possibleMatches, execInspect, sourceInspect, sourceStatusByPath);
+    const pendingEntries = rawDiffEntries.filter((entry) => !entryPaths(entry).every((rel) => matching.has(rel)));
+    const pendingPaths = [...new Set(pendingEntries.flatMap(entryPaths))];
+    conflictingPaths.push(...pendingPaths.filter(isSourceDirty));
 
-    if (trackedAllMatch && untrackedAllMatch && conflictingPaths.length === 0) {
+    if (pendingEntries.length < rawDiffEntries.length && conflictingPaths.length === 0) {
+      let pendingPatch = Buffer.alloc(0);
+      if (pendingPaths.length > 0) {
+        const scopedDiff = await gitExec(realExec, ['--literal-pathspecs', ...diffArgs, '--', ...pendingPaths], diffOptions);
+        if (!scopedDiff.ok || scopedDiff.code !== 0) {
+          return syncOutcome({
+            applied: false,
+            reason: scopedDiff.overflow ? SOURCE_SYNC_REASONS.patchTooLarge : SOURCE_SYNC_REASONS.applyFailed,
+            error: scopedDiff.ok ? scopedDiff.stderr.toString('utf8').trim() : scopedDiff.message,
+          });
+        }
+        pendingPatch = scopedDiff.stdout;
+      }
+      // The compared files and the scoped diff must still come from the reviewed delivery.
+      const currentDiff = await gitExec(realExec, diffArgs, diffOptions);
+      if ((pendingPaths.length > 0 && pendingPatch.length === 0)
+        || !currentDiff.ok || currentDiff.code !== 0 || !currentDiff.stdout.equals(trackedPatch)) {
+        return syncOutcome({ applied: false, reason: SOURCE_SYNC_REASONS.reviewedSnapshotChanged });
+      }
+      trackedPatch = pendingPatch;
+    }
+    if (typeof request.confirmCandidate === 'function' && !await request.confirmCandidate(realExec)) {
+      return syncOutcome({ applied: false, reason: SOURCE_SYNC_REASONS.reviewedSnapshotChanged });
+    }
+    if (pendingPaths.length === 0 && untrackedAllMatch && conflictingPaths.length === 0) {
       return syncOutcome({
         applied: true,
         reason: SOURCE_SYNC_REASONS.alreadySynced,
         changedFiles: touchedPaths,
       });
-    }
-
-    // 5. Conflict precheck: refuse overlapping dirty edits in `sourcePath` and run `git apply --check`.
-    const normRel = (rel) => (process.platform === 'win32' ? rel.toLowerCase() : rel);
-    const sourceDirtySet = new Set();
-    for (const entry of sourceStatus.entries) {
-      sourceDirtySet.add(normRel(entry.path));
-      if (entry.from !== null) sourceDirtySet.add(normRel(entry.from));
-    }
-    for (const rel of trackedPaths) {
-      if (sourceDirtySet.has(normRel(rel))) {
-        conflictingPaths.push(rel);
-      }
     }
 
     if (trackedPatch.length > 0 && conflictingPaths.length === 0) {
@@ -678,7 +784,7 @@ export async function syncWorktreeToSource(request) {
         return syncOutcome({
           applied: false,
           reason: SOURCE_SYNC_REASONS.conflict,
-          conflictingPaths: parsed.length > 0 ? parsed : trackedPaths,
+          conflictingPaths: parsed.length > 0 ? parsed : pendingPaths,
           error: stderrText.trim(),
         });
       }

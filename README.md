@@ -41,7 +41,7 @@ Stay inside **Codex** or **Antigravity** to inspect repositories, design module 
 - **True Git `worktree` parallel isolation + one-click safe sync back:** Tasks run in clean isolated Git worktrees by default (with cross-subtask reuse), **never touching your active branch or uncommitted drafts**; accepted diffs sync back to your workspace after zero-destruction conflict prechecks without auto-committing.
 - **Silent long waits & per-call fingerprint approvals:** Wait `20–60 minutes` in a single call with zero polling loops; watch live DSH sessions in the sidebar, and approve any out-of-sandbox command one call at a time against its exact argument fingerprint.
 
-> **Current Release `1.9.5`:** Tightens worker sandbox escalation budgets (cutting repeated `git status`/probe permission loops by up to 80% on dirty/multi-module repos), hard-pins Codex Code Mode long waits to `yield_time_ms: 1200000` with inlined routine `permission`/`question` fast-paths, adds just-in-time multi-stage spec loading and Antigravity ownership digest self-healing, and delivers `14/14` full-score pass across Antigravity (`+36.42%` effective / `+18.21%` total savings, `T5` `+53.37%`) and Codex (`-37.2%` output tokens vs. baseline); see [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) and [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md).
+> **Current Release `1.9.6`:** Adds a zero-dependency L3 deterministic three-way permission policy gate (`policy-reject` > `policy-l1` > content-pinned `task-command` > host review) with baseline config integrity locking (`package.json` scripts / `.npmrc` / `Makefile`) and Windows PowerShell `.venv` preamble support, unblocks targeted worker test reruns, and introduces warm Antigravity subagent reuse via `send_message` plus inlined subagent MCP signatures; see [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) and [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md).
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.en.svg" width="100%" alt="DSH TaskBridge four-layer architecture: host adapters, shared dispatch core, bounded MCP protocol, and DSH execution engine" />
@@ -59,7 +59,7 @@ Open **Plugins → Add plugin** in DSH, enter the package name, and enable it:
 dsh-taskbridge
 ```
 
-> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-1.9.5.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
+> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-1.9.6.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
 
 ### 2. Pick Your Worker Model
 
@@ -81,7 +81,7 @@ Turn on **Allow local MCP calls to DSH delegation** at the top of the settings p
 - **Expected receipt (~5 seconds):** Your host calls `delegate_status` and `delegate_preflight`, reporting `enabled: true`, your configured `provider` / `model` / `effort`, and `isolation: "worktree"` (`reason: "PREFLIGHT_CLEAN_REPOSITORY"`, or `PREFLIGHT_DIRTY_NEEDS_DECISION` if you have uncommitted local edits) — with zero files modified.
 - **Tiny smoke task (~60 seconds):** Ask *"Have DSH via TaskBridge add a unit test for an edge case in `<file>`, run the test suite, and pause for my review before syncing back."*
   - **Where to watch live:** Open DSH's left sidebar under the **`TaskBridge`** workspace group to watch the isolated session run in real time, or check **Plugins → dsh-taskbridge → Task history** for status, token counts, and review records.
-  - **Completion receipt:** When finished, your host receives `reason: "ready"` (`state: "awaiting-host-review"`), verifies the isolated worktree diff/tests, and calls `delegate_review({ decision: "accepted", applyToSource: true })` to sync verified changes back safely.
+  - **Completion receipt:** When finished, your host receives `reason: "ready"` (`state: "awaiting-host-review"`), verifies the isolated worktree diff/tests, and calls `delegate_review({ decision: "accepted" })` to sync verified changes back safely.
 
 ### 5. Dispatch Real Multi-File Work
 
@@ -111,7 +111,7 @@ Frontier reasoning models excel at system design and code review, yet burning th
   - **Antigravity (Self-contained plugin bundle):** Offloads preflight, silent wait loops, and routine approvals to a lightweight `flash` background subagent so the flagship host model stays asleep until a compact structured delivery receipt is ready for review.
 - **L2 Shared architect-style dispatch core:** Unified single-source rules across hosts — **decompose large multi-subsystem goals (`delegate_plan`) + steer architecture, exported contracts, and scope redlines (never dictating line-by-line code or pseudocode in prompts) + enforce pragmatic review (consolidate real spec/bug/test defects into one rework round; never invent out-of-spec fuzz probes)**.
 - **L3 Bounded compact MCP protocol:** Single-line JSON payloads, one-call `autoPreflight` + `wait` submission, and diff-free local review receipts (`includeDiff: false` / `receiptOnly: true`).
-- **L4 Isolated Git worktrees, zero-destruction sync & seamless continuations:** Runs in isolated Git worktrees by default; downstream multi-stage subtasks can reuse an accepted isolated worktree with a fresh DSH Session via `reuseWorktreeFromTaskId` without touching the user's source checkout; follow-up fixes resume the exact session via `continueFromTaskId`; passing `applyToSource: true` on the final `accepted` review automatically syncs verified changes back to `sourcePath` after conflict prechecks without auto-committing; linked cleanup removes histories, archived sessions, and temporary worktrees in one click.
+- **L4 Isolated Git worktrees, zero-destruction sync & seamless continuations:** Runs in isolated Git worktrees by default; downstream multi-stage subtasks can reuse an accepted isolated worktree with a fresh DSH Session via `reuseWorktreeFromTaskId` without touching the user's source checkout; follow-up fixes resume the exact session via `continueFromTaskId`; the final `accepted` review automatically syncs verified changes back to `sourcePath` after conflict prechecks without auto-committing; linked cleanup removes histories, archived sessions, and temporary worktrees in one click.
 
 ---
 
@@ -176,7 +176,7 @@ We evaluated **Antigravity (`1.9.1` → `1.9.3`)** and **Codex (`1.9.0` → `1.9
 | **Independent worktree (`worktree`, default)** | Branches an isolated Git worktree from committed `HEAD`; grouped under DSH's `TaskBridge` sidebar node and named after the task title; downstream subtasks can chain onto the same isolated tree via `reuseWorktreeFromTaskId`. | Keeping experimental or parallel tasks isolated from your main checkout until review; linked cleanup can remove temporary worktrees in one click. |
 | **Shared workspace (`shared`)** | Edits the authorized project directory in place; reuses the project's native DSH workspace and preserves its original workspace title. | Continuing directly on uncommitted local changes after explicit preflight confirmation; strictly protected from linked cleanup deletion. |
 
-> **Git repository requirement:** Both modes require an initialized Git repository root with at least one commit. Recording `accepted` via `delegate_review` never auto-commits or pushes; in `worktree` mode, passing `applyToSource: true` on the final `accepted` review automatically syncs verified changes back to your source checkout after zero-destruction conflict prechecks (reporting any conflicting paths with zero bytes modified).
+> **Git repository requirement:** Both modes require an initialized Git repository root with at least one commit. Recording `accepted` via `delegate_review` never auto-commits or pushes. In `worktree` mode, the final `accepted` review automatically syncs verified changes back to your source checkout after zero-destruction conflict prechecks (reporting any conflicting paths with zero bytes modified).
 
 ### Quiet Waiting & Tiered Monitoring
 
@@ -210,7 +210,7 @@ Edit tiny single-file tweaks directly in the host. Delegate multi-file features,
 
 ## Documentation & Feedback
 
-- [简体中文完整文档](README.zh-CN.md) · [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](docs/releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](docs/releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](docs/releases/1.9.0.zh.md)
+- [简体中文完整文档](README.zh-CN.md) · [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](docs/releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](docs/releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](docs/releases/1.9.0.zh.md)
 - [Codex integration](docs/codex-integration.md) · [Antigravity integration](docs/antigravity-integration.md) · [Claude roadmap](docs/claude-code.md) · [Silent waiting](docs/silent-wait.md)
 - [Workspace isolation](docs/workspace-contract.md) · [Conversation placement](docs/conversation-placement.md) · [Runtime compatibility](docs/runtime-compatibility.md) · [Plugin market](docs/plugin-market.md) · [Legacy migration](docs/taskbridge-upgrade.md)
 
@@ -237,18 +237,18 @@ Report issues or suggestions on [GitHub Issues](https://github.com/ranranyya/dsh
 
 DSH installs plugins as profile bundles (`$DSH_HOME/profiles/<name>`). Do not mix Desktop and CLI profile management:
 
-1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-1.9.5.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
+1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-1.9.6.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
 2. **CLI Web Profile (Non-Desktop only):**
 
 ```bash
 # Install into a CLI profile (e.g., web)
-dsh plugin --profile web add ./dsh-taskbridge-1.9.5.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-1.9.6.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # Launch DSH
 dsh --profile web
 ```
 
-> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.5.tgz`) with a temporary `DSH_HOME`.
+> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.6.tgz`) with a temporary `DSH_HOME`.
 
 ### 3. Settings & Local Switch
 
@@ -294,7 +294,7 @@ Before delivering a prompt, TaskBridge applies native DSH session permissions an
 
 ```bash
 # Upgrade or roll back on a CLI web profile
-dsh plugin --profile web add ./dsh-taskbridge-1.9.5.tgz
+dsh plugin --profile web add ./dsh-taskbridge-1.9.6.tgz
 dsh plugin --profile web remove dsh-taskbridge
 
 # Repository development & verification

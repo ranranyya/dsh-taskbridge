@@ -2,9 +2,9 @@
 
 **Let Codex and Antigravity focus on architecture planning and final review — delegate heavy coding and test loops to DeepSeek Harness (DSH) in isolated Git worktrees.**
 
-> **Version `1.9.5` · Native one-click integration for Codex and Antigravity. Claude Code / Claude Desktop support is planned for 2.0.**
+> **Version `1.9.6` · Native one-click integration for Codex and Antigravity. Claude Code / Claude Desktop support is planned for 2.0.**
 >
-> `1.9.5` tightens worker sandbox escalation budgets, hard-pins Codex Code Mode long waits to `yield_time_ms: 1200000` with inlined routine permission/question fast-paths, adds just-in-time multi-stage spec loading and Antigravity ownership digest self-healing, and passes `14/14` paired dual-host benchmarks at `100/100`; see [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md).
+> `1.9.6` adds a zero-dependency L3 deterministic three-way permission policy gate with baseline config locking and content-pinned `task-command` reuse, unblocks targeted worker test reruns, and enables warm Antigravity subagent reuse via `send_message`; see [1.9.6 Release Notes (ZH)](releases/1.9.6.zh.md) and [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md).
 
 [简体中文](INTRODUCTION.zh.md) · [Quick Start](#quick-start) · [Benchmark Results & Token Savings](#benchmark-results--token-savings) · [Why TaskBridge](#why-taskbridge) · [Key Capabilities](#key-capabilities) · [How It Works](#how-it-works) · [FAQ](#faq) · [Changelog](../CHANGELOG.md)
 
@@ -25,7 +25,7 @@ Frontier reasoning models excel at system design and code review, yet burning th
   - **Antigravity (Self-contained plugin bundle):** Offloads preflight, silent wait loops, and routine approvals to a lightweight `flash` background subagent so the flagship host model stays asleep until a compact structured delivery receipt is ready for review.
 - **L2 Shared architect-style dispatch core:** Unified single-source rules across hosts — **decompose large multi-subsystem goals (`delegate_plan`) + steer architecture, exported contracts, and scope redlines (never dictating line-by-line code or pseudocode in prompts) + enforce pragmatic review (consolidate real spec/bug/test defects into one rework round; never invent out-of-spec fuzz probes)**.
 - **L3 Bounded compact MCP protocol:** Single-line JSON payloads, one-call `autoPreflight` + `wait` submission, and diff-free local review receipts (`includeDiff: false` / `receiptOnly: true`).
-- **L4 Isolated Git worktrees, zero-destruction sync & seamless continuations:** Runs in isolated Git worktrees by default; downstream multi-stage subtasks can reuse an accepted isolated worktree with a fresh DSH Session via `reuseWorktreeFromTaskId` without touching the user's source checkout; follow-up fixes resume the exact session via `continueFromTaskId`; passing `applyToSource: true` on the final `accepted` review automatically syncs verified changes back to `sourcePath` after conflict prechecks without auto-committing; linked cleanup removes histories, archived sessions, and temporary worktrees in one click.
+- **L4 Isolated Git worktrees, zero-destruction sync & seamless continuations:** Runs in isolated Git worktrees by default; downstream multi-stage subtasks can reuse an accepted isolated worktree with a fresh DSH Session via `reuseWorktreeFromTaskId` without touching the user's source checkout; follow-up fixes resume the exact session via `continueFromTaskId`; the final `accepted` review automatically syncs verified changes back to `sourcePath` after conflict prechecks without auto-committing; linked cleanup removes histories, archived sessions, and temporary worktrees in one click.
 
 ---
 
@@ -119,7 +119,7 @@ Once your host returns `enabled: true` and `isolation: "worktree"` (`PREFLIGHT_C
 - **Independent worktree (`worktree`, default):** Branches an isolated Git worktree from `HEAD` under DSH's `TaskBridge` sidebar node; multi-stage subtasks can chain onto the same isolated worktree with clean sessions via `reuseWorktreeFromTaskId`.
 - **Shared workspace (`shared`):** Runs in place inside a dirty checkout only after explicit preflight confirmation; reuses the project's native workspace and is strictly protected from linked cleanup deletion.
 
-> **Git repository requirement:** Both modes require an initialized Git repository root with at least one commit. Recording `accepted` via `delegate_review` never auto-commits or pushes; in `worktree` mode, passing `applyToSource: true` on the final `accepted` review automatically syncs verified changes back to your source checkout after zero-destruction conflict prechecks (reporting any conflicting paths with zero bytes modified).
+> **Git repository requirement:** Both modes require an initialized Git repository root with at least one commit. Recording `accepted` via `delegate_review` never auto-commits or pushes. In `worktree` mode, the final `accepted` review automatically syncs verified changes back to your source checkout after zero-destruction conflict prechecks (reporting any conflicting paths with zero bytes modified).
 
 ### Quiet Waiting & Monitoring
 
@@ -148,7 +148,7 @@ Edit tiny one-file tweaks directly in the host. Delegate multi-file features, te
 
 ## Documentation & Feedback
 
-- [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](releases/1.9.0.zh.md) · [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude roadmap](claude-code.md)
+- [1.9.6 Release Notes (ZH)](releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](releases/1.9.0.zh.md) · [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude roadmap](claude-code.md)
 - [Silent waiting](silent-wait.md) · [Workspace isolation](workspace-contract.md) · [Conversation placement](conversation-placement.md)
 - [Runtime compatibility](runtime-compatibility.md) · [Plugin market](plugin-market.md) · [Legacy migration](taskbridge-upgrade.md)
 

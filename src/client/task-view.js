@@ -1,5 +1,5 @@
 const NEEDS_ATTENTION = new Set([
-  'awaiting-permission', 'awaiting-question', 'awaiting-host-review', 'changes-requested',
+  'awaiting-permission', 'awaiting-question', 'awaiting-host-verification', 'awaiting-host-review', 'changes-requested',
   'children-accepted', 'failed', 'interrupted', 'cancelled',
 ]);
 const IN_PROGRESS = new Set(['running', 'in-progress']);

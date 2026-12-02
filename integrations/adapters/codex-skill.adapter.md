@@ -13,20 +13,18 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Read this entry in full. Open [the reference]({{CODEX_REFERENCE_FILE}}) only for multi-stage or
-parallel planning, a dirty source, an explicit teams choice, task reuse, non-routine wait events
-(`attention`, `failed`, `cancelled`, `interrupted`, client timeout), or receipt recovery
-(`waitError` / `confirmation: "unknown"`).
+Read this entry in full. Open [the reference]({{CODEX_REFERENCE_FILE}}) BEFORE acting on
+multi-stage or parallel planning, a dirty source, an explicit teams choice, task reuse,
+`permission`, `question`, `attention`, `failed`, `cancelled`, `interrupted`, client timeout, or
+receipt recovery (`waitError` / `confirmation: "unknown"`).
 
 {{CORE:01-activation-and-redlines:codex}}
 
 ## CODE MODE CALLS
-Keep skill reads separate from large outputs. Avoid dumping `ALL_TOOLS`. For a missing field, find
-one tool by exact name and print only the text from `exec tool declaration:` if present.
-Omit unused optional keys. Use `const data = JSON.parse(res.content[0].text)` and handle
-`res.isError` or `data.ok !== true` before acting. Keep the receipts and follow the returned `reason`.
-
-Check status first; run read-only preflight separately:
+Keep skill reads separate from large outputs; avoid dumping `ALL_TOOLS` (print only one exact tool's
+`exec tool declaration:` if a field is missing). Omit unused optional keys, parse
+`const data = JSON.parse(res.content[0].text)`, handle `res.isError` or `data.ok !== true` first,
+and keep receipts.
 
 ```js
 text(await tools.mcp__dsh_delegate__delegate_status({}));
@@ -40,18 +38,21 @@ text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
 
 {{CORE:03-dispatch-state-machine:codex-dispatch:entry}}
 
-For a normal single repo, submit and wait in one script:
+For a normal single repo, submit and wait in one script. Set `verificationPlan` when checks were specified.
 
 ```js
 // @exec: {"yield_time_ms": 1200000}
-text(await tools.mcp__dsh_delegate__delegate_submit({ workspacePath, title, prompt, autoPreflight: true, wait: true }));
+text(await tools.mcp__dsh_delegate__delegate_submit({
+  workspacePath, title, prompt, autoPreflight: true, wait: true,
+  ...(verificationPlan ? { verificationPlan } : {}),
+}));
 ```
 
 ## WAIT & EVENTS (SINGLE DIRECT CHAIN IN THIS SESSION)
 **Direct single-chain wait — NO `spawn_agent` / `wait_agent` wrapper**. Omit `waitSeconds` (default 3600 seconds,
 Codex tool timeout 3660 seconds). A shorter wait is only for an explicitly requested one-off diagnostic.
-Never poll `delegate_status` or `delegate_result` during a wait. The cadence
-belongs to the tool, not to you. Resume an existing task with its `taskId`.
+Never poll `delegate_status` or `delegate_result` during a wait — the cadence belongs to the tool, not to you.
+Resume an existing task with its `taskId`.
 
 ```js
 // @exec: {"yield_time_ms": 1200000}
@@ -59,63 +60,41 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
 ```
 
 - Prefer a direct blocking MCP call when Codex exposes one. In Code Mode, set a long outer yield
-  before the first call that waits, and keep it for every continuation, including waits after a
-  permission decision or a question answer: ALWAYS start every waiting `functions.exec` script
-  with `// @exec: {"yield_time_ms": 1200000}` — never self-downgrade to a 60000 ms short yield.
-- If Code Mode returns `Script running with cell ID`, keep the existing MCP call active. If the
-  host offers automatic continuation, let the tool layer resume it. Otherwise call
-  `functions.wait` on the same `cell_id` with the same long `yield_time_ms` (`1200000`, never
-  `60000`). Keep waiting for the MCP answer or agreed deadline.
+  before the first call that waits, and keep it for every continuation (including after decisions or
+  answers): ALWAYS start every waiting `functions.exec` script with
+  `// @exec: {"yield_time_ms": 1200000}` — never self-downgrade to a 60000 ms short yield.
+- On `Script running with cell ID`, keep the MCP call active: let automatic continuation resume, or
+  call `functions.wait` on the same `cell_id` with the same long `yield_time_ms` (`1200000`, never
+  `60000`).
 
 {{CORE:03-dispatch-state-machine:codex-wait-reasons:entry}}
-- `permission` (routine fast-path — no need to read the reference unless `waitError` or
-  `confirmation: "unknown"` occurs): inspect complete arguments (`argumentsComplete: true`,
-  `allowBlocked: null`); Codex's own `approval_policy` never forbids granting `allow-once` to a
-  safe, complete in-scope build/test command (at most 1–2 final verification runs per task run).
-  Immediately `reject` ad-hoc inline probes (e.g. `node -e` / `python -c`), routine `git status`
-  checks, out-of-workspace scripts, destructive/network/credential ops, or incomplete evidence,
-  telling the worker to use native file tools and batch one final build/test run. Copy `requestId`
-  and exact `fingerprint` (`allow-once` requires `fingerprint`; omit `scope`):
-
-  ```js
-  // @exec: {"yield_time_ms": 1200000}
-  text(await tools.mcp__dsh_delegate__delegate_permission_decide({
-    taskId, requestId, decision, reason, waitAfterDecision: true,
-    ...(fingerprint ? { fingerprint } : {}),
-  }));
-  ```
-- `question` (routine fast-path when `questionAnswerable !== false`): answer every asked `id`
-  with offered labels in `selected` and/or allowed `custom` text (`grantsAccess` is always false):
-
-  ```js
-  // @exec: {"yield_time_ms": 1200000}
-  text(await tools.mcp__dsh_delegate__delegate_question_answer({
-    taskId, requestId, answers: [{ id, selected: [label] }], waitAfterAnswer: true,
-  }));
-  ```
-
-Read the complete matching reference section for a client timeout, `attention`, `failed`,
-`cancelled`, `interrupted`, or receipt recovery (`waitError` / `confirmation: "unknown"`). Use its
-control section for an explicit inspection or stop request during a blocking wait.
+- `permission` / `question` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
+  receipt recovery (`waitError` / `confirmation: "unknown"`): **open and read the complete matching
+  section in [the reference]({{CODEX_REFERENCE_FILE}}) BEFORE calling the tool** (routine workspace
+  permissions are handled locally by the DSH gate; the reference carries the exact
+  `delegate_permission_decide` / `delegate_question_answer` templates, `fingerprint` / `waitAfter*`
+  rules, and recovery steps). Use its control section for an explicit stop/inspect request during a
+  blocking wait.
 
 {{CORE:03-dispatch-state-machine:codex-single-writer}}
 
 {{CORE:04-pragmatic-review:codex}}
 
 ## LOCAL VERIFICATION
-After `ready`, call `tools.mcp__dsh_delegate__delegate_result({ taskId, includeDiff: false })` once.
-In the same exec, check `!res.isError`, `data.ok === true`, then match the task and checkout receipt
-to the authorized source and saved submission/wait receipts. Stop on missing or conflicting evidence.
-Only then run one combined check in the verified `executionWorkspacePath`. Capture
-`git rev-parse --short HEAD`, `git status --short`, `git diff --stat`, `git diff --check` and the
-designated tests. Read relevant changed code with bounded output.
+After `ready`, call `tools.mcp__dsh_delegate__delegate_result({ taskId, compact: true, includeDiff: false })` once
+(paginate omitted notes/summaries only if needed), verify `!res.isError`, `data.ok === true`, and
+match the task/checkout receipt to the authorized source and submission/wait receipts. Only then run
+one combined check in `executionWorkspacePath` (`git rev-parse --short HEAD`, `git status --short`,
+`git diff --stat`, `git diff --check`, and designated tests) and inspect relevant changed code with
+bounded output.
 
-After verifying, send the review and check durable persistence. On the final `accepted` `worktree`
-task (omit on `changes-requested` or intermediate subtasks), pass `applyToSource: true` so
-TaskBridge syncs changes to `sourcePath` without committing; never copy, patch, or re-test there
-yourself. Once `sourceSync.applied === true`, do not run extra hash or git checks in `sourcePath`.
-Report `sourceSync` (`applied`, `reason`, `conflictingPaths`) and `executionWorkspacePath`.
+Then record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`,
+`receiptOnly: true`) and confirm `reviewPersistence.state === "saved"` (`reviewPersistence.durable === true`;
+report honestly if `saving`/`timed-out`, retry if `failed`). A final `accepted` `worktree` review automatically syncs verified changes
+to `sourcePath` without committing. Never copy, patch, or re-test there yourself. Once
+`sourceSync.applied === true`, do not run extra hash or git checks in `sourcePath`. Report
+`sourceSync` (`applied`, `reason`, `conflictingPaths`) and `executionWorkspacePath`.
 
 ```js
-text(await tools.mcp__dsh_delegate__delegate_review({ taskId, decision, note, receiptOnly: true, applyToSource: true }));
+text(await tools.mcp__dsh_delegate__delegate_review({ taskId, decision, note, receiptOnly: true }));
 ```

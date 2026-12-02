@@ -109,15 +109,11 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
   const applied = [];
   let worker = { ...settings.worker };
   const canonical = projectPath === null || projectPath === undefined ? null : projectKey(projectPath);
+  const projectBlock = canonical === null ? undefined : projectOverrideIndex(settings.projectOverrides).get(canonical.key);
 
-  if (canonical !== null) {
-    const projectBlock = projectOverrideIndex(settings.projectOverrides ?? {}).get(canonical.key);
-    if (projectBlock !== undefined) {
-      if (projectBlock.worker !== undefined) {
-        worker = mergeWorker(worker, projectBlock.worker);
-        applied.push('project:worker');
-      }
-    }
+  if (projectBlock?.worker !== undefined) {
+    worker = mergeWorker(worker, projectBlock.worker);
+    applied.push('project:worker');
   }
 
   const normalizedOverrides = validateJobOverrides(overrides, settings.providers);

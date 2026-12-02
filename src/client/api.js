@@ -95,6 +95,7 @@ export const ROUTES = Object.freeze({
   revokeAll: `${USER_PLANE_PREFIX}/authorization/revoke-all`,
   tasks: `${USER_PLANE_PREFIX}/tasks`,
   tasksGet: `${USER_PLANE_PREFIX}/tasks/get`,
+  tasksVerifyOnHost: `${USER_PLANE_PREFIX}/tasks/verify-on-host`,
   tasksCancel: `${USER_PLANE_PREFIX}/tasks/cancel`,
   // One explicit action: remove the durable records of the selected finished
   // execution chains. It is a `POST`, never a load-time or refresh-time write, and it
@@ -329,6 +330,9 @@ export function createApi(options = {}) {
      */
     async getTask(taskId) {
       return await request('POST', ROUTES.tasksGet, { taskId });
+    },
+    async verifyOnHost(taskId, candidate) {
+      return await request('POST', ROUTES.tasksVerifyOnHost, { taskId, candidate });
     },
     /**
      * Read the durable task → Workspace/Session identity map.
@@ -684,13 +688,14 @@ export const TASK_PHASE_LABELS = Object.freeze({
   // label must not read as an authorization either.
   'awaiting-question': '等待回答问题',
   review: '旧版模型复审',
+  'awaiting-host-verification': '等待宿主复验',
   'awaiting-host-review': '等待宿主审查',
   failed: '已失败',
   cancelled: '已取消',
 });
 
 /** Task states, exactly as the engine reports them. */
-export const TASK_STATES = Object.freeze(['pending', 'running', 'awaiting-host-review', 'failed', 'cancelled']);
+export const TASK_STATES = Object.freeze(['pending', 'running', 'awaiting-host-verification', 'awaiting-host-review', 'failed', 'cancelled']);
 
 /**
  * Chinese labels for task states.
@@ -701,6 +706,7 @@ export const TASK_STATES = Object.freeze(['pending', 'running', 'awaiting-host-r
 export const TASK_STATE_LABELS = Object.freeze({
   pending: '排队中',
   running: '执行中',
+  'awaiting-host-verification': '等待宿主复验',
   'awaiting-host-review': '等待宿主审查',
   failed: '执行失败',
   cancelled: '已取消',
@@ -1131,7 +1137,9 @@ export function draftFromSettings(document) {
     execution: executionOf(source),
     projectOverrides: Object.fromEntries(Object.entries(source.projectOverrides ?? {})
       .filter(([, block]) => block?.review === undefined || block.worker !== undefined)
-      .map(([path, block]) => [path, block?.worker === undefined ? {} : { worker: clone(block.worker) }])),
+      .map(([path, block]) => [path, {
+        ...(block?.worker === undefined ? {} : { worker: clone(block.worker) }),
+      }])),
     presets: Array.isArray(source.presets)
       ? source.presets.filter((preset) => preset.worker != null).map((preset) => ({
         id: String(preset.id ?? ''),
@@ -1192,7 +1200,7 @@ export function documentFromDraft(draft) {
 }
 
 /**
- * Nonsecret export text: exactly the public document, formatted for reading.
+ * Nonsecret export text without machine-local project trust.
  *
  * There is no credential value anywhere in a settings document, so an export is
  * safe by construction; the label says so to stop anyone assuming otherwise.
@@ -1200,7 +1208,8 @@ export function documentFromDraft(draft) {
  * @returns {string} JSON text with a trailing newline.
  */
 export function exportDocument(draft) {
-  return `${JSON.stringify(documentFromDraft(draft), null, 2)}\n`;
+  const document = documentFromDraft(draft);
+  return `${JSON.stringify(document, null, 2)}\n`;
 }
 
 /**
@@ -1770,7 +1779,7 @@ export function taskOutcome(task) {
   const decided = (acceptance !== null && acceptance !== undefined)
     && (persistence === null || persistence === undefined || persistence.durable !== false);
   const accepted = decided && acceptance?.accepted === true;
-  const executed = state === 'awaiting-host-review' || decided;
+  const executed = state === 'awaiting-host-review' || state === 'awaiting-host-verification' || decided;
   let label;
   let tone;
   let note;
@@ -1802,6 +1811,11 @@ export function taskOutcome(task) {
     label = '审查结论保存失败';
     tone = 'warn';
     note = '审查结论未能写入，未记录为已验收；可对同一任务重试。';
+    phaseLabel = null;
+  } else if (state === 'awaiting-host-verification') {
+    label = '等待宿主复验';
+    tone = 'warn';
+    note = 'Worker 已交付候选，原生沙箱阻断了登记检查。';
     phaseLabel = null;
   } else if (state === 'awaiting-host-review') {
     label = '等待宿主审查';
@@ -2324,6 +2338,7 @@ export const TREE_STATUS_LABELS = Object.freeze({
   'awaiting-permission': '等待逐次授权',
   'awaiting-question': '等待回答问题',
   'awaiting-host-review': '等待宿主审查',
+  'awaiting-host-verification': '等待宿主复验',
   'changes-requested': '需要修正',
   accepted: '审查通过',
   'children-accepted': '子项均已通过，等待汇总审查',
@@ -2342,6 +2357,7 @@ export const TREE_STATUS_TONES = Object.freeze({
   'children-accepted': 'warn',
   'in-progress': 'off',
   'awaiting-host-review': 'warn',
+  'awaiting-host-verification': 'warn',
   'awaiting-permission': 'warn',
   'awaiting-question': 'warn',
   'changes-requested': 'warn',
@@ -3832,6 +3848,13 @@ export function createStore(options = {}) {
     closeTask() {
       openTaskRequest += 1;
       patch({ taskDetail: null, taskDetailLoading: false, taskDetailError: null });
+    },
+
+    async verifyOnHost(taskId, candidate) {
+      const result = await api.verifyOnHost(taskId, candidate);
+      await this.refreshTasks();
+      if (state.taskDetail?.taskId === taskId) await this.openTask(taskId);
+      return result;
     },
 
     /**

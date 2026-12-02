@@ -11,6 +11,26 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+export function isolatePluginHomes(directory, options = {}) {
+  const overrides = {
+    DSH_HOME: directory,
+    CODEX_HOME: options.codexHome ?? join(directory, 'codex-home'),
+    ANTIGRAVITY_CONFIG_DIR: options.antigravityHome ?? join(directory, 'antigravity-home'),
+    DSH_DELEGATE_DISCOVERY_FILE: '',
+  };
+  const original = Object.entries(overrides).map(([name, value]) => {
+    const previous = process.env[name];
+    process.env[name] = value;
+    return [name, previous];
+  });
+  return () => {
+    for (const [name, value] of original) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+}
+
 /**
  * The native services that own a delegated Session's policy.
  *

@@ -21,6 +21,7 @@ import {
 } from '../src/config/settings.js';
 import { isSensitivePath, isSecretKey, maskSecret, redactDeep, redactText } from '../src/config/redact.js';
 import { JsonDocument, StoreError, writeFileAtomic } from '../src/config/store.js';
+import { documentFromDraft, draftFromSettings, exportDocument } from '../src/client/api.js';
 import { cleanup, makeTempDir, validSettings } from './helpers/fakes.js';
 
 const PROVIDERS = [{
@@ -141,6 +142,19 @@ test('the legacy timeout is reported but never becomes the run budget', () => {
   const capped = resolveEffectiveConfig(settings, { overrides: { timeoutSeconds: 120 } });
   assert.equal(capped.worker.executionTimeoutSeconds, 120, 'an explicit per-job cap is honoured');
   assert.equal(capped.worker.timeoutSeconds, 1800, 'and does not rewrite the stored legacy value');
+});
+
+test('legacy Windows verification opt-in is ignored in settings and project overrides', () => {
+  const project = 'C:\\work\\trusted';
+  const flag = 'allowWindowsPartialVerification';
+  const settings = validateSettings(validSettings({ projectOverrides: { [project]: { [flag]: true } } }));
+  assert.equal(resolveEffectiveConfig(settings, { projectPath: 'c:/WORK/trusted' })[flag], undefined);
+  assert.throws(() => resolveEffectiveConfig(settings, { overrides: { [flag]: true } }), { code: 'OVERRIDE_INVALID' });
+  const local = publicSettings(settings);
+  const draft = draftFromSettings(local);
+  for (const document of [local, documentFromDraft(draft), JSON.parse(exportDocument(draft)), exportSettings(settings)]) {
+    assert.equal(document.projectOverrides[project]?.[flag], undefined);
+  }
 });
 
 test('layering composes project then job overrides over global settings', () => {

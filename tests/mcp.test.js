@@ -668,7 +668,7 @@ test('an unrepresentable answer is an explicit refusal, not a silent success', a
   assert.equal(body.error.code, 'MCP_RESULT_UNSERIALIZABLE');
 });
 
-test('delegate_submit and delegate_cancel answers are bounded the same way', async () => {
+test('delegate_submit projects a bounded receipt and delegate_cancel preserves its truncation notice', async () => {
   for (const tool of ['delegate_submit', 'delegate_cancel']) {
     const answer = resultAnswer();
     answer.task.diff.patchText = 's'.repeat(MAX_TOOL_TEXT_CHARS * 5);
@@ -679,7 +679,12 @@ test('delegate_submit and delegate_cancel answers are bounded the same way', asy
     const { body } = await callTool(server, tool, args);
     assert.equal(body.task.taskId, answer.task.taskId, `${tool} must keep the task identity`);
     assert.equal(body.task.state, answer.task.state);
-    assert.equal(body.truncation.truncated, true, `${tool} must state its truncation`);
+    if (tool === 'delegate_submit') {
+      assert.equal(body.task.diff, undefined);
+      assert.ok(Buffer.byteLength(JSON.stringify(body)) <= 2500);
+    } else {
+      assert.equal(body.truncation.truncated, true);
+    }
   }
 });
 
@@ -831,7 +836,12 @@ test('configuration defaults to live endpoint discovery and ignores legacy token
     baseUrl: null,
     discoveryFile,
     timeoutMs: 30_000,
+    defaultWaitSeconds: 3_600,
   });
+  assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: '150' }).defaultWaitSeconds, 150);
+  assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: '0' }).defaultWaitSeconds, 3_600);
+  assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: '99999' }).defaultWaitSeconds, 3_600);
+  assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: 'not-a-number' }).defaultWaitSeconds, 3_600);
   assert.equal(readConfig({ DSH_DELEGATE_TOKEN: 'x', DSH_DELEGATE_BASE_URL: 'http://localhost:4000/' }).baseUrl,
     'http://localhost:4000', 'a trailing slash must not produce a double slash in a route');
   const dshHome = process.platform === 'win32' ? 'C:\\dsh-home' : '/dsh-home';

@@ -45,6 +45,11 @@ export const INTEGRATION_TARGETS = Object.freeze([
     adapter: 'integrations/adapters/antigravity-subagent.adapter.md',
     output: 'integrations/targets/antigravity/agents/dsh-taskbridge.md',
   }),
+  Object.freeze({
+    id: 'antigravity-workflow',
+    adapter: 'integrations/adapters/antigravity-review-workflow.py',
+    output: 'integrations/targets/antigravity/workflows/taskbridge-review.py',
+  }),
 ]);
 
 function normalizeLf(text) {

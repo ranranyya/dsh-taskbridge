@@ -713,7 +713,7 @@ export function validateProjectOverrides(value, providers) {
   for (const [projectPath, block] of Object.entries(raw)) {
     const { key, display } = canonicalProjectKey(projectPath, 'projectOverrides key');
     const override = validateProjectOverride(block, providers);
-    if (block.review !== undefined && override.worker === undefined) continue;
+    if (block.review !== undefined && Object.keys(override).length === 0) continue;
     const existing = seen.get(key);
     if (existing !== undefined) {
       throw new ConfigError('PROJECT_OVERRIDE_DUPLICATE', 'two project overrides name the same project', {

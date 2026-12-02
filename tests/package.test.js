@@ -42,7 +42,7 @@ const MANIFEST = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
  * Pinned rather than derived: `MANIFEST.version` is one of the places checked below,
  * so asserting itself would pass for any value. `1.5.0` adds question handling and combined waits.
  */
-const DELIVERABLE_VERSION = '1.9.5';
+const DELIVERABLE_VERSION = '1.9.6';
 
 /**
  * The published build this release upgrades *from*.
@@ -51,7 +51,7 @@ const DELIVERABLE_VERSION = '1.9.5';
  * current version must be strictly newer than this baseline,
  * and the two are different versions by construction.
  */
-const PREVIOUS_VERSION = '1.9.4';
+const PREVIOUS_VERSION = '1.9.5';
 
 // Published prior builds are retained only where the migration/ownership contract
 // names them. Other operator-facing and shipped code must not carry stale versions.
@@ -315,14 +315,21 @@ test('the stdio MCP executable is declared as a bin and points at a real script'
     'dsh-delegate-mcp': 'bin/dsh-delegate-mcp.js',
     'dsh-delegate-codex-agent': 'bin/dsh-delegate-codex-agent.js',
     'dsh-delegate-control': 'bin/dsh-delegate-control.js',
+    'dsh-delegate-wait': 'bin/dsh-delegate-wait.js',
     'dsh-taskbridge-mcp': 'bin/dsh-delegate-mcp.js',
     'dsh-taskbridge-codex-agent': 'bin/dsh-delegate-codex-agent.js',
     'dsh-taskbridge-control': 'bin/dsh-delegate-control.js',
+    'dsh-taskbridge-wait': 'bin/dsh-delegate-wait.js',
   });
   const binPath = MANIFEST.bin['dsh-delegate-mcp'];
   assert.ok(existsSync(join(ROOT, binPath)), 'the bin target must exist');
   assert.ok(PACKED.includes(binPath), 'the bin target must be published');
   assert.ok(PACKED.includes('bin/dsh-delegate-mcp.d.ts'), 'the bin declarations must be published');
+
+  const waitBinPath = MANIFEST.bin['dsh-delegate-wait'];
+  assert.ok(existsSync(join(ROOT, waitBinPath)), 'the wait CLI bin target must exist');
+  assert.ok(PACKED.includes(waitBinPath), 'the wait CLI bin target must be published');
+  assert.ok(PACKED.includes('bin/dsh-delegate-wait.d.ts'), 'the wait CLI declarations must be published');
 
   const codexBinPath = MANIFEST.bin['dsh-delegate-codex-agent'];
   assert.ok(existsSync(join(ROOT, codexBinPath)), 'the Codex companion bin target must exist');
@@ -336,8 +343,9 @@ test('the stdio MCP executable is declared as a bin and points at a real script'
   assert.ok(PACKED.includes(controlBinPath), 'the control bin target must be published');
   const controlSource = readFileSync(join(ROOT, controlBinPath), 'utf8');
   assert.match(controlSource, /^#!\/usr\/bin\/env node/u, 'a bin needs a shebang');
-  assert.match(controlSource, /CONTROL_ACTIONS = Object\.freeze\(\['status', 'cancel'\]\)/u,
-    'the control channel has exactly two verbs');
+  assert.match(controlSource, /CONTROL_ACTIONS = Object\.freeze\(\['status', 'cancel', 'pause-run', 'resume-run'/u,
+    'the control channel retains status, scoped cancellation and guarded run recovery');
+  assert.ok(PACKED.includes('integrations/targets/antigravity/workflows/taskbridge-review.py'));
   // The status read is the smallest POSITIVE wait: 0 is read downstream as "no bound
   // requested" and replaced by the 25 s long-poll default, which is what made a status
   // command outlive its own 10 s budget against a real plane.
@@ -828,6 +836,21 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
   // Bilingual root README split (`README.md` EN landing page + `README.zh-CN.md` full ZH guide,
   // which npm force-includes alongside `README.md`). Prose only, no dependency.
   const BILINGUAL_ROOT_README_GROWTH_BYTES = 48_000;
+  // 1.9.6 zero-dependency L3 deterministic permission policy gate (`src/runtime/permission-policy.js`),
+  // content-pinned `task-command` reuse, warm Antigravity subagent reuse rules, and 1.9.6 release notes.
+  const PERMISSION_POLICY_GATE_GROWTH_BYTES = 48_000;
+  // 1.9.6 test4: Antigravity read-only CLI wait (`bin/dsh-delegate-wait.js`), installer wait wrapper,
+  // structured delivery report tool + objective failure extraction (`src/jobs/delivery-report.js`),
+  // and `delegate_result({ compact: true })` / tail-preserving execution summary.
+  const AGY_CLI_WAIT_AND_DELIVERY_REPORT_BYTES = 48_000;
+  // Additional headroom for the bounded run ledger and snapshot-bound local checks.
+  const EXECUTION_CONTROL_AND_CHECKS_BYTES = 12_000;
+  // Managed serial runs, pause/resume control and candidate-bound prereview add runtime and host rules only.
+  const MANAGED_RUN_AND_REVIEW_BYTES = 64_000;
+  // The Desktop host-verification action, snapshot binding, and two host instructions add no dependency.
+  const HOST_VERIFICATION_GROWTH_BYTES = 16_000;
+  // SOURCE-scoped Windows verification setting, receipt display and execution gate.
+  const WINDOWS_WORKTREE_VERIFICATION_GROWTH_BYTES = 4_000;
   const growth = TASK_RECORDS_GROWTH_BYTES + MONITORING_GROWTH_BYTES
     + AGENT_TEAMS_DEFAULT_GROWTH_BYTES + AGENT_TEAMS_CHOICE_FIDELITY_BYTES
     + CONCURRENT_ISOLATION_GROWTH_BYTES + GROUPED_WORKSPACES_GROWTH_BYTES
@@ -837,7 +860,9 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
     + WORKTREE_REUSE_AND_ROUNDTRIP_GROWTH_BYTES + BENCHMARK_DOCS_AND_TEST6_HASHES_GROWTH_BYTES
     + REVIEW_HARDENING_GROWTH_BYTES + PATCH_191_TERMINOLOGY_AND_NOTES_BYTES
     + PATCH_192_CODEX_CODEMODE_AND_NOTES_BYTES + SOURCE_SYNC_GROWTH_BYTES
-    + BILINGUAL_ROOT_README_GROWTH_BYTES;
+    + BILINGUAL_ROOT_README_GROWTH_BYTES + PERMISSION_POLICY_GATE_GROWTH_BYTES
+    + AGY_CLI_WAIT_AND_DELIVERY_REPORT_BYTES + EXECUTION_CONTROL_AND_CHECKS_BYTES + MANAGED_RUN_AND_REVIEW_BYTES
+    + HOST_VERIFICATION_GROWTH_BYTES + WINDOWS_WORKTREE_VERIFICATION_GROWTH_BYTES;
   assert.ok(total < 3_120_000 + growth, `unpacked size grew unexpectedly: ${total} bytes`);
   const RELEASE_BUDGET_BYTES = 3_080_000;
   const budget = RELEASE_BUDGET_BYTES + growth;

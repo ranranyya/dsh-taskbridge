@@ -14,12 +14,9 @@
 // This binary is that second channel, and nothing more:
 //
 //   * it uses the SAME execution client and the SAME endpoint discovery the MCP
-//     server uses, against the loopback plane the plugin already serves — no new
-//     port, no new route, no new permission, no token, no configuration surface, no
-//     long-lived background process;
-//   * it supports exactly two verbs, `status <taskId>` and `cancel <taskId>`. There
-//     is no submit, no settings write, no switch toggle, no batch form and no way to
-//     widen a grant: those actions stay where they were;
+//     server uses, against the loopback plane the plugin already serves;
+//   * it supports `status <taskId>`, `cancel <taskId>` and `pause-run <runId>`.
+//     Pausing is scoped to the authenticated caller's run and its active tasks;
 //   * `status` uses the bounded `observe` read with the SMALLEST POSITIVE wait
 //     (`waitMs: 1`) — a compact task status answered at once, never a diff and never a
 //     conversation transcript. It is deliberately not `waitMs: 0`: the engine and the
@@ -44,8 +41,10 @@ import { createExecutionClient, readConfig } from './dsh-delegate-mcp.js';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
-/** The only two verbs this CLI has. */
-export const CONTROL_ACTIONS = Object.freeze(['status', 'cancel']);
+/** Observation and scoped cancellation verbs. */
+export const CONTROL_ACTIONS = Object.freeze(['status', 'cancel', 'pause-run', 'resume-run', 'review-material', 'prereview',
+  'reverify', 'reconcile', 'retire-unconfirmed']);
+const REVERIFY_BUDGET_MS = 26 * 60_000;
 
 /**
  * How long one control command may take END TO END, in ms.
@@ -105,6 +104,8 @@ const TASK_FIELDS = Object.freeze([
   'idleForMs',
   'route',
   'cancelledBy',
+  'stopRequested',
+  'nativeStopped',
   'error',
 ]);
 
@@ -240,14 +241,14 @@ export function compactControlTask(task) {
  * @returns {{ ok: true, action: string, taskId: string } | { ok: false, code: string, message: string }} parsed command.
  */
 export function parseControlArgs(argv) {
-  if (argv.length !== 2) {
+  const [action, taskId, pauseId] = argv;
+  if (argv.length !== (action === 'resume-run' || action === 'review-material' ? 3 : 2)) {
     return {
       ok: false,
       code: 'CONTROL_ARGS_INVALID',
-      message: 'usage: dsh-delegate-control <status|cancel> <taskId>',
+      message: 'usage: dsh-delegate-control <status|cancel> <taskId>, pause-run <runId>, or resume-run <runId> <pauseId>',
     };
   }
-  const [action, taskId] = argv;
   if (!CONTROL_ACTIONS.includes(action)) {
     return {
       ok: false,
@@ -262,6 +263,12 @@ export function parseControlArgs(argv) {
   // and whitespace keeps the answer and the request body honest.
   if (!/^[A-Za-z0-9_.:-]{1,200}$/u.test(taskId)) {
     return { ok: false, code: 'CONTROL_TASK_ID_INVALID', message: 'the task id is not a task identifier this CLI accepts' };
+  }
+  if (action === 'resume-run' || action === 'review-material') {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(pauseId)) {
+      return { ok: false, code: 'CONTROL_PAUSE_ID_INVALID', message: 'a valid pause id is required' };
+    }
+    return { ok: true, action, taskId, pauseId };
   }
   return { ok: true, action, taskId };
 }
@@ -301,6 +308,7 @@ export async function runControl(argv, deps = {}) {
   let config;
   try {
     config = deps.config ?? readControlConfig();
+    if (parsed.action === 'reverify') config = { ...config, timeoutMs: REVERIFY_BUDGET_MS };
     callExecution = deps.callExecution ?? createExecutionClient(config);
   } catch (error) {
     const code = typeof error?.code === 'string' ? error.code : 'CONTROL_CONFIG_INVALID';
@@ -315,7 +323,7 @@ export async function runControl(argv, deps = {}) {
   // The single bound of this command. It starts here — after the command line and the
   // configuration, which are local and synchronous — and is cleared in `finally`, so a
   // command that answered early leaves no armed timer behind.
-  const budgetMs = controlBudgetMs(config);
+  const budgetMs = parsed.action === 'reverify' ? REVERIFY_BUDGET_MS : controlBudgetMs(config);
   const budget = new AbortController();
   const timer = setTimeout(() => {
     try {
@@ -344,6 +352,24 @@ export async function runControl(argv, deps = {}) {
           task: compactControlTask(observation?.task),
         },
       };
+    } else if (parsed.action === 'pause-run') {
+      const result = await callExecution('pauseRun', { runId: parsed.taskId }, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: 'pause-run' } };
+    } else if (parsed.action === 'resume-run') {
+      const result = await callExecution('resumeRun', { runId: parsed.taskId, pauseId: parsed.pauseId }, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: 'resume-run' } };
+    } else if (parsed.action === 'review-material' || parsed.action === 'prereview') {
+      const payload = parsed.action === 'review-material' ? { eventId: parsed.pauseId } : await readReviewInput(deps.stdin ?? process.stdin);
+      const route = parsed.action === 'review-material' ? 'runMaterial' : 'runPrereview';
+      const result = await callExecution(route, { ...payload, runId: parsed.taskId }, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: parsed.action } };
+    } else if (parsed.action === 'reverify' || parsed.action === 'reconcile' || parsed.action === 'retire-unconfirmed') {
+      const input = parsed.action === 'reconcile' ? {} : await readReviewInput(deps.stdin ?? process.stdin);
+      const { candidate, verificationPlan } = input;
+      const payload = { taskId: parsed.taskId, ...(parsed.action === 'reverify' ? { verificationPlan, candidate }
+        : parsed.action === 'retire-unconfirmed' ? { confirmation: input } : {}) };
+      const result = await callExecution(parsed.action === 'reverify' ? 'reverify' : 'reconcile', payload, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: parsed.action } };
     } else {
       const result = await callExecution('cancel', { taskId: parsed.taskId }, context);
       outcome = {
@@ -381,6 +407,17 @@ export async function runControl(argv, deps = {}) {
   }
 }
 
+async function readReviewInput(input) {
+  let text = '';
+  for await (const chunk of input) {
+    text += chunk;
+    if (Buffer.byteLength(text) > 8192) throw new Error('prereview input exceeds its byte limit');
+  }
+  const value = JSON.parse(text);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('prereview input must be a JSON object');
+  return value;
+}
+
 /**
  * The error shape of an exhausted command budget.
  * @param {number} budgetMs - the budget that expired.
@@ -398,14 +435,20 @@ export const USAGE = [
   '',
   '  status <taskId>   print the task\'s current compact state as JSON',
   '  cancel <taskId>   ask the harness to stop exactly that task, then print its state',
+  '  pause-run <runId> stop new submissions and cancel active tasks owned by that run',
+  '  resume-run <runId> <pauseId> reopen the run after its native stop is confirmed',
+  '  review-material <runId> <eventId> read one candidate-bound prereview packet',
+  '  prereview <runId> submit one scoped prereview receipt as JSON on stdin',
+  '  reverify <taskId> retry registered checks by candidate or supply a worktree verificationPlan (JSON on stdin)',
+  '  reconcile <taskId> read a reserved submission and its known native identity',
+  '  retire-unconfirmed <taskId> record a verified native stop with nativeStopped and note on stdin',
   '',
   'Uses the same loopback endpoint and discovery file as the dsh-delegate MCP server',
   '(DSH_DELEGATE_BASE_URL / DSH_DELEGATE_DISCOVERY_FILE are honoured identically).',
   'One command answers within a single bound: 10 s by default, and',
   'DSH_DELEGATE_CONTROL_TIMEOUT_MS may only lower it. It never retries, and it does not',
   'poll: a normal wait stays silent.',
-  'It cannot submit a task, change a setting, move the delegation switch, or cancel',
-  'any task other than the one named. Exit code 0 = answered, 1 = refused or timed out,',
+  'It can stop one named task or one named run. Exit code 0 = answered, 1 = refused or timed out,',
   '2 = usage.',
 ].join('\n');
 

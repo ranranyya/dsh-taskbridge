@@ -238,6 +238,7 @@ async function makeStore(options = {}) {
     async getTask(taskId) {
       return await (options.getTask ?? (async () => ({ ok: true, task: taskRecord() })))(taskId);
     },
+    verifyOnHost: options.verifyOnHost,
     async putSettings(document) {
       puts.push(document);
       if (typeof options.putSettings === 'function') return await options.putSettings(document);
@@ -352,6 +353,60 @@ test('DOM: clicking 详情 shows the detail ABOVE the list, focuses and scrolls 
     await page.unmount();
     store.dispose();
   } finally {
+    dom.restore();
+  }
+});
+
+test('DOM: the operator confirms the shown host-verification candidate and sees the resulting receipt', async () => {
+  const dom = installDom();
+  const candidate = 'a'.repeat(64);
+  const check = { command: 'node --test value.test.cjs', cwd: '.', status: 'blocked', exitCode: null };
+  const pending = taskRecord({
+    state: 'awaiting-host-verification',
+    phase: 'awaiting-host-verification',
+    executionWorkspacePath: 'E:\\fixtures\\repo',
+    diff: { candidate: { digest: candidate } },
+    execution: { verification: { status: 'blocked', checks: [check],
+      hostVerification: { plan: [{ argv: ['node', '--test', 'value.test.cjs'], cwd: '.' }] } } },
+  });
+  const passed = { ...check, status: 'passed', exitCode: 0, passed: 1 };
+  let current = pending;
+  const calls = [];
+  const { store } = await makeStore({
+    listTasks: async () => ({ ok: true, tasks: [current] }),
+    getTask: async () => ({ ok: true, task: current }),
+    async verifyOnHost(taskId, requestedCandidate) {
+      calls.push([taskId, requestedCandidate]);
+      current = { ...pending, state: 'awaiting-host-review', phase: 'awaiting-host-review',
+        execution: { verification: { status: 'passed', source: 'host', checks: [passed] } } };
+      return { ok: true, status: 'passed' };
+    },
+  });
+  let page;
+  try {
+    page = await renderPage(store);
+    await page.openTab('任务记录');
+    await page.act(async () => {
+      page.clickText('详情');
+      await page.settle();
+    });
+    const selector = '[data-dshdg-host-verification]';
+    const before = page.root.querySelector(selector);
+    assert.ok(before);
+    assert.match(before.textContent, /\["node","--test","value\.test\.cjs"\]/u);
+    assert.ok(before.textContent.includes(candidate));
+    assert.deepEqual(calls, []);
+    await page.act(async () => {
+      page.clickText('确认运行宿主复验', before);
+      await page.settle();
+    });
+    assert.deepEqual(calls, [['task-1', candidate]]);
+    const after = page.root.querySelector(selector);
+    assert.match(after.textContent, /通过 1 项/u);
+    assert.equal(after.querySelector('button'), null);
+  } finally {
+    await page?.unmount();
+    store.dispose();
     dom.restore();
   }
 });

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.6 — L3 零依赖权限三态门禁、脚本哈希绑定 `task-command` 与 Antigravity 子智能体热复用（2026-11-30）
+
+- **L3 零依赖三态权限策略门禁（`src/runtime/permission-policy.js`）**：保持常驻 `workspace-write` 不变，在绑定执行工作区的 `PermissionBridge` 内新增 $O(n)$ 双语（POSIX / PowerShell）Fail-Closed 门禁——支持剥离指向本工作区的 `Set-Location`/`cd`、无害本地环境变量（如 `$env:PYTHONPATH="."`）与单层外壳，对工作区内只读 Git、外部 `.venv` `python -m pytest`（含定向 `::test_case` 单测）、`node --test`、`vitest run`、`jest`、`tsc --noEmit`、`cargo`/`go` 及未篡改基线配置（`package.json` `scripts` / `.npmrc` / `Makefile`）的包脚本本地 0 唤醒放行（附 40 次/6 次连续同命令防死循环熔断；`shared` 下 `build` 保留宿主确认）；同时对 `python -c` / `node -e` 行内探针、越界重定向、凭据路径与 `git commit/push/reset/clean` 本地 0 唤醒驳回并经 `agent.inject` 自动纠偏，审计计数汇总于 `permission.summary`。
+- **内容哈希绑定版 `scope: "task-command"` 复批**：剥离 `justification`/`timeout` 计算规范化命令签名，对宿主批准的非破坏性自定义脚本实时钉死被引用工作区脚本与关键配置的 SHA-256 摘要（最多复批 8 次），文件一改自动失效重审；覆盖写/删除命令（如 `Copy-Item -Force`、`rm`/`mv`、文件重定向）与无工作区裸桥接器继续严格保持单次不可复用（`scope: "once"`）。
+- **L4/L2 定向单测松绑与 L1 Antigravity 编排减负**：解除 `worker-prompt.js` 与共享状态机对正常定向失败用例复测的 1–2 次机械上限；Antigravity 同链返工与串行下游子包改为通过 `send_message` 热复用同一空闲 `dsh-taskbridge` 子智能体并在子智能体模板内联核心 MCP 参数速查，同时收紧主模型派工前侦察与审查期禁止连跑 `python -c` / `node -e` 代调 Bug 红线；补登正式版 `1.9.5` 双端模板哈希。详见 [1.9.6 更新说明](docs/releases/1.9.6.zh.md)。
+
 ## 1.9.5 — Worker 沙箱提权收敛、Codex 长等待固化、多阶段上下文节流与双端无感升级自愈（2026-11-28）
 
 - **Worker 沙箱提权预算与单进程测试兜底**：更新 `src/runtime/worker-prompt.js`，沙箱拦截 shell 时要求全程走原生文件/搜索/编辑工具，严禁为 `git status`、行内探针或逐文件增量测试反复申请提权，仅在全部修改完成后最多合并申请 1 次完整构建/测试提权；新增跨框架单进程测试提示（如 `--runInBand` / `--test-isolation=none`），严禁通过跳过必需用例或弱化断言掩盖失败，并强化返工零退化自检。

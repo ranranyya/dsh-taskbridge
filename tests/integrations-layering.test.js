@@ -57,6 +57,8 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   assert.match(codex, /non-blocking notes and accept/u);
   assert.match(agy, /务实验收标准（杜绝洁癖返工）/u);
   assert.match(agy, /记为非阻塞备注直接 `accepted`/u);
+  assert.match(agy, /snapshot.+diff\.candidate\.digest.+覆盖指定检查/u);
+  assert.match(agy, /仅在缺少有效凭证时，才在执行工作区补跑/u);
 
   // Security & persistence redlines (R1, R2, R3)
   assert.match(codex, /through the dsh-delegate MCP server \(delegate_\* tools\)/u);
@@ -71,24 +73,42 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
 
   // Host-specific thin Layer-1 boundaries stay separated
   assert.match(codex, /Direct single-chain wait — NO `spawn_agent` \/ `wait_agent` wrapper/u);
+  assert.match(agy, /wait\.cmd/u);
+  assert.match(agy, /wait\.sh/u);
+  assert.match(agy, /compact: true/u);
   assert.match(agy, /Model:\s*"flash"/u);
   assert.match(agy, /不要读取 `delegate_status`/u);
   assert.match(agy, /无需重复调用 `delegate_result`/u);
   assert.match(agy, /隔离工作树收官与自动写回（`worktree` 模式）/u);
-  assert.match(agy, /applyToSource: true/u);
+  assert.doesNotMatch(agy, /applyToSource/u);
   assert.match(agy, /严禁宿主端另起脚本拷贝、打补丁或回 `sourcePath` 重跑测试/u);
   assert.match(agy, /各子模块详细规范在派发对应子包前按需读取/u);
   assert.match(agy, /无异常跳过用例/u);
+  assert.match(agy, /严禁跨阶段无限热复用/u);
+  assert.match(agy, /严禁主智能体在自身高上下文会话中连续运行 `python -c`/u);
   assert.match(agySub, /不要用 `read_file` 通读目标仓库的业务源码或测试文件/u);
   assert.match(agySub, /原样拷贝 `taskId`/u);
+  assert.match(agySub, /内联 MCP 调用速查/u);
+  assert.match(agySub, /compact: true/u);
 
-  // Universal worker-prompt guardrails (sandbox escalation budget, no silent skip, anti-regression)
+  // Universal worker-prompt guardrails (targeted single-test diagnosis allowed, inline probes forbidden, no silent skip, anti-regression, in-scope early-stop)
   const workerPrompt = buildWorkerPrompt({ taskId: 't-u', prompt: 'Implement change', workspacePath: '/repo', isolation: 'shared' });
+  assert.match(workerPrompt, /Complete and verify your assigned in-scope edits and new\/mandated tests FIRST/u);
+  assert.match(workerPrompt, /STOP expanding edits into out-of-scope modules/u);
   assert.match(workerPrompt, /blocks shell commands from starting/u);
-  assert.match(workerPrompt, /request extra permission at most once after all edits are complete/u);
+  assert.match(workerPrompt, /targeted single-test runs such as `pytest path::test_case`/u);
+  assert.match(workerPrompt, /Never request elevated shell access for ad-hoc inline probes/u);
   assert.match(workerPrompt, /single-process\/in-process mode/u);
   assert.match(workerPrompt, /Never mark required tests as skipped\/ignored/u);
   assert.match(workerPrompt, /On a follow-up continuation, confirm your fixes did not break/u);
+
+  // Tech Lead boundary readiness before dispatch (shared L2) & zero-fluff Antigravity 150s wait-limit
+  assert.match(codex, /Boundary readiness before dispatch/u);
+  assert.match(codex, /never add an unverified whole test directory as a hard green gate/u);
+  assert.match(agy, /Tech Lead 边界就绪核实/u);
+  assert.match(agy, /直接依赖看实不看名/u);
+  assert.match(agy, /验收命令自洽红线/u);
+  assert.match(agySub, /零废话直接静默续调/u);
 });
 
 test('Codex reads a bounded entry and loads the existing event rules on demand', () => {
@@ -113,21 +133,26 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
   const localVerifySection = entry.split('## LOCAL VERIFICATION')[1].replace(/\s+/gu, ' ');
   assert.match(
     localVerifySection,
-    /On the final `accepted` `worktree` task \(omit on `changes-requested` or intermediate subtasks\), pass `applyToSource: true` so TaskBridge syncs changes to `sourcePath` without committing; never copy, patch, or re-test there yourself\./u,
+    /A final `accepted` `worktree` review automatically syncs verified changes to `sourcePath` without committing\. Never copy, patch, or re-test there yourself\./u,
   );
   assert.match(localVerifySection, /Once `sourceSync\.applied === true`, do not run extra hash or git checks in `sourcePath`\./u);
   assert.match(localVerifySection, /Report `sourceSync` \(`applied`, `reason`, `conflictingPaths`\) and `executionWorkspacePath`\./u);
   const p0Section = entry.split('## P0: COMMANDER-OWNED PLANNING AND WORK PACKETS')[1].split('\n## ')[0].replace(/\s+/gu, ' ');
   assert.match(p0Section, /Batch read-only inspection of key entry files, specs and existing contracts into 1–2 combined reads/u);
+  assert.match(p0Section, /Boundary readiness before dispatch/u);
   assert.match(p0Section, /load each packet's detailed specification just-in-time/u);
   assert.match(p0Section, /explicit default and validation semantics/u);
   assert.match(p0Section, /OS temporary directories/u);
-  assert.match(entry, /Codex's own `approval_policy` never forbids granting `allow-once`/u);
-  assert.match(entry, /Immediately `reject` ad-hoc inline probes/u);
-  assert.match(entry, /waitAfterDecision: true/u);
-  assert.match(entry, /waitAfterAnswer: true/u);
+  // Plan B slimming: low-frequency permission/question fast-paths live in the on-demand reference,
+  // while the entry points explicitly to the reference before acting.
+  assert.match(waitSection, /`permission` \/ `question`[\s\S]*?open and read the complete matching section in \[the reference\]/u);
+  assert.doesNotMatch(entry, /tools\.mcp__dsh_delegate__delegate_permission_decide/u);
+  assert.doesNotMatch(entry, /tools\.mcp__dsh_delegate__delegate_question_answer/u);
   assert.match(reference, /Your own Codex host sandbox\/`approval_policy` does NOT restrict approving/u);
+  assert.match(reference, /tools\.mcp__dsh_delegate__delegate_permission_decide/u);
+  assert.match(reference, /tools\.mcp__dsh_delegate__delegate_question_answer/u);
   assert.match(reference, /waitAfterDecision: true/u);
+  assert.match(reference, /waitAfterAnswer: true/u);
   assert.match(reference, /`question`: answer/u);
   assert.match(reference, /`interrupted`: the wait itself was cut off/u);
   const flatRef = reference.replace(/\s+/gu, ' ');
@@ -179,6 +204,7 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
     workspacePath: resolve(ROOT, 'fixture'), title: 'Work packet', prompt: 'Verify the work packet',
     taskId: 'task-1', continueFromTaskId: 'task-0', nodeId: 'plan-1', decision: 'accepted',
     note: 'Checks passed', goalTitle: 'Goal', packetTitle: 'Packet', requestId: 'request-1',
+    verificationPlan: [{ argv: ['node', '--test', 'contract.test.js'], cwd: '.', minPassed: 1 }],
     fingerprint: `sha256:${'a'.repeat(64)}`, reason: 'Bounded operation', id: 'q1', label: 'Yes',
   };
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;

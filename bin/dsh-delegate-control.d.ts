@@ -6,8 +6,9 @@
 
 import type { ExecutionCallContext, ExecutionAnswer, ExecutionRoute, McpConfig } from './dsh-delegate-mcp.js';
 
-/** The only two verbs this CLI has. There is no submit, settings or switch verb. */
-export declare const CONTROL_ACTIONS: readonly ['status', 'cancel'];
+/** Observation and scoped cancellation verbs. */
+export declare const CONTROL_ACTIONS: readonly ['status', 'cancel', 'pause-run', 'resume-run', 'review-material', 'prereview',
+  'reverify', 'reconcile', 'retire-unconfirmed'];
 
 /** How long ONE control command may take end to end, in milliseconds (10 s). */
 export declare const CONTROL_TIMEOUT_MS: number;
@@ -51,7 +52,9 @@ export type ControlScalar = string | number | boolean | null;
  */
 export declare function parseControlArgs(
   argv: string[],
-): { ok: true, action: 'status' | 'cancel', taskId: string } | { ok: false, code: string, message: string };
+): { ok: true, action: 'status' | 'cancel' | 'pause-run' | 'prereview' | 'reverify' | 'reconcile' | 'retire-unconfirmed', taskId: string }
+  | { ok: true, action: 'resume-run' | 'review-material', taskId: string, pauseId: string }
+  | { ok: false, code: string, message: string };
 
 /** One answer: the exit code and the single JSON document for stdout. */
 export interface ControlOutcome {
@@ -74,6 +77,7 @@ export declare function runControl(
   deps?: {
     callExecution?: (route: ExecutionRoute, payload: object, context?: ExecutionCallContext) => Promise<ExecutionAnswer>;
     config?: ControlConfig;
+    stdin?: AsyncIterable<string | Buffer>;
   },
 ): Promise<ControlOutcome>;
 

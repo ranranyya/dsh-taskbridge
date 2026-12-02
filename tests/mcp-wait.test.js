@@ -214,8 +214,8 @@ async function callWait(server, args) {
 test('delegate_wait is declared with a closed schema and an optional bounded waitSeconds', () => {
   const tool = TOOLS.find((entry) => entry.name === 'delegate_wait');
   assert.ok(tool !== undefined, 'delegate_wait must be advertised');
-  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['ackFailureEventId', 'taskId', 'waitSeconds']);
-  assert.deepEqual(tool.inputSchema.required, ['taskId']);
+  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['ackFailureEventId', 'runId', 'taskId', 'waitSeconds']);
+  assert.deepEqual(tool.inputSchema.oneOf, [{ required: ['taskId'] }, { required: ['runId'] }]);
   assert.equal(tool.inputSchema.additionalProperties, false);
   const field = tool.inputSchema.properties.waitSeconds;
   assert.equal(field.type, 'integer');
@@ -1444,7 +1444,7 @@ test('delegate_result keeps its own schema and behaviour beside the new tool', a
   // paged readers of the review note (R5) and completion summary (N154-01), so a plain
   // `{ taskId }` call is unchanged.
   assert.deepEqual(Object.keys(result.inputSchema.properties), [
-    'taskId', 'reviewNoteOffset', 'reviewNoteLimit', 'completionSummaryOffset', 'completionSummaryLimit', 'includeDiff',
+    'taskId', 'reviewNoteOffset', 'reviewNoteLimit', 'completionSummaryOffset', 'completionSummaryLimit', 'includeDiff', 'compact',
   ]);
   assert.deepEqual(result.inputSchema.required, ['taskId']);
   assert.equal(result.inputSchema.additionalProperties, false);

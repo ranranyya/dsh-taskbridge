@@ -41,7 +41,7 @@
 - **独立 Git `worktree` 真并行隔离 + 验收后一键零破坏写回**：默认在干净隔离工作树中并行开发（支持跨子包接力复用），**绝不污染当前分支或未提交草稿**；终局验收通过后自动完成冲突预检并安全写回主工作区（绝不自动 `git commit`）。
 - **静默长等免轮询 + 敏感操作逐次指纹审批**：单次调用最长静默等待 20–60 分钟、零轮询空转；DSH 原生界面全程实时可见，超出工作区写边界的命令按真实参数指纹逐次交由宿主审批。
 
-> **当前正式版 `1.9.5`**：收敛 Worker 沙箱提权风暴（多模块/脏工作区冗余审批锐减至 1–3 次）、固化 Codex Code Mode 全链路 `yield_time_ms: 1200000` 长等待并内联常规权限/提问快车道、优化多阶段按需读档与 Antigravity 所有权摘要自愈，并补登 `1.9.4` 正式版无感升级哈希；双端 7 题基准 `14/14` 满分通过（Antigravity 有效省流 `+36.42%` / 总省流 `+18.21%` / `T5` `+53.37%`，Codex 输出省 `-37.2%`）。详见 [1.9.5 更新说明](docs/releases/1.9.5.zh.md) 与 [1.9.4 更新说明](docs/releases/1.9.4.zh.md)。
+> **当前正式版 `1.9.6`**：新增零依赖 L3 确定性三态权限策略门禁（`policy-reject` > `policy-l1` > 脚本哈希绑定版 `task-command` > 宿主审查）与基线配置完整性锁，支持 Windows 外部 `.venv` `pytest` 与定向单测本地 0 唤醒放行及行内探针本地自动驳回纠偏，并升级 Antigravity 同链子智能体 `send_message` 热复用与工具签名内联，同时补登正式版 `1.9.5` 无感升级哈希。详见 [1.9.6 更新说明](docs/releases/1.9.6.zh.md) 与 [1.9.5 更新说明](docs/releases/1.9.5.zh.md)。
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.zh.png" width="100%" alt="DSH TaskBridge 四层架构：宿主适配层、共享派工内核、有界 MCP 协议与 DSH 执行引擎" />
@@ -81,7 +81,7 @@ dsh-taskbridge
 - **预期秒级回执（约 5 秒）**：宿主依次调用 `delegate_status` 与 `delegate_preflight`，返回 `enabled: true`、你选好的 `provider` / `model` / `effort`，以及预检结果 `isolation: "worktree"`（`reason: "PREFLIGHT_CLEAN_REPOSITORY"`；若仓库有未提交改动则返回 `PREFLIGHT_DIRTY_NEEDS_DECISION`），全程零文件修改，说明链路已 100% 接通。
 - **60 秒极小试跑（可选）**：接着试派一个微任务：*“用 TaskBridge 让 DSH 给 `<某文件>` 补一条边界单测并跑通测试，先汇报结果等我确认再写回。”*
   - **去哪看实时进度**：打开 DSH 左侧边栏的 **`TaskBridge`** 分组即可实时点进该隔离会话围观执行；或在插件配置页 **任务记录** 页签查看阶段、耗时、Token 与审查状态。
-  - **交付成功回执**：跑完后宿主收到 `reason: "ready"`（`state: "awaiting-host-review"`），核验隔离树测试通过后调用 `delegate_review({ decision: "accepted", applyToSource: true })` 即可零破坏写回主工作区。
+  - **交付成功回执**：跑完后宿主收到 `reason: "ready"`（`state: "awaiting-host-review"`），核验隔离树测试通过后调用 `delegate_review({ decision: "accepted" })` 即可零破坏写回主工作区。
 
 ### 5. 派发真实多文件开发任务
 
@@ -111,7 +111,7 @@ dsh-taskbridge
   - **Antigravity 端（自包含插件包）**：默认将预检、等待循环与常规权限审批卸载给轻量 `flash` 后台子智能体托管，主旗舰模型零唤醒挂起，仅在交付后接收精简结构化证据完成最终审查。
 - **L2 架构师式派工，杜绝代写与洁癖返工**：双端共享单一真源派工内核——**大任务拆小包（`delegate_plan`）+ 指明架构骨架、接口契约与范围红线（严禁宿主端在提示词中代写逐行实现代码或伪代码）+ 务实独立审查（仅对违背规范、真 Bug、测试失败或越界残留合并一轮打回，拒绝超纲假设空耗）**。
 - **L3 紧凑有界 MCP 协议**：支持预检、提交与首段等待合并为一次调用。单行 JSON 载荷支持在本地审查时省略补丁正文或只返回回执（`includeDiff: false` / `receiptOnly: true`）。
-- **L4 Git 工作树并行隔离、零破坏自动写回与无缝续接**：默认从干净基线拉出独立 `worktree` 并行执行；多阶段下游子包可通过 `reuseWorktreeFromTaskId` 在同一隔离工作树上开启全新干净 DSH 会话（全程不污染主仓库）；同一任务返工通过 `continueFromTaskId` 原会话续接；终局 `accepted` 传入 `applyToSource: true` 即可通过冲突预检后自动写回原工作区（绝不自动 `git commit`），完成后支持按任务链一键联动清理。
+- **L4 Git 工作树并行隔离、零破坏自动写回与无缝续接**：默认从干净基线拉出独立 `worktree` 并行执行；多阶段下游子包可通过 `reuseWorktreeFromTaskId` 在同一隔离工作树上开启全新干净 DSH 会话（全程不污染主仓库）；同一任务返工通过 `continueFromTaskId` 原会话续接；终局 `accepted` 通过冲突预检后自动写回原工作区（绝不自动 `git commit`），完成后支持按任务链一键联动清理。
 
 ---
 
@@ -178,7 +178,7 @@ dsh-taskbridge
 | **独立工作树（默认）** | 从已提交的 Git 基线拉出隔离 worktree；在 DSH 侧栏自动折叠于 `TaskBridge` 节点下并按任务标题命名；多阶段下游子包可通过 `reuseWorktreeFromTaskId` 在同一隔离树上开启新会话接力开发 | 希望改动与主目录隔离，或同一项目同时并行跑多个独立任务，验收后再决定如何合入；清理时可连同工作树与临时工作区一并移除。 |
 | **共享工作区** | 直接在授权的项目目录内修改；沿用项目自己的原生工作区并保留项目原名称（不落入 `TaskBridge` 节点下） | 当前目录已有未提交改动，且明确希望 DSH 基于现状继续修改（预检确认后才允许）；联动清理绝不删除项目源码目录与共享工作区。 |
 
-> **仓库硬性前提**：无论是独立工作树还是共享工作区，都要求授权目录是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**（普通聊天问答或非仓库临时目录不走 TaskBridge）。审查通过默认只持久化验收结论，绝不自动创建提交或推送代码；在 `worktree` 模式下，终局验收传入 `applyToSource: true` 时由插件通过冲突预检后自动同步回原工作目录（省略时则保持原目录不改动，若有冲突则零字节改动中止并回报冲突路径）。
+> **仓库硬性前提**：无论是独立工作树还是共享工作区，都要求授权目录是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**（普通聊天问答或非仓库临时目录不走 TaskBridge）。`worktree` 终审通过后，插件执行冲突预检并自动同步到原工作目录。有冲突时保留本地改动并回报冲突路径。同步不会创建提交或推送。
 
 ### 静默等待与分级监控
 
@@ -223,7 +223,7 @@ dsh-taskbridge
 
 ## 更多文档
 
-- [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
+- [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
 - [静默等待说明](docs/silent-wait.md) · [工作区与隔离](docs/workspace-contract.md) · [会话放置与续接](docs/conversation-placement.md)
 - [运行时兼容性](docs/runtime-compatibility.md) · [插件发现与更新](docs/plugin-market.md) · [旧名称迁移](docs/taskbridge-upgrade.md)
 
@@ -269,7 +269,7 @@ Desktop 侧的包操作只能交给应用完成——不要在 Desktop 的正式
 
    ```bash
    npm pack
-   #    → dsh-taskbridge-1.9.5.tgz
+   #    → dsh-taskbridge-1.9.6.tgz
    ```
 
 2. 使用本地包时，通过 **添加插件**入口选择下载或生成的 `.tgz`（或本仓库目录）完成安装。
@@ -283,7 +283,7 @@ Desktop 侧的包操作只能交给应用完成——不要在 Desktop 的正式
 
 ```bash
 # 装进一个 profile（例：web）
-dsh plugin --profile web add ./dsh-taskbridge-1.9.5.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-1.9.6.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # 启动（首次启动会自动把插件 bundle 追加到 dsh.profile.bundles）
 dsh --profile web
@@ -296,7 +296,7 @@ dsh --profile web
 ### 说明与注意
 
 - **不要装进你正在用的正式 profile 做试验。** 建议先用一次性 profile：
-  `dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.5.tgz`，再把
+  `dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.6.tgz`，再把
   `DSH_HOME` 指向临时目录做隔离验证。该命令同样只用于 CLI profile。
 - 该包声明了 `@deepseek-ai/dsh-*` 的 peer，若你的包管理器默认自动安装 peer，
   安装过程会尝试解析这些版本。可显式关闭：`npm_config_auto_install_peers=false`
@@ -721,7 +721,7 @@ Codex 托管规则（1.1.0–1.8.x 为子智能体文件，1.9.0 起升级为原
 # 不要在 Desktop 的正式 profile 下执行下面的 CLI 命令。
 
 # CLI web profile 的升级：换成本地新包或（将来）新版本
-dsh plugin --profile web add ./dsh-taskbridge-1.9.5.tgz
+dsh plugin --profile web add ./dsh-taskbridge-1.9.6.tgz
 
 # 导出：界面里"导出非敏感配置"按钮，或用只读 API
 #   GET /api/dsh-delegate/settings

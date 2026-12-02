@@ -19,6 +19,7 @@ import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { JobEngine, JOB_CODES, OBSERVE_TASK_REASONS, TASK_STATES } from '../src/jobs/engine.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
+import { ExecutionControl } from '../src/jobs/execution-control.js';
 import { DEFAULT_MAX_TOKENS } from '../src/runtime/agent-runner.js';
 import {
   cleanup,
@@ -190,6 +191,7 @@ async function harness(options = {}) {
     ...(options.timers === undefined ? {} : { timers: options.timers }),
     authorizationMode: options.authorizationMode ?? 'grants',
     delegationEnabled: options.delegationEnabled === true,
+    ...(options.executionControl ? { executionControl: new ExecutionControl(join(dir, 'data')) } : {}),
     logger: { info() {}, warn() {} },
   };
   const engine = new JobEngine(deps);
@@ -849,6 +851,154 @@ test('the master switch blocks new work while off and cancels live work when dis
       (error) => error.code === JOB_CODES.notAuthorized,
     );
   } finally {
+    await h.close();
+  }
+});
+
+test('keyed submissions survive lost receipts and a restart without re-consuming a grant', async () => {
+  const h = await harness({ executionControl: true });
+  try {
+    const mine = h.authorize();
+    const request = { connectionId: mine.connectionId, grantId: mine.grant.grantId,
+      workspacePath: h.workspace, requestId: 'packet-1', prompt: 'do this packet' };
+    const [first, second] = await Promise.all([h.engine.start(request), h.engine.start({ ...request, waitSeconds: 20 })]);
+    assert.equal(first.taskId, second.taskId);
+    await assert.rejects(() => h.engine.start({ ...request, prompt: 'different packet' }), { code: 'JOB_REQUEST_ID_CONFLICT' });
+    await settle(h.engine, first.taskId);
+    const restarted = new JobEngine({ ...h.deps, executionControl: new ExecutionControl(join(h.dir, 'data')) });
+    try {
+      const replay = await restarted.start(request);
+      assert.equal(replay.taskId, first.taskId);
+      assert.equal(replay.state, 'interrupted');
+      const other = h.authorize();
+      assert.equal(await restarted.storedTaskRow(first.taskId, other.connectionId), null);
+      assert.notEqual((await restarted.start({ ...request, connectionId: other.connectionId, grantId: other.grant.grantId })).taskId, first.taskId);
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('an explicit account pool outage blocks the frozen provider before creating another task', async () => {
+  const h = await harness({ executionControl: true, authorizationMode: 'switch', delegationEnabled: true,
+    agents: fakeAgents({ respond: { error: { status: 503, message: 'HTTP 503 no_available_account' } } }) });
+  try {
+    const request = { workspacePath: h.workspace, prompt: 'work' };
+    const first = await h.engine.start(request);
+    const result = await settle(h.engine, first.taskId);
+    assert.equal(result.error.code, 'JOB_EXECUTION_FAILED');
+    assert.equal(result.error.details.providerFailure.kind, 'pool-unavailable');
+    assert.equal(result.error.details.providerFailure.httpStatus, 503);
+    await assert.rejects(() => h.engine.start(request), { code: 'JOB_PROVIDER_BLOCKED' });
+    assert.equal(h.engine.list().length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a generic 503 on a pool recovery probe extends the persisted block for that route', async () => {
+  let now = Date.now();
+  const respond = { error: { status: 503, message: 'HTTP 503 no_available_account', recoveryHint: 'earliest recovery unclear' } };
+  const h = await harness({ executionControl: true, authorizationMode: 'switch', delegationEnabled: true,
+    now: () => now, agents: fakeAgents({ respond }) });
+  try {
+    const request = { workspacePath: h.workspace, prompt: 'work' };
+    const run = async (engine, input = request) => {
+      const { taskId } = await engine.start(input);
+      return await settle(engine, taskId);
+    };
+    const original = (await run(h.engine)).error.details.providerFailure;
+    now = original.retryAllowedAt + 1;
+    respond.error = { status: 503, message: 'HTTP 503 upstream unavailable' };
+    const probe = await run(h.engine, { ...request, overrides: { providerId: 'relay', model: 'deepseek-chat' } });
+    assert.equal(probe.error.details.providerFailure.kind, 'upstream-error');
+
+    const restarted = new JobEngine({ ...h.deps, executionControl: new ExecutionControl(join(h.dir, 'data')) });
+    try {
+      await assert.rejects(() => restarted.start(request), (error) => {
+        const failure = error.details?.providerFailure;
+        assert.equal(error.code, 'JOB_PROVIDER_BLOCKED');
+        assert.equal(failure.recoveryHint, original.recoveryHint);
+        assert.equal(failure.retryAllowedAt, now + 300_000);
+        assert.equal(failure.recoveryTimeConfirmed, false);
+        assert.deepEqual(failure.lastProbe, { kind: 'upstream-error', httpStatus: 503, at: now });
+        return true;
+      });
+      now += 300_001;
+      delete respond.error;
+      respond.text = 'recovered';
+      assert.equal((await run(restarted)).state, TASK_STATES.awaitingHostReview);
+      assert.equal((await run(restarted)).state, TASK_STATES.awaitingHostReview);
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a paused run rejects submissions after late completion and does not pause another run', async () => {
+  const h = await harness({ executionControl: true, authorizationMode: 'switch', delegationEnabled: true });
+  try {
+    const request = { workspacePath: h.workspace, runId: 'benchmark-1', prompt: 'work' };
+    const first = await h.engine.start(request);
+    await settle(h.engine, first.taskId);
+    const receipt = await h.engine.pauseRun('local-mcp', request.runId);
+    assert.equal(receipt.stopped, true);
+    assert.deepEqual(receipt.tasks.map(({ taskId }) => taskId), [first.taskId]);
+    await assert.rejects(() => h.engine.start(request), { code: 'JOB_RUN_PAUSED' });
+    const next = await h.engine.start({ ...request, runId: 'benchmark-2' });
+    assert.notEqual(next.taskId, first.taskId);
+    await settle(h.engine, next.taskId);
+    const restarted = new JobEngine({ ...h.deps, executionControl: new ExecutionControl(join(h.dir, 'data')) });
+    try {
+      await assert.rejects(() => restarted.resumeRun('local-mcp', request.runId, 'other-pause'), { code: 'JOB_RUN_STOP_UNCONFIRMED' });
+      assert.deepEqual(await restarted.resumeRun('local-mcp', request.runId, receipt.pauseId),
+        { runId: request.runId, pauseId: receipt.pauseId, resumed: true });
+      const resumed = await restarted.start(request);
+      assert.notEqual(resumed.taskId, first.taskId);
+      await settle(restarted, resumed.taskId);
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a scoped pause keeps the execution lease until the native agent reports idle', async () => {
+  const workspaces = fakeWorkspaceController();
+  const controller = fakeSessionController({ workspaces });
+  const resolveAgent = controller.resolveAgent.bind(controller);
+  const started = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const stopped = Promise.withResolvers();
+  controller.resolveAgent = async (id) => {
+    const found = await resolveAgent(id);
+    let running = false;
+    found.agent.followup = () => { running = true; started.resolve(); };
+    found.agent.whenIdle = async () => { if (running) await stopped.promise; };
+    found.agent.cancel = () => { cancelled.resolve(); };
+    return found;
+  };
+  const h = await harness({ executionControl: true, authorizationMode: 'switch', delegationEnabled: true,
+    sessionController: controller, workspaces });
+  try {
+    const task = await h.engine.start({ workspacePath: h.workspace, runId: 'running-benchmark', prompt: 'work' });
+    await started.promise;
+    const stopping = h.engine.pauseRun('local-mcp', 'running-benchmark');
+    await cancelled.promise;
+    assert.equal(h.engine.get(task.taskId).nativeStopped, false);
+    assert.equal(h.engine.locks.isLocked(h.workspace), true);
+    stopped.resolve();
+    const receipt = await stopping;
+    assert.equal(receipt.tasks[0].stopped, true);
+    assert.equal(receipt.tasks[0].state, TASK_STATES.cancelled);
+    assert.equal(h.engine.locks.isLocked(h.workspace), false);
+  } finally {
+    stopped.resolve();
     await h.close();
   }
 });

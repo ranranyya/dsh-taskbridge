@@ -2,9 +2,9 @@
 
 **让 Codex 与 Antigravity 专注架构规划与验收把关，把重度写代码和跑测试交给 DeepSeek Harness（DSH）在独立 Git worktree 中并行干活。**
 
-> **当前版本 `1.9.5` · 已原生支持 Codex 与 Antigravity 一键集成；Claude Code / Claude Desktop 接入计划于 2.0 上线。**
+> **当前版本 `1.9.6` · 已原生支持 Codex 与 Antigravity 一键集成；Claude Code / Claude Desktop 接入计划于 2.0 上线。**
 >
-> 本次 `1.9.5` 收敛 Worker 沙箱提权风暴、固化 Codex Code Mode `yield_time_ms: 1200000` 强制长等待并内联常规权限/提问快车道、优化多阶段按需读档与 Antigravity 所有权摘要自愈，双端基准 `14/14` 全满分通过；详见 [1.9.5 更新说明](releases/1.9.5.zh.md)。
+> 本次 `1.9.6` 新增零依赖 L3 确定性三态权限策略门禁（含基线配置锁与脚本哈希绑定版 `task-command` 复批）、解除 Worker 定向单测误杀并支持 Antigravity 同链子智能体 `send_message` 热复用与签名内联；详见 [1.9.6 更新说明](releases/1.9.6.zh.md) 与 [1.9.5 更新说明](releases/1.9.5.zh.md)。
 
 [English](INTRODUCTION.md) · [快速上手](#快速上手) · [双端基准测试与省流实测](#双端基准测试与省流实测) · [为什么选择 TaskBridge](#为什么选择-taskbridge) · [核心能力](#核心能力) · [设置与机制](#设置与机制) · [常见问题](#常见问题) · [更新日志](../CHANGELOG.md)
 
@@ -25,7 +25,7 @@
   - **Antigravity 端（自包含插件包）**：默认将预检、等待循环与常规权限审批卸载给轻量 `flash` 后台子智能体托管，主旗舰模型零唤醒挂起，仅在交付后接收精简结构化证据完成最终审查。
 - **L2 架构师式派工，杜绝代写与洁癖返工**：双端共享单一真源派工内核——**大任务拆小包（`delegate_plan`）+ 指明架构骨架、接口契约与范围红线（严禁宿主端在提示词中代写逐行实现代码或伪代码）+ 务实独立审查（仅对违背规范、真 Bug、测试失败或越界残留合并一轮打回，拒绝超纲假设空耗）**。
 - **L3 紧凑有界 MCP 协议**：支持预检、提交与首段等待合并为一次调用。单行 JSON 载荷支持在本地审查时省略补丁正文或只返回回执（`includeDiff: false` / `receiptOnly: true`）。
-- **L4 Git 工作树并行隔离、零破坏自动写回与无缝续接**：默认从干净基线拉出独立 `worktree` 并行执行；多阶段下游子包可通过 `reuseWorktreeFromTaskId` 在同一隔离工作树上开启全新干净 DSH 会话（全程不污染主仓库）；同一任务返工通过 `continueFromTaskId` 原会话续接；终局 `accepted` 传入 `applyToSource: true` 即可通过冲突预检后自动写回原工作区（绝不自动 `git commit`），完成后支持按任务链一键联动清理。
+- **L4 Git 工作树并行隔离、零破坏自动写回与无缝续接**：默认从干净基线拉出独立 `worktree` 并行执行；多阶段下游子包可通过 `reuseWorktreeFromTaskId` 在同一隔离工作树上开启全新干净 DSH 会话（全程不污染主仓库）；同一任务返工通过 `continueFromTaskId` 原会话续接；终局 `accepted` 通过冲突预检后自动写回原工作区（绝不自动 `git commit`），完成后支持按任务链一键联动清理。
 
 ---
 
@@ -121,7 +121,7 @@ dsh-taskbridge
 | **独立工作树（`worktree`，默认）** | 从已提交基线拉出隔离工作树，折叠在 DSH 侧栏 `TaskBridge` 节点下并按任务标题命名；多阶段依赖子包可通过 `reuseWorktreeFromTaskId` 在同一隔离树上开启新会话接力开发 | 希望改动与主工作区完全隔离、同仓库多任务并行推进，待全部验收通过后再合入主分支；联动清理可一并移除工作树与临时工作区。 |
 | **共享工作区（`shared`）** | 经预检确认后直接在授权项目目录内修改，沿用项目原生工作区并保留原名称 | 当前仓库已有未提交草稿且确认原地协作安全；联动清理严格保护源码目录与共享工作区不被删除。 |
 
-> **仓库硬前提**：两种模式均要求目标路径是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**。审查通过（`accepted`）默认仅持久化验收记录，绝不自动创建提交或推送远端；在 `worktree` 模式下，终局验收传入 `applyToSource: true` 时由插件通过冲突预检后自动同步回原目录（有冲突则零字节改动中止并回报冲突路径）。
+> **仓库硬前提**：两种模式均要求目标路径是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**。`worktree` 终审通过后，插件执行冲突预检并自动同步到原工作目录。有冲突时保留本地改动并回报冲突路径。同步不会创建提交或推送。
 
 ### 分级静默监控与任务状态
 
@@ -151,7 +151,7 @@ dsh-taskbridge
 
 ## 更多文档与反馈
 
-- [1.9.5 更新说明](releases/1.9.5.zh.md) · [1.9.4 更新说明](releases/1.9.4.zh.md) · [1.9.3 更新说明](releases/1.9.3.zh.md) · [1.9.2 更新说明](releases/1.9.2.zh.md) · [1.9.1 更新说明](releases/1.9.1.zh.md) · [1.9.0 更新说明](releases/1.9.0.zh.md) · [Codex 集成契约](codex-integration.md) · [Antigravity 集成契约](antigravity-integration.md) · [Claude 接入规划](claude-code.md)
+- [1.9.6 更新说明](releases/1.9.6.zh.md) · [1.9.5 更新说明](releases/1.9.5.zh.md) · [1.9.4 更新说明](releases/1.9.4.zh.md) · [1.9.3 更新说明](releases/1.9.3.zh.md) · [1.9.2 更新说明](releases/1.9.2.zh.md) · [1.9.1 更新说明](releases/1.9.1.zh.md) · [1.9.0 更新说明](releases/1.9.0.zh.md) · [Codex 集成契约](codex-integration.md) · [Antigravity 集成契约](antigravity-integration.md) · [Claude 接入规划](claude-code.md)
 - [静默等待说明](silent-wait.md) · [工作区与隔离](workspace-contract.md) · [会话放置与续接](conversation-placement.md)
 - [运行时兼容性](runtime-compatibility.md) · [插件发现与更新](plugin-market.md) · [旧名称迁移](taskbridge-upgrade.md)
 

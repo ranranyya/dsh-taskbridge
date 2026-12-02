@@ -1443,9 +1443,9 @@ test('the worker prompt states how to read logs, run tests and ask for extra per
   assert.match(flat, /Run tests under the ordinary permission first/u);
   assert.match(flat, /a CONCRETE environment reason/u);
   assert.match(flat, /keep that error text and report it rather than retrying the same command with more access/u);
-  // Extra permission: one complete bounded command, one call, never permanent.
+  // Extra permission: one complete bounded command, routine local gate, never permanent.
   assert.match(flat, /Ask for extra permission only for the one complete, bounded command that genuinely needs it/u);
-  assert.match(flat, /A permission granted for one call never covers a later call/u);
+  assert.match(flat, /auto-approved by the local gate/u);
   assert.match(flat, /never widens the sandbox permanently/u);
   // One combined command without creating workspace temp logs; a filter change is not a reason to re-run.
   assert.match(flat, /Run one combined test command/u);

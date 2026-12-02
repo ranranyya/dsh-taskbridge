@@ -44,6 +44,8 @@ import { LIMITS } from '../config/defaults.js';
 import { placeSession, SessionPlacementError as SessionPlacementRefusal } from './session-placement.js';
 import { configureDelegatedSession, policyServicesOf, SandboxPolicyError, SANDBOX_CODES } from './sandbox.js';
 import { PermissionError, PERMISSION_REASONS, isApprovalOutcome } from './permissions.js';
+import { buildDeliveryReportTool, parseWorkerHandoff } from '../jobs/delivery-report.js';
+import { providerFailureOf } from './provider-failure.js';
 
 // Re-exported for the callers that already reach it through this module. The
 // implementation lives in `config/redact.js` so a harness-independent consumer
@@ -670,6 +672,7 @@ export async function driveAgent(deps, request) {
     // then emits the finished assistant message carrying the same text, so a
     // naive append would report every answer twice and hold an unbounded string.
     text: createTextCollector(OUTPUT_TEXT_CHARS),
+    deliveryReport: null,
     reasoningSeen: false,
     // The model request this run will actually make, known before creation so a
     // refusal happens before an agent exists.
@@ -677,6 +680,7 @@ export async function driveAgent(deps, request) {
     usage: null,
     turnEnd: null,
     error: null,
+    providerFailure: null,
     agentId: null,
     // The model selection this run actually installed on the Agent it drove, and
     // the request budget it asked for. Reported so a placed run — which never goes
@@ -748,9 +752,15 @@ export async function driveAgent(deps, request) {
     collectEvent(event, state);
     request.onEvent?.(event);
   };
+  const onAgentError = (payload) => {
+    state.providerFailure = providerFailureOf(payload?.error, selection);
+    state.error = errorText(payload?.error);
+  };
 
   let selectionContext = null;
   let releaseEffort = null;
+  let releaseDeliveryTool = null;
+  let deliveryToolMounted = false;
   try {
     // A cancellation that arrived before the factory was ever called must not
     // create an agent at all — creating one only to dispose it would still run
@@ -804,9 +814,7 @@ export async function driveAgent(deps, request) {
           state.selection = applySelection(agentCtx, agent, selection);
           selectionContext = agentCtx;
           agentCtx.on('session/event', onEvent);
-          agentCtx.on('agent/error', (payload) => {
-            state.error = errorText(payload?.error);
-          });
+          agentCtx.on('agent/error', onAgentError);
         },
       })
       // A resolved Agent already carries its session, its preset composition and
@@ -902,12 +910,104 @@ export async function driveAgent(deps, request) {
       && selected.reasoningEffort !== null && selected.reasoningEffort !== 'auto') {
       releaseEffort = preserveWorkerEffort(selectionContext, handle.agent, selected);
     }
+    // Mount the per-agent structured delivery report tool when the runtime exposes
+    // agent-scoped `agent.ctx.tools.register`. Unregistered in `finally` so ordinary
+    // operator conversations are never affected and continuations start cleanly.
+    const scopedTools = handle.agent?.ctx?.tools;
+    if (request.delegated === true && scopedTools !== null && scopedTools !== undefined
+      && typeof scopedTools.register === 'function') {
+      try {
+        const unregister = scopedTools.register(buildDeliveryReportTool({
+          onReport(report) {
+            state.deliveryReport = report;
+          },
+        }));
+        releaseDeliveryTool = typeof unregister === 'function' ? unregister : null;
+        deliveryToolMounted = true;
+      } catch (error) {
+        deps?.logger?.warn?.('dsh-delegate: submit_delivery_report mount skipped', diagnostic(error?.message ?? error, 200));
+      }
+    }
+    if (placement && typeof request.onBeforePrompt === 'function') {
+      await request.onBeforePrompt(placement);
+      if (state.abortRequested) {
+        await releaseHandle(state, handle);
+        return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
+      }
+    }
     handle.agent.followup(userMessage(prompt));
     await Promise.race([handle.agent.whenIdle(), aborted]);
+
+    // Optional L3 pre-delivery verification gate: when workspace edits were observed
+    // without a passing test run, keep the worker in the same session for a bounded
+    // number of automatic follow-ups before waking the host.
+    while (
+      !state.abortRequested
+      && deriveOutcome(state) === RUN_OUTCOMES.completed
+      && typeof request.verificationGate === 'function'
+    ) {
+      const verdict = request.verificationGate();
+      if (!verdict || verdict.allow !== false || typeof verdict.followupPrompt !== 'string' || verdict.followupPrompt.trim() === '') {
+        break;
+      }
+      state.turnEnd = null;
+      handle.agent.followup(userMessage(verdict.followupPrompt));
+      await Promise.race([handle.agent.whenIdle(), aborted]);
+    }
+
+    // Mandatory structured delivery gate (max 1 follow-up): when `submit_delivery_report`
+    // is available on this agent and the worker finished without calling it, require one
+    // concise structured submission before waking the host.
+    if (
+      deliveryToolMounted
+      && state.deliveryReport === null
+      && !state.abortRequested
+      && deriveOutcome(state) === RUN_OUTCOMES.completed
+    ) {
+      state.turnEnd = null;
+      handle.agent.followup(userMessage(
+        'Delivery gate: before finishing, call the `submit_delivery_report` tool with '
+        + '`{ completed, checks, problems, needsHostDecision }` (each a string array; pass `[]` when empty) '
+        + 'to report your completed work, actual checks run, any unresolved problems or out-of-scope blockers, '
+        + 'and any items needing host decision/guidance.',
+      ));
+      await Promise.race([handle.agent.whenIdle(), aborted]);
+    }
 
     const outcome = state.abortRequested
       ? (state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled)
       : deriveOutcome(state);
+
+    let finalOutcome = outcome;
+    if (outcome === RUN_OUTCOMES.completed && typeof request.verifyDelivery === 'function') {
+      state.verification = await request.verifyDelivery({ sessionId: state.sessionId, attempt: 0 });
+      if (state.verification.repairable && !state.abortRequested) {
+        state.turnEnd = null;
+        state.deliveryReport = null;
+        const failures = state.verification.checks.filter((check) => check.status === 'failed');
+        handle.agent.followup(userMessage('TaskBridge verification failed. Fix the in-scope failures below once, '
+          + 'preserve the assigned test scope, and submit your updated delivery report. TaskBridge will rerun the registered checks.\n'
+          + failures.map((check) => `${check.command}: ${check.diagnostic ?? check.status}`).join('\n')));
+        await Promise.race([handle.agent.whenIdle(), aborted]);
+        if (!state.abortRequested && deriveOutcome(state) === RUN_OUTCOMES.completed) {
+          state.verification = await request.verifyDelivery({ sessionId: state.sessionId, attempt: 1 });
+        }
+      }
+      finalOutcome = state.abortRequested
+        ? (state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled)
+        : state.verification.status === 'passed' || state.verification.hostVerification
+          ? deriveOutcome(state) : RUN_OUTCOMES.failed;
+    }
+
+    if (state.abortRequested && request.confirmNativeStop === true && !state.createdOwnAgent) {
+      try {
+        await handle.agent.whenIdle();
+      } catch (error) {
+        throw new RunError('RUN_NATIVE_STOP_UNCONFIRMED', 'native agent idle state could not be confirmed', {
+          nativeStopped: false, cause: diagnostic(error?.message ?? error, 180),
+        });
+      }
+    }
 
     // Flush the session so the transcript is durable before the caller reads it.
     if (deps?.sessions !== undefined && typeof deps.sessions.flush === 'function' && handle?.agent?.session !== undefined) {
@@ -919,7 +1019,7 @@ export async function driveAgent(deps, request) {
     }
 
     await releaseHandle(state, handle);
-    return finish(state, outcome);
+    return finish(state, finalOutcome);
   } catch (error) {
     if (state.handle !== null) await releaseHandle(state, state.handle);
     if (error instanceof RunError) throw error;
@@ -927,6 +1027,15 @@ export async function driveAgent(deps, request) {
       cause: diagnostic(error?.message ?? error),
     });
   } finally {
+    if (releaseDeliveryTool !== null) {
+      const removeTool = releaseDeliveryTool;
+      releaseDeliveryTool = null;
+      try {
+        removeTool();
+      } catch {
+        // Best effort; the agent scope cleans up on disposal.
+      }
+    }
     releaseEffort?.();
     // The deadline is disarmed on every exit path, which also clears a paused span
     // so a run that ends during a wait leaves no armed timer behind.
@@ -1001,9 +1110,7 @@ export async function driveAgent(deps, request) {
     state.selection = applySelection(agentCtx, agent, runSelection);
     selectionContext = agentCtx;
     agentCtx.on('session/event', onEvent);
-    agentCtx.on('agent/error', (payload) => {
-      state.error = errorText(payload?.error);
-    });
+    agentCtx.on('agent/error', onAgentError);
     return {
       agent,
       // Stated, not inferred: this handle owns nothing a dispose could legally end.
@@ -1419,12 +1526,17 @@ export async function driveAgent(deps, request) {
     // (cancel/timeout during creation) instead of emitting `agentId: null`
     // beside a real session id that names nothing.
     const agentId = target.agentId ?? target.sessionId ?? null;
+    const redactedText = redactText(text).trim();
+    const redactedFinal = redactText(target.text.finalValue()).trim();
+    const handoff = target.deliveryReport ?? parseWorkerHandoff(redactedFinal || redactedText);
     return {
       outcome,
-      text: redactText(text).trim(),
+      text: redactedText,
+      finalText: redactedFinal,
+      ...(handoff !== null ? { handoff } : {}),
       // "Reasoning only" is about what the *agent* produced, decided before
       // redaction: a redacted-out answer is still an answer.
-      reasoningOnly: target.reasoningSeen && text.trim() === '',
+      reasoningOnly: target.reasoningSeen && text.trim() === '' && target.deliveryReport === null,
       textTruncated: target.text.truncated(),
       usage: target.usage,
       turnEnd: target.turnEnd,
@@ -1455,6 +1567,8 @@ export async function driveAgent(deps, request) {
       },
       cancelCause: target.abortCause,
       error: target.error,
+      ...(target.verification === undefined ? {} : { verification: target.verification }),
+      ...(target.providerFailure === null ? {} : { providerFailure: target.providerFailure }),
       aborted: target.abortRequested,
       // The approval stance this run installed and read back, plus whether an
       // armed bridge is the answerer behind it. `null` for a run that never had a
@@ -1657,7 +1771,7 @@ export async function driveAgent(deps, request) {
     const reason = target.turnEnd?.reason;
     if (reason === 'aborted') return RUN_OUTCOMES.cancelled;
     if (target.error !== null) return RUN_OUTCOMES.failed;
-    if (target.text.length() > 0 || target.reasoningSeen) return RUN_OUTCOMES.completed;
+    if (target.text.length() > 0 || target.reasoningSeen || target.deliveryReport !== null) return RUN_OUTCOMES.completed;
     // No content and no error. The reason decides which kind of nothing this was;
     // both are failures with distinguishable text, and neither is a reasoning-only
     // run (those returned as completed above).
@@ -2098,18 +2212,16 @@ function errorText(value) {
 function createTextCollector(limit) {
   let completed = '';
   let pending = '';
+  let lastMessage = '';
   let truncated = false;
 
   const clampAppend = (current, addition) => {
     if (addition === '') return current;
-    if (current.length >= limit) {
-      truncated = true;
-      return current;
-    }
     const joined = current + addition;
     if (joined.length <= limit) return joined;
     truncated = true;
-    return joined.slice(0, limit);
+    // Keep the tail so the worker's final delivery summary and reported blockers survive.
+    return joined.slice(-limit);
   };
 
   return {
@@ -2123,11 +2235,17 @@ function createTextCollector(limit) {
       // streamed deltas were its prefix, the message replaces them rather than
       // repeating them. Deltas that the message does not cover are kept.
       const merged = pending !== '' && !text.startsWith(pending) ? `${pending}${text}` : text;
+      if (merged.trim() !== '') {
+        lastMessage = merged.length > limit ? merged.slice(-limit) : merged;
+      }
       completed = clampAppend(completed, merged);
       pending = '';
     },
     value() {
       return completed + pending;
+    },
+    finalValue() {
+      return pending.trim() !== '' ? pending : lastMessage;
     },
     length() {
       return (completed + pending).length;

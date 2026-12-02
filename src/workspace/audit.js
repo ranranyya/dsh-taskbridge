@@ -21,8 +21,9 @@
 // empty diff — "no changes" and "could not tell" must never look alike.
 
 import { execFile } from 'node:child_process';
-import { lstat } from 'node:fs/promises';
-import { resolve as resolvePath, win32 } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstat, readFile, readlink, realpath } from 'node:fs/promises';
+import { dirname, resolve as resolvePath, win32 } from 'node:path';
 
 import { isSensitivePath, redactText } from '../config/redact.js';
 import { isInside } from './locks.js';
@@ -455,6 +456,82 @@ export async function captureBaseline(deps, workspacePath) {
     statusTruncated: status.truncated,
     statusFormat: 'porcelain-v1-z',
     capturedAt: Date.now(),
+  };
+}
+
+const SNAPSHOT_LIMIT = 256 * 1024 * 1024;
+const SNAPSHOT_FILES = 20_000;
+
+/** Internal content evidence. Per-path hashes stay private. */
+export async function captureContentSnapshot(deps, workspacePath, { inputs = [], unrelatedPaths = [] } = {}) {
+  const runGit = gitRunnerFrom(deps);
+  const read = async (args) => {
+    const result = requireResult(await runGit(workspacePath, args), args[0]);
+    if (result.code !== 0) throw gitFailure(args[0], result);
+    return result.stdout;
+  };
+  const list = () => Promise.all([
+    read(['rev-parse', '--verify', 'HEAD']),
+    read(['ls-files', '--stage', '-z']),
+    read(['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  const [head, index, others] = await list();
+  const indexFiles = new Map();
+  for (const row of index.split('\0').filter(Boolean)) {
+    const tab = row.indexOf('\t');
+    if (tab < 0 || row.includes('\uFFFD') || !/^[0-7]{6} [a-f0-9]+ 0$/u.test(row.slice(0, tab))
+      || row.startsWith('160000 ')) throw new Error('workspace index cannot be fully verified');
+    indexFiles.set(row.slice(tab + 1), row.slice(0, tab));
+  }
+  const excluded = new Set(unrelatedPaths);
+  const required = new Set(inputs);
+  const names = [...new Set([...indexFiles.keys(), ...others.split('\0').filter(Boolean), ...inputs])]
+    .filter((name) => !excluded.has(name)).sort();
+  if (names.length > SNAPSHOT_FILES) throw new Error('workspace file count exceeds the content snapshot limit');
+  let bytes = 0;
+  const entries = new Map();
+  for (const name of names) {
+    if (name.includes('\uFFFD')) throw new Error('workspace contains a path Git did not decode');
+    const path = resolvePath(workspacePath, name);
+    if (!isInside(workspacePath, path) || path === workspacePath) throw new Error('workspace contains an unsafe path');
+    let blob = 'missing';
+    try {
+      const parent = await realpath(dirname(path));
+      if (parent !== workspacePath && !isInside(workspacePath, parent)) throw new Error('workspace path escapes through a link');
+      const info = await lstat(path);
+      bytes += info.size;
+      if (bytes > SNAPSHOT_LIMIT || (!info.isFile() && !info.isSymbolicLink())
+        || (required.has(name) && (!info.isFile() || parent !== dirname(path)))) {
+        throw new Error('workspace entry exceeds content snapshot limits');
+      }
+      const content = info.isSymbolicLink() ? await readlink(path, { encoding: 'buffer' }) : await readFile(path);
+      const after = await lstat(path);
+      if (info.ino !== after.ino || info.size !== after.size || info.mtimeMs !== after.mtimeMs || info.mode !== after.mode) {
+        throw new Error('workspace entry changed while capturing the snapshot');
+      }
+      blob = [info.mode & 0o177777, createHash('sha256').update(content).digest('hex')];
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || required.has(name)) throw error;
+    }
+    entries.set(name, JSON.stringify([indexFiles.get(name) ?? null, blob]));
+  }
+  const after = await list();
+  if (after[0] !== head || after[1] !== index || after[2] !== others) {
+    throw new Error('workspace paths or index changed while capturing the snapshot');
+  }
+  const digest = createHash('sha256').update(JSON.stringify([head.trim(), [...entries]])).digest('hex');
+  return { digest, head: head.trim(), entries };
+}
+
+export function compareContentSnapshots(before, after) {
+  if (!before || !after) return { status: 'unavailable' };
+  const names = new Set([...before.entries.keys(), ...after.entries.keys()]);
+  const files = [...names].filter((name) => before.entries.get(name) !== after.entries.get(name)).sort();
+  return {
+    status: 'captured', before: before.digest, after: after.digest,
+    headChanged: before.head !== after.head,
+    fileCount: files.length, files: files.slice(0, AUDIT_LIMITS.files),
+    truncated: files.length > AUDIT_LIMITS.files,
   };
 }
 

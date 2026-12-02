@@ -1,4 +1,4 @@
-// Post-acceptance worktree-to-source synchronization (`delegate_review({ applyToSource: true })`).
+// Post-acceptance worktree-to-source synchronization after a final accepted review.
 //
 // Exercises REAL Git repositories and detached Git worktrees through both `syncWorktreeToSource`
 // directly and the full MCP -> HTTP Execution Plane -> JobEngine -> HistoryStore stack.
@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, realpath, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { syncWorktreeToSource, SOURCE_SYNC_REASONS } from '../src/workspace/sync-source.js';
+import { captureSyncDigest, syncWorktreeToSource, SOURCE_SYNC_REASONS } from '../src/workspace/sync-source.js';
 import { createGitRunner } from '../src/workspace/audit.js';
 import { LOCK_MODES, WorkspaceLocks } from '../src/workspace/locks.js';
 import { WorktreeManager } from '../src/workspace/worktrees.js';
@@ -174,6 +174,64 @@ test('syncWorktreeToSource coexists with non-overlapping dirty edits in sourcePa
   }
 });
 
+test('syncWorktreeToSource retries a partially synced delivery without rewriting earlier changes', async () => {
+  const repo = await initRepoWithWorktree();
+  const request = { sourcePath: repo.sourcePath, executionPath: repo.execPath, baseHead: repo.baseHead };
+  try {
+    await writeFile(join(repo.execPath, 'src', 'a.js'), 'stage one\n');
+    await unlink(join(repo.execPath, 'src', 'remove-me.js'));
+    git(repo.execPath, ['mv', 'src/old-dir/rename-me.js', 'src/renamed[1].js']);
+    await writeFile(join(repo.execPath, 'stage-one.test.js'), 'stage one test\n');
+    assert.equal((await syncWorktreeToSource(request)).reason, SOURCE_SYNC_REASONS.synced);
+
+    await writeFile(join(repo.execPath, 'README.md'), 'stage two\n');
+    await writeFile(join(repo.execPath, 'stage-two.test.js'), 'stage two test\n');
+    const expectedDigest = await captureSyncDigest(repo.execPath, repo.baseHead);
+
+    // An independent source edit still blocks the entire remaining batch.
+    await writeFile(join(repo.sourcePath, 'src', 'a.js'), 'user edit\n');
+    const conflict = await syncWorktreeToSource({ ...request, expectedDigest });
+    assert.equal(conflict.reason, SOURCE_SYNC_REASONS.conflict);
+    assert.deepEqual(conflict.conflictingPaths, ['src/a.js']);
+    assert.equal(await readFile(join(repo.sourcePath, 'src', 'a.js'), 'utf8'), 'user edit\n');
+    assert.equal(existsSync(join(repo.sourcePath, 'stage-two.test.js')), false);
+
+    await writeFile(join(repo.sourcePath, 'src', 'a.js'), 'stage one\n');
+    const retry = await syncWorktreeToSource({ ...request, expectedDigest });
+    assert.equal(retry.reason, SOURCE_SYNC_REASONS.synced);
+    assert.equal(lf(await readFile(join(repo.sourcePath, 'README.md'), 'utf8')), 'stage two\n');
+    assert.equal(existsSync(join(repo.sourcePath, 'stage-two.test.js')), true);
+    assert.equal(existsSync(join(repo.sourcePath, 'src', 'remove-me.js')), false);
+    assert.equal(existsSync(join(repo.sourcePath, 'src', 'old-dir', 'rename-me.js')), false);
+    assert.equal(existsSync(join(repo.sourcePath, 'src', 'renamed[1].js')), true);
+    assert.equal(git(repo.sourcePath, ['diff', '--cached', '--name-only']).trim(), '');
+    assert.equal((await syncWorktreeToSource({ ...request, expectedDigest })).reason, SOURCE_SYNC_REASONS.alreadySynced);
+  } finally {
+    await repo.close();
+  }
+});
+
+test('syncWorktreeToSource keeps a mode conflict even if tracked file contents match', async () => {
+  const repo = await initRepoWithWorktree();
+  try {
+    git(repo.sourcePath, ['config', 'core.fileMode', 'false']);
+    const rel = 'src/a.js';
+    await writeFile(join(repo.sourcePath, rel), 'same content\n');
+    await writeFile(join(repo.execPath, rel), 'same content\n');
+    git(repo.execPath, ['add', '--chmod=+x', rel]);
+    await writeFile(join(repo.execPath, 'pending.js'), 'pending\n');
+
+    const result = await syncWorktreeToSource({
+      sourcePath: repo.sourcePath, executionPath: repo.execPath, baseHead: repo.baseHead,
+    });
+    assert.equal(result.reason, SOURCE_SYNC_REASONS.conflict);
+    assert.deepEqual(result.conflictingPaths, [rel]);
+    assert.equal(existsSync(join(repo.sourcePath, 'pending.js')), false);
+  } finally {
+    await repo.close();
+  }
+});
+
 test('syncWorktreeToSource refuses overlapping tracked or untracked conflicts with zero bytes modified', async () => {
   const repo = await initRepoWithWorktree();
   try {
@@ -329,9 +387,14 @@ async function createRealWorktreeHarness(onRun) {
           runIndex += 1;
           const currentRound = runIndex;
           Promise.resolve(typeof onRun === 'function' ? onRun({ workspacePath: cwd, runIndex: currentRound, prompt: message }) : undefined)
-            .then(() => {
+            .then((error) => {
+              if (error) {
+                for (const entry of agent.listeners) {
+                  if (entry.event === 'agent/error') entry.listener({ error });
+                }
+              }
               emit({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: `done round ${currentRound}` }] } } });
-              emit({ type: 'turn/end', data: { reason: { kind: 'completed' } } });
+              emit({ type: 'turn/end', data: { reason: { kind: error ? 'error' : 'completed' } } });
               agent.idle = true;
               for (const waiter of agent.idleWaiters.splice(0)) waiter();
             });
@@ -421,6 +484,7 @@ async function createRealWorktreeHarness(onRun) {
     sourcePath: realSource,
     engine,
     buildEngine,
+    history,
     callTool,
     settle,
     async close() {
@@ -430,48 +494,55 @@ async function createRealWorktreeHarness(onRun) {
   };
 }
 
-test('multi-stage reuseWorktreeFromTaskId chain keeps source clean on intermediate accept and syncs full chain on final applyToSource: true', async () => {
+test('a resumed intermediate stage keeps source clean and the next stage syncs on final acceptance', async () => {
   const h = await createRealWorktreeHarness(async ({ workspacePath, runIndex }) => {
     if (runIndex === 1) {
       await writeFile(join(workspacePath, 'src', 'stage1.js'), 'export const s1 = 1;\n', 'utf8');
-    } else {
-      await writeFile(join(workspacePath, 'src', 'stage2.js'), 'export const s2 = 2;\n', 'utf8');
       await writeFile(join(workspacePath, 'src', 'calc.js'), 'export const x = 2;\n', 'utf8');
+      return Object.assign(new Error('Connection error.'), { code: 'TRANSPORT' });
+    }
+    if (runIndex === 3) {
+      await writeFile(join(workspacePath, 'src', 'stage2.js'), 'export const s2 = 2;\n', 'utf8');
     }
   });
   try {
-    const t1 = await h.engine.start({ connectionId: 'local-mcp', workspacePath: h.sourcePath, prompt: 'stage 1' });
-    const s1 = await h.settle(t1.taskId);
+    const t1 = await h.engine.start({ connectionId: 'local-mcp', workspacePath: h.sourcePath, prompt: 'stage 1', intermediateStage: true });
+    assert.equal((await h.settle(t1.taskId)).state, TASK_STATES.failed);
+    const resumed = await h.callTool('delegate_submit', {
+      workspacePath: h.sourcePath, prompt: 'resume stage 1', continueFromTaskId: t1.taskId,
+    });
+    assert.equal(resumed.isError, false);
+    const s1 = await h.settle(resumed.data.task.taskId);
     assert.equal(s1.state, TASK_STATES.awaitingHostReview);
+    assert.equal(s1.intermediateStage, true);
 
-    // Intermediate subtask accepted WITHOUT applyToSource -> sourcePath stays clean.
     const r1 = await h.engine.recordHostReview({
       connectionId: 'local-mcp',
-      taskId: t1.taskId,
+      taskId: s1.taskId,
       decision: 'accepted',
       note: 'stage 1 verified',
     });
     assert.equal(r1.sourceSync, undefined);
     assert.equal(existsSync(join(h.sourcePath, 'src', 'stage1.js')), false);
+    assert.equal(git(h.sourcePath, ['status', '--short']), '');
 
     // Stage 2 reuses Stage 1's isolated worktree.
     const t2 = await h.engine.start({
       connectionId: 'local-mcp',
       workspacePath: h.sourcePath,
       prompt: 'stage 2',
-      reuseWorktreeFromTaskId: t1.taskId,
+      reuseWorktreeFromTaskId: s1.taskId,
     });
     const s2 = await h.settle(t2.taskId);
     assert.equal(s2.state, TASK_STATES.awaitingHostReview);
     assert.equal(s2.executionWorkspacePath, s1.executionWorkspacePath);
 
-    // Final stage accepted WITH applyToSource: true -> BOTH stages sync in one shot!
+    // Final acceptance writes both stages in one operation.
     const r2 = await h.engine.recordHostReview({
       connectionId: 'local-mcp',
       taskId: t2.taskId,
       decision: 'accepted',
       note: 'final stage verified',
-      applyToSource: true,
     });
     assert.equal(r2.reviewPersistence.state, 'saved');
     assert.equal(r2.sourceSync.applied, true);
@@ -484,7 +555,7 @@ test('multi-stage reuseWorktreeFromTaskId chain keeps source clean on intermedia
   }
 });
 
-test('MCP delegate_review with receiptOnly + applyToSource returns sourceSync, keeps accepted durable on conflict, and gates disk writes on the master switch', async () => {
+test('MCP delegate_review with receiptOnly automatically returns sourceSync, keeps accepted durable on conflict, and gates disk writes on the master switch', async () => {
   const h = await createRealWorktreeHarness(async ({ workspacePath, runIndex }) => {
     await writeFile(join(workspacePath, 'src', 'calc.js'), `export const x = ${runIndex + 10};\n`, 'utf8');
   });
@@ -495,21 +566,11 @@ test('MCP delegate_review with receiptOnly + applyToSource returns sourceSync, k
     const settled1 = await h.settle(sub1.data.task.taskId);
     assert.equal(settled1.state, TASK_STATES.awaitingHostReview);
 
-    // changes-requested + applyToSource: true must be refused at MCP layer.
-    const bad = await h.callTool('delegate_review', {
-      taskId: sub1.data.task.taskId,
-      decision: 'changes-requested',
-      note: 'nope',
-      applyToSource: true,
-    });
-    assert.equal(bad.isError, true);
-
     const rev1 = await h.callTool('delegate_review', {
       taskId: sub1.data.task.taskId,
       decision: 'accepted',
       note: 'verified',
       receiptOnly: true,
-      applyToSource: true,
     });
     assert.equal(rev1.isError, false);
     assert.equal(rev1.data.reviewPersistence.state, 'saved');
@@ -531,7 +592,6 @@ test('MCP delegate_review with receiptOnly + applyToSource returns sourceSync, k
       decision: 'accepted',
       note: 'verified despite local edit',
       receiptOnly: true,
-      applyToSource: true,
     });
     assert.equal(rev2.isError, false);
     assert.equal(rev2.data.reviewPersistence.state, 'saved');
@@ -553,7 +613,6 @@ test('MCP delegate_review with receiptOnly + applyToSource returns sourceSync, k
       decision: 'accepted',
       note: 'accepted after switch off',
       receiptOnly: true,
-      applyToSource: true,
     });
     assert.equal(rev3.isError, false);
     assert.equal(rev3.data.reviewPersistence.state, 'saved');
@@ -565,7 +624,7 @@ test('MCP delegate_review with receiptOnly + applyToSource returns sourceSync, k
   }
 });
 
-test('historical review after engine restart supports applyToSource: true and shared tasks report shared-in-place', async () => {
+test('historical review after engine restart writes back automatically and shared review has no source sync', async () => {
   const h = await createRealWorktreeHarness(async ({ workspacePath, runIndex }) => {
     await writeFile(join(workspacePath, 'src', `after-restart-${runIndex}.js`), `export const r = ${runIndex};\n`, 'utf8');
   });
@@ -590,10 +649,8 @@ test('historical review after engine restart supports applyToSource: true and sh
       taskId: sharedStarted.taskId,
       decision: 'accepted',
       note: 'shared verified',
-      applyToSource: true,
     });
-    assert.equal(sharedRev.sourceSync.applied, true);
-    assert.equal(sharedRev.sourceSync.reason, SOURCE_SYNC_REASONS.sharedInPlace);
+    assert.equal(sharedRev.sourceSync, undefined);
 
     // New engine instance reviewing the historical worktree task from disk history.
     restarted = h.buildEngine({ delegationEnabled: true });
@@ -602,8 +659,6 @@ test('historical review after engine restart supports applyToSource: true and sh
       'accepted',
       'historical accepted',
       null,
-      undefined,
-      { applyToSource: true },
     );
     assert.equal(histRev.reviewPersistence.state, 'saved');
     assert.equal(histRev.sourceSync.applied, true);
@@ -611,6 +666,66 @@ test('historical review after engine restart supports applyToSource: true and sh
     assert.equal(lf(await readFile(join(h.sourcePath, 'src', 'after-restart-1.js'), 'utf8')), 'export const r = 1;\n');
   } finally {
     if (restarted !== null) await restarted.dispose();
+    await h.close();
+  }
+});
+
+test('accepted writes back after the review response times out and replay after restart does not reapply', async () => {
+  const h = await createRealWorktreeHarness(async ({ workspacePath }) => {
+    await writeFile(join(workspacePath, 'src', 'calc.js'), 'export const x = 2;\n', 'utf8');
+  });
+  const gate = Promise.withResolvers();
+  let restarted;
+  try {
+    const connectionId = 'local-mcp';
+    const { taskId } = await h.engine.start({ connectionId, workspacePath: h.sourcePath, prompt: 'change value' });
+    await h.settle(taskId);
+    const save = h.history.save.bind(h.history);
+    h.history.save = async (view) => {
+      if (view.hostAcceptance?.accepted) await gate.promise;
+      return await save(view);
+    };
+    const request = { taskId, connectionId, decision: 'accepted', note: 'verified' };
+    const pending = await h.engine.recordHostReview({ ...request, waitMs: 1 });
+    assert.equal(pending.reviewPersistence.state, 'timed-out');
+    assert.equal(pending.sourceSync.reason, SOURCE_SYNC_REASONS.reviewNotDurable);
+    const source = join(h.sourcePath, 'src', 'calc.js');
+    assert.equal(lf(await readFile(source, 'utf8')), 'export const x = 1;\n');
+
+    const completion = h.engine.reviewWriteDone(taskId);
+    gate.resolve();
+    await completion;
+    const stored = (await h.history.load()).find((row) => row.taskId === taskId);
+    assert.equal(stored.sourceSync.applied, true);
+    assert.equal(lf(await readFile(source, 'utf8')), 'export const x = 2;\n');
+
+    await writeFile(source, 'export const x = 1;\n', 'utf8');
+    restarted = h.buildEngine();
+    const replay = await restarted.recordHistoricalReview({ taskId, connectionId }, 'accepted', request.note);
+    assert.deepEqual(replay.sourceSync, stored.sourceSync);
+    assert.equal(lf(await readFile(source, 'utf8')), 'export const x = 1;\n');
+  } finally {
+    gate.resolve();
+    if (restarted) await restarted.dispose();
+    await h.close();
+  }
+});
+
+test('changes-requested records the review and keeps the worktree delivery out of source', async () => {
+  const h = await createRealWorktreeHarness(async ({ workspacePath }) => {
+    await writeFile(join(workspacePath, 'src', 'calc.js'), 'export const x = 2;\n', 'utf8');
+  });
+  try {
+    const submitted = await h.callTool('delegate_submit', { workspacePath: h.sourcePath, prompt: 'change value' });
+    const taskId = submitted.data.task.taskId;
+    await h.settle(taskId);
+    const review = await h.callTool('delegate_review', {
+      taskId, decision: 'changes-requested', note: 'Needs revision', receiptOnly: true,
+    });
+    assert.equal(review.data.reviewPersistence.state, 'saved');
+    assert.equal(review.data.sourceSync, undefined);
+    assert.equal(lf(await readFile(join(h.sourcePath, 'src', 'calc.js'), 'utf8')), 'export const x = 1;\n');
+  } finally {
     await h.close();
   }
 });

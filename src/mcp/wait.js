@@ -131,7 +131,7 @@ const TERMINAL_REASONS = new Set(['ready', 'failed', 'cancelled', 'interrupted']
  * @type {ReadonlySet<string>}
  */
 const ACTIONABLE_ANSWER_REASONS = new Set([
-  'attention', 'permission', 'question', 'ready', 'failed', 'cancelled', 'interrupted',
+  'attention', 'permission', 'question', 'needs-verification', 'ready', 'failed', 'cancelled', 'interrupted',
 ]);
 
 /**
@@ -160,6 +160,7 @@ const TERMINAL_STATE_REASONS = new Set(['ready', 'failed', 'cancelled']);
  * unrecoverable interruption.
  */
 const SETTLED_STATE_REASONS = Object.freeze({
+  'awaiting-host-verification': 'needs-verification',
   'awaiting-host-review': 'ready',
   failed: 'failed',
   cancelled: 'cancelled',
@@ -193,6 +194,13 @@ export function compactTask(task, options = {}) {
   for (const key of TASK_FIELDS) {
     if (interactivePause && INTERACTIVE_PAUSE_DROP.has(key)) continue;
     if (task[key] !== undefined) out[key] = task[key];
+  }
+  if (task.error?.details?.providerFailure) {
+    out.error = { code: task.error.code, details: { providerFailure: task.error.details.providerFailure } };
+  }
+  if (task.stopRequested === true) {
+    out.stopRequested = true;
+    out.nativeStopped = task.nativeStopped === true;
   }
   // A wait NEVER carries the review note body: the conclusion's state, time and length are
   // what a host needs to act, and the body is read on demand through `delegate_result`.
@@ -330,6 +338,10 @@ function instructionFor(reason, facts = {}) {
         + 'is still running. This is a progress check, not a verdict that the run is stuck: inspect the current '
         + 'activity and elapsed state, and keep waiting on the same taskId unless you find a concrete error or '
         + 'drift from the goal.';
+    case 'needs-verification':
+      return 'The worker delivered a candidate and the native sandbox blocked the registered checks. Ask the operator '
+        + 'to run host verification from this task in DSH Desktop, then wait on the same task or run. Keep downstream '
+        + 'work and acceptance paused until verification passes.';
     case 'ready':
       return 'The run ended and is awaiting host review. Read delegate_result for the diff and evidence; '
         + 'completion is not host acceptance.';
@@ -431,7 +443,8 @@ export function resolveInterruption(observation) {
     // The REAL outcome, not the interruption: `awaiting-host-review` is `ready`, so a
     // completed run still reaches host review. Its own review reason wins over the word
     // `interrupted`, which describes only the ended observation.
-    return { reason: SETTLED_STATE_REASONS[reported], terminal: true, state: reported, kind };
+    const reason = SETTLED_STATE_REASONS[reported];
+    return { reason, terminal: TERMINAL_REASONS.has(reason), state: reported, kind };
   }
   // `observation`: a live record whose observer ended. `unknown`: a missing state, an
   // unrecognized one, or a contradictory live-with-`endedAt` record — never claimed as
@@ -619,6 +632,7 @@ export async function waitForTask(options) {
         observation = await callExecution('observe', {
           taskId,
           waitMs: perRequest,
+          ...(options.progressAware === true ? { progressAware: true } : {}),
           ...(ackFailureEventId === null || ackFailureResult !== undefined
             ? {}
             : { ackFailureEventId }),
@@ -753,14 +767,20 @@ export async function waitForTask(options) {
    * @returns {object} compact answer.
    */
   function answer(reason, observation, facts = {}) {
-    const task = compactTask(observation?.task, {
+    const fullTask = compactTask(observation?.task, {
       interactivePause: reason === 'permission' || reason === 'question',
     });
     // A resolved interruption carries the state and terminal flag its resolution decided;
     // every other answer derives them from the reason and the published task.
     const state = facts.resolved === true
       ? (facts.resolvedState ?? null)
-      : resolvedTaskState(task, reason);
+      : resolvedTaskState(fullTask, reason);
+    // For a non-actionable `wait-limit`, keep only the minimal timing/identity fields in `task`
+    // so repeated soft-timeout waits (e.g. 150 s host limits) do not bloat context with ~3 KB
+    // of unchanged route/monitoring metadata every turn.
+    const task = reason === WAIT_LIMIT_REASON
+      ? compactWaitLimitTask(fullTask, taskId)
+      : fullTask;
     // The repeated-failure diagnostic, when THAT is what the reminder was about. It is
     // what lets a host tell the run progress check from "kept failing the same call",
     // which need different decisions. Only the bounded fields the engine produced travel.
@@ -900,6 +920,23 @@ export async function waitForTask(options) {
   }
 }
 
+export async function waitForRun({ callExecution, runId, waitMs, signal, ackFailureEventId,
+  now = Date.now, sleep = (ms) => new Promise((done) => setTimeout(done, ms)) }) {
+  const deadline = now() + waitMs;
+  while (!signal?.aborted && now() < deadline) {
+    const started = now();
+    const result = await callExecution('observeRun', {
+      runId, waitMs: Math.max(1, Math.min(OBSERVE_WAIT_MS, deadline - now())),
+      ...(ackFailureEventId ? { ackFailureEventId } : {}),
+    }, { signal });
+    if (result.failureAck) ackFailureEventId = undefined;
+    if (result.reason !== 'heartbeat') return result;
+    const cooldown = Math.min(deadline - now(), EARLY_HEARTBEAT_INTERVAL_MS - (now() - started));
+    if (cooldown > 0 && !signal?.aborted) await sleep(cooldown);
+  }
+  return { ok: true, runId, reason: signal?.aborted ? 'interrupted' : 'wait-limit', actionable: false, terminal: false };
+}
+
 /**
  * The reason an observation reported.
  * @param {object} observation - observation answer.
@@ -937,5 +974,25 @@ function failureAnswer(error) {
   };
 }
 
-/** Re-exported so callers can assert the closed vocabulary without importing the server. */
+/**
+ * Minimal task projection for a non-actionable `wait-limit` return.
+ * Keeps identity, state, phase, and timing while dropping unchanged routing/monitoring blocks.
+ * @param {object} task - compacted task view.
+ * @param {string} fallbackTaskId - task id requested by the wait.
+ * @returns {object} minimal wait-limit task summary.
+ */
+function compactWaitLimitTask(task, fallbackTaskId) {
+  const out = {
+    taskId: typeof task?.taskId === 'string' ? task.taskId : fallbackTaskId,
+    state: task?.state ?? null,
+    phase: task?.phase ?? null,
+  };
+  if (typeof task?.elapsedMs === 'number' && Number.isFinite(task.elapsedMs)) out.elapsedMs = task.elapsedMs;
+  if (typeof task?.idleForMs === 'number' && Number.isFinite(task.idleForMs)) out.idleForMs = task.idleForMs;
+  return out;
+}
+
+/**
+ * Re-exported so callers can assert the closed vocabulary without importing the server.
+ */
 export { ACTIONABLE_REASONS, WAIT_LIMIT_REASON };
