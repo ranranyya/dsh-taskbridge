@@ -45,6 +45,11 @@ export const INTEGRATION_TARGETS = Object.freeze([
     adapter: 'integrations/adapters/antigravity-subagent.adapter.md',
     output: 'integrations/targets/antigravity/agents/dsh-taskbridge.md',
   }),
+  Object.freeze({
+    id: 'antigravity-workflow',
+    adapter: 'integrations/adapters/antigravity-review-workflow.py',
+    output: 'integrations/targets/antigravity/workflows/taskbridge-review.py',
+  }),
 ]);
 
 function normalizeLf(text) {
@@ -85,7 +90,8 @@ const CODEX_RULE_SPLITS = {
   },
   '03-dispatch-state-machine:codex-dispatch': {
     reference: [
-      '   - `isolation: "block"` with `decisionRequired: true`',
+      '   - Dirty repository (`PREFLIGHT_DIRTY_REPOSITORY`):',
+      '   - **Single packet vs `start-run`**:',
       '   - `agentTeams`:',
       '   - Task threads:',
     ],

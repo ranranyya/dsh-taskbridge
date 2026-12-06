@@ -11,6 +11,26 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+export function isolatePluginHomes(directory, options = {}) {
+  const overrides = {
+    DSH_HOME: directory,
+    CODEX_HOME: options.codexHome ?? join(directory, 'codex-home'),
+    ANTIGRAVITY_CONFIG_DIR: options.antigravityHome ?? join(directory, 'antigravity-home'),
+    DSH_DELEGATE_DISCOVERY_FILE: '',
+  };
+  const original = Object.entries(overrides).map(([name, value]) => {
+    const previous = process.env[name];
+    process.env[name] = value;
+    return [name, previous];
+  });
+  return () => {
+    for (const [name, value] of original) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  };
+}
+
 /**
  * The native services that own a delegated Session's policy.
  *
@@ -560,6 +580,7 @@ export function fakeGit(table = {}) {
     if (entry === undefined) {
       if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
       if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+      if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
       if (key === 'rev-parse --verify HEAD') return { stdout: 'a'.repeat(40) + '\n', code: 0 };
       return { stdout: '', code: 0 };
     }
@@ -1011,6 +1032,7 @@ export function validSettings(overrides = {}) {
     },
     authorization: { taskGrantTtlSeconds: 900, sessionGrantTtlSeconds: 3600 },
     projectOverrides: overrides.projectOverrides ?? {},
+    execution: overrides.execution ?? { sandboxMode: 'workspace-write' },
     // Omitted unless a test asks for it, so the "document written before this
     // field existed" case is what a plain fixture models — and validation has to
     // fill in the default. When a test DOES pass a block it is forwarded verbatim,

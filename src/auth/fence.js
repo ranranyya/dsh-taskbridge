@@ -2,8 +2,8 @@
 //
 // This module holds only pure predicates. It decides whether a request is even
 // allowed to reach a handler; it never decides that a caller is authorized to
-// dispatch work. Authorization is a separate, server-side grant (see
-// src/auth/grants.js) — an Origin string or a client-supplied boolean is not
+// dispatch work. Authorization is a separate, server-side local switch in DSH
+// settings — an Origin string or a client-supplied boolean is not
 // evidence of anything and is never consulted for a decision.
 
 import { createHash, timingSafeEqual } from 'node:crypto';

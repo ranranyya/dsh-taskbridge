@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, writeFile, rm, access } from 'node:fs/promise
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { taskTitle } from '../src/jobs/title.js';
-import { placeSession, ensureWorkspace } from '../src/runtime/session-placement.js';
+import { placeSession } from '../src/runtime/session-placement.js';
 import {
   runCodexAction,
   refreshKnownAgentTemplate,
@@ -23,39 +23,22 @@ test('titles use the task goal rather than an executor role and preserve Chinese
   assert.equal(Array.from(taskTitle('中'.repeat(70))).length, 48);
 });
 
-test('new workspaces get task titles, existing workspaces retain their name, duplicates get a short suffix', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'taskbridge-names-'));
-  const workspaces = fakeWorkspaceController();
-  try {
-    const first = await ensureWorkspace(workspaces, join(root, 'task-uuid-one'), '制作装备表', 'task-abc123');
-    assert.equal(first.workspaceTitle, '制作装备表');
-    const existing = await ensureWorkspace(workspaces, join(root, 'task-uuid-one'), 'another task', 'task-def456');
-    assert.equal(existing.workspaceTitle, '制作装备表');
-    assert.equal(workspaces.renames.length, 1);
-    const second = await ensureWorkspace(workspaces, join(root, 'task-uuid-two'), '制作装备表', 'task-def456');
-    assert.equal(second.workspaceTitle, '制作装备表 · def456');
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
-
-test('placement carries the title into the native workspace for worktree runs, and keeps project name for shared runs', async () => {
+test('task titles leave the workspace named for its repository', async () => {
   const root = await mkdtemp(join(tmpdir(), 'taskbridge-placement-'));
   const workspaces = fakeWorkspaceController();
   const sessionController = fakeSessionController({ workspaces });
   try {
-    const worktreePlaced = await placeSession(
+    const placement = await placeSession(
       { workspaces, sessionController },
-      { path: join(root, 'wt-1'), title: '修复授权界面', taskId: 'task-123456', isolation: 'worktree' },
+      { path: join(root, 'project'), title: '单次共享任务标题', taskId: 'task-789012' },
     );
-    assert.equal(worktreePlaced.workspaceTitle, '修复授权界面');
-    assert.equal(workspaces.renames.length, 1);
-    assert.equal(workspaces.renames[0].workspaceId, worktreePlaced.workspaceId);
-
-    const sharedPlaced = await placeSession(
+    assert.equal(placement.workspaceTitle, 'TaskBridge · project');
+    const next = await placeSession(
       { workspaces, sessionController },
-      { path: join(root, 'repo-shared'), title: '单次共享任务标题', taskId: 'task-789012', isolation: 'shared' },
+      { path: join(root, 'project'), title: '另一个任务标题', taskId: 'task-789013' },
     );
-    assert.equal(sharedPlaced.workspaceTitle, 'repo-shared');
-    assert.equal(workspaces.renames.length, 1, 'shared-mode runs must not overwrite a newly created project workspace name');
+    assert.equal(next.workspaceId, placement.workspaceId);
+    assert.deepEqual(workspaces.renames.map(({ title }) => title), ['TaskBridge · project']);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

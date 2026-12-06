@@ -1,6 +1,9 @@
 # Antigravity integration contract
 
-Status: implemented in 1.8.0 (updated in 1.9.0 with layered commander core, isolated worktree reuse, per-task safe command approvals, and Flash subagent token boundaries).
+Permission events report the standing Worker sandbox and native request source. Native Auto Review denials and unknown sources use one-call review. See [Worker permissions](worker-permissions.md).
+
+The Antigravity integration was introduced in 1.8.0. In 1.9.6 it uses the shared Git
+checkout and supports silent background waits through the plugin's CLI wrappers.
 
 This document defines the contract between the TaskBridge settings page (**Antigravity integration** tab), the host-side installer (`src/antigravity/installer.js`, `src/antigravity/seam.js`), and the self-contained Antigravity plugin bundle it manages.
 
@@ -14,10 +17,27 @@ plugins/dsh-taskbridge/
 ├── mcp_config.json                 # Plugin-scoped stdio MCP entry (`dsh-taskbridge`)
 ├── assets/logo.svg                 # TaskBridge icon
 ├── skills/dsh-taskbridge/SKILL.md  # Progressive-disclosure commander manual
-└── agents/dsh-taskbridge.md        # Background dispatcher & watcher subagent
+├── agents/dsh-taskbridge.md        # Background dispatcher & watcher subagent
+├── workflows/taskbridge-review.py  # Fixed Flash + CLI background run observer
+└── bin/
+    ├── wait.cmd / wait.sh          # Managed read-only background wait CLI wrapper
+    └── control.cmd / control.sh    # Managed local control CLI wrapper (prereview/host-prereview/pause-run/resume-run)
 ```
 
-TaskBridge **never modifies** `~/.gemini/config/mcp_config.json` or `~/.gemini/config/config.json`. Enabling or disabling the `dsh-taskbridge` plugin inside Antigravity controls the entire bundle (MCP tools, Skill, and Subagent) as one unit.
+TaskBridge **never modifies** `~/.gemini/config/mcp_config.json` or `~/.gemini/config/config.json`. Enabling or disabling the `dsh-taskbridge` plugin inside Antigravity controls the entire bundle (MCP tools, Skill, Subagent, Workflow, and CLI wrappers) as one unit.
+
+Actual managed control wrapper paths (replace the config root when `ANTIGRAVITY_CONFIG_DIR` or `GEMINI_CONFIG_DIR` is set):
+
+- Windows: `%USERPROFILE%\.gemini\config\plugins\dsh-taskbridge\bin\control.cmd`
+- macOS / Linux: `~/.gemini/config/plugins/dsh-taskbridge/bin/control.sh`
+
+Both `bin/control.cmd` and `bin/control.sh` pin the same DSH instance's absolute Node binary, package `dsh-delegate-control.js`, and `DSH_DELEGATE_DISCOVERY_FILE`, and clear any inherited `DSH_DELEGATE_BASE_URL`. On Windows, `control.cmd` forwards `%*` directly so exact argument counts (2 or 3 arguments), stdin JSON payloads, JSON stdout, and exit codes are preserved.
+
+Status reports MCP and wait readiness in `ready` (`plugin.installed && mcp.configured && waitWrapper.configured`) and Flash control wrapper readiness in `flashControlReady` (`ready && controlWrapper.configured`). A customized `control.cmd` or `control.sh` sets `flashControlReady: false` and skips control-wrapper writes during same-instance refresh. A wrapper managed by a different DSH instance requires repair.
+
+The Flash workflow requires a working `python3 >= 3.8` on Antigravity's inherited `PATH`. The Windows Store `WindowsApps\python3.exe` alias can exit with code 9009, and a working `python` alone does not establish `python3` availability. If Python is unavailable, start managed runs with no intermediate prereview and `final: "off"`. Use `bin/wait.cmd --run <runId>` or `bin/wait.sh --run <runId>` for read-only waiting. For a run already waiting on prereview, use the control wrapper to hand the pending candidate to the host.
+
+For v2 managed runs (`reviewPolicy: { final?: "off" | "advisory", reviewerReadyId? }` with per-stage `acceptanceCriteria`), `final` defaults to `"off"` and intermediate `prereview: true` requires a short-lived one-shot readiness handshake registered via the trusted DSH user plane (`POST /api/dsh-delegate/runs/reviewer/ready`) or the local managed `control` CLI (`reviewer-ready`, `reviewer-heartbeat`, `reviewer-revoke`). Local execution-plane handshake verification uses a `0o600` per-activation `reviewer-auth.json` beside `runtime-endpoint.json`; neither `registrationSecret` nor per-run `leaseToken` is ever placed in `runtime-endpoint.json`, MCP outputs, workflow logs, or review prompts.
 
 ## 2. Config directory resolution & link boundaries
 
@@ -39,9 +59,9 @@ TaskBridge **never modifies** `~/.gemini/config/mcp_config.json` or `~/.gemini/c
 ## 4. First-time MCP tool authorization in Antigravity
 
 - Antigravity gates newly installed external MCP tools by default, so the first delegated task prompts for approval on each `delegate_*` call (`delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_review`, etc.).
-- Operators can choose **Always Allow** (or add Permission Grants for `dsh-taskbridge_dsh-taskbridge` in Antigravity Settings) to avoid repeated prompts during routine dispatches. Turning off DSH's master **Allow local MCP calls to DSH delegation** switch still rejects all new submissions immediately, and DSH workers remain inside their configured worktree/sandbox boundaries.
+- Operators can choose **Always Allow** (or add Permission Grants for `dsh-taskbridge_dsh-taskbridge` in Antigravity Settings) to avoid repeated prompts during routine dispatches. The **Allow local MCP calls to DSH delegation** switch still controls TaskBridge admission. Workers execute in the authorized checkout under the DSH sandbox.
 
 ## 5. Layered rule maintenance (source repository)
 
-- Both `integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md` and `integrations/targets/antigravity/agents/dsh-taskbridge.md` (along with `integrations/targets/codex/skills/dsh-taskbridge/SKILL.md`) are generated from the layered single-source definitions under `integrations/core/` (Layer 2 shared commander core: activation redlines, decompose-and-steer planning philosophy, dispatch state machine, pragmatic review) and `integrations/adapters/` (Layer 1 host-specific thin adapters).
+- `integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md`, `integrations/targets/antigravity/agents/dsh-taskbridge.md`, and `integrations/targets/antigravity/workflows/taskbridge-review.py` (along with `integrations/targets/codex/skills/dsh-taskbridge/SKILL.md` and its co-located `rules-reference-<sha256>.md`) are generated from the layered single-source definitions under `integrations/core/` (Layer 2 shared commander core `01–05`: activation redlines, decompose-and-steer planning philosophy, dispatch state machine, pragmatic review, and managed-run frozen criteria & stage prereview) and `integrations/adapters/` (Layer 1 host-specific thin adapters and review workflow).
 - After editing layered sources, run `npm run build:integrations`; `npm run check:integrations` and `tests/integrations-layering.test.js` verify byte-for-byte sync.

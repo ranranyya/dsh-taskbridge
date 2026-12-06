@@ -194,6 +194,56 @@ test('a missing history file is an empty history and creates nothing', async () 
   }
 });
 
+test('a registered check blocked by the sandbox replaces the pending history record', async () => {
+  const dir = await dataDir();
+  try {
+    const store = new HistoryStore(dir);
+    const task = fixtureView();
+    const candidate = 'a'.repeat(64);
+    const syncDigest = 'b'.repeat(64);
+    const environmentDigest = 'c'.repeat(64);
+    const inputsDigest = 'd'.repeat(64);
+    const diagnostic = 'native sandbox could not confirm full check confinement';
+    await store.save({ ...task, state: 'pending', phase: 'created', endedAt: null });
+    await store.save({
+      ...task,
+      state: 'failed',
+      phase: 'failed',
+      diff: {
+        ...task.diff,
+        candidate: { digest: candidate, syncDigest },
+        incremental: { status: 'captured', after: candidate },
+      },
+      error: { code: 'JOB_VERIFICATION_BLOCKED', message: 'registered checks did not confirm the final delivery' },
+      execution: {
+        ...task.execution,
+        outcome: 'failed',
+        verification: {
+          status: 'blocked',
+          snapshot: candidate,
+          checks: [
+            { command: 'node --test value.test.cjs', cwd: '.', status: 'blocked', exitCode: null, diagnostic },
+            { command: 'node --test other.cjs', cwd: '.', status: 'passed', exitCode: 0, environmentDigest, inputsDigest },
+          ],
+        },
+      },
+    });
+    const [row] = await new HistoryStore(dir).load();
+    assert.equal(row.state, 'failed');
+    assert.equal(row.error.code, 'JOB_VERIFICATION_BLOCKED');
+    assert.deepEqual(row.diff.candidate, { digest: candidate, syncDigest });
+    assert.equal(row.diff.incremental.after, candidate);
+    const verification = row.execution.verification;
+    assert.equal(verification.snapshot, candidate);
+    assert.equal(verification.checks[0].exitCode, null);
+    assert.equal(verification.checks[0].diagnostic, diagnostic);
+    assert.equal(verification.checks[1].environmentDigest, environmentDigest);
+    assert.equal(verification.checks[1].inputsDigest, inputsDigest);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test('parallel saves of distinct views all survive and the document stays valid', async () => {
   const dir = await dataDir();
   try {

@@ -29,7 +29,6 @@ import { SessionStore } from '../src/runtime/session-placement.js';
 import { configureDelegatedSession } from '../src/runtime/sandbox.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { USER_PLANE_PREFIX, wrapUserPlaneRoutes } from '../src/http/user-plane.js';
 import {
   cleanup,
@@ -81,20 +80,17 @@ async function harness(options = {}) {
     policyServices: () => services,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth: new AuthorizationRegistry(),
     locks: new WorkspaceLocks(),
     runGit: async () => ({ stdout: '', code: 0 }),
     providerRegistry: { async ensure(providers) { return { routes: new Map(providers.map((p) => [p.id, `${p.id}-native`])) }; } },
     history,
     plans: plans === null ? undefined : plans,
     delegationEnabled: options.delegationEnabled ?? true,
-    authorizationMode: 'switch',
     logger: { info() {}, warn() {} },
   });
 
   const deps = {
     settings,
-    auth: engine.auth,
     engine,
     history,
     ...(plans === null || plans === undefined ? {} : { plans }),
@@ -315,7 +311,6 @@ test('POST /plans answers 503 without a plan store and refuses a method it does 
   try {
     const routes = wrapUserPlaneRoutes({
       settings: null,
-      auth: { revokeAll: () => 0 },
       engine: h2.engine,
       history: null,
       plans: h2.plans,

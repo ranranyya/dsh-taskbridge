@@ -1,22 +1,14 @@
 // Job engine: the only component that can turn a request into model work.
 //
-// Authorization order is fixed and every step can refuse:
-//   1. the caller presents a connection identity and a grant; the grant is
-//      consumed (or, for a session, checked by its exact id) before anything is
-//      read from disk;
-//   2. an immutable effective configuration snapshot is resolved and validated;
-//   3. the concurrency slot is checked, then the source workspace is locked;
-//   4. isolation is honoured (a real worktree) or refused — never downgraded;
-//   5. the execution workspace is locked, audited and baselined;
-//   6. the worker route is confirmed and frozen against one provider
-//      registry snapshot;
-//   7. only then does an agent exist.
+// The local delegation switch gates admission. The engine resolves the source
+// and effective settings, reserves a concurrency slot, and locks and audits the
+// source checkout before confirming the worker route and starting the agent.
 //
 // A job that completes is NOT accepted. It becomes `awaiting-host-review`, and
 // the host decides. Nothing in this module can mark a job approved.
 //
 // Race discipline. A start is not atomic: it awaits path resolution, settings,
-// the provider registry, worktree creation, the audit and routing. Two rules
+// the provider registry, the audit and routing. Two rules
 // apply to every one of those awaits.
 //
 //  1. They are *guarded*: raced against the task's own abort signal and against
@@ -24,20 +16,13 @@
 //     its concurrency slot or its leases forever.
 //  2. They are followed by `assertLive`, which re-checks three independent
 //     facts: the plugin is not disposed, the task's controller is not aborted,
-//     and the authorization still covers exactly this task and this source
-//     workspace.
+//     and delegation is still enabled.
 //
 // The task record (with its controller and its creation sequence) exists before
 // the first await and counts towards `maxParallelism` from that moment. The slot
 // decision is ordered by that sequence, so two concurrent starts cannot both
 // believe they hold the free slot: the older one is admitted, the newer one is
-// refused. Any failure releases the slot and the leases, marks a prepared tree
-// complete (never deleted), and nothing else: a consumed grant is never restored.
-//
-// A task can also stop from the outside: the authorization registry's
-// invalidation subscription aborts matching pending and running tasks
-// immediately, and an internal sweep timer makes expiry effective even when no
-// request arrives to trigger a sweep.
+// refused. Admission failures release the slot and the workspace lease.
 //
 // Terminal states. Exactly one terminal state is recorded per task, and the first
 // one wins: {@link markTerminal} is the only writer, so a late promise, a late
@@ -52,8 +37,8 @@
 // recognised event ({@link onExecutionEvent}): a pending native create is not
 // execution, and no late event overwrites `awaiting-permission` or a terminal phase.
 //
-// Cleanup. Release of a lease, release of the concurrency slot and completion of a
-// prepared tree all happen in {@link finalize}, which is idempotent and runs on
+// Cleanup. The workspace lease and concurrency slot are released in
+// {@link finalize}, which is idempotent and runs on
 // every exit path — successful completion, cancellation, timeout, failure and an
 // admission refusal alike. The one thing it refuses to do is release the workspace
 // (or the slot) of a task whose native executor has not yet confirmed that it
@@ -66,17 +51,16 @@
 // recorded), not merely that the state was written.
 
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS, defaultSettings, LIMITS, MONITORING_DEFAULTS } from '../config/defaults.js';
+import { resolve } from 'node:path';
+import { DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS, defaultSettings, FULL_WORKER_SANDBOX_MODE, LIMITS, MONITORING_DEFAULTS, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 import { redactDeep, redactText } from '../config/redact.js';
-import { resolveEffectiveConfig } from '../config/settings.js';
-import { AUTH_CODES, AuthError } from '../auth/grants.js';
+import { resolveEffectiveConfig, resolveWorkerSandboxMode } from '../config/settings.js';
 import { CHECKPOINTS, TaskMonitor, isPublicReason, terminalReason } from './activity.js';
 import { resolveRoute } from '../model/routing.js';
 import { PROVIDER_SET_CODES, managedProvidersOf } from '../model/providers.js';
 import { RUN_OUTCOMES, RunError, SessionPlacementRefusal, diagnostic, runAgent } from '../runtime/agent-runner.js';
 import { PermissionBridge, PermissionError, PERMISSION_CODES } from '../runtime/permissions.js';
 import { QuestionBridge, QuestionError, QUESTION_CODES } from '../runtime/questions.js';
-import { DELEGATE_SANDBOX_MODE } from '../runtime/sandbox.js';
 import { rememberSession, SESSION_CODES } from '../runtime/session-placement.js';
 import {
   continuationIdentityOf,
@@ -89,9 +73,10 @@ import {
 import { taskTitle } from './title.js';
 import { MAX_PLAN_DEPTH } from './plan-store.js';
 import { buildWorkerPrompt } from '../runtime/worker-prompt.js';
-import { captureBaseline, captureDiff } from '../workspace/audit.js';
-import { LOCK_CODES, LOCK_MODES, WorkspaceError, resolveWorkspacePath } from '../workspace/locks.js';
-import { SOURCE_SYNC_REASONS, syncWorktreeToSource } from '../workspace/sync-source.js';
+import { AUDIT_CODES, captureBaseline, captureContentSnapshot, captureDiff, compareContentSnapshots } from '../workspace/audit.js';
+import { LOCK_CODES, WorkspaceError, resolveWorkspacePath } from '../workspace/locks.js';
+import { checkoutPreflight } from '../workspace/preflight.js';
+import { tryArchiveHostSession } from './record-cleanup.js';
 import {
   REVIEW_NOTE_MAX_CHARS,
   normalizeReviewNote,
@@ -99,18 +84,30 @@ import {
   reviewNoteOverflow,
 } from './review-note.js';
 import { TASK_DESCRIPTION_FIELDS, canonicalTaskDescription } from './task-descriptions.js';
+import { executionIdentity, REQUEST_RETENTION_MS, validExecutionId } from './execution-control.js';
+import { deferProviderProbe, isProviderBlocked } from '../runtime/provider-failure.js';
+import { captureBaselineConfigSnapshot } from '../runtime/permission-policy.js';
+import {
+  canVerifyOnHost, executeHostVerificationPlan, executeVerificationPlan, normalizeVerificationPlan,
+  validateVerificationPlanPolicy, verificationEnvironmentFor,
+} from '../runtime/verification.js';
 
 /** Task lifecycle states. `awaiting-host-review` is terminal for this plugin. */
+/** Server-internal marker proving a task was submitted by RunCoordinator, not an external caller. */
+export const MANAGED_RUN_MARKER = Symbol('taskbridge.managedRun');
+export const MANAGED_RUN_SANDBOX_CEILING = Symbol('taskbridge.managedRunSandboxCeiling');
+
 export const TASK_STATES = Object.freeze({
   pending: 'pending',
   running: 'running',
+  awaitingHostVerification: 'awaiting-host-verification',
   awaitingHostReview: 'awaiting-host-review',
   failed: 'failed',
   cancelled: 'cancelled',
 });
 
 /** Terminal states: a task in one of these may not be driven again. */
-const TERMINAL = new Set([TASK_STATES.awaitingHostReview, TASK_STATES.failed, TASK_STATES.cancelled]);
+const TERMINAL = new Set([TASK_STATES.awaitingHostVerification, TASK_STATES.awaitingHostReview, TASK_STATES.failed, TASK_STATES.cancelled]);
 
 /** States that occupy a concurrency slot. */
 const LIVE = new Set([TASK_STATES.pending, TASK_STATES.running]);
@@ -119,22 +116,14 @@ const LIVE = new Set([TASK_STATES.pending, TASK_STATES.running]);
 export const JOB_CODES = Object.freeze({
   notAuthorized: 'JOB_NOT_AUTHORIZED',
   taskNotFound: 'JOB_TASK_NOT_FOUND',
-  taskTerminal: 'JOB_TASK_TERMINAL',
   promptRequired: 'JOB_PROMPT_REQUIRED',
   promptTooLarge: 'JOB_PROMPT_TOO_LARGE',
   workspaceRequired: 'JOB_WORKSPACE_REQUIRED',
   noProviders: 'JOB_NO_PROVIDERS',
   providerRegistry: 'JOB_PROVIDER_REGISTRY_REQUIRED',
-  isolationRefused: 'JOB_ISOLATION_REFUSED',
   auditUnavailable: 'JOB_AUDIT_UNAVAILABLE',
   routingRefused: 'JOB_ROUTING_REFUSED',
-  // The directory a job needs is already held by another job. Reported in exactly
-  // two situations, both of which mean "this submission would have changed bytes the
-  // other job owns": another job is running in the SAME directory (shared
-  // isolation, or the same managed tree for a continuation), or another job is
-  // writing to the source checkout this submission wanted to write to as well.
-  // Two ISOLATED runs of one source are NOT one of them: they prepare their trees
-  // one at a time and then run in separate checkouts (see {@link JobEngine#admit}).
+  // The checkout is held by another task, review or verification.
   busy: 'JOB_WORKSPACE_BUSY',
   concurrency: 'JOB_CONCURRENCY_LIMIT',
   cancelled: 'JOB_CANCELLED',
@@ -144,6 +133,7 @@ export const JOB_CODES = Object.freeze({
   internal: 'JOB_INTERNAL',
   timeout: 'JOB_TIMEOUT',
   executionFailed: 'JOB_EXECUTION_FAILED',
+  localExecutionBlocked: 'JOB_LOCAL_EXECUTION_BLOCKED',
   noOutput: 'JOB_NO_OUTPUT',
   // Distinct from `noOutput`: the model was asked and stopped because it ran out
   // of its own output budget. The task may still have produced a change, so the
@@ -160,10 +150,6 @@ export const JOB_CODES = Object.freeze({
   // fail-closed: the run is refused rather than turned into a new conversation the
   // caller did not ask for. `details.session` carries the specific `SESSION_*` code.
   continuationRefused: 'JOB_CONTINUATION_REFUSED',
-  // A pending per-call permission request the worker is waiting on. The task is
-  // still `running`; the PHASE says it is waiting for the commander's decision.
-  // `waitingForPermission` is not a terminal state and is not a failure.
-  permissionPending: 'JOB_PERMISSION_PENDING',
   // Host review (delivery acceptance). These are refusals of the REVIEW verb, not new
   // task states: the task keeps `awaiting-host-review` and its underlying outcome.
   //  * notReviewable: the task is not waiting for review (still running, failed,
@@ -186,14 +172,11 @@ export const JOB_CODES = Object.freeze({
   planStoreUnavailable: 'JOB_PLAN_STORE_UNAVAILABLE',
 });
 
-/** Default interval of the internal authorization sweep. */
-const DEFAULT_SWEEP_INTERVAL_MS = 1000;
-
 /**
  * Bound on preflight before a task's own execution budget is known.
  *
- * Preflight is admission work — path resolution, routing, the source lock, a
- * worktree, provider leases — and it must be bounded by SOMETHING, or a hung native
+ * Preflight is admission work: path resolution, routing, the source lock and
+ * provider leases. It must be bounded, or a hung native
  * service would hold a concurrency slot and a workspace lease forever. This is a
  * FIXED internal bound and deliberately not the operator's old `worker.timeoutSeconds`:
  * that field no longer limits a run, so it must not quietly limit admission either.
@@ -229,18 +212,6 @@ const MAX_PLAUSIBLE_START_SKEW_MS = 24 * 60 * 60 * 1000;
  * either of those already waited at least as long as this gate can take.
  */
 const NATIVE_SETTLE_TIMEOUT_MS = SETTLE_TIMEOUT_MS;
-
-/**
- * How long an ISOLATED submission waits for its turn to prepare a Git worktree.
- *
- * Two isolated runs of one source repository share only Git's administrative area,
- * so the creation step is serialised while the runs themselves are not. That wait
- * is charged to the same preflight budget every admission step already has
- * (`preflightTimeoutMs`, and the task's own execution budget once known), so this
- * value only bounds a queue entry whose wait has no other bound: a caller that
- * abandons its start must not leave its place in the queue held forever.
- */
-const PREPARATION_QUEUE_LIMIT_MS = DEFAULT_PREFLIGHT_TIMEOUT_MS;
 
 /**
  * Bound on one durable history write.
@@ -354,6 +325,7 @@ export const OBSERVE_TASK_REASONS = Object.freeze({
   // distinct reason from `permission` because answering it grants NOTHING: the
   // commander answers, and any widening still needs its own approval request.
   question: 'question',
+  needsVerification: 'needs-verification',
   ready: 'ready',
   failed: 'failed',
   cancelled: 'cancelled',
@@ -397,20 +369,19 @@ export class JobError extends Error {
 
 /**
  * Task engine. Holds at most a bounded number of live tasks in memory. Terminal
- * records are persisted to an optional `HistoryStore`; nothing is read back to
- * decide anything, so a restart begins with no tasks and no authorization.
+ * records are persisted to an optional `HistoryStore` for review and explicit
+ * continuations.
  */
 export class JobEngine {
   /**
    * @param {object} deps - native services and plugin components:
-   *   `agents`, `agentPresets`, `sessions`, `llm`, `settings`, `auth`, `locks`,
+   *   `agents`, `agentPresets`, `sessions`, `llm`, `settings`, `locks`,
    *   `runGit`, optional `ensureRoutes` (the entry point's full-snapshot seam:
    *   `(settings) => Promise<Map<publicId, nativeRoute>>`, which publishes the
    *   adapter snapshot *and* registers the native routes in one transaction),
    *   optional `providerRegistry` (`{ ensure(providers) }`, the route-only
-   *   registration used as the fallback seam), optional `worktrees` (a
-   *   `WorktreeManager`), optional `history` (a `HistoryStore`), optional
-   *   `sweepIntervalMs`, optional `preflightTimeoutMs` (a bound for preflight
+   *   registration used as the fallback seam), optional `history` (a
+   *   `HistoryStore`), optional `preflightTimeoutMs` (a bound for preflight
    *   steps that run before the worker timeout is known),
    *   `allowLegacyProviderRoutes` (tests only: use the profile id as the native
    *   route when neither seam is present), and the optional observation seams
@@ -420,25 +391,23 @@ export class JobEngine {
   constructor(deps) {
     this.deps = deps;
     this.settings = deps.settings;
-    this.auth = deps.auth;
     this.locks = deps.locks;
-    // Durable job history. Optional injection: the engine persists the public
-    // view it already computed for a terminal task and never reads history back
-    // to decide anything. Startup history belongs to whoever constructs the
-    // store, so a restart reports its own `interrupted` records instead of this
-    // engine resurrecting tasks it never admitted.
+    // The history store projects durable task evidence and marks interrupted
+    // records on startup.
     this.history = deps?.history ?? null;
+    this.executionControl = deps?.executionControl ?? null;
+    this.submissions = new Map();
+    this.pausedRuns = new Map();
+    this.providerBlocks = new Map();
+    this.providerProbes = new Map();
+    this.runPauseOperations = new Map();
     this.plans = deps?.plans ?? null;
     this.tasks = new Map();
     this.cleanupIds = new Set();
+    this.hostVerificationExecutions = new Map();
     this.aborted = false;
-    this.sweepTimer = null;
-    this.unsubscribe = null;
     this.sequence = 0;
-    // The new control plane uses one persisted switch. Legacy grant mode stays
-    // available when this is false so existing clients can be upgraded safely.
     this.delegationEnabled = deps?.delegationEnabled === true;
-    this.authorizationMode = deps?.authorizationMode === 'switch' ? 'switch' : 'grants';
     const configuredPreflight = Number(deps?.preflightTimeoutMs);
     this.preflightTimeoutMs = Number.isFinite(configuredPreflight) && configuredPreflight > 0
       ? configuredPreflight
@@ -479,81 +448,17 @@ export class JobEngine {
     // entry it belongs to, so a global counter is enough and cannot wrap into confusion
     // with a task's own numbering.
     this.reviewSeq = 0;
-    // Git preparation turns, keyed by source repository. Isolated runs of one source
-    // share Git's administrative area, so their creation step is serialised while the
-    // runs are not; see {@link withPreparationTurn}. Live entries only: an abandoned
-    // waiter is removed from the queue when it gives up.
-    this.preparationTurns = new Map();
-    this.listen();
-  }
-
-  /**
-   * Subscribe to authorization invalidation and start the internal sweep.
-   *
-   * Two mechanisms, because they answer different questions. The subscription is
-   * what makes an operator's revoke an actual cancellation; the timer is what
-   * makes an expiry effective when no authenticated request arrives to trigger a
-   * sweep. Both are idempotent and both are removed on dispose.
-   * @returns {void}
-   */
-  listen() {
-    if (this.unsubscribe === null && typeof this.auth?.subscribe === 'function') {
-      try {
-        this.unsubscribe = this.auth.subscribe((event) => this.onAuthorizationInvalidated(event));
-      } catch {
-        // An authorization registry that refuses subscribers leaves the engine
-        // with one fewer notification path; the per-phase rechecks still hold.
-        this.unsubscribe = null;
-      }
-    }
-    if (this.sweepTimer === null && typeof this.auth?.sweep === 'function') {
-      const configured = Number(this.deps?.sweepIntervalMs);
-      const interval = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_SWEEP_INTERVAL_MS;
-      this.sweepTimer = setInterval(() => {
-        try {
-          this.auth.sweep();
-        } catch {
-          // A sweep failure must not kill the timer; the next tick retries.
-        }
-      }, interval);
-      this.sweepTimer.unref?.();
-    }
-  }
-
-  /**
-   * Stop the subscription and the sweep timer. Called from {@link dispose}.
-   * @returns {void}
-   */
-  stopListening() {
-    if (this.sweepTimer !== null) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
-    if (this.unsubscribe !== null) {
-      try {
-        this.unsubscribe();
-      } catch {
-        // Unsubscribe is idempotent by contract; a throw is not actionable.
-      }
-      this.unsubscribe = null;
-    }
   }
 
   /**
    * Report whether delegation may run at all right now.
-   * @returns {{ authorized: boolean, reason: string | null }} current posture.
+   * @returns {{ authorized: boolean, reason: string | null, mode?: 'switch' }} current posture.
    */
   posture() {
     if (this.aborted) return { authorized: false, reason: 'the plugin has been disposed' };
-    if (this.authorizationMode === 'switch') {
-      return this.delegationEnabled === true
-        ? { authorized: true, reason: null, mode: 'switch' }
-        : { authorized: false, reason: 'delegation is disabled', mode: 'switch' };
-    }
-    if (this.auth.isDelegationAuthorized() !== true) {
-      return { authorized: false, reason: 'no live delegation authorization exists' };
-    }
-    return { authorized: true, reason: null };
+    return this.delegationEnabled === true
+      ? { authorized: true, reason: null, mode: 'switch' }
+      : { authorized: false, reason: 'delegation is disabled', mode: 'switch' };
   }
 
   /** Toggle the DSH-side master switch and stop live work when it is disabled. */
@@ -562,6 +467,7 @@ export class JobEngine {
     const changed = this.delegationEnabled !== next;
     this.delegationEnabled = next;
     if (changed && next === false) {
+      for (const verification of this.hostVerificationExecutions.values()) verification.controller.abort();
       for (const task of this.tasks.values()) {
         if (!TERMINAL.has(task.state)) this.abortTask(task, 'delegation-disabled');
       }
@@ -574,23 +480,375 @@ export class JobEngine {
    *
    * The task record (and its controller) is created before the first await, so
    * the request occupies a concurrency slot from the moment it is accepted and a
-   * cancellation or revocation can reach it while it is still resolving paths.
+   * cancellation can reach it while it is still resolving paths.
    * A preflight deadline is armed at the same moment and cleared on every exit,
    * so a native service that never settles costs a bounded wait instead of a
    * permanent slot.
    *
-   * The authorization is consumed before any other side effect, so a failure
-   * later in the pipeline still costs the caller its grant. That is deliberate:
-   * a grant authorizes one attempt at one task, not a free retry loop. A retry is
-   * a new `start` with a new grant; a consumed grant is never restored.
-   * @param {object} request - `connectionId`, `grantId`, `workspacePath`, `prompt`, `overrides`,
-   *   `authorization` (`'task'` consumes a single-use grant, `'session'` checks the named live session grant),
+   * @param {object} request - `workspacePath`, `prompt`, `overrides`,
    *   and optional `continueFromTaskId` (this submission is a follow-up to that named
    *   delegated task and must continue exactly its DSH thread) plus optional
    *   `goalDescription` (<= 2000 Unicode code points, trimmed; refused before side effects).
    * @returns {Promise<object>} the created task view.
    */
   async start(request) {
+    const requestId = request?.requestId;
+    const runId = request?.runId;
+    const owner = 'local-mcp';
+    if (runId !== undefined && !validExecutionId(runId)
+      || requestId !== undefined && !validExecutionId(requestId)) {
+      throw new JobError('JOB_REQUEST_ID_INVALID', 'requestId and runId must be bounded execution identifiers');
+    }
+    if ((requestId !== undefined || runId !== undefined) && !this.executionControl) {
+      throw new JobError('JOB_EXECUTION_CONTROL_UNAVAILABLE', 'durable execution control is unavailable');
+    }
+    let verificationPlan;
+    try {
+      verificationPlan = normalizeVerificationPlan(request?.verificationPlan);
+    } catch (error) {
+      throw new JobError('JOB_VERIFICATION_PLAN_INVALID', error.message);
+    }
+    request = { ...request, verificationPlan };
+    if (requestId === undefined) return await this.startTask(request);
+
+    const workspace = typeof request.workspacePath === 'string'
+      ? lockKeyOf(resolve(request.workspacePath.trim())) : null;
+    const identity = executionIdentity(workspace, request.prompt?.trim?.(),
+      request.title?.trim?.() || null, request.goalDescription?.trim?.() || null,
+      sanitizeOverrides(request.overrides), request.continueFromTaskId?.trim?.() || null,
+      request.planNodeId?.trim?.() || null,
+      request.parentNodeId?.trim?.() || null, 'switch',
+      runId, request.autoPreflight === true, verificationPlan,
+      ...(request.previousStage ? [request.previousStage] : []));
+    const key = executionIdentity(owner, requestId);
+    const pending = this.submissions.get(key);
+    if (pending !== undefined) {
+      this.assertSubmissionIdentity(pending, identity);
+      return await pending.result;
+    }
+    const result = this.startKeyedTask(key, identity, owner, request);
+    this.submissions.set(key, { identity, result });
+    try {
+      return await result;
+    } finally {
+      this.submissions.delete(key);
+    }
+  }
+
+  assertSubmissionIdentity(record, identity) {
+    if (record.identity !== identity) {
+      throw new JobError('JOB_REQUEST_ID_CONFLICT', 'requestId was already used with different execution parameters');
+    }
+  }
+
+  async startKeyedTask(key, identity, owner, request) {
+    const now = this.clock();
+    const existing = await this.executionControl.read((state) => state.requests[key]);
+    if (existing && existing.at + REQUEST_RETENTION_MS > now) {
+      this.assertSubmissionIdentity(existing, identity);
+      if (existing.refusal) {
+        throw new JobError(existing.refusal.code, existing.refusal.message, existing.refusal.details);
+      }
+      const live = this.tasks.get(existing.taskId);
+      if (live !== undefined) return this.view(live);
+      const stored = await this.storedTaskRow(existing.taskId, owner);
+      if (stored !== null) return this.historyViewOf(stored);
+      return { taskId: existing.taskId, state: 'interrupted', phase: 'submission-unconfirmed',
+        ...(request.runId === undefined ? {} : { runId: request.runId }) };
+    }
+
+    const taskId = `task-${randomUUID()}`;
+    let reserved = false;
+    return await this.startTask(request, taskId, async () => {
+      await this.executionControl.update((state) => {
+        state.requests[key] = { identity, owner, taskId, at: now };
+      }, now);
+      reserved = true;
+    }, key).catch(async (error) => {
+      // Admission refusals are replayable even after display history is rotated.
+      if (reserved) {
+        const refusal = this.admissionError(error);
+        await this.executionControl.update((state) => {
+          if (state.requests[key]?.taskId === taskId) {
+            state.requests[key].refusal = { code: refusal.code, message: refusal.message,
+              details: redactDeep(refusal.details ?? {}) };
+          }
+        }, this.clock());
+      }
+      throw error;
+    });
+  }
+
+  async reconcileSubmission(owner, taskId, confirmation = undefined) {
+    if (!this.executionControl || !validExecutionId(taskId)) {
+      throw new JobError('JOB_REQUEST_ID_INVALID', 'a TaskBridge taskId is required');
+    }
+    const match = await this.executionControl.read((state) => Object.entries(state.requests).find(([, entry]) =>
+      entry.owner === owner && entry.taskId === taskId && entry.at + REQUEST_RETENTION_MS > this.clock()));
+    if (!match) throw new JobError(JOB_CODES.taskNotFound, 'no such reserved task');
+    const [key, reservation] = match;
+    const live = this.tasks.get(taskId);
+    const known = await this.storedTaskRow(taskId, owner);
+    const session = await this.deps.sessionStore?.get(taskId);
+    const phase = live?.phase ?? known?.phase ?? 'submission-unconfirmed';
+    if (confirmation !== undefined) {
+      if (confirmation.nativeStopped !== true || typeof confirmation.note !== 'string' || !confirmation.note.trim()
+        || (phase !== 'submission-unconfirmed' && phase !== 'submission-retired') || live) {
+        throw new JobError('JOB_SUBMISSION_RECONCILE_REFUSED', 'retirement requires an unconfirmed submission and verified native stop');
+      }
+      await this.executionControl.update((state) => {
+        const entry = state.requests[key];
+        if (!entry || entry.taskId !== taskId || entry.receipt || entry.refusal) {
+          throw new JobError('JOB_SUBMISSION_RECONCILE_REFUSED', 'reservation evidence changed');
+        }
+        entry.resolution ??= { at: this.clock(), note: diagnostic(confirmation.note, 250) };
+      });
+      return { taskId, phase: 'submission-retired', recorded: true };
+    }
+    return { taskId, phase, state: live?.state ?? known?.state ?? 'interrupted',
+      nativeStopped: live?.native?.settled === true || known?.nativeStopped === true ? true : null,
+      sessionId: session?.sessionId ?? known?.sessionId ?? null,
+      workspaceId: session?.workspaceId ?? known?.workspaceId ?? null,
+      reservedAt: reservation.at };
+  }
+
+  async assertRunActive(owner, runId) {
+    if (runId === undefined) return;
+    await this.executionControl.read(() => undefined);
+    this.assertKnownRunActive(owner, runId);
+  }
+
+  assertKnownRunActive(owner, runId) {
+    const key = executionIdentity(owner, runId);
+    const at = this.pausedRuns.get(key) ?? this.executionControl.pausedAt(key);
+    if (at !== undefined) {
+      throw new JobError('JOB_RUN_PAUSED', 'this run has been paused', { runId });
+    }
+  }
+
+  async pauseRun(owner, runId) {
+    if (!validExecutionId(runId)) throw new JobError('JOB_REQUEST_ID_INVALID', 'runId is invalid');
+    if (!this.executionControl) throw new JobError('JOB_EXECUTION_CONTROL_UNAVAILABLE', 'execution control is unavailable');
+    const key = executionIdentity(owner, runId);
+    const existing = this.runPauseOperations.get(key);
+    if (existing) return await existing;
+    const at = this.clock();
+    this.pausedRuns.set(key, at);
+    const operation = this.stopRun(owner, runId, key, at);
+    this.runPauseOperations.set(key, operation);
+    try {
+      return await operation;
+    } finally {
+      this.runPauseOperations.delete(key);
+    }
+  }
+
+  isRunPausing(key) {
+    return this.runPauseOperations.has(key);
+  }
+
+  async captureWorkspaceSnapshot(workspacePath) {
+    return await captureContentSnapshot(this.deps, workspacePath);
+  }
+
+  async stopRun(owner, runId, key, at) {
+    let pause;
+    let verifications;
+    try {
+      const initialTasks = [...this.tasks.values()].filter((task) => task.connectionId === owner && task.runId === runId);
+      verifications = [...this.hostVerificationExecutions.values()]
+        .filter((verification) => verification.owner === owner && verification.runId === runId);
+      for (const verification of verifications) verification.controller.abort();
+      pause = await this.executionControl.update((state) => {
+        const previous = state.pauses[key];
+        if (typeof previous === 'number') return null;
+        const activeTaskIds = initialTasks
+          .filter((task) => !task.cleanupSettled || (task.native.started && !task.native.settled))
+          .map((task) => task.taskId);
+        let record;
+        if (previous && previous.resumedAt === undefined) {
+          record = previous;
+          const mergedIds = new Set(Array.isArray(record.taskIds) ? record.taskIds : []);
+          for (const id of activeTaskIds) mergedIds.add(id);
+          record.taskIds = [...mergedIds];
+        } else {
+          record = (state.pauses[key] = {
+            at,
+            pauseId: randomUUID(),
+            taskIds: activeTaskIds,
+          });
+        }
+        const managed = state.runs[key];
+        if (managed && managed.status !== 'paused' && managed.status !== 'blocked') {
+          managed.pausedFrom = managed.status;
+          managed.status = 'paused';
+          managed.pauseId = record.pauseId;
+          managed.version = (managed.version ?? 1) + 1;
+          managed.updatedAt = at;
+        }
+        return record;
+      }, at, { lifecycle: true });
+    } finally {
+      this.pausedRuns.delete(key);
+    }
+    this.deps.runCoordinator?.notifyChange?.(key);
+    if (pause === null) return { runId, pauseId: null, stopped: false, tasks: [], reason: 'legacy-stop-unconfirmed' };
+    if (pause.receipt) return pause.receipt;
+    // Re-scan live tasks after persisting the pause so any task that registered right as pause
+    // began is also captured and cancelled before declaring native stop confirmed.
+    const currentTasks = [...this.tasks.values()].filter((task) => task.connectionId === owner && task.runId === runId);
+    const taskIdSet = new Set(Array.isArray(pause.taskIds) ? pause.taskIds : []);
+    let addedLateTask = false;
+    for (const task of currentTasks) {
+      if ((!task.cleanupSettled || (task.native.started && !task.native.settled)) && !taskIdSet.has(task.taskId)) {
+        taskIdSet.add(task.taskId);
+        addedLateTask = true;
+      }
+    }
+    const allTaskIds = [...taskIdSet];
+    if (addedLateTask) {
+      await this.executionControl.update((state) => {
+        if (state.pauses[key]?.pauseId === pause.pauseId) state.pauses[key].taskIds = allTaskIds;
+      }, this.clock(), { lifecycle: true });
+    }
+    const pending = allTaskIds.map((taskId) => this.tasks.get(taskId)).filter(Boolean);
+    await Promise.allSettled(pending.map((task) => this.cancel(task.taskId, 'run-paused')));
+    const settledTasks = [...this.tasks.values()].filter((task) => task.connectionId === owner && task.runId === runId);
+    const verificationStopped = verifications.length === 0 || await raceOutcome(
+      Promise.all(verifications.map((verification) => verification.done)), NATIVE_SETTLE_TIMEOUT_MS,
+    ) !== REVIEW_OUTCOME_TIMEOUT;
+    const known = new Map(settledTasks.map((task) => [task.taskId, {
+      taskId: task.taskId,
+      state: task.state,
+      stopped: task.cleanupSettled === true && (!task.native.started || task.native.settled),
+    }]));
+    const receipt = { runId, pauseId: pause.pauseId,
+      stopped: verificationStopped && allTaskIds.every((taskId) => known.get(taskId)?.stopped),
+      tasks: [...known.values(), ...allTaskIds.filter((taskId) => !known.has(taskId))
+        .map((taskId) => ({ taskId, state: 'unknown', stopped: false }))] };
+    if (receipt.stopped) {
+      await this.executionControl.update((state) => {
+        if (state.pauses[key]?.pauseId === pause.pauseId) state.pauses[key].receipt = receipt;
+      }, this.clock(), { lifecycle: true });
+      this.deps.runCoordinator?.notifyChange?.(key);
+    }
+    return receipt;
+  }
+
+  hasPendingSubmission(owner, requestId) {
+    if (!requestId) return false;
+    return this.submissions.has(executionIdentity(owner, requestId));
+  }
+
+  liveTask(taskId) {
+    return this.tasks.get(taskId) ?? null;
+  }
+
+  liveTasksForRun(owner, runId) {
+    return [...this.tasks.values()]
+      .filter((task) => task.connectionId === owner && task.runId === runId)
+      .map((task) => ({
+        taskId: task.taskId,
+        state: task.state,
+        stopped: task.cleanupSettled === true && (!task.native.started || task.native.settled),
+      }));
+  }
+
+  async markHistoryManagedRun(taskId, owner) {
+    if (!this.history || typeof this.history.update !== 'function') return false;
+    const row = await this.storedTaskRow(taskId, owner).catch(() => null);
+    if (!row || row.managedRun === true) return false;
+    await this.history.update(taskId, (latest) => (
+      latest.managedRun === true ? latest : { ...latest, managedRun: true }
+    )).catch(() => {});
+    return true;
+  }
+
+  async resumeRun(owner, runId, pauseId) {
+    if (!validExecutionId(runId) || !validExecutionId(pauseId)) {
+      throw new JobError('JOB_REQUEST_ID_INVALID', 'runId and pauseId are required');
+    }
+    if (!this.executionControl) throw new JobError('JOB_EXECUTION_CONTROL_UNAVAILABLE', 'execution control is unavailable');
+    const key = executionIdentity(owner, runId);
+    const hasManagedRun = await this.executionControl.read((state) => Boolean(state.runs[key]));
+    if (hasManagedRun && typeof this.deps.runCoordinator?.resume === 'function') {
+      return await this.deps.runCoordinator.resume(owner, runId, pauseId);
+    }
+    return await this.executionControl.update((state) => {
+      const pause = state.pauses[key];
+      if (this.runPauseOperations.has(key) || pause?.pauseId !== pauseId || pause.receipt?.stopped !== true) {
+        throw new JobError('JOB_RUN_STOP_UNCONFIRMED', 'this pause has no confirmed native stop', { runId });
+      }
+      const repeated = pause.resumedAt !== undefined;
+      pause.resumedAt ??= this.clock();
+      return { runId, pauseId, resumed: true, ...(repeated ? { repeated: true } : {}) };
+    }, this.clock(), { lifecycle: true });
+  }
+
+  async assertProviderAvailable(providerId, model, task = null) {
+    const key = executionIdentity(providerId, model);
+    const stored = await this.executionControl?.read((state) => state.routes[key]);
+    const failure = this.providerBlocks.get(key) ?? stored;
+    if (failure?.retryAllowedAt > this.clock() || this.providerProbes.has(key)) {
+      throw new JobError('JOB_PROVIDER_BLOCKED', 'the configured provider and model are temporarily blocked', { providerFailure: failure });
+    }
+    if (task && failure) {
+      this.providerProbes.set(key, task.taskId);
+      task.providerProbe = { key, failure };
+    }
+  }
+
+  async knownWorkerRoute() {
+    if (!this.executionControl) return null;
+    const { worker } = await this.settings.read();
+    if (!worker?.providerId || !worker?.model) return null;
+    const key = executionIdentity(worker.providerId, worker.model);
+    const failure = this.providerBlocks.get(key) ?? await this.executionControl.read((state) => state.routes[key]);
+    return { providerId: worker.providerId, model: worker.model,
+      state: this.providerProbes.has(key) ? 'probe-running' : failure?.retryAllowedAt > this.clock() ? 'blocked' : 'unknown',
+      ...(failure ? { providerFailure: failure } : {}) };
+  }
+
+  async rememberProviderBlock(task, failure) {
+    if (!isProviderBlocked(failure)) return;
+    const key = executionIdentity(task.effective.worker.providerId, task.route.model);
+    this.providerBlocks.set(key, failure);
+    try {
+      await this.executionControl?.update((state) => { state.routes[key] = failure; }, this.clock());
+    } catch (error) {
+      this.deps.logger?.warn?.('dsh-delegate: provider block could not be persisted', diagnostic(error?.message ?? error, 200));
+    }
+  }
+
+  async finishProviderProbe(task, successful, providerFailure = null) {
+    const probe = task.providerProbe;
+    if (!probe || this.providerProbes.get(probe.key) !== task.taskId) return;
+    try {
+      if (successful) {
+        await this.executionControl?.update((state) => {
+          if (state.routes[probe.key]?.retryAllowedAt === probe.failure.retryAllowedAt) delete state.routes[probe.key];
+        }, this.clock());
+        if (this.providerBlocks.get(probe.key) === probe.failure) this.providerBlocks.delete(probe.key);
+      } else {
+        const now = this.clock();
+        const deferred = deferProviderProbe(probe.failure, providerFailure, now);
+        const current = this.providerBlocks.get(probe.key);
+        if (deferred && (current === undefined || current === probe.failure)) {
+          this.providerBlocks.set(probe.key, deferred);
+          await this.executionControl?.update((state) => {
+            const stored = state.routes[probe.key];
+            if (!stored || stored.retryAllowedAt === probe.failure.retryAllowedAt) state.routes[probe.key] = deferred;
+          }, now);
+        }
+      }
+    } catch (error) {
+      this.deps.logger?.warn?.('dsh-delegate: provider recovery could not be persisted', diagnostic(error?.message ?? error, 200));
+    } finally {
+      this.providerProbes.delete(probe.key);
+    }
+  }
+
+  async startTask(request, taskId = undefined, reserve = undefined, requestKey = undefined) {
     const posture = this.posture();
     if (!posture.authorized) {
       throw new JobError(JOB_CODES.notAuthorized, posture.reason ?? 'delegation is not authorized', {});
@@ -613,25 +871,6 @@ export class JobEngine {
       });
     }
     const continueFromTaskId = typeof rawContinuation === 'string' ? rawContinuation.trim() : '';
-    const rawReuseWorktree = request?.reuseWorktreeFromTaskId;
-    if (rawReuseWorktree !== undefined && rawReuseWorktree !== null && typeof rawReuseWorktree !== 'string') {
-      throw new JobError(JOB_CODES.isolationRefused, 'reuseWorktreeFromTaskId must be a task id string', {
-        field: 'reuseWorktreeFromTaskId',
-        requestedType: typeof rawReuseWorktree,
-      });
-    }
-    const reuseWorktreeFromTaskId = typeof rawReuseWorktree === 'string' ? rawReuseWorktree.trim() : '';
-    if (continueFromTaskId !== '' && reuseWorktreeFromTaskId !== '') {
-      throw new JobError(
-        JOB_CODES.isolationRefused,
-        'continueFromTaskId and reuseWorktreeFromTaskId cannot be combined; continueFromTaskId already reuses the parent worktree',
-        {
-          continueFromTaskId,
-          reuseWorktreeFromTaskId,
-          cause: 'WORKTREE_REUSE_CONFLICT',
-        },
-      );
-    }
     const rawPlanNodeId = request?.planNodeId;
     if (rawPlanNodeId !== undefined && typeof rawPlanNodeId !== 'string') {
       throw new JobError(JOB_CODES.planRefInvalid, 'planNodeId must be a string', {
@@ -649,7 +888,6 @@ export class JobEngine {
     }
     const parentNodeId = typeof rawParentNodeId === 'string' ? rawParentNodeId.trim() : '';
     this.assertRecordNotBeingRemoved(continueFromTaskId);
-    this.assertRecordNotBeingRemoved(reuseWorktreeFromTaskId);
     this.assertRecordNotBeingRemoved(parentNodeId);
     const goal = canonicalTaskDescription(request?.goalDescription, TASK_DESCRIPTION_FIELDS.goal, redactText);
     if (goal.ok === false) {
@@ -661,15 +899,32 @@ export class JobEngine {
       });
     }
 
-    const authorization = this.authorizationMode === 'switch'
-      ? 'switch'
-      : (request?.authorization === 'session' ? 'session' : 'task');
-    const task = this.createTask(prompt, authorization);
+    const owner = 'local-mcp';
+    if (request?.runId !== undefined) await this.assertRunActive(owner, request.runId);
+    if (typeof request?.prepareSubmission === 'function') request = await request.prepareSubmission(request);
+    if (this.executionControl !== null && continueFromTaskId === ''
+      && (this.providerBlocks.size > 0 || await this.executionControl.read((state) =>
+        Object.values(state.routes).some((failure) => failure.retryAllowedAt > this.clock())))) {
+      const settings = await this.settings.read();
+      const { agentTeams: _teams, ...overrides } = sanitizeOverrides(request.overrides);
+      const worker = resolveEffectiveConfig(settings, { projectPath: request.workspacePath, overrides }).worker;
+      await this.assertProviderAvailable(worker.providerId, worker.model);
+    }
+    if (reserve !== undefined) await reserve();
+    if (request?.runId !== undefined) this.assertKnownRunActive(owner, request.runId);
+    const task = this.createTask(prompt, taskId);
+    task.connectionId = owner;
+    task.runId = request?.runId ?? null;
+    task.managedRun = request?.[MANAGED_RUN_MARKER] === true;
+    // Kept separate from the submitted prompt so a pending stage can replay the
+    // same request identity across an upgrade.
+    task.stageAcceptanceCriteria = task.managedRun ? request.stageAcceptanceCriteria : undefined;
+    task.requestKey = requestKey;
+    task.verificationPlan = request?.verificationPlan ?? null;
     task.title = taskTitle(request?.title, prompt);
     // Frozen before the first await so the task record states, from the moment it
     // exists, whether it starts a conversation or continues one.
     task.continueFromTaskId = continueFromTaskId === '' ? null : continueFromTaskId;
-    task.reuseWorktreeFromTaskId = reuseWorktreeFromTaskId === '' ? null : reuseWorktreeFromTaskId;
     task.planNodeId = planNodeId === '' ? null : planNodeId;
     task.parentNodeId = parentNodeId === '' ? null : parentNodeId;
     task.goalDescription = goal.value;
@@ -678,6 +933,9 @@ export class JobEngine {
 
     try {
       this.armPreflightDeadline(task, this.preflightTimeoutMs);
+      if (reserve !== undefined && this.history !== null) {
+        await this.guardPreflight(task, 'submission-checkpoint', () => this.history.save(this.view(task)));
+      }
       await this.admit(task, request);
     } catch (error) {
       await this.failAdmission(task, error);
@@ -694,11 +952,10 @@ export class JobEngine {
    * Build the pending record. Synchronous on purpose: nothing may await between
    * the caller's request and the existence of a cancellation target.
    * @param {string} prompt - validated prompt text.
-   * @param {'task'|'session'} authorization - which grant kind was presented.
+   * @param {string} [taskId] - reserved task identity, when present.
    * @returns {object} task record.
    */
-  createTask(prompt, authorization) {
-    const taskId = `task-${randomUUID()}`;
+  createTask(prompt, taskId = `task-${randomUUID()}`) {
     let settle;
     const settled = new Promise((resolvePromise) => { settle = resolvePromise; });
     this.sequence += 1;
@@ -713,29 +970,21 @@ export class JobEngine {
       startedAt: null,
       endedAt: null,
       prompt,
-      authorization,
       // The task whose DSH thread this submission continues, or null for a new
       // conversation. Frozen at creation: it is what the run does with its session,
       // and it must not be re-read after the first await.
       continueFromTaskId: null,
-      reuseWorktreeFromTaskId: null,
       planNodeId: null,
       parentNodeId: null,
       goalDescription: null,
       connectionId: null,
-      grantId: null,
-      grantKind: null,
       sourcePath: null,
       executionPath: null,
       effective: null,
       routes: null,
       route: null,
       baseline: null,
-      worktree: null,
-      // What this task actually holds in the workspace lock registry. Each entry is
-      // `{ path, nonce, mode, purpose }`: `exclusive` holds name the directory the run
-      // writes to, `preparation` holds are the short shared ones taken while a Git tree
-      // is created. Both are released by {@link releaseLeases}, newest first.
+      // Exclusive workspace lease held while this task runs, released by {@link releaseLeases}.
       leases: [],
       // The process-local provider-definition lease this task holds, taken before
       // it awaited the route ensure and given back only by {@link finalize}: it is
@@ -756,13 +1005,10 @@ export class JobEngine {
       conversation: null,
       conversationSaved: null,
       conversationError: null,
-      // A continuation may reuse the parent task's managed worktree. These are
-      // admission-only facts; the public task view exposes the resulting
-      // execution path and conversation, never the internal parent object.
+      // Admission-only facts for continuing the parent task's native session.
       continuationParent: null,
       continuationRecord: null,
       continuationParentUsage: null,
-      reuseWorktreeRecord: null,
       // The parent's Agent Teams facts (`teamFactsOf`), read once during continuation
       // admission from the same documents whose ownership was just proven. Admission's
       // effective step decides what may be inherited from them; nothing re-reads history
@@ -781,7 +1027,6 @@ export class JobEngine {
       // continuation is judged by. Both are admission-only facts; the public task view
       // exposes the resulting execution path and conversation, never the internals.
       continuationIdentity: null,
-      reusedWorktree: false,
       error: null,
       cancelRequested: false,
       cancelledBy: null,
@@ -831,8 +1076,8 @@ export class JobEngine {
       hostAcceptance: null,
       settled,
       cleanupSettled: false,
-      settle() {
-        this.cleanupSettled = true;
+      settle(cleanupSettled = true) {
+        this.cleanupSettled = cleanupSettled === true;
         settle();
       },
     };
@@ -845,7 +1090,7 @@ export class JobEngine {
    * Every await goes through {@link guardPreflight}, which races the native call
    * against the task's own cancellation and preflight deadline. That is what
    * makes a hung `settings.read()`, `providerRegistry.ensure()` or
-   * `worktrees.prepare()` cost a bounded wait instead of a permanent slot, a
+   * a Git audit cost a bounded wait instead of a permanent slot, a
    * permanent lease, or a start that never returns.
    * @param {object} task - pending record.
    * @param {object} request - the start request.
@@ -865,37 +1110,9 @@ export class JobEngine {
     task.executionPath = sourcePath;
     this.assertLive(task, 'workspace');
 
-    // ---- 2. authorization, bound to the source workspace ---------------------
-    // A task grant is consumed exactly once; a session grant is checked by the
-    // exact id the caller named and the resulting id is frozen on the task. The
-    // engine never widens a named lookup to "some other live session grant".
+    // ---- 2. authorization (local switch) ------------------------------------
     task.phase = 'authorization';
-    let grant = { grantId: null, kind: 'switch', overrides: null };
-    if (task.authorization === 'switch') {
-      task.connectionId = 'local-mcp';
-      task.grantId = null;
-      task.grantKind = 'switch';
-      this.assertLive(task, 'authorization');
-    } else {
-    grant = task.authorization === 'session'
-      ? this.auth.requireSessionGrant({
-        connectionId: request?.connectionId,
-        grantId: request?.grantId,
-        workspacePath: sourcePath,
-      })
-      : this.auth.consumeTaskGrant({
-        connectionId: request?.connectionId,
-        grantId: request?.grantId,
-        taskId: task.taskId,
-        workspacePath: sourcePath,
-      });
-    // The public grant projection carries no connectionId; the caller's verified
-    // identity is the connection the registry just checked against the grant.
-    task.connectionId = request?.connectionId;
-    task.grantId = grant.grantId;
-    task.grantKind = grant.kind;
     this.assertLive(task, 'authorization');
-    }
 
     // ---- 2b. a follow-up must be owned by this caller, fail-closed -----------
     // Proven here, where the caller's verified connection identity is known, and
@@ -916,11 +1133,6 @@ export class JobEngine {
       await this.assertPlanHierarchy(task, sourcePath);
       this.assertLive(task, 'plan-hierarchy');
     }
-    if (task.reuseWorktreeFromTaskId !== null) {
-      task.phase = 'worktree-reuse';
-      await this.assertWorktreeReuse(task, sourcePath);
-      this.assertLive(task, 'worktree-reuse');
-    }
 
     // ---- 3. one immutable settings snapshot ----------------------------------
     task.phase = 'settings';
@@ -932,7 +1144,7 @@ export class JobEngine {
 
     // ---- 4. effective configuration and the concurrency slot -----------------
     task.phase = 'effective';
-    const overrides = sanitizeOverrides(grant.overrides ?? request?.overrides);
+    const overrides = sanitizeOverrides(request?.overrides);
     // WHERE the frozen team choice came from: the dispatcher's own per-task value, the
     // chain a follow-up continues, or the operator's new-task default. Recorded so a
     // reader can tell "you asked for this" from "the setting decided this".
@@ -944,32 +1156,24 @@ export class JobEngine {
     let teamChoiceFromDefault = false;
     if (task.continuationRecord !== null) {
       const parentIsolation = task.continuationRecord.isolation;
-      if (overrides.isolation !== undefined && overrides.isolation !== parentIsolation) {
-        throw this.continuationRefusal('a follow-up must keep the isolation mode of the task it continues', {
+      if (parentIsolation === 'worktree') {
+        throw this.continuationRefusal('the named task ran in a legacy isolated worktree and cannot be continued in shared-only mode', {
           continueFromTaskId: task.continueFromTaskId,
-          requestedIsolation: overrides.isolation,
           parentIsolation,
           session: SESSION_CODES.continuationUnavailable,
         });
       }
-      // A continuation belongs to the original task chain. If the global or
-      // project setting changed after its parent ran, use the parent's isolation
-      // so the follow-up reaches the same checkout or the same managed worktree.
-      overrides.isolation = parentIsolation;
-      // The Agent Teams decision follows the same rule as isolation for a CONTINUATION:
-      // it is inherited from the parent UNLESS the dispatcher states it explicitly, so a
-      // follow-up keeps the chain's team mode instead of silently flipping it.
-      //
-      // What may be inherited is a value that actually reached a native Session. A parent
-      // whose decision was the operator's default, asked for OFF, and was answered by a
-      // host with no agent-teams service never wrote anything (`teamFactsOf` says so), so
-      // there is nothing to carry forward: this follow-up sends no choice and keeps its
-      // Session's own mode. It also deliberately does NOT fall back to today's new-task
-      // default — that setting is about new tasks, not about a live conversation.
-      //
-      // Everything else is inherited exactly as before, including a real explicit
-      // `true`/`false`, a value inherited earlier in the chain, and an older record that
-      // stored `false` with no receipt (that run really did write it).
+      if (task.continuationWorker && task.runId !== null) {
+        const { providerId, model, reasoningEffort } = task.continuationWorker;
+        if (overrides.providerId && overrides.providerId !== providerId || overrides.model && overrides.model !== model) {
+          throw this.continuationRefusal('a managed follow-up must keep its parent provider and model', {
+            continueFromTaskId: task.continueFromTaskId, session: SESSION_CODES.continuationUnavailable,
+          });
+        }
+        overrides.providerId = providerId;
+        overrides.model = model;
+        overrides.reasoningEffort ??= reasoningEffort;
+      }
       const inheritedTeam = task.continuationTeam ?? teamFactsOf(
         task.continuationRecord.agentTeams, null, null,
       );
@@ -977,15 +1181,6 @@ export class JobEngine {
         overrides.agentTeams = inheritedTeam.value;
         teamChoiceOrigin = 'continuation';
       }
-    } else if (task.reuseWorktreeRecord !== null) {
-      if (overrides.isolation !== undefined && overrides.isolation !== 'worktree') {
-        throw new JobError(JOB_CODES.isolationRefused, 'reuseWorktreeFromTaskId requires worktree isolation', {
-          reuseWorktreeFromTaskId: task.reuseWorktreeFromTaskId,
-          requestedIsolation: overrides.isolation,
-          cause: 'WORKTREE_REUSE_ISOLATION_CONFLICT',
-        });
-      }
-      overrides.isolation = 'worktree';
     }
     // The operator's NEW-TASK default fills an absent choice for a NEW task only.
     //
@@ -1023,6 +1218,12 @@ export class JobEngine {
         cause: error?.code ?? null,
         details: redactDeep(error?.details ?? null),
       });
+    }
+    const restricted = (task.continueFromTaskId !== null && task.continuationSandboxMode !== FULL_WORKER_SANDBOX_MODE)
+      || (task.managedRun && request[MANAGED_RUN_SANDBOX_CEILING] !== FULL_WORKER_SANDBOX_MODE);
+    const sandboxMode = restricted ? WORKSPACE_WRITE_SANDBOX_MODE : effective.worker.sandboxMode;
+    if (sandboxMode !== effective.worker.sandboxMode) {
+      effective = Object.freeze({ ...effective, worker: Object.freeze({ ...effective.worker, sandboxMode }) });
     }
     task.effective = effective;
     // The execution budget the RUN gets. `executionTimeoutSeconds === null` is the
@@ -1063,114 +1264,76 @@ export class JobEngine {
     task.routes = await this.guardPreflight(task, 'providers', () => this.ensureRoutes(settings));
     this.assertLive(task, 'providers');
     const workerRouteId = this.routeFor(task.routes, effective.worker.providerId, 'worker');
+    await this.guardPreflight(task, 'provider-block', () =>
+      this.assertProviderAvailable(effective.worker.providerId, effective.worker.model));
 
-    // ---- 6 and 7. isolation, and the directory this run owns -----------------
-    //
-    // Which directory a run writes to decides what it has to hold, so the two are
-    // decided together rather than "lock the source, then prepare the tree":
-    //
-    //  - **shared**: the run writes to the source checkout itself. The source is
-    //    held EXCLUSIVELY for the whole run, exactly as before, so two shared runs
-    //    of one repository still refuse each other with `JOB_WORKSPACE_BUSY`.
-    //  - **worktree**: the run writes to its own checkout. The source is held only
-    //    for PREPARATION — the Git worktree creation, and the commit it is pinned
-    //    to — and released as soon as the tree exists, then the tree is held
-    //    exclusively. Two isolated runs of one source prepare one at a time (the
-    //    turn below) and then run at the same time in separate directories, which
-    //    is the whole point of the mode. They no longer refuse each other merely
-    //    for sharing a source repository.
-    //
-    // The turn and the preparation lease answer two different hazards and neither
-    // replaces the other: the turn keeps two `git worktree add` calls out of each
-    // other's way in one administrative area, and the preparation lease makes a
-    // shared run (which holds the source exclusively) exclude preparation while it
-    // writes, in both orders. Preparation is over before the run exists, so
-    // preparation cannot deadlock against anything a run holds.
-    const isolation = effective.worker.isolation;
-    if (isolation !== 'worktree' && isolation !== 'shared') {
-      // Unreachable for a validated snapshot; refusing is still the only honest
-      // answer to a mode this build cannot honour.
-      throw new JobError(JOB_CODES.isolationRefused, `isolation ${String(isolation)} is not implemented`, {
-        requested: isolation ?? null,
-      });
-    }
+    // ---- 6. lock the source workspace before anything is audited -------------
+    // Every run executes directly in the authorized source workspace (`shared`),
+    // held exclusively for the run's duration so two runs in the same directory
+    // never collide.
+    task.phase = 'source-lock';
+    this.acquireSourceLock(task);
 
-    if (isolation === 'shared') {
-      // ---- 6. lock the source workspace before anything is audited or created --
-      task.phase = 'source-lock';
-      this.acquireSourceLock(task);
-    } else {
-      // ---- 7. isolation: a real worktree, or an adopted one for a follow-up ----
-      //
-      // Two isolated runs of one source write to different checkouts, so they must RUN
-      // together; only the Git preparation is serialised, because `git worktree add` and
-      // the status read share the source's administrative area. A shared run holds the
-      // source exclusively while it writes, so preparation and a shared run exclude each
-      // other in both orders.
-      //
-      // The GUARD wraps the whole queue turn, not just the Git call inside it: the queue
-      // wait is a native-service-shaped await like any other, so it needs the same
-      // cancellation and deadline bound, and `onLateSettle` still collects a tree that
-      // finished after this start was abandoned.
-      task.phase = 'worktree-queue';
-      const prepared = await this.guardPreflight(
-        task,
-        'worktree',
-        () => this.withPreparationTurn(task, () => (task.continuationRecord !== null
-          ? this.reuseContinuationWorktree(task)
-          : (task.reuseWorktreeRecord !== null
-            ? this.reuseTaskWorktree(task)
-            : this.prepareWorktree(task)))),
-        {
-          // A tree that finished after this start was abandoned still exists on
-          // disk. It is recorded and marked complete, never deleted or merged: it
-          // is evidence, and the host decides what happens to it.
-          onLateSettle: (value) => this.adoptLateWorktree(task, value),
-        },
-      );
-      task.worktree = prepared;
-      task.executionPath = prepared.workspacePath;
-      task.reusedWorktree = task.continuationRecord !== null || task.reuseWorktreeRecord !== null;
-      this.assertLive(task, 'worktree');
-      if (!task.leases.some((lease) => lease.mode === LOCK_MODES.exclusive && samePath(lease.path, task.executionPath))) {
-        // A follow-up drives the directory its parent ran in, so this keeps two
-        // continuations of one chain from writing to one checkout. The refusal is the
-        // same one a busy shared run produces, so a caller can tell the two apart by
-        // `details.purpose`.
-        const treeBusy = this.locks.isLocked(task.executionPath, { mode: LOCK_MODES.exclusive });
-        if (treeBusy && !this.holdsLease(task, task.executionPath)) {
-          throw new JobError(JOB_CODES.busy, 'another job is already running in the isolated workspace', {
-            purpose: 'execution',
-            phase: 'worktree',
-            path: task.executionPath,
-          });
-        }
-        this.acquireExecutionLock(task);
-      }
-    }
-
-    // ---- 8. baseline in the workspace the run will actually mutate -----------
+    // ---- 7. baseline in the workspace the run will actually mutate -----------
     task.phase = 'baseline';
+    const checkStatus = request.autoPreflight === true && task.continueFromTaskId === null ? (head, status) => {
+      if (status.total === 0) return;
+      const preflight = checkoutPreflight(task.executionPath, head, status);
+      throw new JobError('JOB_AUTO_PREFLIGHT_BLOCKED', 'workspace preflight blocked submission', { preflight });
+    } : undefined;
     let baseline;
     try {
-      baseline = await this.guardPreflight(task, 'baseline', () => captureBaseline(this.deps, task.executionPath));
+      baseline = await this.guardPreflight(task, 'baseline', () => captureBaseline(this.deps, task.executionPath, checkStatus));
     } catch (error) {
       if (error instanceof JobError) throw error;
+      if (error?.code === AUDIT_CODES.notRepositoryRoot) {
+        throw new JobError(JOB_CODES.workspaceRequired, error.message, redactDeep(error.details));
+      }
       throw new JobError(JOB_CODES.auditUnavailable, error?.message ?? 'the workspace could not be audited', {
         cause: error?.code ?? null,
       });
     }
     this.assertLive(task, 'baseline');
-    if (task.worktree !== null && baseline.head !== task.worktree.baseHead) {
-      // The tree is a detached checkout of one commit; a baseline that disagrees
-      // means something else wrote to it before the run started.
-      throw new JobError(JOB_CODES.auditUnavailable, 'the isolated workspace does not start at the pinned commit', {
-        cause: 'BASELINE_HEAD_MISMATCH',
-      });
-    }
     task.baseline = baseline;
+    if (task.verificationPlan !== null) {
+      const policy = await this.guardPreflight(task, 'verification-policy', () =>
+        validateVerificationPlanPolicy(task.verificationPlan, { workspacePath: task.executionPath }));
+      if (!policy.ok) {
+        throw new JobError('JOB_VERIFICATION_POLICY_REJECTED', policy.reason, redactDeep(policy));
+      }
+    }
+    if (this.executionControl !== null || task.verificationPlan !== null) {
+      task.baselineContent = request.previousStage
+        ? await this.guardPreflight(task, 'previous-stage', () => this.assertPreviousStage(task, request.previousStage))
+        : await this.guardPreflight(task, 'content-snapshot', () => this.captureCandidate(task));
+      if (request[MANAGED_RUN_MARKER] === true && !request.previousStage
+        && typeof request.expectedBaselineDigest === 'string' && request.expectedBaselineDigest !== ''
+        && task.baselineContent?.digest !== request.expectedBaselineDigest) {
+        throw new JobError('JOB_CANDIDATE_DRIFT', 'workspace content drifted from the expected stage baseline before launch', {
+          expectedBaseline: request.expectedBaselineDigest,
+          currentSnapshot: task.baselineContent?.digest ?? null,
+        });
+      }
+      if (task.baseline && task.baselineContent?.digest) {
+        task.baseline.contentDigest = task.baselineContent.digest;
+      }
+    }
 
-    // ---- 9. worker route, frozen on the task ---------------------------------
+    const ensureAcl = this.deps.ensureWorkspaceAcl;
+    if (sandboxMode === WORKSPACE_WRITE_SANDBOX_MODE && typeof ensureAcl === 'function') {
+      task.phase = 'workspace-acl';
+      await this.guardPreflight(task, 'workspace-acl', () =>
+        Promise.resolve(ensureAcl(task.executionPath, {
+          logger: this.logger,
+          signal: task.controller.signal,
+        })).catch((error) => {
+          if (task.controller.signal.aborted) throw error;
+          return undefined;
+        }));
+      this.assertLive(task, 'workspace-acl');
+    }
+
+    // ---- 8. worker route, frozen on the task ---------------------------------
     task.phase = 'worker-route';
     let route;
     try {
@@ -1190,7 +1353,7 @@ export class JobEngine {
     this.assertLive(task, 'worker-route');
     task.route = route;
 
-    // ---- 10. last preflight gate before any native create --------------------
+    // ---- 9. last preflight gate before any native create ---------------------
     task.phase = 'admitted';
     this.assertLive(task, 'admitted');
   }
@@ -1199,16 +1362,13 @@ export class JobEngine {
    * Await one preflight step under cancellation and the preflight deadline.
    *
    * The await is what a native service can hang on, so it is the await that gets
-   * a bound. When the race loses, the underlying promise is *not* cancelled — it
-   * cannot be — so `onLateSettle` is given the chance to account for whatever it
-   * eventually produced (a worktree, in practice) instead of leaking it.
+   * a bound. When the race loses, its result is discarded.
    * @param {object} task - pending record.
    * @param {string} phase - the step being awaited.
    * @param {() => Promise<unknown>} start - thunk producing the native call.
-   * @param {object} [options] - `onLateSettle(value)` for work that lands late.
    * @returns {Promise<unknown>} the native call's value.
    */
-  async guardPreflight(task, phase, start, options = {}) {
+  async guardPreflight(task, phase, start) {
     const signal = task.controller.signal;
     if (signal.aborted) throw this.preflightAbort(task, phase);
 
@@ -1225,12 +1385,6 @@ export class JobEngine {
         aborted,
       ]);
       if (raced.kind === 'aborted') {
-        if (typeof options.onLateSettle === 'function') {
-          void promise.then(
-            (value) => { options.onLateSettle(value); },
-            () => {},
-          );
-        }
         throw this.preflightAbort(task, phase);
       }
       if (raced.kind === 'error') throw raced.error;
@@ -1303,27 +1457,6 @@ export class JobEngine {
       clearTimeout(task.preflightTimer);
       task.preflightTimer = null;
     }
-  }
-
-  /**
-   * Record and finish a worktree that was prepared after its start was abandoned.
-   *
-   * The Git call finished after the submission gave up (cancel, or the admission
-   * deadline). The queue released the source lease on that settlement, so nothing is
-   * left to return; what remains is the TREE, which is evidence: it is recorded on the
-   * task and marked complete, never merged and never deleted. The host reviews or
-   * disposes it explicitly.
-   * @param {object} task - task record.
-   * @param {unknown} prepared - the late value, if it is usable.
-   * @returns {void}
-   */
-  adoptLateWorktree(task, prepared) {
-    if (prepared === null || typeof prepared !== 'object' || typeof prepared.workspacePath !== 'string') return;
-    if (task.worktree === null) {
-      task.worktree = prepared;
-      task.executionPath = prepared.workspacePath;
-    }
-    this.completeWorktree(task);
   }
 
   /**
@@ -1551,9 +1684,6 @@ export class JobEngine {
     // once the executor that reads it has confirmed it stopped. After this line a
     // saved, different configuration applies to the next task.
     this.releaseProviderLease(task);
-    // A tree prepared before the task ended is evidence, not garbage: it is kept
-    // and marked complete so the host can inspect or dispose it explicitly.
-    this.completeWorktree(task);
     this.releaseSlot(task);
     task.finalizedAt = task.finalizedAt ?? Date.now();
     return true;
@@ -1727,325 +1857,27 @@ export class JobEngine {
   /**
    * Acquire the EXCLUSIVE lease on the source workspace.
    *
-   * This is the shared-isolation case: the run writes to the source checkout, so
-   * nothing else — another shared run, or another run's Git preparation — may
-   * touch it for as long as the run lives.
+   * The run writes directly to the source checkout, so nothing else may touch
+   * it for as long as the run lives.
    * @param {object} task - pending record.
    * @returns {void}
    */
   acquireSourceLock(task) {
     try {
       // `explicitRelease`: a shared run may legitimately last hours (a delegated run
-      // has no total time limit by default), so the sourcestays this run's until
+      // has no total time limit by default), so the source stays this run's until
       // {@link finalize} returns it — never until a wall-clock bound expires.
       const lease = this.locks.acquire(task.sourcePath, {
         taskId: task.taskId,
-        mode: LOCK_MODES.exclusive,
         explicitRelease: true,
       });
-      task.leases.push({ path: task.sourcePath, nonce: lease.nonce, mode: LOCK_MODES.exclusive, purpose: 'source' });
+      task.leases.push({ path: task.sourcePath, nonce: lease.nonce });
     } catch (error) {
       if (error instanceof WorkspaceError && error.code === LOCK_CODES.busy) {
         throw new JobError(JOB_CODES.busy, error.message, { purpose: 'source', ...redactDeep(error.details ?? {}) });
       }
       throw error;
     }
-  }
-
-  /**
-   * Run one Git preparation under the per-source FIFO, and nothing else.
-   *
-   * ## Why a queue exists
-   *
-   * Two isolated runs of one source write to two DIFFERENT checkouts, so they must RUN
-   * at the same time. What they share is Git's administrative area: `worktree add`, the
-   * pinned-commit read, `status` and `prune` all touch the same `.git/worktrees` index,
-   * and `git status` there can see the source checkout. So only the PREPARATION step is
-   * serialised per source, never the run.
-   *
-   * ## How the exclusion is actually enforced
-   *
-   * Two independent mechanisms, and both must hold:
-   *
-   *  - **The FIFO** — arrivals queue by resolved source path and only the head runs
-   *    its Git work. A waiter that gives up while queued leaves and hands the place on,
-   *    so the queue never jams.
-   *  - **A hard exclusive lease on the source**, taken by the head in a LOCAL variable
-   *    and released in the same `finally` that ends its Git work. It is deliberately
-   *    NOT recorded in `task.leases`: an admission that is cancelled would otherwise
-   *    let the ordinary `finalize` release it while `git worktree add` was still
-   *    writing, which is exactly how a second preparation could begin beside the first
-   *    (`peak: 2`).
-   *
-   * The lease is what makes the guarantee survive a cancellation. The outer
-   * {@link JobEngine#guardPreflight} may return to `start()` — and `cancel()` may
-   * complete — while this async operation is still running; the operation keeps the
-   * lease until Git really answers, so the next head cannot start Git until then. This
-   * method therefore never has to "step aside" early: its `finally` runs when the work
-   * it awaits is truly over.
-   * @param {object} task - pending run with a resolved source path.
-   * @param {() => Promise<object>} work - the Git preparation to run as the head.
-   * @returns {Promise<object>} the preparation's result.
-   */
-  async withPreparationTurn(task, work) {
-    const key = lockKeyOf(task.sourcePath);
-    let queue = this.preparationTurns.get(key);
-    if (queue === undefined) {
-      queue = [];
-      this.preparationTurns.set(key, queue);
-    }
-    const entry = { key, queue, signal: task.controller.signal, wake: null, granted: null, left: false };
-    entry.granted = new Promise((resolvePromise) => { entry.wake = () => resolvePromise(); });
-    queue.push(entry);
-    // The FIRST arrival takes the turn at once: there is no predecessor to hand it over.
-    // A later arrival waits for the hand-over in `finally`, which happens only after the
-    // head's Git work is finished and its lease is back — never before.
-    if (queue.length === 1) entry.wake();
-
-    let release = null;
-    try {
-      // A waiter that is not the head subscribes FIRST, so a hand-over that happens
-      // between these two steps cannot be missed.
-      const queued = this.awaitPreparationTurn(task, entry);
-      await queued;
-      // Refusals after the wait must be seen here, in the same step that starts Git.
-      this.assertLive(task, 'worktree-queue');
-      // An EXCLUSIVE lease, held locally. A shared run holds the source the same way
-      // while it writes, so the two exclude each other in both orders.
-      release = this.acquirePreparationLease(task);
-      return await work();
-    } finally {
-      // Order is deliberate: the lease goes back BEFORE the place is handed on, so the
-      // next head can never observe a lease this turn is about to drop. The place is
-      // released only once this Git work has really finished — the whole point of the
-      // local lease is that the outer guard may have already returned to `start()`.
-      release?.();
-      this.leavePreparationQueue(entry);
-    }
-  }
-
-  /**
-   * Wait until this submission is the head of its source's preparation queue.
-   *
-   * Ends in one of three ways: the turn is granted, the task is cancelled or disposed,
-   * or {@link PREPARATION_QUEUE_LIMIT_MS} expires. Only the first may start Git; the
-   * others leave the queue (handing the place on) and are refused, so a cancelled
-   * submission can never create a tree.
-   * @param {object} task - pending run with a resolved source path.
-   * @param {object} entry - this submission's queue entry.
-   * @returns {Promise<void>} resolves when this submission is the head.
-   */
-  async awaitPreparationTurn(task, entry) {
-    const limit = Number.isFinite(this.preparationQueueLimitMs) && this.preparationQueueLimitMs > 0
-      ? this.preparationQueueLimitMs
-      : PREPARATION_QUEUE_LIMIT_MS;
-    let stopWatching = null;
-    const abandoned = new Promise((resolvePromise) => {
-      // A signal that is ALREADY aborted never fires its listener, so it is checked
-      // rather than awaited.
-      if (entry.signal?.aborted === true) {
-        resolvePromise('aborted');
-        return;
-      }
-      const onAbort = () => resolvePromise('aborted');
-      entry.signal?.addEventListener?.('abort', onAbort, { once: true });
-      const timer = setTimeout(() => resolvePromise('timeout'), limit);
-      timer?.unref?.();
-      stopWatching = () => {
-        entry.signal?.removeEventListener?.('abort', onAbort);
-        clearTimeout(timer);
-      };
-    });
-    let outcome;
-    try {
-      outcome = await Promise.race([entry.granted, abandoned]);
-    } finally {
-      stopWatching?.();
-    }
-    if (outcome === undefined) return;
-    // Refused while queued: leave now, hand the place on, and never start Git.
-    this.leavePreparationQueue(entry);
-    if (outcome === 'timeout') {
-      throw new JobError(JOB_CODES.timeout, 'the task could not prepare an isolated workspace in time', {
-        phase: 'worktree-queue',
-        queued: true,
-      });
-    }
-    throw this.preflightAbort(task, 'worktree-queue');
-  }
-
-  /**
-   * Remove one entry from its queue and pass the turn on. Idempotent.
-   * @param {object} entry - the queue entry to remove.
-   * @returns {void}
-   */
-  leavePreparationQueue(entry) {
-    if (entry.left === true) return;
-    entry.left = true;
-    const index = entry.queue.indexOf(entry);
-    if (index >= 0) entry.queue.splice(index, 1);
-    // A woken waiter that is itself abandoned drops out on its own turn and hands the
-    // place on again, so the place is never lost.
-    entry.queue[0]?.wake?.();
-    if (entry.queue.length === 0 && this.preparationTurns.get(entry.key) === entry.queue) {
-      this.preparationTurns.delete(entry.key);
-    }
-  }
-
-  /**
-   * Take the head's hard exclusive lease on the source, locally.
-   *
-   * Returned as a releaser rather than recorded on the task: the task's `leases` list
-   * is cleared by ordinary `finalize`, which may run while this Git call is still
-   * writing — releasing here would let a second preparation start beside it.
-   * @param {object} task - pending run with a resolved source path.
-   * @returns {() => void} idempotent releaser for exactly this nonce.
-   */
-  acquirePreparationLease(task) {
-    let lease;
-    try {
-      lease = this.locks.acquire(task.sourcePath, {
-        taskId: task.taskId,
-        mode: LOCK_MODES.exclusive,
-        explicitRelease: true,
-      });
-    } catch (error) {
-      if (error instanceof WorkspaceError && error.code === LOCK_CODES.busy) {
-        throw new JobError(JOB_CODES.busy, error.message, {
-          purpose: 'source',
-          ...redactDeep(error.details ?? {}),
-        });
-      }
-      throw error;
-    }
-    let released = false;
-    // The lease names its directory `workspacePath`; `path` is the name this module uses
-    // for the same value on a task's own lease records. Reading the wrong one would make
-    // every release a silent no-op keyed on `undefined`.
-    const heldPath = lease.workspacePath ?? task.sourcePath;
-    return () => {
-      if (released) return;
-      released = true;
-      try {
-        this.locks.release(heldPath, lease.nonce);
-      } catch {
-        // Releasing a lease we no longer hold is a no-op by design.
-      }
-    };
-  }
-
-  /**
-   * Whether this task already holds a lease on one path.
-   * @param {object} task - task record.
-   * @param {string} path - workspace path.
-   * @returns {boolean} true when a lease on that path is held.
-   */
-  holdsLease(task, path) {
-    return task.leases.some((lease) => samePath(lease.path, path));
-  }
-
-  /**
-   * Acquire the EXCLUSIVE lease on the execution workspace (the worktree), once it
-   * exists. A shared run already holds the source exclusively, so one path is never
-   * double-locked.
-   * @param {object} task - pending record with a prepared execution path.
-   * @returns {void}
-   */
-  acquireExecutionLock(task) {
-    if (task.executionPath === null || samePath(task.executionPath, task.sourcePath)) return;
-    if (this.holdsLease(task, task.executionPath)) return;
-    try {
-      // `explicitRelease`: an isolated run is a real execution whose length nobody
-      // bounded, so its checkout stays its own until {@link finalize} returns it.
-      const lease = this.locks.acquire(task.executionPath, {
-        taskId: task.taskId,
-        mode: LOCK_MODES.exclusive,
-        explicitRelease: true,
-      });
-      task.leases.push({
-        path: task.executionPath,
-        nonce: lease.nonce,
-        mode: LOCK_MODES.exclusive,
-        purpose: 'execution',
-      });
-    } catch (error) {
-      if (error instanceof WorkspaceError && error.code === LOCK_CODES.busy) {
-        throw new JobError(JOB_CODES.busy, 'another job is already running in the isolated workspace', {
-          purpose: 'execution',
-          ...redactDeep(error.details ?? {}),
-        });
-      }
-      throw error;
-    }
-  }
-
-  /**
-   * Prepare an isolated worktree, or refuse. There is no fallback to shared
-   * execution: a missing service is a refusal, not a downgrade.
-   *
-   * Called only as the head of its source's preparation queue, so the preparation
-   * lease on the source is already held (see {@link JobEngine#withPreparationTurn})
-   * and no sibling can be inside Git at the same time. This method therefore owns no
-   * lease of its own: whatever happens to the caller, the queue releases the one it
-   * took when this promise settles.
-   * @param {object} task - pending record with a resolved source path.
-   * @returns {Promise<object>} prepared worktree metadata.
-   */
-  async prepareWorktree(task) {
-    const manager = this.deps?.worktrees;
-    if (manager === undefined || manager === null || typeof manager.prepare !== 'function') {
-      throw new JobError(
-        JOB_CODES.isolationRefused,
-        'worktree isolation is configured but no worktree service is available; select shared isolation explicitly',
-        { requested: 'worktree', cause: 'WORKTREE_SERVICE_UNAVAILABLE' },
-      );
-    }
-    let prepared;
-    // The Git call is awaited directly: the queue's `finally` releases the head's
-    // exclusive lease only after this promise settles, so an abandoned caller cannot
-    // let a second preparation start beside a running `git worktree add`.
-    try {
-      prepared = await manager.prepare({
-        taskId: task.taskId,
-        sourcePath: task.sourcePath,
-        signal: task.controller.signal,
-      });
-    } catch (error) {
-      if (error?.code === 'WORKTREE_CANCELLED') {
-        throw new JobError(JOB_CODES.cancelled, error?.message ?? 'the worktree was cancelled', {
-          cause: error.code,
-        });
-      }
-      throw new JobError(JOB_CODES.isolationRefused, error?.message ?? 'the isolated workspace could not be prepared', {
-        requested: 'worktree',
-        cause: typeof error?.code === 'string' ? error.code : null,
-        details: redactDeep(error?.details ?? null),
-      });
-    }
-    if (prepared === null || typeof prepared !== 'object'
-      || typeof prepared.workspacePath !== 'string' || prepared.workspacePath === '') {
-      throw new JobError(JOB_CODES.isolationRefused, 'the worktree service returned no usable workspace', {
-        requested: 'worktree',
-        cause: 'WORKTREE_NO_PATH',
-      });
-    }
-    if (prepared.isolated !== true) {
-      throw new JobError(JOB_CODES.isolationRefused, 'the worktree service did not report an isolated checkout', {
-        requested: 'worktree',
-        cause: 'WORKTREE_NOT_ISOLATED',
-        workspacePath: prepared.workspacePath,
-      });
-    }
-    if (samePath(prepared.workspacePath, task.sourcePath)) {
-      throw new JobError(JOB_CODES.isolationRefused, 'the worktree service returned the source workspace', {
-        requested: 'worktree',
-        cause: 'WORKTREE_SAME_PATH',
-      });
-    }
-    // A fresh worktree may be the first to create the root. Workspace registration
-    // only affects the sidebar and is independent of the task's own placement.
-    void this.deps.registerWorktreeWorkspace?.();
-    return prepared;
   }
 
   /**
@@ -2115,9 +1947,13 @@ export class JobEngine {
     // below) supplies the chain's decision when an older row predates those fields.
     let durableTeamRecord = {};
     let parentUsage = null;
+    let parentWorker = null;
     if (parent !== null) {
       if (parent.connectionId !== caller) throw this.absentContinuation(parentId);
       parentUsage = parent.execution?.usage ?? null;
+      if (parent.route?.model && parent.effective?.worker?.providerId) {
+        parentWorker = { ...parent.route, providerId: parent.effective.worker.providerId };
+      }
       row = {
         state: parent.state,
         sourcePath: parent.sourcePath,
@@ -2127,6 +1963,7 @@ export class JobEngine {
         sourcePathDigest: pathDigest(parent.sourcePath),
         executionPathDigest: pathDigest(parent.executionPath),
         isolation: parent.effective?.worker?.isolation ?? null,
+        sandboxMode: parent.effective?.worker?.sandboxMode ?? null,
         conversation: parent.execution?.conversation ?? null,
         planNodeId: parent.planNodeId ?? null,
         parentNodeId: parent.parentNodeId ?? null,
@@ -2135,6 +1972,7 @@ export class JobEngine {
       const durable = await this.durableParent(task, parentId, caller);
       if (durable === null) throw this.absentContinuation(parentId);
       parentUsage = durable.execution?.usage ?? null;
+      parentWorker = durable.route;
       row = {
         state: durable.state ?? null,
         sourcePath: durable.sourcePath ?? null,
@@ -2142,6 +1980,7 @@ export class JobEngine {
         sourcePathDigest: durable.sourcePathDigest ?? null,
         executionPathDigest: durable.executionPathDigest ?? null,
         isolation: durable.isolation ?? null,
+        sandboxMode: durable.permission?.standingSandboxMode ?? null,
         conversation: durable.execution?.conversation ?? null,
         planNodeId: durable.planNodeId ?? null,
         parentNodeId: durable.parentNodeId ?? null,
@@ -2151,6 +1990,10 @@ export class JobEngine {
         agentTeamsOrigin: durable.agentTeamsOrigin,
         team: durable.team,
       };
+    }
+
+    if (row.state === TASK_STATES.awaitingHostVerification) {
+      throw new JobError('JOB_HOST_VERIFICATION_REQUIRED', 'the upstream delivery is waiting for host verification');
     }
 
     // The identity map is the only document carrying the exact execution directory and
@@ -2187,11 +2030,13 @@ export class JobEngine {
     task.planNodeId = parentPlanId;
     task.parentNodeId = parentTreeId;
 
-    // Recorded only after every check passed: these two facts are what admission's
-    // isolation and worktree steps read to resume the parent instead of starting over.
+    // Recorded only after every check passed: these two facts are what admission
+    // reads to resume the parent instead of starting over.
     task.continuationParent = parent;
+    task.continuationSandboxMode = row.sandboxMode;
     task.continuationRecord = task.continuationIdentity;
     task.continuationParentUsage = parentUsage;
+    task.continuationWorker = parentWorker?.providerId && parentWorker?.model ? parentWorker : null;
     // The parent's Agent Teams facts, taken from the same two documents that were just
     // proven. Admission reads them once here, so a later step never re-reads history or
     // the identity map for a decision it must not re-derive.
@@ -2578,217 +2423,6 @@ export class JobEngine {
   }
 
   /**
-   * Resolve and validate the existing managed tree for a continuation.
-   *
-   * A new tree would hide the parent's uncommitted work and create a different
-   * DSH Workspace, so this path never calls `prepare()`. After a plugin restart,
-   * recover only the already-authorized identity through Git's live registry.
-   * Missing, replaced or disposed trees are refused, never substituted.
-   * @param {object} task - continuation with a stored parent identity.
-   * @returns {Promise<object>} the existing tree metadata.
-   * @throws {JobError} when the original tree cannot be proven reusable.
-   */
-  async reuseContinuationWorktree(task) {
-    const identity = task.continuationRecord;
-    const manager = this.deps?.worktrees ?? null;
-    const refuse = (message, reason) => this.continuationRefusal(message, {
-      continueFromTaskId: task.continueFromTaskId,
-      session: SESSION_CODES.continuationUnavailable,
-      reason,
-    });
-    if (identity?.isolation !== 'worktree') {
-      throw refuse('the named task did not use a managed worktree', 'parent was not isolated');
-    }
-    if (manager === null || typeof manager.get !== 'function') {
-      throw refuse('the managed worktree service is unavailable, so the original tree cannot be proven reusable', 'no worktree registry');
-    }
-    const expectedTreeId = identity.worktreeId ?? identity.taskId;
-    let tree;
-    try {
-      tree = manager.get(identity.executionPath);
-      if (tree === null && typeof manager.recover === 'function') {
-        tree = await manager.recover({
-          taskId: expectedTreeId,
-          sourcePath: identity.sourcePath,
-          workspacePath: identity.executionPath,
-          state: identity.worktreeState,
-          signal: task.controller.signal,
-        });
-      }
-    } catch (error) {
-      throw refuse('the managed worktree service refused to report the original tree', typeof error?.code === 'string' ? error.code : 'registry read failed');
-    }
-    if (tree === null || typeof tree !== 'object') {
-      throw refuse('the original worktree is no longer registered; a new tree will not be substituted', 'tree not managed here');
-    }
-    if (!samePath(tree.workspacePath, identity.executionPath)
-      || !samePath(tree.sourcePath, identity.sourcePath)
-      || (typeof expectedTreeId === 'string' && expectedTreeId !== '' && tree.taskId !== expectedTreeId)
-      || tree.state === 'disposed'
-      || tree.isolated !== true
-      || tree.detached !== true) {
-      throw refuse('the registered worktree does not match the task being continued', 'worktree identity mismatch');
-    }
-    let workspacePath;
-    try {
-      workspacePath = await resolveWorkspacePath(identity.executionPath);
-    } catch {
-      throw refuse('the original worktree path is no longer available', 'worktree path unavailable');
-    }
-    if (!samePath(workspacePath, identity.executionPath)) {
-      throw refuse('the original worktree path resolves to a different directory', 'worktree path mismatch');
-    }
-    return { ...tree, workspacePath, reused: true };
-  }
-
-  /**
-   * Prove that this caller owns the upstream isolated task named by
-   * `reuseWorktreeFromTaskId`, and that its managed worktree may be reused by a
-   * new independent subtask (with its own fresh DSH Session) under the same
-   * source repository.
-   * @param {object} task - pending record with `reuseWorktreeFromTaskId`.
-   * @param {string} sourcePath - resolved source repository path.
-   * @returns {Promise<void>} resolves when the worktree reuse is admitted.
-   */
-  async assertWorktreeReuse(task, sourcePath) {
-    const sourceTaskId = task.reuseWorktreeFromTaskId;
-    const caller = typeof task.connectionId === 'string' && task.connectionId !== '' ? task.connectionId : null;
-    if (caller === null) throw this.absentContinuation(sourceTaskId);
-    const refuse = (message, cause, extra = {}) => new JobError(JOB_CODES.isolationRefused, message, redactDeep({
-      reuseWorktreeFromTaskId: sourceTaskId,
-      requested: 'worktree',
-      cause,
-      ...extra,
-    }));
-
-    const parent = this.tasks.get(sourceTaskId) ?? null;
-    let row;
-    if (parent !== null) {
-      if (parent.connectionId !== caller) throw this.absentContinuation(sourceTaskId);
-      row = {
-        state: parent.state,
-        sourcePath: parent.sourcePath,
-        sourcePathDigest: pathDigest(parent.sourcePath),
-        executionWorkspacePath: parent.executionPath,
-        executionPathDigest: pathDigest(parent.executionPath),
-        isolation: parent.effective?.worker?.isolation ?? null,
-        worktreeId: parent.worktree?.taskId ?? parent.taskId,
-        worktreeState: parent.worktree?.state ?? null,
-      };
-    } else {
-      const durable = await this.durableParent(task, sourceTaskId, caller);
-      if (durable === null) throw this.absentContinuation(sourceTaskId);
-      let storedIdentity = null;
-      const store = this.deps?.sessionStore ?? null;
-      if (store !== null && typeof store.get === 'function') {
-        try {
-          storedIdentity = await this.guardPreflight(task, 'worktree-reuse-identity', () => store.get(sourceTaskId));
-        } catch (error) {
-          if (error instanceof JobError) throw error;
-          storedIdentity = null;
-        }
-      }
-      row = {
-        state: durable.state ?? null,
-        sourcePath: storedIdentity?.sourcePath ?? durable.sourcePath ?? null,
-        sourcePathDigest: storedIdentity?.sourcePathDigest ?? durable.sourcePathDigest ?? null,
-        executionWorkspacePath: storedIdentity?.executionPath ?? durable.executionWorkspacePath ?? null,
-        executionPathDigest: storedIdentity?.executionPathDigest ?? durable.executionPathDigest ?? null,
-        isolation: durable.isolation ?? storedIdentity?.isolation ?? null,
-        worktreeId: storedIdentity?.worktreeId ?? durable.worktree?.taskId ?? sourceTaskId,
-        worktreeState: storedIdentity?.worktreeState ?? durable.worktree?.state ?? null,
-      };
-    }
-
-    if (row.state !== TASK_STATES.awaitingHostReview) {
-      const message = row.state === TASK_STATES.pending || row.state === TASK_STATES.running
-        ? 'the named upstream task is still running, so its worktree cannot be reused yet'
-        : 'the named upstream task did not finish in awaiting-host-review, so its worktree cannot be reused';
-      throw refuse(message, 'WORKTREE_REUSE_STATE_INVALID', { upstreamState: row.state ?? null });
-    }
-    if (row.isolation !== 'worktree') {
-      throw refuse('the named upstream task did not use a managed worktree', 'WORKTREE_REUSE_NOT_ISOLATED', {
-        upstreamIsolation: row.isolation ?? null,
-      });
-    }
-    if (!recordedDirectoryIs({ path: row.sourcePath, digest: row.sourcePathDigest }, sourcePath)) {
-      throw refuse('the named upstream task belongs to another source repository', 'WORKTREE_REUSE_SOURCE_MISMATCH');
-    }
-    if (typeof row.executionWorkspacePath !== 'string' || row.executionWorkspacePath.trim() === ''
-      || recordedPathIsMasked(row.executionWorkspacePath)) {
-      throw refuse('the named upstream task has no usable worktree path to reuse', 'WORKTREE_REUSE_PATH_UNAVAILABLE');
-    }
-
-    task.reuseWorktreeRecord = {
-      taskId: sourceTaskId,
-      sourcePath,
-      executionPath: row.executionWorkspacePath,
-      worktreeId: row.worktreeId ?? sourceTaskId,
-      worktreeState: row.worktreeState ?? null,
-      isolation: 'worktree',
-    };
-  }
-
-  /**
-   * Resolve and validate the existing managed worktree named by
-   * `reuseWorktreeFromTaskId` for a new independent subtask.
-   * @param {object} task - pending task with `reuseWorktreeRecord`.
-   * @returns {Promise<object>} the existing tree metadata.
-   */
-  async reuseTaskWorktree(task) {
-    const identity = task.reuseWorktreeRecord;
-    const manager = this.deps?.worktrees ?? null;
-    const refuse = (message, cause) => new JobError(JOB_CODES.isolationRefused, message, {
-      reuseWorktreeFromTaskId: task.reuseWorktreeFromTaskId,
-      requested: 'worktree',
-      cause,
-    });
-    if (identity?.isolation !== 'worktree') {
-      throw refuse('the named upstream task did not use a managed worktree', 'WORKTREE_REUSE_NOT_ISOLATED');
-    }
-    if (manager === null || typeof manager.get !== 'function') {
-      throw refuse('the managed worktree service is unavailable, so the upstream tree cannot be reused', 'WORKTREE_SERVICE_UNAVAILABLE');
-    }
-    const expectedTreeId = identity.worktreeId ?? identity.taskId;
-    let tree;
-    try {
-      tree = manager.get(identity.executionPath);
-      if (tree === null && typeof manager.recover === 'function') {
-        tree = await manager.recover({
-          taskId: expectedTreeId,
-          sourcePath: identity.sourcePath,
-          workspacePath: identity.executionPath,
-          state: identity.worktreeState,
-          signal: task.controller.signal,
-        });
-      }
-    } catch (error) {
-      throw refuse('the managed worktree service refused to report the upstream tree', typeof error?.code === 'string' ? error.code : 'WORKTREE_REGISTRY_FAILED');
-    }
-    if (tree === null || typeof tree !== 'object') {
-      throw refuse('the upstream worktree is no longer registered; a new tree will not be substituted', 'WORKTREE_REUSE_ABSENT');
-    }
-    if (!samePath(tree.workspacePath, identity.executionPath)
-      || !samePath(tree.sourcePath, identity.sourcePath)
-      || (typeof expectedTreeId === 'string' && expectedTreeId !== '' && tree.taskId !== expectedTreeId)
-      || tree.state === 'disposed'
-      || tree.isolated !== true
-      || tree.detached !== true) {
-      throw refuse('the registered worktree does not match the upstream task', 'WORKTREE_REUSE_MISMATCH');
-    }
-    let workspacePath;
-    try {
-      workspacePath = await resolveWorkspacePath(identity.executionPath);
-    } catch {
-      throw refuse('the upstream worktree path is no longer available', 'WORKTREE_REUSE_PATH_UNAVAILABLE');
-    }
-    if (!samePath(workspacePath, identity.executionPath)) {
-      throw refuse('the upstream worktree path resolves to a different directory', 'WORKTREE_REUSE_PATH_MISMATCH');
-    }
-    return { ...tree, workspacePath, reused: true, reusedFromTaskId: task.reuseWorktreeFromTaskId };
-  }
-
-  /**
    * Decide whether a named task thread may be joined, from the live facts of one parent.
    *
    * This is the engine's own answer for a parent still in memory, used by placement
@@ -2858,8 +2492,7 @@ export class JobEngine {
       });
     }
     // The execution directory is the other half of a chain's identity: the parent's
-    // conversation lives in the Workspace of the directory it ran in, and a live parent
-    // keeps its exact directory even when it drove a managed worktree. Equal Workspace
+    // conversation lives in the Workspace of the directory it ran in. Equal Workspace
     // ids are not enough — the same id two coordinates apart is a workspace the
     // follow-up did not inherit — and a masked directory cannot prove which one it names.
     const recordedExecution = parent.executionPath;
@@ -2902,23 +2535,8 @@ export class JobEngine {
         reason: task.cancelledBy ?? 'request',
       });
     }
-    if (task.authorization === 'switch' && this.delegationEnabled !== true) {
+    if (this.delegationEnabled !== true) {
       throw new JobError(JOB_CODES.notAuthorized, 'delegation is disabled', { phase });
-    }
-    if (task.connectionId === null || task.grantId === null || task.sourcePath === null) return;
-    try {
-      this.auth.assertTaskAuthorized({
-        connectionId: task.connectionId,
-        grantId: task.grantId,
-        taskId: task.taskId,
-        workspacePath: task.sourcePath,
-      });
-    } catch (error) {
-      throw new JobError(
-        typeof error?.code === 'string' ? error.code : JOB_CODES.notAuthorized,
-        diagnostic(error?.message ?? 'the authorization is no longer valid', 300) ?? 'the authorization is no longer valid',
-        { phase, ...redactDeep(error?.details ?? {}) },
-      );
     }
   }
 
@@ -2966,8 +2584,13 @@ export class JobEngine {
       bridge = this.deps.permissionBridge({
         taskId: task.taskId,
         connectionId: task.connectionId,
+        workspacePath: task.executionPath ?? null,
+        standingSandboxMode: task.effective.worker.sandboxMode,
+        snapshotInputs: async () => (await this.captureCandidate(task))?.digest ?? null,
+        isolation: task.isolation ?? null,
         onPending: (view) => this.onPermissionPending(task, view),
         onSettled: (entry) => this.onPermissionSettled(task, entry),
+        onBlocked: (facts) => this.stopForLocalBlock(task, 'The worker repeatedly requested the same operation after local permission refusal.', facts),
       });
     } catch (error) {
       // A factory that cannot produce a bridge is the same operator situation as a
@@ -3105,6 +2728,9 @@ export class JobEngine {
       task.permission.evidence.push(entry);
       if (task.permission.evidence.length > 8) task.permission.evidence.shift();
     }
+    if (typeof task.permission?.bridge?.summaryView === 'function') {
+      task.permission.summary = task.permission.bridge.summaryView();
+    }
     // Back to the execution phase, never to a new state: a settled request that was
     // allowed and one that was rejected both leave the task `running` until the run
     // itself reaches an outcome.
@@ -3234,7 +2860,7 @@ export class JobEngine {
       });
     }
     // The authorization is re-checked at the decision, not only at submission: an
-    // operator who closed the switch or revoked the authorization between the ask
+    // operator who closed the switch between the ask
     // and the decision must not have a live decision applied afterwards.
     if (this.posture().authorized !== true) {
       throw new JobError(JOB_CODES.notAuthorized, 'delegation is no longer authorized, so no decision may be applied', {});
@@ -3375,17 +3001,6 @@ export class JobEngine {
       throw new JobError(JOB_CODES.reviewInvalid, 'taskId is required', { field: 'taskId' });
     }
     const { decision, note: rawNote } = reviewInput(request);
-    if (request?.applyToSource !== undefined && typeof request.applyToSource !== 'boolean') {
-      throw new JobError(JOB_CODES.reviewInvalid, 'applyToSource must be a boolean', { field: 'applyToSource' });
-    }
-    const applyToSource = request?.applyToSource === true;
-    if (applyToSource && decision !== HOST_REVIEW_STATES.accepted) {
-      throw new JobError(JOB_CODES.reviewInvalid, 'applyToSource requires decision: "accepted"', {
-        field: 'applyToSource',
-        decision,
-      });
-    }
-
     const task = this.tasks.get(taskId);
     if (task === undefined || task.connectionId !== connectionId) {
       throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', { taskId });
@@ -3412,70 +3027,9 @@ export class JobEngine {
     // is NOT cut here: the bound was already enforced above.
     const note = redactText(rawNote);
     const summary = reviewSummary(request?.completionSummary);
-    const entry = this.beginReviewWrite(task, decision, note, summary);
-    const result = await this.awaitReviewWrite(task, entry, reviewWaitMs(request));
-    return await this.maybeApplyAcceptedReviewToSource(task, result, applyToSource);
-  }
-
-  /**
-   * Synchronize an accepted isolated worktree back to `sourcePath` when requested.
-   *
-   * Runs strictly AFTER the review decision is durably persisted so a local source
-   * conflict or closed switch never loses or rolls back the recorded acceptance.
-   * @param {object} record - live task record or durable history row.
-   * @param {object} reviewResult - result returned by `awaitReviewWrite` / `awaitHistoryReviewWrite`.
-   * @param {boolean} applyToSource - whether the caller asked to sync back.
-   * @returns {Promise<object>} reviewResult, with `sourceSync` attached only when requested.
-   */
-  async maybeApplyAcceptedReviewToSource(record, reviewResult, applyToSource) {
-    if (applyToSource !== true) return reviewResult;
-    const persistence = reviewResult?.reviewPersistence ?? null;
-    if (persistence?.state !== REVIEW_PERSISTENCE_STATES.saved || persistence?.durable !== true) {
-      return {
-        ...reviewResult,
-        sourceSync: {
-          applied: false,
-          reason: SOURCE_SYNC_REASONS.reviewNotDurable,
-          changedFiles: [],
-          conflictingPaths: [],
-        },
-      };
-    }
-    if (this.aborted || (this.authorizationMode === 'switch' && this.delegationEnabled !== true)) {
-      return {
-        ...reviewResult,
-        sourceSync: {
-          applied: false,
-          reason: SOURCE_SYNC_REASONS.delegationDisabled,
-          changedFiles: [],
-          conflictingPaths: [],
-        },
-      };
-    }
-    const isolation = record?.effective?.worker?.isolation ?? record?.isolation ?? null;
-    const sourcePath = record?.sourcePath ?? null;
-    const executionPath = record?.executionPath ?? record?.executionWorkspacePath ?? record?.workspacePath ?? null;
-    if (isolation === 'shared' || (typeof sourcePath === 'string' && typeof executionPath === 'string' && samePath(sourcePath, executionPath))) {
-      return {
-        ...reviewResult,
-        sourceSync: {
-          applied: true,
-          reason: SOURCE_SYNC_REASONS.sharedInPlace,
-          changedFiles: [],
-          conflictingPaths: [],
-        },
-      };
-    }
-    const baseHead = record?.baseline?.head ?? null;
-    const sourceSync = await syncWorktreeToSource({
-      sourcePath,
-      executionPath,
-      baseHead,
-      locks: this.deps?.locks ?? null,
-      taskId: record?.taskId,
-      gitExec: this.deps?.syncGitExec,
-    });
-    return { ...reviewResult, sourceSync };
+    const candidate = this.reviewCandidateOf(task, decision, request.candidate);
+    const entry = this.beginReviewWrite(task, decision, note, summary, candidate);
+    return await this.awaitReviewWrite(task, entry, reviewWaitMs(request));
   }
 
   /**
@@ -3491,7 +3045,7 @@ export class JobEngine {
    * @returns {object} the persistence entry this request must wait on.
    * @throws {JobError} when a different conclusion is recorded or already in flight.
    */
-  beginReviewWrite(task, decision, note, completionSummary = null) {
+  beginReviewWrite(task, decision, note, completionSummary = null, candidate = null) {
     this.assertRecordNotBeingRemoved(task.taskId);
     if (this.history === null || this.history === undefined || typeof this.history.save !== 'function') {
       // `persistHistory` answers success for the missing-store posture, which would let a
@@ -3531,6 +3085,7 @@ export class JobEngine {
       decision,
       note,
       completionSummary,
+      candidate,
       token: (this.reviewSeq ?? 0) + 1,
       startedAt: this.clock(),
       confirmedAt: null,
@@ -3592,11 +3147,10 @@ export class JobEngine {
    * @returns {Promise<boolean>} true when the decision is durable.
    */
   async writeReview(task, entry) {
-    let view;
     try {
-      view = this.viewForReviewWrite(task, entry);
-      await this.history.save(view);
+      await this.withReviewCandidate(task, entry, () => this.history.save(this.viewForReviewWrite(task, entry)));
     } catch (error) {
+      if (entry.validationError) return false;
       this.settleReviewWrite(task, entry, false, {
         code: typeof error?.code === 'string' ? error.code : JOB_CODES.historyFailed,
         message: diagnostic(error?.message ?? error, 300),
@@ -3604,7 +3158,66 @@ export class JobEngine {
       return false;
     }
     this.settleReviewWrite(task, entry, true, null);
+    if (entry.decision === HOST_REVIEW_STATES.accepted) {
+      await this.archiveAcceptedSession(task);
+    }
     return true;
+  }
+
+  /**
+   * Best-effort auto-archive of the DSH session after a task is durably accepted.
+   * Never throws and never delays review confirmation beyond a tight bound.
+   * @param {object} taskOrRecord - live task or historical task row.
+   * @returns {Promise<boolean>} true when a host archive call succeeded.
+   */
+  async archiveAcceptedSession(taskOrRecord) {
+    if (this.deps?.autoArchiveAcceptedSessions === false) return false;
+    const firstId = (...values) => {
+      for (const value of values) {
+        if (typeof value === 'string' && value.trim() !== '') return value.trim();
+      }
+      return null;
+    };
+    let sessionId = firstId(
+      taskOrRecord?.execution?.sessionId,
+      taskOrRecord?.execution?.conversation?.sessionId,
+      taskOrRecord?.conversation?.sessionId,
+      taskOrRecord?.sessionId,
+    );
+    if (sessionId === null && typeof taskOrRecord?.taskId === 'string' && typeof this.deps?.sessionStore?.get === 'function') {
+      try {
+        const stored = await this.deps.sessionStore.get(taskOrRecord.taskId);
+        sessionId = firstId(stored?.sessionId);
+      } catch {
+        sessionId = null;
+      }
+    }
+    if (sessionId === null) return false;
+    const ownTaskId = typeof taskOrRecord?.taskId === 'string' ? taskOrRecord.taskId : null;
+    for (const live of this.tasks.values()) {
+      if (live.taskId === ownTaskId || TERMINAL.has(live.state)) continue;
+      const liveSessionId = firstId(
+        live.execution?.sessionId,
+        live.execution?.conversation?.sessionId,
+        live.conversation?.sessionId,
+      );
+      if (liveSessionId === sessionId) return false;
+    }
+    let timer = null;
+    try {
+      const archived = await Promise.race([
+        tryArchiveHostSession(this.deps, sessionId),
+        new Promise((resolveTimeout) => {
+          timer = setTimeout(() => resolveTimeout(false), 2_000);
+          timer.unref?.();
+        }),
+      ]);
+      return archived === true;
+    } catch {
+      return false;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
   }
 
   /**
@@ -3671,6 +3284,7 @@ export class JobEngine {
       const view = this.view(task);
       return { task: view, hostAcceptance: view.hostAcceptance, reviewPersistence: view.reviewPersistence };
     }
+    if (entry.validationError) throw entry.validationError;
     throw this.reviewNotPersisted(
       'the review decision could not be written to history, so it was not recorded',
       task,
@@ -3766,7 +3380,7 @@ export class JobEngine {
    * Stop every outstanding request of one task and disarm its bridge.
    *
    * Called from every path that ends a run — a terminal state, cancellation,
-   * switch-off, revocation, disposal — so a paused native tool call is released
+   * switch-off or disposal — so a paused native tool call is released
    * instead of outliving the reason it was paused. The bridge is disposed LAST, so
    * the outstanding request is first settled with the right cause (`cancelled` for
    * a stop, `unavailable` for a disposal) and only then does the answerer go away.
@@ -3777,6 +3391,13 @@ export class JobEngine {
   releasePermissionBridge(task, cause = 'stop') {
     const bridge = task.permission?.bridge ?? null;
     if (bridge === null || bridge === undefined) return;
+    if (typeof bridge.summaryView === 'function') {
+      try {
+        task.permission.summary = bridge.summaryView();
+      } catch {
+        // Summary capture is best-effort observability before teardown.
+      }
+    }
     try {
       if (cause === 'dispose') bridge.dispose?.();
       else bridge.stop?.();
@@ -3848,15 +3469,25 @@ export class JobEngine {
    */
   permissionView(task) {
     const pending = task.permission?.pending ?? null;
+    const summary = typeof task.permission?.bridge?.summaryView === 'function'
+      ? task.permission.bridge.summaryView()
+      : (task.permission?.summary ?? {
+        policyAllowed: 0,
+        policyRejected: 0,
+        taskCommandReused: 0,
+        commanderDecided: 0,
+        activeTaskCommandGrants: 0,
+      });
     return {
       bridged: task.permission?.bridge !== null && task.permission?.bridge !== undefined,
       waiting: pending !== null,
       pending,
       evidence: Array.isArray(task.permission?.evidence) ? task.permission.evidence : [],
+      summary,
       pausedExecutionMs: task.permission?.pausedExecutionMs ?? 0,
       // Stated on every view, because it is the property the whole feature turns
       // on: a decision applies to one call and never to the standing policy.
-      standingSandboxMode: DELEGATE_SANDBOX_MODE,
+      standingSandboxMode: task.effective?.worker?.sandboxMode ?? WORKSPACE_WRITE_SANDBOX_MODE,
       grantScope: 'single-call',
     };
   }
@@ -3889,21 +3520,6 @@ export class JobEngine {
       task.controller.abort();
     } catch {
       // AbortController.abort() does not throw; kept for defence in depth.
-    }
-  }
-
-  /**
-   * Handle one authorization invalidation event.
-   * @param {object} event - `kind`, optional `grantId`/`connectionId`, `reason`.
-   * @returns {void}
-   */
-  onAuthorizationInvalidated(event) {
-    if (this.aborted) return;
-    const reason = `authorization:${typeof event?.reason === 'string' ? event.reason : 'revoked'}`;
-    for (const task of this.tasks.values()) {
-      if (TERMINAL.has(task.state)) continue;
-      if (!matchesInvalidation(task, event)) continue;
-      this.abortTask(task, reason);
     }
   }
 
@@ -4020,10 +3636,6 @@ export class JobEngine {
   admissionError(error) {
     if (error instanceof JobError) return error;
     const code = typeof error?.code === 'string' ? error.code : null;
-    if (error instanceof AuthError || (code !== null && code.startsWith('GRANT_'))) {
-      return new JobError(code ?? JOB_CODES.notAuthorized, diagnostic(error?.message ?? 'authorization refused', 300)
-        ?? 'authorization refused', redactDeep(error?.details ?? {}));
-    }
     if (code !== null) {
       return new JobError(code, diagnostic(error?.message ?? 'the task could not start', 300)
         ?? 'the task could not start', redactDeep(error?.details ?? {}));
@@ -4034,11 +3646,6 @@ export class JobEngine {
 
   /**
    * Release every lease this task still holds, newest first.
-   *
-   * Only EXECUTION leases are recorded on a task. The head's Git-preparation lease is
-   * held in a local variable by {@link JobEngine#withPreparationTurn} and never enters
-   * this list, precisely so an admission that is cancelled while `git worktree add` is
-   * still running cannot have its source returned from here.
    * @param {object} task - task record.
    * @returns {void}
    */
@@ -4102,6 +3709,12 @@ export class JobEngine {
       // Scheduling can never block a run from starting.
     }
     try {
+      await this.assertProviderAvailable(task.effective.worker.providerId, task.route.model, task);
+      if (task.runId !== null) await this.assertRunActive(task.connectionId, task.runId);
+      if (this.isCancelled(task)) {
+        this.finishCancelled(task);
+        return;
+      }
       const workerSelection = {
         // The public profile id stays the operator-facing identity; the native
         // route is a separate fact the registry produced.
@@ -4112,10 +3725,15 @@ export class JobEngine {
       };
       const prompt = buildWorkerPrompt({
         taskId: task.taskId,
+        title: task.title,
         prompt: task.prompt,
+        stageAcceptanceCriteria: task.stageAcceptanceCriteria,
         workspacePath: task.executionPath,
         isolation: task.effective.worker.isolation,
+        sandboxMode: task.effective.worker.sandboxMode,
         baseline: task.baseline,
+        continuation: task.continueFromTaskId !== null,
+        continueFromTaskId: task.continueFromTaskId,
       });
 
       // The last gate before a native agent exists. Everything above awaited at
@@ -4146,6 +3764,7 @@ export class JobEngine {
       // running": placement resolves before the runner sees an Agent, so the task
       // is handed over in `before-create` and only the executor's own events
       // ({@link onExecutionEvent}) publish `execute`.
+      if (task.runId !== null) this.assertKnownRunActive(task.connectionId, task.runId);
       task.native.started = true;
       const pending = runAgent(this.deps, {
         prompt,
@@ -4160,6 +3779,14 @@ export class JobEngine {
           ? task.effective.worker.executionTimeoutSeconds * 1000
           : null,
         signal: task.controller.signal,
+        confirmNativeStop: task.runId !== null,
+        ...(task.requestKey ? { onBeforePrompt: async (placement) => {
+          await this.rememberConversation(task, placement);
+          if (task.conversationSaved === false) {
+            throw new JobError('JOB_SUBMISSION_IDENTITY_UNCONFIRMED', 'the native session identity could not be persisted');
+          }
+          if (task.runId !== null) await this.assertRunActive(task.connectionId, task.runId);
+        } } : {}),
         // What this run does with its DSH conversation, frozen on the task at
         // creation: omitted means a new conversation, present means continue exactly
         // that task's thread. There is no directory-level mode to consult, so a
@@ -4170,11 +3797,8 @@ export class JobEngine {
         connectionId: task.connectionId,
         sourcePath: task.sourcePath,
         isolation: task.effective?.worker?.isolation ?? null,
-        // Worker sessions are writable only inside their current DSH workspace.
-        // Wider sandbox requests are refused when no bridge is armed, and decided
-        // per call by the commander when one is. The services that own both facts
-        // are read live through `deps.policyServices`, so the runner verifies the
-        // resolved policy before it prompts.
+        // The runner verifies the frozen task policy against the native session.
+        sandboxMode: task.effective.worker.sandboxMode,
         delegated: true,
         // The per-call approval answerer for THIS task's own Agent: armed in the
         // run's setup, scanned by the engine before it is offered here, and
@@ -4191,8 +3815,7 @@ export class JobEngine {
         // map is judged by the same rule through this hook.
         assertAdmissible: (parentTaskId) => this.assertAdmissible(parentTaskId, {
           sourcePath: task.sourcePath,
-          // The directory this run actually executes in: the parent's own managed tree
-          // when this task continues an isolated chain, the source checkout otherwise.
+          // The directory the continued session must have used.
           executionPath: task.executionPath,
           connectionId: task.connectionId,
           selfTaskId: task.taskId,
@@ -4204,6 +3827,12 @@ export class JobEngine {
         // forwarded — there is no field in the summary they could travel in.
         // This hook is also the only execution evidence the phase trusts.
         onEvent: (event) => { this.onExecutionEvent(task, event); },
+        verificationGate: task.verificationPlan ? undefined : async () => {
+          if (task.localBlock || this.isCancelled(task)) return { allow: true };
+          await monitor.reconcileWorkspaceEdits(task.baselineContent);
+          return monitor.evaluateVerificationGate();
+        },
+        ...(task.verificationPlan ? { verifyDelivery: (options) => this.verifyDelivery(task, options) } : {}),
         // The DSH Agent Teams decision for THIS task's own Session. ABSENT when the task
         // froze none — a continuation whose chain recorded no decision, so the native
         // Session keeps whatever mode it already has instead of being overwritten by a
@@ -4221,15 +3850,23 @@ export class JobEngine {
       let run;
       try {
         run = await pending;
-      } finally {
         task.native.settled = true;
+      } catch (error) {
+        task.native.settled = error?.details?.nativeStopped !== false;
+        throw error;
       }
 
-      const usage = enrichUsageReceipt(run.usage, task.continuationParentUsage);
+      const usage = enrichUsageReceipt(run.usage, task.continuationParentUsage, task.continueFromTaskId !== null);
+      await this.rememberProviderBlock(task, run.providerFailure);
+      await this.finishProviderProbe(task, run.outcome === RUN_OUTCOMES.completed && !run.providerFailure, run.providerFailure);
+      const observedFailures = monitor.observedFailures();
       task.execution = {
         workspacePath: task.executionPath,
         outcome: run.outcome,
         text: run.text,
+        ...(typeof run.finalText === 'string' && run.finalText !== '' ? { finalText: run.finalText } : {}),
+        ...(run.handoff !== null && run.handoff !== undefined ? { handoff: run.handoff } : {}),
+        ...(observedFailures.length > 0 ? { observedFailures } : {}),
         reasoningOnly: run.reasoningOnly,
         usage,
         turnEnd: run.turnEnd,
@@ -4253,6 +3890,7 @@ export class JobEngine {
         // Where the conversation landed. Reported per run so an operator can tell a
         // fresh session from a continued one, and which Workspace group it is in.
         conversation: run.conversation ?? null,
+        verification: { ...monitor.verificationSummary(), ...(run.verification ?? {}) },
         cancelCause: run.cancelCause,
         error: run.error,
       };
@@ -4276,7 +3914,9 @@ export class JobEngine {
         patchText: '',
         patchTruncated: false,
       }));
+      if (this.executionControl !== null || task.verificationPlan !== null) await this.recordDeliveryCandidate(task);
 
+      if (this.finishLocalBlock(task)) return;
       if (run.outcome === RUN_OUTCOMES.cancelled || this.isCancelled(task)) {
         this.finishCancelled(task);
         return;
@@ -4285,6 +3925,25 @@ export class JobEngine {
         task.state = TASK_STATES.failed;
         task.phase = 'failed';
         task.error = { code: JOB_CODES.timeout, message: 'the task exceeded its time budget' };
+        task.endedAt = Date.now();
+        return;
+      }
+      const verification = task.execution.verification;
+      if (run.outcome === RUN_OUTCOMES.completed && verification.status === 'blocked'
+        && verification.hostVerification && task.diff.candidate?.digest === verification.snapshot) {
+        task.state = TASK_STATES.awaitingHostVerification;
+        task.phase = TASK_STATES.awaitingHostVerification;
+        task.endedAt = Date.now();
+        return;
+      }
+      if (task.verificationPlan && run.verification
+        && (verification.status !== 'passed' || task.diff.candidate?.digest !== verification.snapshot)) {
+        task.state = TASK_STATES.failed;
+        task.phase = 'failed';
+        const countError = verification.status === 'failed' ? verificationCountError(verification.checks) : null;
+        task.error = countError ?? {
+          code: 'JOB_VERIFICATION_BLOCKED', message: 'registered checks did not confirm the final delivery',
+          details: { status: task.execution.verification.status } };
         task.endedAt = Date.now();
         return;
       }
@@ -4316,7 +3975,7 @@ export class JobEngine {
             : (reported ? run.error : 'the delegated run produced no output'),
           ...(budgetExhausted
             ? { details: { turnEnd: run.turnEnd ?? null, usage: run.usage ?? null } }
-            : {}),
+            : (run.providerFailure ? { details: { providerFailure: run.providerFailure } } : {})),
         };
         task.endedAt = Date.now();
         return;
@@ -4326,6 +3985,7 @@ export class JobEngine {
       task.phase = 'awaiting-host-review';
       task.endedAt = Date.now();
     } catch (error) {
+      if (this.finishLocalBlock(task)) return;
       if (this.isCancelled(task)) {
         this.finishCancelled(task);
         return;
@@ -4335,6 +3995,7 @@ export class JobEngine {
       task.error = this.runErrorOf(error, task);
       task.endedAt = Date.now();
     } finally {
+      await this.finishProviderProbe(task, false);
       await this.finishTask(task);
     }
   }
@@ -4357,10 +4018,541 @@ export class JobEngine {
     if (error instanceof RunError) {
       return { code: error.code, message: error.message, details: redactDeep(error.details ?? null) };
     }
+    if (error instanceof JobError) return this.errorOf(error, task);
     return {
       code: typeof error?.code === 'string' ? error.code : JOB_CODES.internal,
       message: diagnostic(error?.message ?? error, 300),
     };
+  }
+
+  async captureCandidate(task) {
+    try {
+      return await captureContentSnapshot(this.deps, task.executionPath);
+    } catch (error) {
+      this.deps.logger?.warn?.('dsh-delegate: content snapshot unavailable', diagnostic(error?.message ?? error, 150));
+      return null;
+    }
+  }
+
+  async runTaskResult(taskId, owner) {
+    const task = this.tasks.get(taskId);
+    if (task?.connectionId === owner) await task.settled;
+    return await this.storedTaskRow(taskId, owner);
+  }
+
+  async assertPreviousStage(task, { taskId, candidate }) {
+    const previous = await this.storedTaskRow(taskId, task.connectionId);
+    if (!task.runId || !previous || previous.state !== TASK_STATES.awaitingHostReview || previous.runId !== task.runId
+      || previous.isolation !== 'shared'
+      || !recordedDirectoryIs({ path: previous.sourcePath, digest: previous.sourcePathDigest }, task.sourcePath)) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'the previous stage has no verified delivery for this workspace');
+    }
+    return await this.assertVerifiedCandidate(previous, candidate, task.executionPath);
+  }
+
+  async verifyStageCandidate(taskId, owner, candidate, { allowPendingVerification = false } = {}) {
+    const row = await this.storedTaskRow(taskId, owner);
+    if (!row) throw new JobError('JOB_CANDIDATE_DRIFT', 'the stage task record is unavailable');
+    const task = this.tasks.get(taskId);
+    const identity = task ? null : await this.deps.sessionStore?.get(taskId);
+    const path = task?.executionPath ?? identity?.executionPath ?? row.executionWorkspacePath;
+    const verification = row.execution?.verification;
+    if (allowPendingVerification && row.state === TASK_STATES.awaitingHostVerification) {
+      if (!candidate || verification?.snapshot !== candidate || row.diff?.candidate?.digest !== candidate) {
+        throw new JobError('JOB_CANDIDATE_DRIFT', 'the pending verification candidate changed');
+      }
+      const current = await captureContentSnapshot(this.deps, path).catch(() => null);
+      if (current?.digest !== candidate) {
+        throw new JobError('JOB_CANDIDATE_DRIFT', 'the workspace content drifted from the pending verification candidate');
+      }
+      return { row, path, snapshot: current };
+    }
+    const snapshot = await this.assertVerifiedCandidate(row, candidate, path);
+    return { row, path, snapshot };
+  }
+
+  async runReviewMaterial(taskId, owner, candidate) {
+    const row = await this.storedTaskRow(taskId, owner);
+    if (row?.execution?.verification?.status !== 'passed'
+      || row.execution.verification.snapshot !== candidate || row.diff?.candidate?.digest !== candidate) {
+      throw new JobError('JOB_RUN_VERIFICATION_UNCONFIRMED', 'the candidate lacks stored passing checks');
+    }
+    const task = this.tasks.get(taskId);
+    const identity = task ? null : await this.deps.sessionStore?.get(taskId);
+    const path = task?.executionPath ?? identity?.executionPath ?? row.executionWorkspacePath;
+    const head = row.baseline?.head ?? row.diff?.baseHead;
+    const before = await captureContentSnapshot(this.deps, path);
+    if (!head || before.digest !== candidate || !(await this.verifyCheckBindings(path, row.execution.verification))) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'the run candidate or its check inputs changed');
+    }
+    const diff = await captureDiff(this.deps, path, { head });
+    const after = await captureContentSnapshot(this.deps, path);
+    if (after.digest !== candidate) throw new JobError('JOB_CANDIDATE_DRIFT', 'the run candidate changed during the read');
+    const truncated = Boolean(diff.patchTruncated || diff.truncatedFiles || (diff.omittedUntrackedCount ?? 0) > 0);
+    const withheld = Boolean(diff.patchWithheld || diff.sensitiveTouchedCount > 0);
+    const incomplete = truncated || withheld;
+    const stageChanges = row.diff?.incremental && typeof row.diff.incremental === 'object'
+      ? {
+        status: row.diff.incremental.status ?? 'unavailable',
+        ...(typeof row.diff.incremental.fileCount === 'number' ? { fileCount: row.diff.incremental.fileCount } : {}),
+        ...(Array.isArray(row.diff.incremental.files) ? { files: row.diff.incremental.files } : {}),
+        ...(typeof row.diff.incremental.truncated === 'boolean' ? { truncated: row.diff.incremental.truncated } : {}),
+        ...(typeof row.diff.incremental.headChanged === 'boolean' ? { headChanged: row.diff.incremental.headChanged } : {}),
+      }
+      : { status: 'unavailable' };
+    return {
+      candidate,
+      baseHead: head,
+      patch: diff.patchText,
+      patchScope: 'cumulative-since-base-head',
+      patchScopeNote: 'Patch is anchored to Git baseHead and may include earlier stages and preexisting workspace changes.',
+      stageChanges,
+      truncated,
+      withheld,
+      incomplete,
+      incompleteness: {
+        truncated,
+        withheld,
+        reasons: Array.isArray(diff.patchIncompleteReasons) ? diff.patchIncompleteReasons : [],
+        sensitiveTouchedCount: diff.sensitiveTouchedCount ?? 0,
+        omittedUntrackedCount: diff.omittedUntrackedCount ?? 0,
+        omittedUntracked: Array.isArray(diff.omittedUntracked) ? diff.omittedUntracked : [],
+        truncatedFiles: Boolean(diff.truncatedFiles),
+        fileCount: diff.fileCount ?? 0,
+      },
+      checks: row.execution.verification.checks,
+    };
+  }
+
+  async reverifyDelivery({ taskId, connectionId, candidate, verificationPlan, signal }) {
+    if (candidate !== undefined) {
+      if (verificationPlan !== undefined) {
+        throw new JobError('JOB_VERIFICATION_PLAN_INVALID', 'a candidate retry uses its registered verification plan');
+      }
+      return await this.#verifyPendingDelivery({ taskId, connectionId, candidate, signal }, 'native');
+    }
+    let plan;
+    try {
+      plan = normalizeVerificationPlan(verificationPlan);
+    } catch (cause) {
+      throw new JobError('JOB_VERIFICATION_PLAN_INVALID', cause.message);
+    }
+    if (!plan) throw new JobError('JOB_VERIFICATION_PLAN_INVALID', 'verificationPlan is required');
+    const row = await this.storedTaskRow(taskId, connectionId);
+    const live = this.tasks.get(taskId);
+    if (row?.state !== TASK_STATES.awaitingHostReview || row.isolation !== 'shared' || row.hostAcceptance
+      || (live && (!live.cleanupSettled || !live.native.settled))) {
+      throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'a settled shared-workspace delivery awaiting a decision is required');
+    }
+    if (row.managedRun === true && !this.deps.runCoordinator) {
+      throw new JobError('JOB_RUN_FINAL_REVIEW_REQUIRED', 'managed run final-review guardrail is unavailable');
+    }
+    const managedChecks = await this.deps.runCoordinator?.assertReviewAllowed(row);
+    if (managedChecks && executionIdentity(plan) !== executionIdentity(managedChecks)) {
+      throw new JobError('JOB_VERIFICATION_PLAN_INVALID', 'a managed delivery must keep its registered final checks');
+    }
+    const placement = await this.verificationPlacement(row, signal);
+    if (!placement?.sessionId) {
+      throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'the original native session is unavailable');
+    }
+    const path = placement.path;
+    const baseHead = row.baseline?.head ?? row.diff?.baseHead ?? null;
+    const lease = this.locks.acquire(path, { taskId, explicitRelease: true });
+    try {
+      const before = await captureContentSnapshot(this.deps, path);
+      if (managedChecks && before.digest !== row.diff?.candidate?.digest) {
+        throw new JobError('JOB_CANDIDATE_DRIFT', 'the managed candidate changed; start a new run to verify the stage chain');
+      }
+      const planDigest = executionIdentity(plan);
+      const previous = row.execution?.verification;
+      const hostAccessStillAllowed = () => this.hasStandingHostVerificationAccess(path, signal);
+      if (previous?.reverifyPlan === planDigest && previous.snapshot === before.digest
+        && (previous.source !== 'host' || await hostAccessStillAllowed())
+        && await this.verifyCheckBindings(path, previous)) {
+        return { taskId, candidate: before.digest, status: 'passed', repeated: true };
+      }
+      if (baseHead && before.head !== baseHead) throw new JobError('JOB_CANDIDATE_DRIFT', 'the original workspace HEAD changed');
+      const registeredPlanDigest = previous?.registeredPlanDigest;
+      const matchesRegisteredPlan = registeredPlanDigest === planDigest || Boolean(managedChecks);
+      const onHost = row.permission?.standingSandboxMode === FULL_WORKER_SANDBOX_MODE
+        && matchesRegisteredPlan && await hostAccessStillAllowed();
+      const executeChecks = onHost ? executeHostVerificationPlan : executeVerificationPlan;
+      const checks = await executeChecks(plan, {
+        sandbox: this.deps.getSandbox?.(), workspacePath: path, isolation: 'shared', signal, sessionId: placement.sessionId,
+        assertBindings: onHost ? async () => {
+          await this.assertStandingHostVerificationAccess(row, path, signal);
+          if ((await captureContentSnapshot(this.deps, path)).digest !== before.digest) {
+            throw new JobError('JOB_CANDIDATE_DRIFT', 'the candidate changed before the registered check');
+          }
+        } : undefined,
+        snapshotInputs: async (check) => (await captureContentSnapshot(this.deps, path, check)).digest,
+      });
+      const after = await captureContentSnapshot(this.deps, path);
+      if (signal?.aborted || before.digest !== after.digest) return { taskId, status: 'stale', checks };
+      if (checks.some((check) => check.status === 'failed')) return { taskId, status: 'failed', checks };
+      if (checks.length !== plan.length || checks.some((check) => check.status !== 'passed')) {
+        return { taskId, status: 'blocked', checks };
+      }
+      const diff = await captureDiff(this.deps, path, { head: baseHead ?? before.head });
+      const current = await captureContentSnapshot(this.deps, path);
+      if (current.digest !== after.digest || signal?.aborted) return { taskId, status: 'stale', checks };
+      if (onHost && !(await hostAccessStillAllowed())) return { taskId, status: 'blocked', checks };
+      const candidate = { digest: current.digest };
+      const verification = { status: 'passed', snapshot: current.digest, checks, reverifyPlan: planDigest,
+        ...(registeredPlanDigest ? { registeredPlanDigest } : {}), ...(onHost ? { source: 'host' } : {}) };
+      await this.history.update(taskId, (latest) => {
+        if (latest.state !== TASK_STATES.awaitingHostReview || latest.hostAcceptance) {
+          throw new JobError(JOB_CODES.reviewNotReviewable, 'the delivery is no longer awaiting a decision');
+        }
+        return { ...latest, diff: { ...latest.diff, ...diff, candidate }, execution: { ...latest.execution, verification } };
+      });
+      if (live) {
+        live.diff = { ...live.diff, ...diff, candidate };
+        live.execution.verification = verification;
+      }
+      return { taskId, candidate: current.digest, status: 'passed', checks };
+    } finally {
+      this.locks.release(path, lease.nonce);
+    }
+  }
+
+  reviewCandidateOf(record, decision, requested) {
+    if (decision !== HOST_REVIEW_STATES.accepted || record.hostAcceptance) return null;
+    if (record.isolation === 'worktree') {
+      throw new JobError(JOB_CODES.reviewNotReviewable,
+        'this legacy delivery is in a separate checkout; finish it in a compatible version or export its changes manually');
+    }
+    const verification = record.execution?.verification;
+    if (!verification?.snapshot && !verification?.reverifyPlan) return null;
+    const candidate = requested ?? (verification.reverifyPlan ? null : record.diff?.candidate?.digest);
+    if (!candidate || candidate !== record.diff?.candidate?.digest || candidate !== verification.snapshot) {
+      throw new JobError('JOB_REVIEW_CANDIDATE_REQUIRED', 'acceptance requires the digest of the verified candidate');
+    }
+    return candidate;
+  }
+
+  async candidateWorkspacePath(record) {
+    if (record.executionPath) return record.executionPath;
+    if (recordedPathIsMasked(record.executionWorkspacePath)) return (await this.verificationPlacement(record)).path;
+    const path = await resolveWorkspacePath(record.executionWorkspacePath).catch(() => null);
+    if (!path || !recordedDirectoryIs({ path: record.sourcePath, digest: record.sourcePathDigest }, path)) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'the original workspace is unavailable or changed');
+    }
+    return path;
+  }
+
+  async assertVerifiedCandidate(record, candidate, path) {
+    const verification = record?.execution?.verification;
+    if (!candidate || verification?.status !== 'passed' || verification.snapshot !== candidate
+      || record.diff?.candidate?.digest !== candidate) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'the recorded candidate lacks matching passing checks');
+    }
+    if (!(await this.verifyCheckBindings(path, verification))) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'the verified check inputs or environment changed');
+    }
+    const current = await captureContentSnapshot(this.deps, path).catch(() => null);
+    if (current?.digest !== candidate) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'the verified candidate or its check inputs changed');
+    }
+    return current;
+  }
+
+  async withReviewCandidate(record, entry, write) {
+    if (entry.decision !== HOST_REVIEW_STATES.accepted) {
+      const result = await write();
+      await this.deps.runCoordinator?.finalReviewRecorded?.(record, entry.decision).catch(() => {});
+      return result;
+    }
+    let path;
+    let lease;
+    let current = record;
+    try {
+      try {
+        if (entry.candidate) {
+          path = await this.candidateWorkspacePath(record);
+          lease = this.locks.acquire(path, { taskId: record.taskId, explicitRelease: true });
+          if (entry.historical) current = await this.storedTaskRow(record.taskId, record.connectionId);
+          await this.assertVerifiedCandidate(current, entry.candidate, path);
+        }
+        if (current?.managedRun === true && !this.deps.runCoordinator) {
+          throw new JobError('JOB_RUN_FINAL_REVIEW_REQUIRED', 'managed run final-review guardrail is unavailable');
+        }
+        await this.deps.runCoordinator?.assertReviewAllowed(current);
+      } catch (error) {
+        entry.validationError = error instanceof WorkspaceError && error.code === LOCK_CODES.busy
+          ? new JobError(JOB_CODES.busy, error.message, redactDeep(error.details ?? {})) : error;
+        entry.state = REVIEW_PERSISTENCE_STATES.failed;
+        throw entry.validationError;
+      }
+      const result = await write();
+      await this.deps.runCoordinator?.finalReviewRecorded?.(current, entry.decision).catch(() => {});
+      return result;
+    } finally {
+      if (lease) this.locks.release(path, lease.nonce);
+    }
+  }
+
+  async assertHostVerificationActive(record, signal) {
+    if (signal?.aborted || !this.posture().authorized) {
+      throw new JobError('JOB_HOST_VERIFICATION_UNAVAILABLE', 'the host verification authorization is no longer active');
+    }
+    if (record.runId && this.executionControl) await this.assertRunActive(record.connectionId, record.runId);
+  }
+
+  async hasStandingHostVerificationAccess(path, signal) {
+    if (signal?.aborted || !this.posture().authorized) return false;
+    const mode = resolveWorkerSandboxMode(await this.settings.read(), path);
+    return mode === FULL_WORKER_SANDBOX_MODE && !signal?.aborted && this.posture().authorized;
+  }
+
+  async assertStandingHostVerificationAccess(record, path, signal) {
+    await this.assertHostVerificationActive(record, signal);
+    if (!(await this.hasStandingHostVerificationAccess(path, signal))) {
+      throw new JobError('JOB_HOST_VERIFICATION_UNAVAILABLE', 'the workspace full-access authorization is no longer active');
+    }
+  }
+
+  async verificationPlacement(row, signal) {
+    const identity = await this.deps.sessionStore?.get(row.taskId);
+    if (!identity || identity.isolation !== row.isolation) {
+      throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'the original execution placement is unavailable');
+    }
+    const [source, path] = await Promise.all([
+      resolveWorkspacePath(identity.sourcePath), resolveWorkspacePath(identity.executionPath),
+    ]);
+    if (!recordedDirectoryIs({ path: row.sourcePath, digest: row.sourcePathDigest }, source)
+      || !recordedDirectoryIs({ path: row.executionWorkspacePath, digest: row.executionPathDigest }, path)) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'the original execution directory changed');
+    }
+    if (row.isolation === 'shared' && samePath(path, source)) return { path, sessionId: identity.sessionId };
+    throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'the original shared workspace placement is unavailable');
+  }
+
+  // Only the authenticated operator route may invoke this. The caller supplies an
+  // identity for the approved snapshot. Commands and results come from the engine.
+  async verifyOnHost(request) {
+    return await this.#verifyPendingDelivery(request, 'host');
+  }
+
+  async #verifyPendingDelivery({ taskId, connectionId, candidate, signal }, source) {
+    const row = await this.storedTaskRow(taskId, connectionId);
+    if (!row) throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', { taskId });
+    await this.assertHostVerificationActive(row, signal);
+    this.assertRecordNotBeingRemoved(row.taskId);
+    const verification = row.execution?.verification;
+    if (row.state === TASK_STATES.awaitingHostReview && verification?.source === source) {
+      await this.assertVerifiedCandidate(row, candidate, await this.candidateWorkspacePath(row));
+      await this.deps.runCoordinator?.hostVerificationFinished?.(row, 'passed');
+      return { taskId: row.taskId, candidate, status: 'passed', repeated: true };
+    }
+    const live = this.tasks.get(row.taskId);
+    const pending = verification?.hostVerification;
+    if (row.state !== TASK_STATES.awaitingHostVerification || row.nativeStopped !== true || !pending
+      || (live && (!live.cleanupSettled || !live.native.settled))) {
+      throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'a settled delivery waiting for registered checks is required');
+    }
+    if (!candidate || candidate !== row.diff?.candidate?.digest || candidate !== verification.snapshot) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'retrying registered checks requires the original candidate digest');
+    }
+    const { plan, planDigest, configurationDigest } = pending;
+    const nativeChecks = verification.nativeChecks ?? verification.checks;
+    if (executionIdentity(plan) !== planDigest || !canVerifyOnHost(plan, nativeChecks)) {
+      throw new JobError('JOB_HOST_VERIFICATION_UNAVAILABLE', 'the original registered checks are unavailable');
+    }
+
+    const controller = new AbortController();
+    const runSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+    if (this.hostVerificationExecutions.has(row.taskId)) {
+      throw new JobError('JOB_HOST_VERIFICATION_BUSY', 'host verification is already running for this task');
+    }
+    const completed = Promise.withResolvers();
+    this.hostVerificationExecutions.set(row.taskId, {
+      owner: row.connectionId, runId: row.runId, controller, done: completed.promise,
+    });
+    let path;
+    let lease;
+    let result;
+    try {
+      const placement = await this.verificationPlacement(row, runSignal);
+      path = placement.path;
+      if (source === 'native' && !placement.sessionId) {
+        throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'the original native session is unavailable');
+      }
+      lease = this.locks.acquire(path, { taskId: row.taskId, explicitRelease: true });
+      const current = await this.storedTaskRow(row.taskId, connectionId);
+      if (current?.state === TASK_STATES.awaitingHostReview && current.execution?.verification?.source === source) {
+        await this.assertVerifiedCandidate(current, candidate, path);
+        await this.deps.runCoordinator?.hostVerificationFinished?.(current, 'passed').catch(() => {});
+        return { taskId: row.taskId, candidate, status: 'passed', repeated: true };
+      }
+      if (current?.state !== TASK_STATES.awaitingHostVerification) {
+        throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'the pending verification changed');
+      }
+      const capture = () => captureContentSnapshot(this.deps, path);
+      const config = () => captureBaselineConfigSnapshot(path);
+      const before = await capture();
+      const baselineConfig = config();
+      const inputDigests = new Map(plan.map((check, index) => [check, nativeChecks[index].inputsDigest]));
+      const snapshotInputs = async (check) => {
+        await this.assertHostVerificationActive(row, runSignal);
+        const snapshot = await captureContentSnapshot(this.deps, path, check);
+        if (snapshot.digest !== inputDigests.get(check)) {
+          throw new JobError('JOB_CANDIDATE_DRIFT', 'the original check inputs changed');
+        }
+        return snapshot.digest;
+      };
+      if (before.digest !== candidate || executionIdentity(baselineConfig?.digests) !== configurationDigest) {
+        throw new JobError('JOB_CANDIDATE_DRIFT', 'the original candidate or build configuration changed');
+      }
+      await Promise.all(plan.map(snapshotInputs));
+      await this.assertHostVerificationActive(row, runSignal);
+      const assertBindings = async () => {
+        await this.assertHostVerificationActive(row, runSignal);
+        if ((await capture()).digest !== candidate || executionIdentity(config()?.digests) !== configurationDigest) {
+          throw new JobError('JOB_CANDIDATE_DRIFT', 'the original candidate or build configuration changed');
+        }
+      };
+      const context = { workspacePath: path, isolation: row.isolation, signal: runSignal, snapshotInputs, assertBindings };
+      const checks = source === 'host' ? await executeHostVerificationPlan(plan, context)
+        : await executeVerificationPlan(plan, { ...context, sandbox: this.deps.getSandbox?.(), sessionId: placement.sessionId });
+      const after = await capture();
+      const inputsUnchanged = await Promise.all(plan.map(snapshotInputs)).then(() => true, () => false);
+      const stale = before.digest !== after.digest || !inputsUnchanged
+        || executionIdentity(config()?.digests) !== configurationDigest;
+      const status = stale ? 'stale' : checks.some((check) => check.status === 'failed') ? 'failed'
+        : checks.length === plan.length && checks.every((check) => check.status === 'passed') ? 'passed' : 'blocked';
+      const retryable = status === 'stale' || (status === 'blocked' && (source === 'host' || canVerifyOnHost(plan, checks)));
+      const state = status === 'passed' ? TASK_STATES.awaitingHostReview
+        : retryable ? TASK_STATES.awaitingHostVerification : TASK_STATES.failed;
+      const { hostVerification: _, ...previousVerification } = verification;
+      const nextVerification = {
+        ...previousVerification, status, checks, nativeChecks, source,
+        ...(status === 'passed' ? { reverifyPlan: planDigest } : {}),
+        ...(state === TASK_STATES.awaitingHostVerification ? { hostVerification: pending } : {}),
+      };
+      const error = state === TASK_STATES.failed ? status === 'failed'
+        ? verificationCountError(checks) ?? { code: 'JOB_VERIFICATION_FAILED', message: 'registered checks failed during verification retry' }
+        : { code: 'JOB_VERIFICATION_UNCONFIRMED', message: 'registered checks could not be confirmed in the native sandbox' } : null;
+      await this.assertHostVerificationActive(row, runSignal);
+      this.assertRecordNotBeingRemoved(row.taskId);
+      await this.history.update(row.taskId, (latest) => {
+        if (latest.state !== TASK_STATES.awaitingHostVerification || latest.diff?.candidate?.digest !== candidate
+          || latest.execution?.verification?.hostVerification?.planDigest !== planDigest) {
+          throw new JobError('JOB_CANDIDATE_DRIFT', 'the pending verification changed');
+        }
+        return { ...latest, state, phase: state, error, execution: { ...latest.execution, verification: nextVerification } };
+      });
+      if (live) {
+        live.state = state;
+        live.phase = state;
+        live.error = error;
+        live.execution.verification = nextVerification;
+        live.historySavedAt = this.clock();
+      }
+      result = { taskId: row.taskId, candidate, status, state, checks };
+    } finally {
+      if (lease) this.locks.release(path, lease.nonce);
+      this.hostVerificationExecutions.delete(row.taskId);
+      completed.resolve();
+    }
+    await this.deps.runCoordinator?.hostVerificationFinished?.(row, result.state === TASK_STATES.failed ? 'failed' : result.status);
+    return result;
+  }
+
+  async verifyDelivery(task, { sessionId, attempt }) {
+    const monitor = this.ensureMonitor(task);
+    monitor.noteVerifiedProgress(`verify:${attempt}`);
+    const before = await this.captureCandidate(task);
+    if (before === null) return { status: 'blocked', checks: [], gateRetries: attempt };
+    const onHost = task.effective.worker.sandboxMode === FULL_WORKER_SANDBOX_MODE;
+    const signal = task.controller.signal;
+    const configurationDigest = () => executionIdentity(captureBaselineConfigSnapshot(task.executionPath)?.digests);
+    const registeredConfig = onHost ? configurationDigest() : null;
+    const candidateMatches = (snapshot) => {
+      if (!snapshot) return false;
+      if (snapshot.digest === before.digest) return true;
+      const delta = compareContentSnapshots(before, snapshot);
+      return !delta.headChanged && !delta.truncated && delta.files.every((path) =>
+        task.verificationPlan.every((check) => check.unrelatedPaths?.includes(path)));
+    };
+    const assertBindings = onHost ? async () => {
+      if (!candidateMatches(await this.captureCandidate(task)) || configurationDigest() !== registeredConfig) {
+        throw new JobError('JOB_CANDIDATE_DRIFT', 'the candidate or build configuration changed before the registered check');
+      }
+      await this.assertStandingHostVerificationAccess(task, task.sourcePath, signal);
+    } : undefined;
+    const executeChecks = onHost ? executeHostVerificationPlan : executeVerificationPlan;
+    const checks = await executeChecks(task.verificationPlan, {
+      sandbox: this.deps.getSandbox?.(), workspacePath: task.executionPath,
+      isolation: task.effective.worker.isolation,
+      sessionId, signal, assertBindings,
+      snapshotInputs: async (check) => (await captureContentSnapshot(this.deps, task.executionPath, check)).digest,
+      onCheck: ({ index, timeoutSeconds, status }) => {
+        if (timeoutSeconds !== undefined) {
+          monitor.activeCheck = { callId: `verify-${attempt}-${index}`, deadlineAt: this.clock() + timeoutSeconds * 1000 };
+        } else {
+          monitor.activeCheck = null;
+          if (status === 'passed') monitor.noteVerifiedProgress(`verify:${attempt}:${index}`);
+        }
+      },
+    });
+    const after = await this.captureCandidate(task);
+    if (!candidateMatches(after) || (onHost && configurationDigest() !== registeredConfig)) {
+      return { status: 'stale', checks, gateRetries: attempt };
+    }
+    const blocked = checks.length !== task.verificationPlan.length
+      || checks.some((check) => check.status === 'blocked' || check.status === 'timed-out')
+      || (onHost && !(await this.hasStandingHostVerificationAccess(task.sourcePath, signal)));
+    const failed = checks.some((check) => check.status === 'failed');
+    const hostVerification = !onHost && blocked && !failed && canVerifyOnHost(task.verificationPlan, checks)
+      && typeof this.history?.update === 'function'
+      ? { plan: task.verificationPlan, planDigest: executionIdentity(task.verificationPlan),
+        configurationDigest: executionIdentity(captureBaselineConfigSnapshot(task.executionPath)?.digests) }
+      : null;
+    return { status: failed ? 'failed' : blocked ? 'blocked' : 'passed', checks, gateRetries: attempt,
+      snapshot: after.digest, repairable: failed && !blocked && attempt === 0 && !verificationCountError(checks),
+      registeredPlanDigest: executionIdentity(task.verificationPlan),
+      ...(onHost ? { source: 'host' } : {}),
+      ...(hostVerification ? { hostVerification } : {}) };
+  }
+
+  async recordDeliveryCandidate(task) {
+    const after = await this.captureCandidate(task);
+    task.diff.incremental = compareContentSnapshots(task.baselineContent, after);
+    const parent = this.tasks.get(task.continueFromTaskId);
+    task.initialContent = task.continueFromTaskId
+      ? parent?.initialContent ?? null : task.baselineContent;
+    task.diff.cumulative = compareContentSnapshots(task.initialContent, after);
+    if (task.diff.cumulative.status === 'unavailable' && !task.initialContent) {
+      task.diff.cumulative.reason = 'initial-snapshot-not-retained';
+    }
+    task.baselineContent = null;
+    if (after === null) return;
+    task.diff.candidate = { digest: after.digest };
+    if (task.execution.verification.snapshot && task.execution.verification.snapshot !== after.digest) {
+      if (task.execution.verification.status === 'passed'
+        && await this.verifyCheckBindings(task.executionPath, task.execution.verification)) {
+        task.execution.verification.snapshot = after.digest;
+      } else {
+        task.execution.verification.status = 'stale';
+      }
+    }
+  }
+
+  async verifyCheckBindings(workspacePath, verification) {
+    try {
+      for (const check of verification.checks ?? []) {
+        if (!check.inputsDigest || !check.environmentDigest || !Array.isArray(check.argv)) return false;
+        const [snapshot, environment] = await Promise.all([
+          captureContentSnapshot(this.deps, workspacePath, check),
+          verificationEnvironmentFor(check, workspacePath),
+        ]);
+        if (snapshot.digest !== check.inputsDigest || environment !== check.environmentDigest) return false;
+      }
+      return (verification.checks?.length ?? 0) > 0;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -4374,6 +4566,21 @@ export class JobEngine {
     task.phase = 'cancelled';
     task.cancelledBy = task.cancelledBy ?? fallback ?? (task.cancelRequested ? 'request' : 'agent');
     task.endedAt = Date.now();
+  }
+
+  stopForLocalBlock(task, message, details) {
+    if (task.state !== TASK_STATES.running || task.localBlock || this.isCancelled(task)) return;
+    task.localBlock = { code: JOB_CODES.localExecutionBlocked, message, details };
+    this.abortTask(task, 'local-execution-blocked');
+  }
+
+  finishLocalBlock(task) {
+    if (!task.localBlock) return false;
+    task.state = TASK_STATES.failed;
+    task.phase = 'failed';
+    task.error = task.localBlock;
+    task.endedAt = Date.now();
+    return true;
   }
 
   /**
@@ -4390,6 +4597,7 @@ export class JobEngine {
     const monitoring = task.effective?.monitoring ?? null;
     return new TaskMonitor(task, {
       now: () => this.clock(),
+      ...(task.verificationPlan ? {} : { captureVerificationSnapshot: () => this.captureCandidate(task) }),
       ...(this.observationWait === undefined ? {} : { wait: this.observationWait }),
       waitSliceMs: this.observeSliceMs,
       // The scheduler seam. Production leaves it absent and gets the real (unref'd)
@@ -4402,6 +4610,13 @@ export class JobEngine {
       // `0` means the operator switched it off for this run.
       attentionSeconds: monitoring?.attentionSeconds ?? MONITORING_DEFAULTS.attentionSeconds,
       repeatFailureThreshold: monitoring?.repeatFailureThreshold ?? MONITORING_DEFAULTS.repeatFailureThreshold,
+      onTestStall: (stage, facts) => {
+        if (stage === 'steer') {
+          task.permission?.bridge?.steer?.('The same pytest cases have failed again. Inspect the existing result, isolate one failing case and change the diagnosis before retrying. Report a blocker if you cannot make progress within the task scope.');
+        } else {
+          this.stopForLocalBlock(task, 'The same pytest failures persisted after local feedback. The workspace is available for diagnosis and continuation.', facts);
+        }
+      },
       log: (message, detail) => this.deps?.logger?.warn?.(message, detail),
     });
   }
@@ -4605,7 +4820,8 @@ export class JobEngine {
     // documented `<= 25 s` observation must never become two waits back to back,
     // which would double it and blow an adapter's own request timeout. Re-issuing
     // is the caller's loop (the MCP tool in the next unit), not this method's.
-    const outcome = await this.waitForTaskReport(monitor, { waitMs, signal });
+    const progressAware = options.progressAware === true;
+    const outcome = await this.waitForTaskReport(monitor, { waitMs, signal, progressAware });
     let reason = isPublicReason(outcome.reason) ? outcome.reason : OBSERVE_TASK_REASONS.heartbeat;
 
     // Late-event delivery: the summary is rebuilt from the record AFTER the wait,
@@ -4623,7 +4839,7 @@ export class JobEngine {
     const reminder = reason === OBSERVE_TASK_REASONS.attention
       ? { checkpoint: outcome.checkpoint ?? null, progress: outcome.progress ?? null }
       : null;
-    return this.observationOf(
+    const observation = this.observationOf(
       task,
       reason,
       monitor,
@@ -4634,6 +4850,10 @@ export class JobEngine {
       failureAck,
       reminder,
     );
+    if (progressAware && (reason === OBSERVE_TASK_REASONS.heartbeat || reminder?.checkpoint === CHECKPOINTS.progress)) {
+      observation.workerProgress = monitor.shortProgress();
+    }
+    return observation;
   }
 
   /**
@@ -4718,7 +4938,7 @@ export class JobEngine {
    * @param {object} input - `waitMs` and `signal`.
    * @returns {Promise<{ reason: string, waitedMs: number, activitySinceWait: boolean, selfCheck: object | null }>} outcome.
    */
-  async waitForTaskReport(monitor, { waitMs, signal }) {
+  async waitForTaskReport(monitor, { waitMs, signal, progressAware }) {
     const registration = { controller: new AbortController() };
     this.observers.add(registration);
     const forwarded = new AbortController();
@@ -4732,7 +4952,7 @@ export class JobEngine {
     };
     if (signal !== null) signal.addEventListener?.('abort', forward, { once: true });
     try {
-      return await monitor.observe({ waitMs, signal: forwarded.signal });
+      return await monitor.observe({ waitMs, signal: forwarded.signal, progressAware });
     } finally {
       this.observers.delete(registration);
       if (signal !== null) signal.removeEventListener?.('abort', forward);
@@ -4928,6 +5148,7 @@ export class JobEngine {
       state: task.state,
       title: task.title ?? taskTitle(null, task.prompt),
       phase: task.phase,
+      ...(task.cleanupSettled ? { nativeStopped: !task.native.started || task.native.settled } : {}),
       createdAt: task.createdAt ?? null,
       startedAt: task.startedAt ?? null,
       endedAt,
@@ -5025,9 +5246,18 @@ export class JobEngine {
     // still be waiting on a run that has already ended. The summary survives on the
     // task, so the stored view still says how much activity there was.
     this.releaseMonitor(task);
-    await this.finalize(task);
+    const released = await this.finalize(task);
     await this.persistTerminalRecord(task);
-    task.settle();
+    if (task.requestKey) {
+      await this.executionControl.update((state) => {
+        const request = state.requests[task.requestKey];
+        if (request?.taskId === task.taskId) request.receipt = {
+          state: task.state, runId: task.runId, endedAt: task.endedAt, nativeStopped: !task.native.started || task.native.settled,
+        };
+      }, this.clock()).catch((cause) => this.deps.logger?.warn?.('TaskBridge could not retain the keyed terminal receipt',
+        diagnostic(cause?.message, 160)));
+    }
+    task.settle(released);
   }
 
   /**
@@ -5112,6 +5342,9 @@ export class JobEngine {
     let timer = null;
     try {
       const view = this.view(task);
+      if (task.state === TASK_STATES.awaitingHostVerification && task.finalizedAt !== null && task.native.settled) {
+        view.nativeStopped = true;
+      }
       this.attachContinuationProof(view, task);
       const bounded = new Promise((resolvePromise, rejectPromise) => {
         timer = setTimeout(() => {
@@ -5227,6 +5460,15 @@ export class JobEngine {
       });
     }
     const row = Array.isArray(rows) ? rows.find((entry) => entry?.taskId === requested) : undefined;
+    if (row === undefined && this.executionControl !== null) {
+      const start = await this.executionControl.read((state) => Object.values(state.requests)
+        .find((entry) => entry.taskId === requested && entry.owner === caller
+          && entry.at + REQUEST_RETENTION_MS > this.clock()));
+      if (start && !start.refusal) return { taskId: requested, connectionId: caller, createdAt: start.at,
+        ...(start.receipt ? { ...start.receipt, phase: 'submission-receipt-only' }
+          : start.resolution ? { state: 'cancelled', phase: 'submission-retired', nativeStopped: true, endedAt: start.resolution.at }
+            : { state: 'interrupted', phase: 'submission-unconfirmed' }) };
+    }
     // A row with no owner recorded is NOT readable by anyone: there is no identity that can
     // prove it, and answering it differently from an unknown id would confirm that it exists.
     if (row === undefined || typeof row.connectionId !== 'string' || row.connectionId === ''
@@ -5308,16 +5550,6 @@ export class JobEngine {
     const input = reviewInput({ decision, note });
     decision = input.decision;
     note = redactText(input.note);
-    if (options?.applyToSource !== undefined && typeof options.applyToSource !== 'boolean') {
-      throw new JobError(JOB_CODES.reviewInvalid, 'applyToSource must be a boolean', { field: 'applyToSource' });
-    }
-    const applyToSource = options?.applyToSource === true;
-    if (applyToSource && decision !== HOST_REVIEW_STATES.accepted) {
-      throw new JobError(JOB_CODES.reviewInvalid, 'applyToSource requires decision: "accepted"', {
-        field: 'applyToSource',
-        decision,
-      });
-    }
     const summary = reviewSummary(completionSummary);
     const row = await this.storedTaskRow(taskId, connectionId);
     // The SAME answer an unknown task gets: the live path refuses an unknown id with this
@@ -5332,9 +5564,9 @@ export class JobEngine {
         state: row.state,
       });
     }
-    const entry = this.beginHistoryReviewWrite(row, decision, note, summary);
-    const result = await this.awaitHistoryReviewWrite(row, entry, waitMs);
-    return await this.maybeApplyAcceptedReviewToSource(row, result, applyToSource);
+    const candidate = this.reviewCandidateOf(row, decision, options?.candidate);
+    const entry = this.beginHistoryReviewWrite(row, decision, note, summary, candidate);
+    return await this.awaitHistoryReviewWrite(row, entry, waitMs);
   }
 
   /**
@@ -5350,7 +5582,7 @@ export class JobEngine {
    * @returns {object} persistence entry to await.
    * @throws {JobError} on a recorded or in-flight conflict.
    */
-  beginHistoryReviewWrite(row, decision, note, completionSummary = null) {
+  beginHistoryReviewWrite(row, decision, note, completionSummary = null, candidate = null) {
     this.assertRecordNotBeingRemoved(row.taskId);
     const history = this.history;
     if (history === null || history === undefined || typeof history.update !== 'function') {
@@ -5396,6 +5628,7 @@ export class JobEngine {
       decision,
       note,
       completionSummary,
+      candidate,
       token: (this.reviewSeq ?? 0) + 1,
       startedAt: this.clock(),
       confirmedAt: null,
@@ -5405,18 +5638,19 @@ export class JobEngine {
     };
     this.reviewSeq = entry.token;
     this.reviewState.set(key, entry);
-    entry.done = this.writeHistoryReview(key, entry);
+    entry.done = this.writeHistoryReview(row, entry);
     entry.done.catch(() => undefined);
     return entry;
   }
 
   /**
    * Write one historical review decision, re-reading the stored row under the write.
-   * @param {string} taskId - task id.
+   * @param {object} record - task row first read.
    * @param {object} entry - persistence entry.
    * @returns {Promise<boolean>} true when the decision is durable.
    */
-  async writeHistoryReview(taskId, entry) {
+  async writeHistoryReview(record, entry) {
+    const { taskId } = record;
     const acceptance = {
       accepted: entry.decision === HOST_REVIEW_STATES.accepted,
       state: entry.decision,
@@ -5426,7 +5660,7 @@ export class JobEngine {
       ...(typeof entry.completionSummary === 'string' ? { completionSummary: entry.completionSummary } : {}),
     };
     try {
-      await this.history.update(taskId, (row) => {
+      await this.withReviewCandidate(record, entry, () => this.history.update(taskId, (row) => {
         if (row?.connectionId !== entry.connectionId) {
           throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', { taskId });
         }
@@ -5443,8 +5677,9 @@ export class JobEngine {
         }
         row.hostAcceptance = acceptance;
         return row;
-      });
+      }));
     } catch (error) {
+      if (entry.validationError) return false;
       if (this.reviewState.get(taskId) === entry) {
         entry.state = REVIEW_PERSISTENCE_STATES.failed;
         entry.error = {
@@ -5458,6 +5693,9 @@ export class JobEngine {
       entry.state = REVIEW_PERSISTENCE_STATES.saved;
       entry.confirmedAt = this.clock();
       entry.error = null;
+    }
+    if (entry.decision === HOST_REVIEW_STATES.accepted) {
+      await this.archiveAcceptedSession(record);
     }
     return true;
   }
@@ -5499,6 +5737,7 @@ export class JobEngine {
       entry.state = REVIEW_PERSISTENCE_STATES.timedOut;
     }
     if (entry.state === REVIEW_PERSISTENCE_STATES.failed) {
+      if (entry.validationError) throw entry.validationError;
       throw new JobError(JOB_CODES.reviewNotPersisted,
         'the review decision could not be written to history, so it was not recorded', {
           taskId: row.taskId,
@@ -5514,8 +5753,7 @@ export class JobEngine {
    * Four deliberate properties, mirroring {@link persistHistory}:
    *
    *   * the row is keyed by TASK, and holds only what a continuation is validated
-   *     against — the two paths, the DSH Workspace/Session ids, the isolation that
-   *     was used and (for a managed tree) that tree's ownership facts. No prompt,
+   *     against — the paths, the DSH Workspace/Session ids and the recorded mode. No prompt,
    *     transcript, output, usage figure or credential has a field;
    *   * a failure is recorded on the task (`conversationError`) instead of thrown,
    *     because losing the ability to *continue* this thread later is not a reason
@@ -5526,15 +5764,9 @@ export class JobEngine {
    * @param {object} task - task record with a completed `task.execution`.
    * @returns {Promise<void>} resolves after the attempt, never rejects.
    */
-  async rememberConversation(task) {
+  async rememberConversation(task, placement = task.execution?.conversation ?? null) {
     const store = this.deps?.sessionStore ?? null;
-    const placement = task.execution?.conversation ?? null;
     if (store === null || store === undefined || placement === null) return;
-    const worktree = task.worktree === null || task.worktree === undefined ? null : task.worktree;
-    // The canonical identity, computed once here and reused by the durable history row
-    // (see {@link persistHistory}): the paths as one canonical spelling plus the digest
-    // of each, so a later follow-up compares a verifiable identity instead of relying on
-    // a display string that a projection may have shortened.
     const identity = continuationIdentityOf(task, placement, task.effective?.worker?.isolation ?? null);
     task.continuationIdentityWritten = identity;
     try {
@@ -5546,17 +5778,6 @@ export class JobEngine {
         sourcePath: task.sourcePath,
         executionPath: task.executionPath,
         isolation: task.effective?.worker?.isolation ?? null,
-        // A worktree row carries the tree's identity so a follow-up can prove it is
-        // reusing the same tree instead of a fresh one.
-        worktreeId: worktree === null
-          ? null
-          : (typeof worktree.worktreeId === 'string' && worktree.worktreeId !== ''
-            ? worktree.worktreeId
-            : (typeof worktree.taskId === 'string' ? worktree.taskId : task.taskId)),
-        worktreeState: worktree === null ? null : (typeof worktree.state === 'string' ? worktree.state : null),
-        // The chain's Agent Teams decision, so a follow-up in a later process inherits the
-        // mode its parent ran with. `null` (no decision) is stored as "no decision", which
-        // is how an old row written before this field reads back too.
         agentTeams: task.agentTeams ?? null,
       });
       task.conversationSaved = saved;
@@ -5566,38 +5787,6 @@ export class JobEngine {
       task.conversationError = {
         code: typeof error?.code === 'string' ? error.code : 'CONVERSATION_SAVE_FAILED',
         message: diagnostic(error?.message ?? error, 300),
-      };
-    }
-  }
-
-  /**
-   * Mark a prepared tree complete and record its final metadata.
-   *
-   * The tree is kept, never deleted and never merged: it is the evidence a host
-   * reviews, and an unreviewed deletion would destroy the only proof of what the
-   * run changed. A tree that cannot be marked stays recorded with the reason, so
-   * the host can still review or dispose of it explicitly.
-   * @param {object} task - task record holding a prepared tree.
-   * @returns {void}
-   */
-  completeWorktree(task) {
-    if (task.worktree === null || task.executionPath === null) return;
-    if (task.worktreeCompleted === true) return;
-    task.worktreeCompleted = true;
-    const manager = this.deps?.worktrees;
-    if (typeof manager?.markComplete !== 'function') return;
-    try {
-      const metadata = manager.markComplete(task.executionPath);
-      if (metadata !== null && typeof metadata === 'object') {
-        task.worktree = { ...task.worktree, ...metadata };
-      }
-    } catch (error) {
-      task.worktree = {
-        ...task.worktree,
-        markCompleteError: {
-          code: typeof error?.code === 'string' ? error.code : 'WORKTREE_MARK_FAILED',
-          message: diagnostic(error?.message ?? error, 300),
-        },
       };
     }
   }
@@ -5629,22 +5818,6 @@ export class JobEngine {
 
   isTaskSettledForCleanup(taskId) {
     return this.tasks.get(taskId)?.cleanupSettled === true;
-  }
-
-  /**
-   * Managed worktree paths already claimed by live pending/running tasks that
-   * have validated reuse/continuation admission but may not yet have switched
-   * `executionPath` away from `sourcePath`.
-   * @returns {string[]} claimed worktree paths.
-   */
-  reservedWorktreePathsForCleanup() {
-    const paths = [];
-    for (const task of this.tasks.values()) {
-      if (task.state !== TASK_STATES.pending && task.state !== TASK_STATES.running) continue;
-      const claimed = task.reuseWorktreeRecord?.executionPath ?? task.continuationRecord?.executionPath ?? null;
-      if (typeof claimed === 'string' && claimed.trim() !== '') paths.push(claimed);
-    }
-    return paths;
   }
 
   /**
@@ -5732,6 +5905,8 @@ export class JobEngine {
     };
     const view = {
       taskId: task.taskId,
+      ...(task.runId ? { runId: task.runId } : {}),
+      ...(task.managedRun === true ? { managedRun: true } : {}),
       state: task.state,
       title: task.title ?? taskTitle(null, task.prompt),
       phase: task.phase,
@@ -5748,8 +5923,8 @@ export class JobEngine {
       // that decides it cannot disagree with another.
       isolation: effective === null ? null : effective.worker.isolation,
       connectionId: task.connectionId,
-      grantId: task.grantId,
-      authorization: task.authorization,
+      grantId: null,
+      authorization: 'switch',
       effective,
       // The public id is the operator's profile id; the native route is a
       // separate field and never replaces it.
@@ -5759,13 +5934,15 @@ export class JobEngine {
         model: task.route.model,
         reasoningEffort: task.route.reasoningEffort,
       },
-      worktree: task.worktree,
       baseline: task.baseline,
       diff: task.diff,
       execution: task.execution === null ? null : {
         workspacePath: task.execution.workspacePath ?? task.executionPath,
         outcome: task.execution.outcome,
         text: task.execution.text,
+        ...(typeof task.execution.finalText === 'string' && task.execution.finalText !== ''
+          ? { finalText: task.execution.finalText }
+          : {}),
         reasoningOnly: task.execution.reasoningOnly,
         usage: task.execution.usage,
         turnEnd: task.execution.turnEnd,
@@ -5777,6 +5954,11 @@ export class JobEngine {
         selection: task.execution.selection ?? null,
         maxTokens: task.execution.maxTokens ?? null,
         conversation: task.execution.conversation ?? null,
+        ...(task.execution.verification === undefined ? {} : { verification: task.execution.verification }),
+        ...(task.execution.handoff === undefined ? {} : { handoff: task.execution.handoff }),
+        ...(Array.isArray(task.execution.observedFailures) && task.execution.observedFailures.length > 0
+          ? { observedFailures: task.execution.observedFailures }
+          : {}),
         cancelCause: task.execution.cancelCause,
         error: task.execution.error,
         // The Agent Teams outcome this run verified (or refuses to claim). Reported inside
@@ -5790,9 +5972,6 @@ export class JobEngine {
       // Frozen on the task at creation, so the record states the intent even when
       // the run never got as far as driving a conversation.
       continueFromTaskId: task.continueFromTaskId ?? null,
-      ...(typeof task.reuseWorktreeFromTaskId === 'string' && task.reuseWorktreeFromTaskId !== ''
-        ? { reuseWorktreeFromTaskId: task.reuseWorktreeFromTaskId }
-        : {}),
       ...(typeof task.planNodeId === 'string' && task.planNodeId !== ''
         ? { planNodeId: task.planNodeId }
         : {}),
@@ -5806,6 +5985,8 @@ export class JobEngine {
       conversationError: task.conversationError,
       error: task.error,
       cancelledBy: task.cancelledBy,
+      ...(task.cancelRequested ? { stopRequested: true } : {}),
+      ...(task.cancelRequested || task.cleanupSettled ? { nativeStopped: !task.native.started || task.native.settled } : {}),
       // The per-call permission surface of this run: whether it was bridged, the
       // request the commander may still decide (redacted), the settled trail, and
       // the standing mode the decision did NOT change. Present on every task, so a
@@ -5867,12 +6048,12 @@ export class JobEngine {
 
   /**
    * Abort every live task, stop the timers, and release every lease. Called on
-   * dispose. Prepared worktrees are not deleted: a finished tree is evidence.
+   * dispose.
    * @returns {Promise<number>} number of tasks asked to stop.
    */
   async dispose() {
     this.aborted = true;
-    this.stopListening();
+    for (const verification of this.hostVerificationExecutions.values()) verification.controller.abort();
     // Every observation still waiting is released, and nothing else: an observer
     // is a reader, so ending it must not be mistaken for ending the run. The
     // monitors are disposed with their tasks below.
@@ -5904,10 +6085,12 @@ export class JobEngine {
       count += 1;
     }
     await Promise.race([
-      Promise.allSettled([...this.tasks.values()].map((task) => task.settled ?? Promise.resolve())),
+      Promise.allSettled([...this.tasks.values()].map((task) => task.settled)),
       new Promise((resolvePromise) => { setTimeout(resolvePromise, SETTLE_TIMEOUT_MS).unref?.(); }),
     ]);
-    this.locks.releaseAll();
+    if ([...this.tasks.values()].every((task) => !task.native.started || task.native.settled)) {
+      this.locks.releaseAll();
+    }
     this.aborted = true;
     return count;
   }
@@ -5925,25 +6108,6 @@ export class JobEngine {
 function clampObserveWait(waitMs) {
   if (typeof waitMs !== 'number' || !Number.isFinite(waitMs) || waitMs <= 0) return OBSERVE_WAIT_MS;
   return Math.min(OBSERVE_WAIT_MS, Math.max(1, Math.trunc(waitMs)));
-}
-
-/**
- * Whether an invalidation event concerns one task.
- * @param {object} task - task record.
- * @param {object} event - invalidation event.
- * @returns {boolean} true when the task's authorization is gone.
- */
-function matchesInvalidation(task, event) {
-  if (event === null || typeof event !== 'object') return false;
-  if (event.kind === 'all') return true;
-  if (event.kind === 'connection') {
-    return task.connectionId !== null && task.connectionId === event.connectionId;
-  }
-  if (event.kind === 'grant') {
-    if (task.grantId === null || event.grantId !== task.grantId) return false;
-    return event.connectionId === undefined || task.connectionId === event.connectionId;
-  }
-  return false;
 }
 
 /**
@@ -5973,8 +6137,8 @@ function samePath(a, b) {
 }
 
 /**
- * One directory's key for the in-process tables, folded the way the lock registry
- * folds it so two spellings of one source share one preparation queue.
+ * One directory's key for in-process path comparisons, folded the way the lock
+ * registry folds it.
  * @param {string} path - workspace path.
  * @returns {string} normalized key.
  */
@@ -5999,7 +6163,12 @@ export function sanitizeOverrides(value) {
   // object only because that is the existing channel a dispatcher uses for per-task
   // choices. It selects DSH Agent Teams for THIS run's own Session; `undefined` means
   // the commander made no choice and the Session keeps its current mode.
-  const workerKeys = ['providerId', 'model', 'reasoningEffort', 'timeoutSeconds', 'isolation'];
+  const workerKeys = ['providerId', 'model', 'reasoningEffort', 'timeoutSeconds'];
+  if (value.isolation !== undefined) {
+    throw new JobError(JOB_CODES.overrideInvalid, 'overrides.isolation is no longer supported; all tasks run in the shared workspace', {
+      field: 'isolation',
+    });
+  }
   const out = {};
   for (const key of workerKeys) {
     if (value[key] !== undefined) out[key] = value[key];
@@ -6098,7 +6267,7 @@ function teamOriginOf(task) {
   return origin === 'request' || origin === 'continuation' || origin === 'settings-default' ? origin : null;
 }
 
-export { AuthError, AUTH_CODES, defaultSettings };
+export { defaultSettings };
 
 /**
  * Validate the same review vocabulary and note bound for live and restored tasks.
@@ -6164,6 +6333,15 @@ async function raceOutcome(promise, ms, signal = null) {
     if (timer !== null) clearTimeout(timer);
     if (onAbort !== null) signal.removeEventListener?.('abort', onAbort);
   }
+}
+
+function verificationCountError(checks) {
+  const failures = checks?.filter((check) => check.status === 'failed') ?? [];
+  if (failures.length === 0 || failures.some((check) => check.failureReason !== 'test-count-mismatch')) return null;
+  return {
+    code: 'JOB_VERIFICATION_COUNT_MISMATCH',
+    message: `Registered test count requirement was not met. ${failures[0].diagnostic}`,
+  };
 }
 
 /**
@@ -6243,42 +6421,26 @@ function summarizedTeam(team) {
 }
 
 /**
- * Attach bounded `delta` and `cumulative` token counter blocks to a worker usage receipt
- * while keeping the original top-level counters intact for backward compatibility.
+ * Combine this task's measured usage with any verified parent subtotal.
  * @param {object | null | undefined} rawUsage - current run usage.
  * @param {object | null | undefined} previousUsage - parent run usage on a continuation, or null.
+ * @param {boolean} continued - whether this task continued from a parent.
  * @returns {object | null} enriched usage receipt, or null when absent.
  */
-function enrichUsageReceipt(rawUsage, previousUsage = null) {
-  if (rawUsage === null || rawUsage === undefined || typeof rawUsage !== 'object') return rawUsage ?? null;
-  const counter = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null);
-  const current = {
-    inputTokens: counter(rawUsage.inputTokens),
-    outputTokens: counter(rawUsage.outputTokens),
-    totalTokens: counter(rawUsage.totalTokens),
-    reasoningTokens: counter(rawUsage.reasoningTokens),
-  };
-  const prevSource = previousUsage && typeof previousUsage === 'object'
-    ? (previousUsage.cumulative && typeof previousUsage.cumulative === 'object' ? previousUsage.cumulative : previousUsage)
-    : null;
-  const deltaOf = (key) => {
-    const cur = current[key];
-    if (cur === null) return null;
-    if (prevSource === null) return cur;
-    const prev = counter(prevSource[key]);
-    if (prev === null) return cur;
-    return cur >= prev ? cur - prev : cur;
-  };
-  const delta = {
-    inputTokens: deltaOf('inputTokens'),
-    outputTokens: deltaOf('outputTokens'),
-    totalTokens: deltaOf('totalTokens'),
-    reasoningTokens: deltaOf('reasoningTokens'),
-  };
-  const cumulative = { ...current };
+function enrichUsageReceipt(rawUsage, previousUsage, continued) {
+  if (rawUsage == null) return null;
+  const { complete, ...delta } = rawUsage;
+  const cumulative = { ...delta };
+  // Legacy receipts and incomplete collectors cannot provide a trusted parent total.
+  if (previousUsage?.cumulativeComplete === true) {
+    for (const [key, value] of Object.entries(previousUsage.cumulative ?? {})) {
+      if (Number.isSafeInteger(value) && value >= 0) cumulative[key] = (cumulative[key] ?? 0) + value;
+    }
+  }
   return {
-    ...current,
+    ...delta,
     delta,
     cumulative,
+    cumulativeComplete: complete === true && (!continued || previousUsage?.cumulativeComplete === true),
   };
 }

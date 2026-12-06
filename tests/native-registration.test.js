@@ -27,7 +27,6 @@ import { join } from 'node:path';
 
 import { LlmRuntime } from '@deepseek-ai/dsh-llm';
 
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { SettingsService } from '../src/config/settings.js';
 import { JobEngine, JOB_CODES, TASK_STATES } from '../src/jobs/engine.js';
 import { createOpenAiAdapter } from '../src/model/openai-adapter.js';
@@ -491,6 +490,7 @@ function engineGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '1\t0\tsrc/a.js\u0000', code: 0 };
@@ -545,7 +545,6 @@ async function engineWire() {
   const workspace = await realpath(await mkdir(join(dir, 'workspace'), { recursive: true }).then(() => join(dir, 'workspace')));
   const settings = new SettingsService(join(dir, 'data'));
   await settings.replace(workbuddySettings());
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   const agents = fakeAgents({ respond: { text: 'done' } });
   // Placement, wired the way `src/index.js` wires it. A worker run must land in a
@@ -572,25 +571,19 @@ async function engineWire() {
     policyServices: () => policyServices,
     llm: wired.llm,
     settings,
-    auth,
     locks,
     runGit: engineGit(),
     providerRegistry: wired.registry,
     // The production seam. Without this the engine falls back to route-only
     // registration, which is the bug these tests pin.
     ensureRoutes: wired.ensureRoutes,
+    delegationEnabled: true,
     logger: { info() {}, warn() {} },
   };
   const engine = new JobEngine(deps);
 
-  /**
-   * Issue a connection and a grant covering this harness's workspace.
-   * @returns {{ connectionId: string, grantId: string }} authorization.
-   */
   function authorize() {
-    const connection = auth.issueConnection({ label: 'codex' });
-    const grant = auth.issueGrant(connection.connectionId, { kind: 'task', workspacePath: workspace, ttlSeconds: 600 });
-    return { connectionId: connection.connectionId, grantId: grant.grantId };
+    return { connectionId: 'local-mcp' };
   }
 
   return {
@@ -738,10 +731,10 @@ test('a settings change reaches the next dispatch rather than being served from 
 test('an unauthorized dispatch touches no route, model or agent', async () => {
   const h = await engineWire();
   try {
+    h.engine.setDelegationEnabled(false);
     await assert.rejects(
       () => h.engine.start({
-        connectionId: 'conn-unknown',
-        grantId: 'grant-unknown',
+        connectionId: 'local-mcp',
         workspacePath: h.workspace,
         prompt: 'do work',
       }),

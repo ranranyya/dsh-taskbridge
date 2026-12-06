@@ -25,7 +25,6 @@ import { HISTORY_CODES, HistoryError, HistoryStore } from '../src/jobs/history.j
 import { REVIEW_NOTE_MAX_CHARS } from '../src/jobs/review-note.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import {
   cleanup,
   fakeAgents,
@@ -52,6 +51,7 @@ function reviewGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -191,7 +191,6 @@ async function harness() {
     policyServices: () => services,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth: new AuthorizationRegistry(),
     locks: new WorkspaceLocks(),
     runGit: reviewGit(),
     providerRegistry: {
@@ -201,7 +200,6 @@ async function harness() {
     },
     history: store,
     delegationEnabled: true,
-    authorizationMode: 'switch',
     logger: { info() {}, warn() {} },
   });
   return {

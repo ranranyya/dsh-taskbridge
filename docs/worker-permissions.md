@@ -1,6 +1,14 @@
-# Worker session permissions (1.6.0; historical 1.0.0–1.2.0 audits retained)
+# Worker session permissions (1.9.6; historical 1.0.0–1.6.0 audits retained)
 
-This document describes the worker sandbox, per-call approval and ordinary-question boundaries. The standing worker sandbox remains `workspace-write`; a question answer never grants access. A single approved operation does not authorize another call.
+New Worker tasks default to DSH **danger-full-access**. In Desktop, set the global Worker sandbox to **Full access** or **Workspace write**, then choose an explicit mode or inheritance for each Git root. Admission freezes the task mode. Continuations and managed stages use the lower of current settings and the parent task or run ceiling. Records without a mode use the workspace-write ceiling.
+
+In workspace-write mode the bridge can automatically approve a verified native full-access escalation once per call, up to two times per task. Repeating the same operation on unchanged inputs requires review. Desktop can disable automatic approval independently. Native Auto Review denials and unknown request sources always use single-call human review.
+
+Manual reviews remain limited to two requests per task. The bridge deduplicates manual reviews of the same native call and of operations previously left without approval when their tracked inputs match.
+
+For a command expected to be rerun, the commander can grant scope "task-command". Up to eight reuses are bound to the exact command, working directory, requested sandbox mode, and the recorded hashes of directly referenced workspace files and known configuration files, including tsconfig.json. A tracked file change invalidates that grant. Timeout metadata is omitted from the reusable command signature. The fingerprint for each manual approval covers the full arguments.
+
+Registered checks use direct argv, executable identity, real workspace paths and candidate snapshots. Standing full access enables host checks when current authorization and registered bindings still match. A confined task can use Desktop’s operator-confirmed host verification when a registered check is blocked.
 
 **1.5.0 acceptance status:** the verified test.2 candidate was installed through native DSH Desktop plugin management. Real provider runs exercised both rejection and a separately approved call, delivery of the rejection reason, native question forwarding, answer-and-wait, and decision-and-wait. An actual Desktop restart retained the source identity, Session and saved host acceptance. A subsequent real-model, twelve-round timing/read-only exercise lasted over twenty minutes with one MCP wait and no intermediate result reads. See [1.5.0 release notes](https://github.com/ranranyya/dsh-taskbridge/blob/master/docs/releases/1.5.0.zh.md).
 
@@ -13,13 +21,10 @@ plugin before the first prompt is delivered:
 
 | Fact | Value | Event | Read back through |
 | --- | --- | --- | --- |
-| Sandbox mode | `workspace-write` | `sandbox/mode` | `ctx.sandboxPolicy.resolve({ session })` |
+| Sandbox mode | `danger-full-access` (default) or `workspace-write` | `sandbox/mode` | `ctx.sandboxPolicy.resolve({ session })` |
 | Approval stance | `never` (no bridge) / `ask` (armed bridge) | `approval/policy` | `ctx.approval.effectivePolicy(session)` |
 
-- **`workspace-write`** means the worker may modify files inside the session's own
-  workspace root. Writes outside it are refused by the native sandbox. This value
-  is installed for the whole run and **is never widened by a permission decision**:
-  nothing here ever writes `danger-full-access` into a Session.
+- **`danger-full-access`** uses the current account’s filesystem and network privileges. Only requests emitted by native approval tools reach the bridge. Workspace scope, relative paths, sensitive-file rules and candidate review apply in both modes. Verify actual filesystem and tool constraints against the installed Harness. TaskBridge restores `workspace-write` and `never` on exit.
 - **`never`** is the stance of every run WITHOUT a permission bridge. It is
   deterministic rejection, not automatic approval: an escalation asked by the
   worker session is refused without reaching any approval answerer.
@@ -38,7 +43,8 @@ wider access **for one call**, and nothing more:
 1. A native tool asks for an escalation through `ctx.approval.request(...)`
    (`@deepseek-ai/dsh-sandbox`'s `approveEscalation` is that caller). That tool
    call **pauses** — nothing executes.
-2. The request is surfaced through the existing `delegate_result` view as
+2. The bridge verifies the native call and either grants a matching automatic
+   approval or exposes the request through `delegate_result` as
    `permission.pending`, while the task stays `running` with phase
    `awaiting-permission`. The call's **real arguments** are read from the native
    Session log by matching the request's `callId` to the committed `tool/call`
@@ -48,7 +54,7 @@ wider access **for one call**, and nothing more:
 3. The commander answers with the bounded MCP tool `delegate_permission_decide`:
    `allow-once` or `reject`, optionally quoting the request's `fingerprint`.
 4. `allow-once` resumes **that one call** with the native `allowed-once` outcome.
-   The next escalation asks again. `reject` keeps the call denied.
+   With `task-command`, eligible identical calls can reuse the approval. A `reject` decision keeps the call denied.
 
 What the bridge cannot do, stated as the contract:
 
@@ -59,8 +65,8 @@ What the bridge cannot do, stated as the contract:
 - it cannot pre-approve a future operation: the request is single-use, bound to a
   non-reusable request id, one task, one Session, one `callId` and an exact
   fingerprint of the real arguments;
-- it is not an automatic allow-all rule, an LLM/API reviewer, or a human-click
-  workflow. There is no second model in the loop and no required click;
+- automatic approvals apply to eligible native full-access requests in the
+  delegated Worker session. Other reviewable requests use the commander flow;
 - it is **not part of the native worker's preset tool surface**, so the worker's model
   is never handed it. That is a *tool-surface restriction*, and it is the only claim
   made here: it is **not** a hard boundary against arbitrary code running as the same
@@ -321,10 +327,8 @@ A `continueFromTaskId` follow-up is a request to join *one already verified*
 connection's own thread. The rule is a rule about identity and evidence, not a
 pending hand-off feature:
 
-- **The caller's connection identity comes from authentication.** It is the
-  connection record the request was authenticated as
-  (`local-mcp` on the local-switch path, a verified connection on the grant path),
-  never a value the request body states about itself.
+- **The caller's connection identity is `local-mcp`.** The execution plane
+  assigns it after the loopback transport checks, independently of the request body.
 - **Only the same verified `connectionId` may continue the parent.** Another
   connection naming that task id is answered `JOB_TASK_NOT_FOUND` — the same
   answer an unknown id gets — so the reply cannot be used to learn which task ids
@@ -354,7 +358,7 @@ pending hand-off feature:
   `error.details.session`: a parent left `interrupted` by an earlier process, one
   still `pending`/`running`, a run that never drove a conversation, a recorded path
   that does not match this submission, another source repository, another execution
-  directory, a disposed or mismatched worktree, or a Session that no longer exists.
+  directory, a legacy isolated worktree, or a Session that no longer exists.
   Each is refused instead of quietly starting a new Session.
 - **`local-mcp` is a fixed identity, not a wildcard.** Under the local switch the
   connection is exactly `local-mcp` and is compared like any other id. It is not

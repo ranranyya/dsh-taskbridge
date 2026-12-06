@@ -129,7 +129,6 @@ function engineFixture(options = {}) {
   ]);
 
   const engine = {
-    authorizationMode: 'switch',
     posture: () => ({ authorized: options.authorized ?? true, reason: null, mode: 'switch' }),
     get(taskId) {
       const record = tasks.get(taskId);
@@ -562,6 +561,64 @@ test('the route never invents a task or a reason when the engine cannot answer',
   assert.equal(result.body.ok, false);
   assert.equal(result.body.error.code, 'JOB_TASK_NOT_FOUND');
   assert.equal(result.body.reason, undefined, 'a refusal is not a reason');
+});
+
+test('Phase 0.4: real HTTP exception after failureAck preserves bounded details.failureAck across execution client, waitForRun, and runWaitCli', async (t) => {
+  const { createServer } = await import('node:http');
+  const { createExecutionClient } = await import('../bin/dsh-delegate-mcp.js');
+  const { waitForRun } = await import('../src/mcp/wait.js');
+  const { runWaitCli } = await import('../bin/dsh-delegate-wait.js');
+
+  const ack = { acknowledged: true, eventId: 'evt-http-7', reason: 'acknowledged', taskId: 'task-1' };
+  const handler = createExecutionHandler({
+    engine: { posture: () => ({ authorized: true }) },
+    runCoordinator: {
+      async observe() {
+        const err = Object.assign(new Error('run disappeared after ack'), {
+          code: 'JOB_RUN_NOT_FOUND',
+          failureAck: ack,
+        });
+        throw err;
+      },
+    },
+    getBindHost: () => '127.0.0.1',
+  });
+  const server = createServer(handler);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const client = createExecutionClient({ baseUrl, discoveryFile: '', timeoutMs: 5_000 });
+
+  // 1. Direct execution client restores both err.failureAck and err.details.failureAck
+  await assert.rejects(
+    () => client('observeRun', { runId: 'run-http-ack', waitMs: 1000, ackFailureEventId: 'evt-http-7' }, { retry: false }),
+    (err) => err.code === 'JOB_RUN_NOT_FOUND'
+      && err.failureAck?.eventId === 'evt-http-7'
+      && err.details?.failureAck?.acknowledged === true,
+  );
+
+  // 2. waitForRun preserves the HTTP-transported failureAck on its thrown error
+  await assert.rejects(
+    () => waitForRun({
+      callExecution: client,
+      runId: 'run-http-ack',
+      waitMs: 2_000,
+      ackFailureEventId: 'evt-http-7',
+    }),
+    (err) => err.code === 'JOB_RUN_NOT_FOUND'
+      && err.failureAck?.eventId === 'evt-http-7'
+      && err.details?.failureAck?.eventId === 'evt-http-7',
+  );
+
+  // 3. runWaitCli surfaces error.details.failureAck over real HTTP
+  const cli = await runWaitCli(['--run', 'run-http-ack', '--wait-seconds', '2', '--ack-failure-event-id', 'evt-http-7'], {
+    config: { baseUrl, discoveryFile: '', timeoutMs: 5_000 },
+  });
+  assert.equal(cli.exitCode, 1);
+  assert.equal(cli.output.ok, false);
+  assert.equal(cli.output.error.code, 'JOB_RUN_NOT_FOUND');
+  assert.deepEqual(cli.output.error.details.failureAck, ack);
 });
 
 /**

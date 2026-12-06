@@ -21,6 +21,7 @@ import {
 } from '../src/config/settings.js';
 import { isSensitivePath, isSecretKey, maskSecret, redactDeep, redactText } from '../src/config/redact.js';
 import { JsonDocument, StoreError, writeFileAtomic } from '../src/config/store.js';
+import { documentFromDraft, draftFromSettings, exportDocument, previewEffective } from '../src/client/api.js';
 import { cleanup, makeTempDir, validSettings } from './helpers/fakes.js';
 
 const PROVIDERS = [{
@@ -141,6 +142,19 @@ test('the legacy timeout is reported but never becomes the run budget', () => {
   const capped = resolveEffectiveConfig(settings, { overrides: { timeoutSeconds: 120 } });
   assert.equal(capped.worker.executionTimeoutSeconds, 120, 'an explicit per-job cap is honoured');
   assert.equal(capped.worker.timeoutSeconds, 1800, 'and does not rewrite the stored legacy value');
+});
+
+test('legacy Windows verification opt-in is ignored in settings and project overrides', () => {
+  const project = 'C:\\work\\trusted';
+  const flag = 'allowWindowsPartialVerification';
+  const settings = validateSettings(validSettings({ projectOverrides: { [project]: { [flag]: true } } }));
+  assert.equal(resolveEffectiveConfig(settings, { projectPath: 'c:/WORK/trusted' })[flag], undefined);
+  assert.throws(() => resolveEffectiveConfig(settings, { overrides: { [flag]: true } }), { code: 'OVERRIDE_INVALID' });
+  const local = publicSettings(settings);
+  const draft = draftFromSettings(local);
+  for (const document of [local, documentFromDraft(draft), JSON.parse(exportDocument(draft)), exportSettings(settings)]) {
+    assert.equal(document.projectOverrides[project]?.[flag], undefined);
+  }
 });
 
 test('layering composes project then job overrides over global settings', () => {
@@ -309,6 +323,40 @@ test('a relative project path is refused instead of resolved against the cwd', (
   assert.throws(() => projectKey('work/project'), (error) => error.code === 'PROJECT_OVERRIDE_INVALID');
 });
 
+test('only the exact project setting selects full access', () => {
+  const project = 'C:\\Work\\Trusted';
+  const settings = validateSettings(validSettings({
+    projectOverrides: { [project]: { sandboxMode: 'danger-full-access' } },
+  }));
+  assert.equal(resolveEffectiveConfig(settings, { projectPath: 'c:/work/TRUSTED/' }).worker.sandboxMode, 'danger-full-access');
+  assert.equal(resolveEffectiveConfig(settings, { projectPath: 'c:/work/trusted/other' }).worker.sandboxMode, 'workspace-write');
+  assert.throws(() => resolveEffectiveConfig(settings, {
+    projectPath: 'c:/work/trusted/other',
+    overrides: { sandboxMode: 'danger-full-access' },
+  }), { code: 'OVERRIDE_INVALID' });
+  assert.throws(() => validateSettings(validSettings({
+    projectOverrides: { [project]: { sandboxMode: 'auto' } },
+  })), { code: 'PROJECT_OVERRIDE_INVALID' });
+});
+
+test('draft and host previews agree on global modes, project overrides and inheritance', () => {
+  const path = 'E:\\Work\\Repository';
+  for (const globalMode of ['workspace-write', 'danger-full-access']) {
+    for (const projectMode of [undefined, 'workspace-write', 'danger-full-access']) {
+      const settings = validateSettings(validSettings({
+        execution: { sandboxMode: globalMode },
+        projectOverrides: { [path]: projectMode ? { sandboxMode: projectMode } : {} },
+      }));
+      const projectPath = 'e:/WORK/repository/.';
+      const effective = resolveEffectiveConfig(settings, { projectPath });
+      const draft = previewEffective(draftFromSettings(settings), projectPath);
+      assert.equal(effective.worker.sandboxMode, projectMode ?? globalMode);
+      assert.equal(draft.worker.sandboxMode, effective.worker.sandboxMode);
+      assert.equal(draft.applied.includes('项目覆盖：Worker 沙箱权限'), projectMode !== undefined);
+    }
+  }
+});
+
 test('a project override is reachable through any spelling of the same path', async () => {
   const dir = await makeTempDir();
   try {
@@ -340,7 +388,7 @@ test('concurrent edits to different settings blocks both survive', async () => {
     await service.replace(validSettings());
     await Promise.all([
       service.setWorker({ providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high', timeoutSeconds: 1200, maxParallelism: 2, isolation: 'shared' }),
-      service.setAuthorization({ taskGrantTtlSeconds: 120, sessionGrantTtlSeconds: 600 }),
+      service.setDelegationEnabled(true),
       service.upsertProvider({
         id: 'backup',
         name: 'Backup relay',
@@ -353,7 +401,7 @@ test('concurrent edits to different settings blocks both survive', async () => {
     const stored = await service.read();
     assert.equal(stored.worker.model, 'deepseek-reasoner', 'the worker edit was not overwritten by a sibling read');
     assert.equal(stored.worker.timeoutSeconds, 1200);
-    assert.equal(stored.authorization.taskGrantTtlSeconds, 120);
+    assert.equal(stored.delegationEnabled, true);
     assert.deepEqual(stored.providers.map((provider) => provider.id), ['relay', 'backup']);
     assert.deepEqual(stored.presets, [], 'a provider edit alone must not resurrect dropped presets');
 
@@ -390,12 +438,12 @@ test('a refused edit does not poison the queue for the next one', async () => {
     await service.replace(validSettings());
     const results = await Promise.allSettled([
       service.setWorker({ providerId: 'relay', model: 'ghost-model', reasoningEffort: null }),
-      service.setAuthorization({ taskGrantTtlSeconds: 240, sessionGrantTtlSeconds: 600 }),
+      service.setDelegationEnabled(true),
     ]);
     assert.equal(results[0].status, 'rejected');
     assert.equal(results[0].reason.code, 'SELECTION_MODEL_UNKNOWN');
     assert.equal(results[1].status, 'fulfilled');
-    assert.equal((await service.read()).authorization.taskGrantTtlSeconds, 240);
+    assert.equal((await service.read()).delegationEnabled, true);
     assert.equal((await service.read()).worker.model, 'deepseek-chat', 'the refused edit changed nothing');
   } finally {
     await cleanup(dir);
@@ -422,7 +470,7 @@ test('hooks run in order and a failing beforeCommit leaves the document untouche
     // write is not the case under test.
     await service.replace(validSettings());
     order.length = 0;
-    await service.setAuthorization({ taskGrantTtlSeconds: 300, sessionGrantTtlSeconds: 600 });
+    await service.setDelegationEnabled(true);
     assert.deepEqual(order, [['before', 'deepseek-chat', 'deepseek-chat'], ['after', 'deepseek-chat', 'deepseek-chat']]);
 
     order.length = 0;
@@ -493,7 +541,7 @@ test('the executable snapshot is immutable and names its provider route explicit
   assert.throws(() => { effective.worker.model = 'deepseek-reasoner'; }, TypeError);
 });
 
-test('legacy model review settings migrate without affecting execution settings or providers', async () => {
+test('legacy model review and grant settings migrate without affecting execution settings or providers', async () => {
   const dir = await makeTempDir();
   try {
     const legacyReview = { enabled: true, providerId: 'missing-review-provider', model: 'retired', reasoningEffort: 'high' };
@@ -506,6 +554,8 @@ test('legacy model review settings migrate without affecting execution settings 
           '/work/worker': { worker, review: legacyReview },
         },
       }),
+      authorization: { taskGrantTtlSeconds: 120, sessionGrantTtlSeconds: 600 },
+      delegationEnabled: true,
       presets: [
         { id: 'thorough', name: 'Thorough', worker, review: legacyReview },
         { id: 'review-only', name: 'Review only', review: legacyReview },
@@ -523,12 +573,14 @@ test('legacy model review settings migrate without affecting execution settings 
     assert.deepEqual(stored.presets.map(({ id }) => id), ['thorough']);
     for (const projection of [stored, publicSettings(stored), exportSettings(stored)]) {
       assert.equal(Object.hasOwn(projection, 'review'), false);
+      assert.equal(Object.hasOwn(projection, 'authorization'), false);
       assert.equal(Object.hasOwn(projection.presets[0], 'review'), false);
       assert.equal(projection.presets[0].worker.reasoningEffort, 'high');
       assert.equal(JSON.stringify(projection).includes('sk-'), false);
       assert.equal(JSON.stringify(projection).includes('DSH_DELEGATE_RELAY_KEY_VALUE'), false);
       assert.equal(projection.providers[0].credentialRef, 'DSH_DELEGATE_RELAY_KEY');
     }
+    assert.equal(stored.delegationEnabled, true);
     assert.equal((await new SettingsService(dir).read()).worker.reasoningEffort, legacy.worker.reasoningEffort);
   } finally {
     await cleanup(dir);
@@ -968,7 +1020,7 @@ test('an upgraded document with no execution block loads the new-task default as
   const legacy = validSettings();
   delete legacy.execution;
   const settings = validateSettings(legacy);
-  assert.deepEqual(settings.execution, { agentTeamsDefault: false });
+  assert.deepEqual(settings.execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
 });
 
 test('a fresh install defaults the new-task Agent Teams choice to OFF', async () => {
@@ -977,7 +1029,7 @@ test('a fresh install defaults the new-task Agent Teams choice to OFF', async ()
     // A directory with no document at all is the first-install case.
     const service = new SettingsService(dir);
     const settings = await service.read();
-    assert.deepEqual(settings.execution, { agentTeamsDefault: false });
+    assert.deepEqual(settings.execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
   } finally {
     await cleanup(dir);
   }
@@ -985,9 +1037,9 @@ test('a fresh install defaults the new-task Agent Teams choice to OFF', async ()
 
 test('the new-task Agent Teams choice round-trips, and both values are real decisions', () => {
   const on = validateSettings({ ...validSettings(), execution: { agentTeamsDefault: true } });
-  assert.deepEqual(on.execution, { agentTeamsDefault: true });
+  assert.deepEqual(on.execution, { agentTeamsDefault: true, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
   const off = validateSettings({ ...validSettings(), execution: { agentTeamsDefault: false } });
-  assert.deepEqual(off.execution, { agentTeamsDefault: false }, 'an explicit off is stored as off, not as absent');
+  assert.deepEqual(off.execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
 });
 
 test('a non-boolean or unknown execution value is refused rather than coerced', () => {
@@ -995,6 +1047,8 @@ test('a non-boolean or unknown execution value is refused rather than coerced', 
     ['string "false"', { agentTeamsDefault: 'false' }, 'EXECUTION_SETTINGS_INVALID'],
     ['number 0', { agentTeamsDefault: 0 }, 'EXECUTION_SETTINGS_INVALID'],
     ['null', { agentTeamsDefault: null }, 'EXECUTION_SETTINGS_INVALID'],
+    ['permission string', { autoApproveFullAccess: 'false' }, 'EXECUTION_SETTINGS_INVALID'],
+    ['permission null', { autoApproveFullAccess: null }, 'EXECUTION_SETTINGS_INVALID'],
     ['unknown key', { agentTeamDefault: true }, 'EXECUTION_SETTINGS_INVALID'],
     ['non-object block', ['on'], 'EXECUTION_SETTINGS_INVALID'],
   ]) {
@@ -1010,10 +1064,11 @@ test('a non-boolean or unknown execution value is refused rather than coerced', 
   }
 });
 
-test('the public projection and export carry the new-task Agent Teams choice', () => {
-  const settings = validateSettings({ ...validSettings(), execution: { agentTeamsDefault: true } });
-  assert.deepEqual(publicSettings(settings).execution, { agentTeamsDefault: true });
-  assert.deepEqual(exportSettings(settings).execution, { agentTeamsDefault: true });
+test('the public projection and export carry both execution choices', () => {
+  const execution = { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'workspace-write' };
+  const settings = validateSettings({ ...validSettings(), execution });
+  assert.deepEqual(publicSettings(settings).execution, execution);
+  assert.deepEqual(exportSettings(settings).execution, execution);
 });
 
 test('setExecution validates before writing, persists, and does not lose a concurrent edit', async () => {
@@ -1030,20 +1085,29 @@ test('setExecution validates before writing, persists, and does not lose a concu
     assert.deepEqual((await service.read()).execution, before.execution, 'a refused write changes nothing');
 
     const committed = await service.setExecution({ agentTeamsDefault: true });
-    assert.deepEqual(committed.execution, { agentTeamsDefault: true });
+    assert.deepEqual(committed.execution, { agentTeamsDefault: true, autoApproveFullAccess: true, sandboxMode: 'workspace-write' });
 
     // A narrow save and a worker edit queued together both survive.
     await Promise.all([
+      service.setExecution({ autoApproveFullAccess: false }),
       service.setExecution({ agentTeamsDefault: false }),
       service.setWorker({ providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high', timeoutSeconds: 900 }),
     ]);
     const settings = await service.read();
-    assert.deepEqual(settings.execution, { agentTeamsDefault: false });
+    assert.deepEqual(settings.execution, { agentTeamsDefault: false, autoApproveFullAccess: false, sandboxMode: 'workspace-write' });
     assert.equal(settings.worker.model, 'deepseek-reasoner', 'the concurrent worker edit survived');
+
+    // An older settings page can save the whole document without resetting the approval choice.
+    await service.replaceConfiguration({ ...settings, execution: { agentTeamsDefault: true } });
+    await service.replaceConfiguration({
+      ...settings,
+      execution: { agentTeamsDefault: true, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' },
+    });
+    assert.equal(service.autoApproveFullAccess, false, 'a stale whole-document save cannot enable automatic approval');
 
     // A fresh service over the same directory sees it, so the choice is durable.
     const reopened = new SettingsService(dir);
-    assert.deepEqual((await reopened.read()).execution, { agentTeamsDefault: false });
+    assert.deepEqual((await reopened.read()).execution, { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'workspace-write' });
   } finally {
     await cleanup(dir);
   }

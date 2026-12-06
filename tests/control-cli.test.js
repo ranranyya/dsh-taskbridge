@@ -33,19 +33,22 @@ import { fileURLToPath } from 'node:url';
 import {
   CONTROL_ACTIONS,
   CONTROL_TIMEOUT_MS,
+  DEFAULT_INPUT_MAX_BYTES,
   EXIT,
+  PREREVIEW_CONTROL_TIMEOUT_MS,
+  PREREVIEW_INPUT_MAX_BYTES,
   STATUS_WAIT_MS,
   compactControlTask,
   main,
   parseControlArgs,
   readControlConfig,
+  readReviewInput,
   runControl,
 } from '../bin/dsh-delegate-control.js';
 import { createExecutionClient } from '../bin/dsh-delegate-mcp.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-plane.js';
 import { readRuntimeEndpoint, publishRuntimeEndpoint } from '../src/runtime/endpoint-discovery.js';
 import { createMcpServer, serveStdio } from '../src/mcp/server.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { JobEngine } from '../src/jobs/engine.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
@@ -100,8 +103,9 @@ function mockClient(answers, options = {}) {
 // 1. The command line
 // ---------------------------------------------------------------------------
 
-test('the control CLI has exactly two verbs and refuses everything else', () => {
-  assert.deepEqual([...CONTROL_ACTIONS].sort(), ['cancel', 'status']);
+test('the control CLI accepts only the declared scope-bound verbs', () => {
+  assert.deepEqual([...CONTROL_ACTIONS].sort(), ['cancel', 'host-prereview', 'pause-run', 'prereview', 'reconcile', 'resume-run', 'retire-unconfirmed',
+    'reverify', 'review-material', 'reviewer-heartbeat', 'reviewer-ready', 'reviewer-revoke', 'status']);
   const cases = [
     [[], 'CONTROL_ARGS_INVALID'],
     [['status'], 'CONTROL_ARGS_INVALID'],
@@ -221,6 +225,18 @@ test('cancel stops exactly the named task and reports its state', async () => {
     'one cancel, one task id');
   assert.equal(outcome.output.state, 'cancelled');
   assert.equal(outcome.output.task.cancelledBy, 'connection');
+});
+
+test('reverify sends a candidate to the scoped retry route', async () => {
+  const candidate = 'f'.repeat(64);
+  const { call, seen } = mockClient({ reverify: () => ({ ok: true, status: 'blocked' }) });
+  const outcome = await runControl(['reverify', 'task-2'], {
+    callExecution: call, stdin: Readable.from([JSON.stringify({ candidate, onHost: true })]),
+  });
+  assert.equal(outcome.exitCode, EXIT.ok);
+  assert.equal(outcome.output.status, 'blocked');
+  assert.deepEqual(seen.map(({ route, payload }) => [route, JSON.parse(JSON.stringify(payload))]),
+    [['reverify', { taskId: 'task-2', candidate }]]);
 });
 
 // ---------------------------------------------------------------------------
@@ -468,6 +484,7 @@ function auditGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -526,7 +543,6 @@ async function realEngineFixture(options = {}) {
   const settings = new SettingsService(join(root, 'data'));
   const enabled = options.delegationEnabled !== false;
   await settings.replace({ ...validSettings(), delegationEnabled: enabled });
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   const agents = fakeAgents({ respond: { text: 'implemented the change' } });
   const workspaces = fakeWorkspaceController();
@@ -550,7 +566,6 @@ async function realEngineFixture(options = {}) {
     policyServices: () => policyServices,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth,
     locks,
     runGit: auditGit(),
     providerRegistry: {
@@ -563,7 +578,6 @@ async function realEngineFixture(options = {}) {
     logger: { info() {}, warn() {} },
     // The local-call switch is the authorization mode this channel serves, so the plane
     // answers observe/cancel with the single `local-mcp` identity and no token.
-    authorizationMode: 'switch',
     delegationEnabled: enabled,
   };
   const engine = new JobEngine(deps);
@@ -999,8 +1013,8 @@ test('the executable refuses an unknown verb with exit 2 and writes its usage to
   }
   assert.equal(result.status, 0);
   assert.match(result.stdout, /Usage: dsh-delegate-control <status\|cancel> <taskId>/u);
-  assert.equal(result.stdout.includes('submit'), true, 'the usage states what it cannot do');
-  assert.match(result.stdout, /cannot submit/u);
+  assert.match(result.stdout, /pause-run <runId>/u);
+  assert.match(result.stdout, /resume-run <runId> <pauseId>/u);
 });
 
 test('a discovery file that does not exist is an honest refusal, not a hang', async () => {
@@ -1024,4 +1038,143 @@ test('the CLI module writes nothing when it is imported', async () => {
   const source = readFileSync(join(ROOT, 'bin', 'dsh-delegate-control.js'), 'utf8');
   assert.match(source, /process\.argv\[1\] !== undefined/u, 'main runs only for a direct execution');
   void writeFileSync;
+});
+
+test('prereview and host-prereview accept 32 KiB UTF-8 payloads (6 max-length Chinese/emoji/escaped findings), split-chunk UTF-8, and reject invalid UTF-8 or oversize input', async () => {
+  assert.equal(PREREVIEW_INPUT_MAX_BYTES, 32 * 1024);
+  assert.equal(DEFAULT_INPUT_MAX_BYTES, 8 * 1024);
+
+  const binding = {
+    eventId: 'e'.repeat(64),
+    candidate: 'a'.repeat(64),
+    nodeId: 'plan-' + 'n'.repeat(64),
+    taskId: 'task-' + 't'.repeat(64),
+    key: 'k'.repeat(64),
+    verdict: 'changes-requested',
+  };
+  // 2 max-length Chinese findings (reproducing the >8 KB \uXXXX overflow case)
+  const twoChinese = {
+    ...binding,
+    findings: Array.from({ length: 2 }, () => ({
+      location: '文件'.repeat(80),
+      condition: '条件'.repeat(150),
+      check: '检查'.repeat(110),
+    })),
+  };
+  // 6 max-length Chinese + escaped quotes + supplementary-plane emoji findings
+  const sixMaxFindings = {
+    ...binding,
+    findings: Array.from({ length: 6 }, (_, i) => ({
+      location: `src/模块${i}/"a\\b"\n` + '中'.repeat(140) + '🚀'.repeat(4),
+      condition: '触发条件"转义"\\路径\n' + '汉'.repeat(280) + '𠮷'.repeat(4),
+      check: '验证步骤"检查"\n' + '测'.repeat(200) + '🧪'.repeat(4),
+    })),
+  };
+  const encodedSix = Buffer.from(JSON.stringify(sixMaxFindings), 'utf8');
+  assert.ok(encodedSix.byteLength > 8192, 'six max-length findings exceed the legacy 8 KiB cap');
+  assert.ok(encodedSix.byteLength <= PREREVIEW_INPUT_MAX_BYTES, 'six max-length findings fit inside 32 KiB');
+
+  // Split a multi-byte UTF-8 sequence across arbitrary Buffer chunk boundaries
+  const chunks = [];
+  for (let offset = 0; offset < encodedSix.byteLength; offset += 7) {
+    chunks.push(encodedSix.subarray(offset, Math.min(offset + 7, encodedSix.byteLength)));
+  }
+  const seen = [];
+  const { call } = mockClient({
+    runPrereview: (payload) => ({ ok: true, saved: true, count: payload.findings.length }),
+    runHostPrereview: (payload) => ({ ok: true, saved: true, decision: payload.decision }),
+  }, { seen });
+
+  const twoRes = await runControl(['prereview', 'run-cn-2'], {
+    callExecution: call,
+    stdin: Readable.from([Buffer.from(JSON.stringify(twoChinese), 'utf8')]),
+  });
+  assert.equal(twoRes.exitCode, EXIT.ok);
+  assert.equal(twoRes.output.count, 2);
+
+  const sixRes = await runControl(['prereview', 'run-cn-6'], {
+    callExecution: call,
+    stdin: Readable.from(chunks),
+  });
+  assert.equal(sixRes.exitCode, EXIT.ok);
+  assert.equal(sixRes.output.count, 6);
+  assert.deepEqual(seen[1].payload.findings, sixMaxFindings.findings);
+
+  const hostRes = await runControl(['host-prereview', 'run-host-1'], {
+    callExecution: call,
+    stdin: Readable.from([Buffer.from(JSON.stringify({ ...binding, decision: 'pass', note: '主控已核查补丁', findings: [] }), 'utf8')]),
+  });
+  assert.equal(hostRes.exitCode, EXIT.ok);
+  assert.equal(hostRes.output.decision, 'pass');
+
+  // Invalid UTF-8 bytes are rejected with CONTROL_INPUT_INVALID_UTF8
+  await assert.rejects(
+    () => readReviewInput(Readable.from([Buffer.from([0x7b, 0xff, 0xfe, 0x7d])]), PREREVIEW_INPUT_MAX_BYTES),
+    { code: 'CONTROL_INPUT_INVALID_UTF8' },
+  );
+  // Non-object JSON is rejected with CONTROL_INPUT_INVALID
+  await assert.rejects(
+    () => readReviewInput(Readable.from([Buffer.from('[1,2,3]', 'utf8')]), PREREVIEW_INPUT_MAX_BYTES),
+    { code: 'CONTROL_INPUT_INVALID' },
+  );
+  // Oversized input (> 32 KiB) is rejected with CONTROL_INPUT_TOO_LARGE
+  const oversized = Buffer.from(JSON.stringify({ pad: 'x'.repeat(PREREVIEW_INPUT_MAX_BYTES + 128) }), 'utf8');
+  const overRes = await runControl(['prereview', 'run-big'], {
+    callExecution: call,
+    stdin: Readable.from([oversized]),
+  });
+  assert.equal(overRes.exitCode, EXIT.refused);
+  assert.equal(overRes.output.error.code, 'CONTROL_INPUT_TOO_LARGE');
+
+  // Other stdin actions keep the 8 KiB ceiling
+  const overDefault = Buffer.from(JSON.stringify({ pad: 'x'.repeat(DEFAULT_INPUT_MAX_BYTES + 64) }), 'utf8');
+  await assert.rejects(
+    () => readReviewInput(Readable.from([overDefault]), DEFAULT_INPUT_MAX_BYTES),
+    { code: 'CONTROL_INPUT_TOO_LARGE' },
+  );
+});
+
+test('review-material and prereview get a dedicated 45 s budget while status keeps 10 s and timeouts exit stably', async () => {
+  assert.equal(PREREVIEW_CONTROL_TIMEOUT_MS, 45_000);
+  assert.equal(readControlConfig({}, 'status').timeoutMs, CONTROL_TIMEOUT_MS);
+  assert.equal(readControlConfig({}, 'review-material').timeoutMs, PREREVIEW_CONTROL_TIMEOUT_MS);
+  assert.equal(readControlConfig({}, 'prereview').timeoutMs, PREREVIEW_CONTROL_TIMEOUT_MS);
+  assert.equal(readControlConfig({}, 'host-prereview').timeoutMs, PREREVIEW_CONTROL_TIMEOUT_MS);
+  // Env override can only lower, never raise above action ceiling
+  assert.equal(readControlConfig({ DSH_DELEGATE_CONTROL_TIMEOUT_MS: '999999' }, 'status').timeoutMs, CONTROL_TIMEOUT_MS);
+  assert.equal(readControlConfig({ DSH_DELEGATE_CONTROL_TIMEOUT_MS: '999999' }, 'prereview').timeoutMs, PREREVIEW_CONTROL_TIMEOUT_MS);
+  assert.equal(readControlConfig({ DSH_DELEGATE_CONTROL_TIMEOUT_MS: '20000' }, 'prereview').timeoutMs, 20_000);
+
+  // Real loopback server delaying past a lowered client budget times out stably with CONTROL_TIMEOUT
+  const slowServer = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const delayMs = req.url?.includes('/runs/material') ? 80 : 250;
+      const t = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, candidate: 'c'.repeat(64) }));
+        }
+      }, delayMs);
+      t.unref?.();
+    });
+  });
+  await listenLoopback(slowServer);
+  const { port } = slowServer.address();
+  try {
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const okRes = await runControl(['review-material', 'run-1', 'evt-1'], {
+      config: { baseUrl, discoveryFile: '', timeoutMs: 2_000 },
+    });
+    assert.equal(okRes.exitCode, EXIT.ok);
+    const timedOut = await runControl(['prereview', 'run-1'], {
+      config: { baseUrl, discoveryFile: '', timeoutMs: 50 },
+      stdin: Readable.from([Buffer.from(JSON.stringify({ verdict: 'pass', findings: [] }), 'utf8')]),
+    });
+    assert.equal(timedOut.exitCode, EXIT.refused);
+    assert.equal(timedOut.output.error.code, 'CONTROL_TIMEOUT');
+  } finally {
+    await new Promise((r) => slowServer.close(r));
+  }
 });

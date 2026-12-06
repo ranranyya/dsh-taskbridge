@@ -1436,26 +1436,13 @@ test('the worker prompt states how to read logs, run tests and ask for extra per
     workspacePath: 'C:\\work\\repo',
     isolation: 'worktree',
   }).replace(/\s+/gu, ' ');
-  // Ordinary reads must not become permission requests.
-  assert.match(flat, /Read ordinary files and logs with the normal file tools and the ordinary workspace permission/u);
-  assert.match(flat, /Do not ask for elevated access merely to read a log/u);
-  // Ordinary permission first; a concrete environment error is kept, not retried with more access.
-  assert.match(flat, /Run tests under the ordinary permission first/u);
-  assert.match(flat, /a CONCRETE environment reason/u);
-  assert.match(flat, /keep that error text and report it rather than retrying the same command with more access/u);
-  // Extra permission: one complete bounded command, one call, never permanent.
-  assert.match(flat, /Ask for extra permission only for the one complete, bounded command that genuinely needs it/u);
-  assert.match(flat, /A permission granted for one call never covers a later call/u);
-  assert.match(flat, /never widens the sandbox permanently/u);
-  // One combined command without creating workspace temp logs; a filter change is not a reason to re-run.
-  assert.match(flat, /Run one combined test command/u);
-  assert.match(flat, /Do NOT create `\.cache\/` or temporary log files inside the workspace/u);
-  assert.match(flat, /Do not re-run a test merely to change a filter/u);
-  assert.match(flat, /`Select-String` pattern or a `Select-Object -First N`/u);
-  // A missing dependency is verified, never papered over with access.
-  assert.match(flat, /check whether the module exists before concluding the test failed/u);
-  assert.match(flat, /never use extra permission to paper over a module-not-found error/u);
-  assert.match(flat, /Fix a failing test before running the suite again/u);
+  assert.match(flat, /Prefer native file\/search\/edit tools and workspace-relative paths/u);
+  assert.match(flat, /Use native tools for file and log reads/u);
+  assert.match(flat, /Use the standing sandbox first/u);
+  assert.match(flat, /confirmed restriction.*single-call escalation.*original bounded project command/u);
+  assert.match(flat, /Preserve the original test command, output and process exit code/u);
+  assert.match(flat, /Use only a runtime-permitted OS temporary directory/u);
+  assert.match(flat, /Report verified baseline or dependency problems/u);
   // The pre-existing invariants are still there.
   assert.match(flat, /Do not commit, push, tag, or rewrite git history/u);
   assert.match(flat, /You cannot approve your own work/u);

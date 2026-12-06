@@ -26,7 +26,7 @@
 //     and never performs a first install.
 
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readdir, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,6 +45,10 @@ import {
   useDirectoryClassifier,
 } from '../codex/installer.js';
 import { resolveDefaultEndpointDiscoveryPath, resolveEndpointDiscoveryPath } from '../runtime/endpoint-discovery.js';
+import { DEFAULT_WAIT_SECONDS_ENV_VAR } from '../mcp/server.js';
+
+export const ANTIGRAVITY_DEFAULT_WAIT_SECONDS = 150;
+export { DEFAULT_WAIT_SECONDS_ENV_VAR };
 
 function sameFsPath(left, right) {
   if (typeof left !== 'string' || typeof right !== 'string') return false;
@@ -79,6 +83,8 @@ const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..'
 const PACKAGE_MANIFEST_PATH = join(PACKAGE_ROOT, 'package.json');
 const SKILL_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', 'skills', 'dsh-taskbridge', 'SKILL.md');
 const AGENT_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', 'agents', 'dsh-taskbridge.md');
+const WORKFLOW_KEY = 'workflows/taskbridge-review.py';
+const WORKFLOW_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', WORKFLOW_KEY);
 const LOGO_TEMPLATE_PATH = join(PACKAGE_ROOT, 'icon.svg');
 
 const PLUGIN_FILE_KEYS = Object.freeze([
@@ -86,10 +92,25 @@ const PLUGIN_FILE_KEYS = Object.freeze([
   'skills/dsh-taskbridge/SKILL.md',
   'agents/dsh-taskbridge.md',
   'assets/logo.svg',
+  WORKFLOW_KEY,
 ]);
 
 const MCP_FILE_KEY = 'mcp_config.json';
+const WAIT_ENTRY_RELATIVE = join('bin', 'dsh-delegate-wait.js');
+const CONTROL_ENTRY_RELATIVE = join('bin', 'dsh-delegate-control.js');
+const WAIT_WRAPPER_MARKER = 'Managed by DSH TaskBridge Antigravity installer.';
 const OWNERSHIP_DIR_NAME = 'antigravity-plugin-ownership';
+
+export function waitWrapperKeyFor(platform = process.platform) {
+  return platform === 'win32' ? 'bin/wait.cmd' : 'bin/wait.sh';
+}
+
+export function controlWrapperKeyFor(platform = process.platform) {
+  return platform === 'win32' ? 'bin/control.cmd' : 'bin/control.sh';
+}
+
+export const ANTIGRAVITY_WAIT_WRAPPER_KEY = waitWrapperKeyFor(process.platform);
+export const ANTIGRAVITY_CONTROL_WRAPPER_KEY = controlWrapperKeyFor(process.platform);
 const OWNERSHIP_SCHEMA_VERSION = 1;
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_OWNERSHIP_BYTES = 8192;
@@ -169,10 +190,11 @@ export async function readAntigravityTemplates(versionOverride = null) {
   const version = typeof versionOverride === 'string' && versionOverride.trim() !== ''
     ? versionOverride.trim()
     : await readPackageVersion();
-  const [skill, agent, logo] = await Promise.all([
+  const [skill, agent, logo, workflow] = await Promise.all([
     readFile(SKILL_TEMPLATE_PATH, 'utf8'),
     readFile(AGENT_TEMPLATE_PATH, 'utf8'),
     readFile(LOGO_TEMPLATE_PATH, 'utf8'),
+    readFile(WORKFLOW_TEMPLATE_PATH, 'utf8'),
   ]);
   return {
     version,
@@ -181,13 +203,18 @@ export async function readAntigravityTemplates(versionOverride = null) {
       'skills/dsh-taskbridge/SKILL.md': normalizeLf(skill),
       'agents/dsh-taskbridge.md': normalizeLf(agent),
       'assets/logo.svg': normalizeLf(logo),
+      [WORKFLOW_KEY]: normalizeLf(workflow),
     },
   };
 }
 
-function pluginPathsFor(realHome) {
+function pluginPathsFor(realHome, platform = process.platform) {
   const pluginsDir = join(realHome, 'plugins');
   const pluginDir = join(pluginsDir, ANTIGRAVITY_PLUGIN_NAME);
+  const waitWrapperKey = waitWrapperKeyFor(platform);
+  const waitWrapperName = platform === 'win32' ? 'wait.cmd' : 'wait.sh';
+  const controlWrapperKey = controlWrapperKeyFor(platform);
+  const controlWrapperName = platform === 'win32' ? 'control.cmd' : 'control.sh';
   return {
     pluginsDir,
     pluginDir,
@@ -196,8 +223,13 @@ function pluginPathsFor(realHome) {
       'skills/dsh-taskbridge/SKILL.md': join(pluginDir, 'skills', 'dsh-taskbridge', 'SKILL.md'),
       'agents/dsh-taskbridge.md': join(pluginDir, 'agents', 'dsh-taskbridge.md'),
       'assets/logo.svg': join(pluginDir, 'assets', 'logo.svg'),
+      [WORKFLOW_KEY]: join(pluginDir, WORKFLOW_KEY),
     },
     mcpPath: join(pluginDir, MCP_FILE_KEY),
+    waitWrapperKey,
+    waitWrapperPath: join(pluginDir, 'bin', waitWrapperName),
+    controlWrapperKey,
+    controlWrapperPath: join(pluginDir, 'bin', controlWrapperName),
     dirs: [
       pluginsDir,
       pluginDir,
@@ -205,6 +237,8 @@ function pluginPathsFor(realHome) {
       join(pluginDir, 'skills', 'dsh-taskbridge'),
       join(pluginDir, 'agents'),
       join(pluginDir, 'assets'),
+      join(pluginDir, 'workflows'),
+      join(pluginDir, 'bin'),
     ],
   };
 }
@@ -362,16 +396,16 @@ function desiredMcpConfig(options = {}) {
   if (typeof options.discoveryFile === 'string' && options.discoveryFile.trim() !== '') {
     discoveryFile = resolve(options.discoveryFile);
   } else {
-    const resolved = resolveEndpointDiscoveryPath(env);
-    const defaultPath = resolveDefaultEndpointDiscoveryPath(env);
-    if (resolved !== undefined && !sameFsPath(resolved, defaultPath)) {
-      discoveryFile = resolve(resolved);
-    }
+    discoveryFile = resolveEndpointDiscoveryPath(env, options.homeDirectory);
   }
+  const mcpEnv = {
+    [DEFAULT_WAIT_SECONDS_ENV_VAR]: String(ANTIGRAVITY_DEFAULT_WAIT_SECONDS),
+    ...(discoveryFile === null ? {} : { [DISCOVERY_ENV_VAR]: discoveryFile }),
+  };
   const serverEntry = node === null ? null : {
     command: node,
     args: [script],
-    ...(discoveryFile === null ? {} : { env: { [DISCOVERY_ENV_VAR]: discoveryFile } }),
+    env: mcpEnv,
   };
   return { node, nodeError, script, discoveryFile, serverEntry };
 }
@@ -388,6 +422,342 @@ function renderMcpDocument(existingDoc, serverEntry) {
   return `${JSON.stringify(base, null, 2)}\n`;
 }
 
+function escapeCmdQuoted(value) {
+  if (typeof value !== 'string' || value === '' || /["\r\n]/u.test(value)) return null;
+  return value.replace(/%/gu, '%%');
+}
+
+function escapeShSingleQuoted(value) {
+  if (typeof value !== 'string' || value === '' || /[\r\n\0]/u.test(value)) return null;
+  return `'${value.replace(/'/gu, "'\\''")}'`;
+}
+
+export function renderWaitWrapper({ node, waitScript, discoveryFile = null, platform = process.platform }) {
+  if (typeof node !== 'string' || node === '' || typeof waitScript !== 'string' || waitScript === '') return null;
+  if (platform === 'win32') {
+    const safeNode = escapeCmdQuoted(node);
+    const safeScript = escapeCmdQuoted(waitScript);
+    const safeDiscovery = discoveryFile === null ? null : escapeCmdQuoted(discoveryFile);
+    if (safeNode === null || safeScript === null || (discoveryFile !== null && safeDiscovery === null)) return null;
+    const lines = [
+      '@echo off',
+      'setlocal DisableDelayedExpansion',
+      `rem ${WAIT_WRAPPER_MARKER}`,
+    ];
+    if (safeDiscovery !== null) {
+      lines.push(`set "${DISCOVERY_ENV_VAR}=${safeDiscovery}"`);
+    }
+    lines.push(`"${safeNode}" "${safeScript}" "%~1" "%~2" "%~3" "%~4" "%~5"`);
+    lines.push('exit /b %ERRORLEVEL%');
+    return `${lines.join('\r\n')}\r\n`;
+  }
+  const safeNode = escapeShSingleQuoted(node);
+  const safeScript = escapeShSingleQuoted(waitScript);
+  const safeDiscovery = discoveryFile === null ? null : escapeShSingleQuoted(discoveryFile);
+  if (safeNode === null || safeScript === null || (discoveryFile !== null && safeDiscovery === null)) return null;
+  const lines = [
+    '#!/bin/sh',
+    `# ${WAIT_WRAPPER_MARKER}`,
+  ];
+  if (safeDiscovery !== null) {
+    lines.push(`export ${DISCOVERY_ENV_VAR}=${safeDiscovery}`);
+  }
+  lines.push(`exec ${safeNode} ${safeScript} "$@"`);
+  return `${lines.join('\n')}\n`;
+}
+
+function desiredWaitWrapperConfig(desiredMcp, platform = process.platform) {
+  const waitScript = resolve(join(PACKAGE_ROOT, WAIT_ENTRY_RELATIVE));
+  const key = waitWrapperKeyFor(platform);
+  const content = desiredMcp.node === null
+    ? null
+    : renderWaitWrapper({
+      node: desiredMcp.node,
+      waitScript,
+      discoveryFile: desiredMcp.discoveryFile,
+      platform,
+    });
+  return {
+    key,
+    platform,
+    node: desiredMcp.node,
+    nodeError: desiredMcp.nodeError,
+    script: waitScript,
+    discoveryFile: desiredMcp.discoveryFile,
+    content,
+  };
+}
+
+function managedWaitWrapperTarget(contents) {
+  const lines = normalizeLf(contents).trimEnd().split('\n');
+  // Strict Windows .cmd managed layout (exact line count and structure; any extra line is user-customized)
+  if (lines[0] === '@echo off') {
+    if (lines.length !== 5 && lines.length !== 6) return null;
+    if (lines[1] !== 'setlocal DisableDelayedExpansion' || lines[2] !== `rem ${WAIT_WRAPPER_MARKER}`
+      || lines.at(-1) !== 'exit /b %ERRORLEVEL%') return null;
+    const decode = (value) => value.replaceAll('%%', '%');
+    const command = /^"[^"\r\n]+" "([^"\r\n]*dsh-delegate-wait\.js)" "%~1" "%~2" "%~3" "%~4" "%~5"$/u.exec(lines.at(-2));
+    const discovery = lines.length === 6 ? /^set "DSH_DELEGATE_DISCOVERY_FILE=([^"\r\n]+)"$/u.exec(lines[3]) : null;
+    if (!command || (lines.length === 6 && !discovery)) return null;
+    return { script: decode(command[1]), discoveryFile: discovery ? decode(discovery[1]) : null };
+  }
+  // Strict POSIX .sh managed layout
+  if (lines[0] === '#!/bin/sh') {
+    if (lines.length !== 3 && lines.length !== 4) return null;
+    if (lines[1] !== `# ${WAIT_WRAPPER_MARKER}`) return null;
+    const decode = (value) => value.replaceAll("'\\''", "'");
+    const command = /^exec '[^'\n]*(?:'\\''[^'\n]*)*' '([^'\n]*(?:'\\''[^'\n]*)*)' "\$@"$/u.exec(lines.at(-1));
+    const discovery = lines.length === 4 ? /^export DSH_DELEGATE_DISCOVERY_FILE='([^'\n]*(?:'\\''[^'\n]*)*)'$/u.exec(lines[2]) : null;
+    if (!command || (lines.length === 4 && !discovery)) return null;
+    const script = decode(command[1]);
+    if (!script.endsWith('dsh-delegate-wait.js')) return null;
+    return { script, discoveryFile: discovery ? decode(discovery[1]) : null };
+  }
+  return null;
+}
+
+async function classifyWaitWrapper({ waitPath, desired, recordedDigest }) {
+  const file = await inspectFileSafe(waitPath);
+  if (file.kind === 'missing') {
+    return {
+      key: desired.key,
+      path: waitPath,
+      state: ANTIGRAVITY_MCP_STATES.missing,
+      configured: false,
+      managed: true,
+      script: desired.script,
+      node: desired.node,
+      nodeResolved: desired.node !== null,
+      reason: null,
+      expectDigest: null,
+    };
+  }
+  if (file.kind !== 'file') {
+    return {
+      key: desired.key,
+      path: waitPath,
+      state: ANTIGRAVITY_MCP_STATES.conflict,
+      configured: false,
+      managed: false,
+      script: desired.script,
+      node: desired.node,
+      nodeResolved: desired.node !== null,
+      reason: file.kind === 'link' ? 'wait-wrapper-is-link' : 'wait-wrapper-not-regular',
+      expectDigest: null,
+    };
+  }
+  const rawDigest = digest(file.contents);
+  const installedTarget = managedWaitWrapperTarget(file.contents);
+  if (desired.content !== null && sameTextLf(file.contents, desired.content)) {
+    return {
+      key: desired.key,
+      path: waitPath,
+      state: ANTIGRAVITY_MCP_STATES.configured,
+      configured: true,
+      managed: true,
+      script: desired.script,
+      node: desired.node,
+      nodeResolved: desired.node !== null,
+      reason: null,
+      expectDigest: rawDigest,
+      installedTarget,
+    };
+  }
+  const lfDigest = digestLf(file.contents);
+  if ((typeof recordedDigest === 'string' && lfDigest === recordedDigest) || installedTarget !== null) {
+    return {
+      key: desired.key,
+      path: waitPath,
+      state: ANTIGRAVITY_MCP_STATES.outdated,
+      configured: false,
+      managed: true,
+      script: desired.script,
+      node: desired.node,
+      nodeResolved: desired.node !== null,
+      reason: 'wait-wrapper-outdated',
+      expectDigest: rawDigest,
+      installedTarget,
+    };
+  }
+  return {
+    key: desired.key,
+    path: waitPath,
+    state: ANTIGRAVITY_MCP_STATES.conflict,
+    configured: false,
+    managed: false,
+    script: desired.script,
+    node: desired.node,
+    nodeResolved: desired.node !== null,
+    reason: 'wait-wrapper-customized',
+    expectDigest: rawDigest,
+  };
+}
+
+export function renderControlWrapper({ node, controlScript, discoveryFile = null, platform = process.platform }) {
+  if (typeof node !== 'string' || node === '' || typeof controlScript !== 'string' || controlScript === '') return null;
+  if (platform === 'win32') {
+    const safeNode = escapeCmdQuoted(node);
+    const safeScript = escapeCmdQuoted(controlScript);
+    const safeDiscovery = discoveryFile === null ? null : escapeCmdQuoted(discoveryFile);
+    if (safeNode === null || safeScript === null || (discoveryFile !== null && safeDiscovery === null)) return null;
+    const lines = [
+      '@echo off',
+      'setlocal DisableDelayedExpansion',
+      `rem ${WAIT_WRAPPER_MARKER}`,
+      'set "DSH_DELEGATE_BASE_URL="',
+    ];
+    if (safeDiscovery !== null) {
+      lines.push(`set "${DISCOVERY_ENV_VAR}=${safeDiscovery}"`);
+    }
+    lines.push(`"${safeNode}" "${safeScript}" %*`);
+    lines.push('exit /b %ERRORLEVEL%');
+    return `${lines.join('\r\n')}\r\n`;
+  }
+  const safeNode = escapeShSingleQuoted(node);
+  const safeScript = escapeShSingleQuoted(controlScript);
+  const safeDiscovery = discoveryFile === null ? null : escapeShSingleQuoted(discoveryFile);
+  if (safeNode === null || safeScript === null || (discoveryFile !== null && safeDiscovery === null)) return null;
+  const lines = [
+    '#!/bin/sh',
+    `# ${WAIT_WRAPPER_MARKER}`,
+    'unset DSH_DELEGATE_BASE_URL',
+  ];
+  if (safeDiscovery !== null) {
+    lines.push(`export ${DISCOVERY_ENV_VAR}=${safeDiscovery}`);
+  }
+  lines.push(`exec ${safeNode} ${safeScript} "$@"`);
+  return `${lines.join('\n')}\n`;
+}
+
+function desiredControlWrapperConfig(desiredMcp, platform = process.platform) {
+  const controlScript = resolve(join(PACKAGE_ROOT, CONTROL_ENTRY_RELATIVE));
+  const key = controlWrapperKeyFor(platform);
+  const content = desiredMcp.node === null
+    ? null
+    : renderControlWrapper({
+      node: desiredMcp.node,
+      controlScript,
+      discoveryFile: desiredMcp.discoveryFile,
+      platform,
+    });
+  return {
+    key,
+    platform,
+    node: desiredMcp.node,
+    nodeError: desiredMcp.nodeError,
+    script: controlScript,
+    discoveryFile: desiredMcp.discoveryFile,
+    content,
+  };
+}
+
+function managedControlWrapperTarget(contents) {
+  const lines = normalizeLf(contents).trimEnd().split('\n');
+  if (lines[0] === '@echo off') {
+    if (lines.length !== 6 && lines.length !== 7) return null;
+    if (lines[1] !== 'setlocal DisableDelayedExpansion'
+      || lines[2] !== `rem ${WAIT_WRAPPER_MARKER}`
+      || lines[3] !== 'set "DSH_DELEGATE_BASE_URL="'
+      || lines.at(-1) !== 'exit /b %ERRORLEVEL%') return null;
+    const decode = (value) => value.replaceAll('%%', '%');
+    const command = /^"[^"\r\n]+" "([^"\r\n]*dsh-delegate-control\.js)" %\*$/u.exec(lines.at(-2));
+    const discovery = lines.length === 7 ? /^set "DSH_DELEGATE_DISCOVERY_FILE=([^"\r\n]+)"$/u.exec(lines[4]) : null;
+    if (!command || (lines.length === 7 && !discovery)) return null;
+    return { script: decode(command[1]), discoveryFile: discovery ? decode(discovery[1]) : null };
+  }
+  if (lines[0] === '#!/bin/sh') {
+    if (lines.length !== 4 && lines.length !== 5) return null;
+    if (lines[1] !== `# ${WAIT_WRAPPER_MARKER}` || lines[2] !== 'unset DSH_DELEGATE_BASE_URL') return null;
+    const decode = (value) => value.replaceAll("'\\''", "'");
+    const command = /^exec '[^'\n]*(?:'\\''[^'\n]*)*' '([^'\n]*(?:'\\''[^'\n]*)*)' "\$@"$/u.exec(lines.at(-1));
+    const discovery = lines.length === 5 ? /^export DSH_DELEGATE_DISCOVERY_FILE='([^'\n]*(?:'\\''[^'\n]*)*)'$/u.exec(lines[3]) : null;
+    if (!command || (lines.length === 5 && !discovery)) return null;
+    const script = decode(command[1]);
+    if (!script.endsWith('dsh-delegate-control.js')) return null;
+    return { script, discoveryFile: discovery ? decode(discovery[1]) : null };
+  }
+  return null;
+}
+
+async function classifyControlWrapper({ controlPath, desired, recordedDigest }) {
+  const file = await inspectFileSafe(controlPath);
+  if (file.kind === 'missing') {
+    return {
+      key: desired.key,
+      path: controlPath,
+      state: ANTIGRAVITY_MCP_STATES.missing,
+      configured: false,
+      managed: true,
+      script: desired.script,
+      node: desired.node,
+      nodeResolved: desired.node !== null,
+      reason: null,
+      expectDigest: null,
+    };
+  }
+  if (file.kind !== 'file') {
+    return {
+      key: desired.key,
+      path: controlPath,
+      state: ANTIGRAVITY_MCP_STATES.conflict,
+      configured: false,
+      managed: false,
+      script: desired.script,
+      node: desired.node,
+      nodeResolved: desired.node !== null,
+      reason: file.kind === 'link' ? 'control-wrapper-is-link' : 'control-wrapper-not-regular',
+      expectDigest: null,
+    };
+  }
+  const rawDigest = digest(file.contents);
+  const installedTarget = managedControlWrapperTarget(file.contents);
+  if (desired.content !== null && sameTextLf(file.contents, desired.content)) {
+    return {
+      key: desired.key,
+      path: controlPath,
+      state: ANTIGRAVITY_MCP_STATES.configured,
+      configured: true,
+      managed: true,
+      script: desired.script,
+      node: desired.node,
+      nodeResolved: desired.node !== null,
+      reason: null,
+      expectDigest: rawDigest,
+      installedTarget,
+    };
+  }
+  const lfDigest = digestLf(file.contents);
+  if ((typeof recordedDigest === 'string' && lfDigest === recordedDigest) || installedTarget !== null) {
+    return {
+      key: desired.key,
+      path: controlPath,
+      state: ANTIGRAVITY_MCP_STATES.outdated,
+      configured: false,
+      managed: true,
+      script: desired.script,
+      node: desired.node,
+      nodeResolved: desired.node !== null,
+      reason: 'control-wrapper-outdated',
+      expectDigest: rawDigest,
+      installedTarget,
+    };
+  }
+  return {
+    key: desired.key,
+    path: controlPath,
+    state: ANTIGRAVITY_MCP_STATES.conflict,
+    configured: false,
+    managed: false,
+    script: desired.script,
+    node: desired.node,
+    nodeResolved: desired.node !== null,
+    reason: 'control-wrapper-customized',
+    expectDigest: rawDigest,
+  };
+}
+
+const MANAGED_MCP_ENV_KEYS = new Set([DISCOVERY_ENV_VAR, DEFAULT_WAIT_SECONDS_ENV_VAR]);
+
 function sameMcpEnv(actualEnv, desiredEnv) {
   const a = actualEnv === undefined ? null : actualEnv;
   const b = desiredEnv === undefined ? null : desiredEnv;
@@ -397,7 +767,10 @@ function sameMcpEnv(actualEnv, desiredEnv) {
   const aKeys = Object.keys(a);
   const bKeys = Object.keys(b);
   if (aKeys.length !== bKeys.length) return false;
-  return aKeys.every((key) => typeof a[key] === 'string' && typeof b[key] === 'string' && sameFsPath(a[key], b[key]));
+  return aKeys.every((key) => {
+    if (typeof a[key] !== 'string' || typeof b[key] !== 'string') return false;
+    return key === DISCOVERY_ENV_VAR ? sameFsPath(a[key], b[key]) : a[key] === b[key];
+  });
 }
 
 function isManagedMcpShape(entry) {
@@ -410,7 +783,7 @@ function isManagedMcpShape(entry) {
   if (entry.env !== undefined) {
     if (entry.env === null || typeof entry.env !== 'object' || Array.isArray(entry.env)) return false;
     const keys = Object.keys(entry.env);
-    if (keys.some((key) => key !== DISCOVERY_ENV_VAR || typeof entry.env[key] !== 'string')) return false;
+    if (keys.some((key) => !MANAGED_MCP_ENV_KEYS.has(key) || typeof entry.env[key] !== 'string')) return false;
   }
   return true;
 }
@@ -613,6 +986,8 @@ export const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
     'fcafaf1fcd90844e08d70676051c85187b00cecfd557637860292c3596e795b3',
     // Published 1.9.3 / 1.9.4 SKILL.md (LF)
     '2f55cc3cb2d849fd29d56c7acd7017a33a765bd72f66187482a7f741e4636884',
+    // Published 1.9.5 SKILL.md (LF)
+    '907a4aa4f0b05ce2be2b696505505657a1fdd1c2e921833555d90fd335488156',
   ]),
   'agents/dsh-taskbridge.md': Object.freeze([
     // Published 1.8.0 agents/dsh-taskbridge.md (LF)
@@ -621,6 +996,8 @@ export const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
     'cadb5f5f4de640c89b924a75f53a09d38ee68df22086b5aa4aa516192970055b',
     // Published 1.9.0–1.9.4 agents/dsh-taskbridge.md (LF)
     'bce0331fdb204aec61dcf8d7397bd5e9849264dfec2194906fa6cbf216c7bead',
+    // Published 1.9.5 agents/dsh-taskbridge.md (LF)
+    'a7286d02283ea6852fe7cc6250ad17df72a999330e347e269d09b4334f2c51ae',
   ]),
 });
 
@@ -693,14 +1070,17 @@ async function classifyPluginFiles({ paths, templates, recordedFiles }) {
 
 export async function readAntigravityStatus(options = {}) {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const selectedHome = typeof options.antigravityHome === 'string' && options.antigravityHome.trim() !== ''
     ? requireAntigravityHome(options.antigravityHome)
     : resolveAntigravityHome({ env, homeDirectory: options.homeDirectory });
 
   const pinned = await pinAntigravityHome(selectedHome);
   const templates = await readAntigravityTemplates(options.version ?? null);
-  const paths = pluginPathsFor(pinned.real);
+  const paths = pluginPathsFor(pinned.real, platform);
   const desiredMcp = desiredMcpConfig(options);
+  const desiredWait = desiredWaitWrapperConfig(desiredMcp, platform);
+  const desiredControl = desiredControlWrapperConfig(desiredMcp, platform);
   const notes = [];
 
   if (pinned.error !== null) {
@@ -723,7 +1103,30 @@ export async function readAntigravityStatus(options = {}) {
         nodeError: desiredMcp.nodeError,
         reason: pinned.error.reason,
       },
+      waitWrapper: {
+        key: desiredWait.key,
+        path: paths.waitWrapperPath,
+        state: ANTIGRAVITY_MCP_STATES.conflict,
+        configured: false,
+        managed: false,
+        script: desiredWait.script,
+        node: desiredWait.node,
+        nodeResolved: desiredWait.node !== null,
+        reason: pinned.error.reason,
+      },
+      controlWrapper: {
+        key: desiredControl.key,
+        path: paths.controlWrapperPath,
+        state: ANTIGRAVITY_MCP_STATES.conflict,
+        configured: false,
+        managed: false,
+        script: desiredControl.script,
+        node: desiredControl.node,
+        nodeResolved: desiredControl.node !== null,
+        reason: pinned.error.reason,
+      },
       ready: false,
+      flashControlReady: false,
       notes,
     };
   }
@@ -752,7 +1155,30 @@ export async function readAntigravityStatus(options = {}) {
         nodeError: desiredMcp.nodeError,
         reason: boundary.reason,
       },
+      waitWrapper: {
+        key: desiredWait.key,
+        path: paths.waitWrapperPath,
+        state: ANTIGRAVITY_MCP_STATES.conflict,
+        configured: false,
+        managed: false,
+        script: desiredWait.script,
+        node: desiredWait.node,
+        nodeResolved: desiredWait.node !== null,
+        reason: boundary.reason,
+      },
+      controlWrapper: {
+        key: desiredControl.key,
+        path: paths.controlWrapperPath,
+        state: ANTIGRAVITY_MCP_STATES.conflict,
+        configured: false,
+        managed: false,
+        script: desiredControl.script,
+        node: desiredControl.node,
+        nodeResolved: desiredControl.node !== null,
+        reason: boundary.reason,
+      },
       ready: false,
+      flashControlReady: false,
       notes,
     };
   }
@@ -767,6 +1193,16 @@ export async function readAntigravityStatus(options = {}) {
     mcpPath: paths.mcpPath,
     desired: desiredMcp,
     recordedDigest: ownership?.files?.[MCP_FILE_KEY] ?? null,
+  });
+  const waitWrapper = await classifyWaitWrapper({
+    waitPath: paths.waitWrapperPath,
+    desired: desiredWait,
+    recordedDigest: ownership?.files?.[desiredWait.key] ?? null,
+  });
+  const controlWrapper = await classifyControlWrapper({
+    controlPath: paths.controlWrapperPath,
+    desired: desiredControl,
+    recordedDigest: ownership?.files?.[desiredControl.key] ?? null,
   });
 
   if (desiredMcp.nodeError !== null) {
@@ -788,6 +1224,7 @@ export async function readAntigravityStatus(options = {}) {
     });
   }
 
+  const ready = plugin.installed && mcp.configured && waitWrapper.configured;
   return {
     antigravityHome: pinned.selected,
     realAntigravityHome: pinned.real,
@@ -795,7 +1232,10 @@ export async function readAntigravityStatus(options = {}) {
     packageVersion: templates.version,
     plugin,
     mcp,
-    ready: plugin.installed && mcp.configured,
+    waitWrapper,
+    controlWrapper,
+    ready,
+    flashControlReady: ready && controlWrapper.configured,
     notes,
   };
 }
@@ -850,10 +1290,13 @@ export async function runAntigravityAction(action, options = {}) {
   }
 
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const before = await readAntigravityStatus(options);
   const templates = await readAntigravityTemplates(options.version ?? null);
-  const paths = pluginPathsFor(before.realAntigravityHome);
+  const paths = pluginPathsFor(before.realAntigravityHome, platform);
   const desiredMcp = desiredMcpConfig(options);
+  const desiredWait = desiredWaitWrapperConfig(desiredMcp, platform);
+  const desiredControl = desiredControlWrapperConfig(desiredMcp, platform);
   const ownership = await readOwnershipRecord(before.realAntigravityHome, env);
   const nextDigests = { ...(ownership?.files ?? {}) };
   const changed = [];
@@ -902,15 +1345,17 @@ export async function runAntigravityAction(action, options = {}) {
       refused.push({ target: 'plugin', code: 'PLUGIN_USER_MODIFIED', message: 'customized plugin files were preserved' });
     }
 
-    // 2. MCP config file
+    // 2. MCP config file and managed CLI wrappers (wait + control)
     await applyMcpWrite({ before, desiredMcp, paths, nextDigests, changed, refused });
+    await applyWaitWrapperWrite({ before, desiredWait, paths, nextDigests, changed, refused, changeTag: 'plugin' });
+    await applyControlWrapperWrite({ before, desiredControl, paths, nextDigests, changed, refused, changeTag: 'plugin' });
     await writeOwnershipRecord(before.realAntigravityHome, paths.pluginDir, nextDigests, env);
   } else if (action === 'repair') {
     await ensureRootDir(before.realAntigravityHome);
     await ensureManagedDirs(paths);
 
-    // Repair touches mcp_config.json (and creates/updates plugin.json only if missing/outdated
-    // so Antigravity discovers the plugin), never touching SKILL.md or agents/dsh-taskbridge.md.
+    // Repair touches mcp_config.json, the managed wait/control wrappers (and creates/updates plugin.json
+    // only if missing/outdated so Antigravity discovers the plugin), never touching SKILL.md or agents/dsh-taskbridge.md.
     const manifestEntry = before.plugin.files['plugin.json'];
     if (manifestEntry?.state === 'not-installed' || manifestEntry?.state === 'outdated') {
       if (await verifyUnchanged(paths.files['plugin.json'], manifestEntry.expectDigest ?? null)) {
@@ -919,6 +1364,8 @@ export async function runAntigravityAction(action, options = {}) {
       }
     }
     await applyMcpWrite({ before, desiredMcp, paths, nextDigests, changed, refused });
+    await applyWaitWrapperWrite({ before, desiredWait, paths, nextDigests, changed, refused, changeTag: 'mcp' });
+    await applyControlWrapperWrite({ before, desiredControl, paths, nextDigests, changed, refused, changeTag: 'mcp' });
     await writeOwnershipRecord(before.realAntigravityHome, paths.pluginDir, nextDigests, env);
   } else if (action === 'remove') {
     // 1. Remove verified managed plugin files only
@@ -941,6 +1388,34 @@ export async function runAntigravityAction(action, options = {}) {
       await unlink(paths.files[key]);
       delete nextDigests[key];
       removedPlugin = true;
+    }
+    // Remove managed wait wrapper if verified owned
+    if (before.waitWrapper?.state === ANTIGRAVITY_MCP_STATES.configured || before.waitWrapper?.state === ANTIGRAVITY_MCP_STATES.outdated) {
+      if (await verifyUnchanged(paths.waitWrapperPath, before.waitWrapper.expectDigest)) {
+        await unlink(paths.waitWrapperPath);
+        delete nextDigests[desiredWait.key];
+        removedPlugin = true;
+      } else {
+        refusedPlugin = true;
+      }
+    } else if (before.waitWrapper?.state === ANTIGRAVITY_MCP_STATES.missing) {
+      delete nextDigests[desiredWait.key];
+    } else if (before.waitWrapper?.state === ANTIGRAVITY_MCP_STATES.conflict) {
+      refusedPlugin = true;
+    }
+    // Remove managed control wrapper if verified owned
+    if (before.controlWrapper?.state === ANTIGRAVITY_MCP_STATES.configured || before.controlWrapper?.state === ANTIGRAVITY_MCP_STATES.outdated) {
+      if (await verifyUnchanged(paths.controlWrapperPath, before.controlWrapper.expectDigest)) {
+        await unlink(paths.controlWrapperPath);
+        delete nextDigests[desiredControl.key];
+        removedPlugin = true;
+      } else {
+        refusedPlugin = true;
+      }
+    } else if (before.controlWrapper?.state === ANTIGRAVITY_MCP_STATES.missing) {
+      delete nextDigests[desiredControl.key];
+    } else if (before.controlWrapper?.state === ANTIGRAVITY_MCP_STATES.conflict) {
+      refusedPlugin = true;
     }
     if (removedPlugin) changed.push('plugin');
     if (refusedPlugin) {
@@ -1005,21 +1480,118 @@ async function applyMcpWrite({ before, desiredMcp, paths, nextDigests, changed, 
   const rendered = renderMcpDocument(before.mcp.existingDoc, desiredMcp.serverEntry);
   await writeFileAtomic(paths.mcpPath, rendered);
   nextDigests[MCP_FILE_KEY] = digestLf(rendered);
-  changed.push('mcp');
+  if (!changed.includes('mcp')) changed.push('mcp');
+}
+
+async function applyWaitWrapperWrite({ before, desiredWait, paths, nextDigests, changed, refused, changeTag }) {
+  const current = before.waitWrapper;
+  if (!current || desiredWait.content === null) return;
+  if (current.state === ANTIGRAVITY_MCP_STATES.configured) {
+    const existing = await inspectFileSafe(paths.waitWrapperPath);
+    if (existing.kind === 'file') nextDigests[desiredWait.key] = digestLf(existing.contents);
+    return;
+  }
+  if (current.state !== ANTIGRAVITY_MCP_STATES.missing && current.state !== ANTIGRAVITY_MCP_STATES.outdated) {
+    refused.push({
+      target: 'plugin',
+      code: 'PLUGIN_USER_MODIFIED',
+      message: `${desiredWait.key} was customized and preserved`,
+    });
+    return;
+  }
+  if (!(await verifyUnchanged(paths.waitWrapperPath, current.expectDigest ?? null))) {
+    refused.push({
+      target: 'plugin',
+      code: 'PLUGIN_CHANGED_CONCURRENTLY',
+      message: `${desiredWait.key} changed during write`,
+    });
+    return;
+  }
+  await writeFileAtomic(paths.waitWrapperPath, desiredWait.content);
+  if (desiredWait.platform !== 'win32') {
+    await chmod(paths.waitWrapperPath, 0o755);
+  }
+  nextDigests[desiredWait.key] = digestLf(desiredWait.content);
+  if (!changed.includes(changeTag)) changed.push(changeTag);
+}
+
+async function applyControlWrapperWrite({ before, desiredControl, paths, nextDigests, changed, refused, changeTag }) {
+  const current = before.controlWrapper;
+  if (!current || desiredControl.content === null) return;
+  if (current.state === ANTIGRAVITY_MCP_STATES.configured) {
+    const existing = await inspectFileSafe(paths.controlWrapperPath);
+    if (existing.kind === 'file') nextDigests[desiredControl.key] = digestLf(existing.contents);
+    return;
+  }
+  if (current.state !== ANTIGRAVITY_MCP_STATES.missing && current.state !== ANTIGRAVITY_MCP_STATES.outdated) {
+    refused.push({
+      target: 'plugin',
+      code: 'PLUGIN_USER_MODIFIED',
+      message: `${desiredControl.key} was customized and preserved`,
+    });
+    return;
+  }
+  if (!(await verifyUnchanged(paths.controlWrapperPath, current.expectDigest ?? null))) {
+    refused.push({
+      target: 'plugin',
+      code: 'PLUGIN_CHANGED_CONCURRENTLY',
+      message: `${desiredControl.key} changed during write`,
+    });
+    return;
+  }
+  await writeFileAtomic(paths.controlWrapperPath, desiredControl.content);
+  if (desiredControl.platform !== 'win32') {
+    await chmod(paths.controlWrapperPath, 0o755);
+  }
+  nextDigests[desiredControl.key] = digestLf(desiredControl.content);
+  if (!changed.includes(changeTag)) changed.push(changeTag);
 }
 
 export async function refreshManagedAntigravityPlugin(options = {}) {
   const before = await readAntigravityStatus(options);
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const templates = await readAntigravityTemplates(options.version ?? null);
-  const paths = pluginPathsFor(before.realAntigravityHome);
+  const paths = pluginPathsFor(before.realAntigravityHome, platform);
   const desiredMcp = desiredMcpConfig(options);
+  const desiredWait = desiredWaitWrapperConfig(desiredMcp, platform);
+  const desiredControl = desiredControlWrapperConfig(desiredMcp, platform);
   const ownership = await readOwnershipRecord(before.realAntigravityHome, env);
   const nextDigests = { ...(ownership?.files ?? {}) };
   const changed = [];
   const refused = [];
 
   if (before.plugin.state === ANTIGRAVITY_PLUGIN_STATES.conflict) {
+    return { changed, refused, status: before };
+  }
+
+  const legacyDiscovery = resolveDefaultEndpointDiscoveryPath({}, options.homeDirectory);
+  const installedMcp = before.mcp.existingDoc?.mcpServers?.[ANTIGRAVITY_MCP_SERVER_NAME];
+  const hasMcp = before.mcp.state !== ANTIGRAVITY_MCP_STATES.missing;
+  const hasWrapper = before.waitWrapper.state !== ANTIGRAVITY_MCP_STATES.missing;
+  const wrapper = before.waitWrapper.installedTarget;
+  const hasControlWrapper = before.controlWrapper.state !== ANTIGRAVITY_MCP_STATES.missing;
+  const controlWrapperTarget = before.controlWrapper.installedTarget;
+  const mcpDiscovery = installedMcp?.env?.[DISCOVERY_ENV_VAR] ?? legacyDiscovery;
+  // A user-customized control wrapper (state === conflict with no managed target) only affects
+  // flashControlReady and control wrapper writes; it does not block same-instance refresh of
+  // the rest of the plugin. A managed control wrapper targeting ANOTHER DSH instance is still refused.
+  const controlWrapperSameInstance = !hasControlWrapper
+    || (controlWrapperTarget
+      ? (hasMcp
+        && sameFsPath(controlWrapperTarget.script, desiredControl.script)
+        && sameFsPath(controlWrapperTarget.discoveryFile ?? legacyDiscovery, mcpDiscovery))
+      : before.controlWrapper.managed === false);
+  const sameInstance = (!hasMcp || (before.mcp.managed
+    && sameFsPath(installedMcp?.args?.[0], desiredMcp.script)
+    && sameFsPath(mcpDiscovery, desiredMcp.discoveryFile)))
+    && (!hasWrapper || (hasMcp && wrapper
+      && sameFsPath(wrapper.script, desiredWait.script)
+      && sameFsPath(wrapper.discoveryFile ?? legacyDiscovery, mcpDiscovery)))
+    && controlWrapperSameInstance;
+  if (!sameInstance) {
+    refused.push({ target: 'mcp', code: 'ANTIGRAVITY_RUNTIME_TARGET_CONFLICT',
+      message: 'startup refresh requires the installed MCP, wait wrapper and control wrapper to target this DSH instance' });
     return { changed, refused, status: before };
   }
 
@@ -1046,14 +1618,41 @@ export async function refreshManagedAntigravityPlugin(options = {}) {
       }
     }
   }
+  if (before.waitWrapper?.state === ANTIGRAVITY_MCP_STATES.configured) {
+    const existingWait = await inspectFileSafe(paths.waitWrapperPath);
+    if (existingWait.kind === 'file') {
+      const currentWaitDigest = digestLf(existingWait.contents);
+      if (nextDigests[desiredWait.key] !== currentWaitDigest) {
+        nextDigests[desiredWait.key] = currentWaitDigest;
+        ownershipNeedsSync = true;
+      }
+    }
+  }
+  if (before.controlWrapper?.state === ANTIGRAVITY_MCP_STATES.configured) {
+    const existingControl = await inspectFileSafe(paths.controlWrapperPath);
+    if (existingControl.kind === 'file') {
+      const currentControlDigest = digestLf(existingControl.contents);
+      if (nextDigests[desiredControl.key] !== currentControlDigest) {
+        nextDigests[desiredControl.key] = currentControlDigest;
+        ownershipNeedsSync = true;
+      }
+    }
+  }
 
   // Never create a fresh installation on startup. Upgrade only provably existing
   // managed plugin files (per-file when another file was customized by the user).
   const pluginEntries = Object.values(before.plugin.files ?? {});
+  const hasAnyInstalledPluginFile = pluginEntries.some((entry) => entry?.state === 'installed' || entry?.state === 'outdated');
   const hasOutdatedPluginFile = pluginEntries.some((entry) => entry?.state === 'outdated');
   const hasExistingManagedPlugin = before.plugin.state === ANTIGRAVITY_PLUGIN_STATES.outdated || hasOutdatedPluginFile;
   const hasExistingStaleMcp = before.mcp.state === ANTIGRAVITY_MCP_STATES.outdated && before.mcp.movedScript !== true;
-  if (!hasExistingManagedPlugin && !hasExistingStaleMcp) {
+  const needsWaitWrapperRefresh = hasMcp
+    && desiredWait.content !== null
+    && (before.waitWrapper?.state === ANTIGRAVITY_MCP_STATES.missing || before.waitWrapper?.state === ANTIGRAVITY_MCP_STATES.outdated);
+  const needsControlWrapperRefresh = hasMcp
+    && desiredControl.content !== null
+    && (before.controlWrapper?.state === ANTIGRAVITY_MCP_STATES.missing || before.controlWrapper?.state === ANTIGRAVITY_MCP_STATES.outdated);
+  if (!hasExistingManagedPlugin && !hasExistingStaleMcp && !needsWaitWrapperRefresh && !needsControlWrapperRefresh) {
     if (ownershipNeedsSync) {
       await writeOwnershipRecord(before.realAntigravityHome, paths.pluginDir, nextDigests, env);
     }
@@ -1082,7 +1681,7 @@ export async function refreshManagedAntigravityPlugin(options = {}) {
       nextDigests[key] = digestLf(templates.files[key]);
       wrotePlugin = true;
     }
-    if (wrotePlugin) changed.push('plugin');
+    if (wrotePlugin && !changed.includes('plugin')) changed.push('plugin');
     if (pluginConflict) {
       refused.push({ target: 'plugin', code: 'PLUGIN_CHANGED_CONCURRENTLY', message: 'plugin file changed during refresh' });
     } else if (modifiedPlugin) {
@@ -1093,6 +1692,32 @@ export async function refreshManagedAntigravityPlugin(options = {}) {
   if (hasExistingStaleMcp) {
     await ensureManagedDirs(paths);
     await applyMcpWrite({ before, desiredMcp, paths, nextDigests, changed, refused });
+  }
+
+  if (needsWaitWrapperRefresh) {
+    await ensureManagedDirs(paths);
+    await applyWaitWrapperWrite({
+      before,
+      desiredWait,
+      paths,
+      nextDigests,
+      changed,
+      refused,
+      changeTag: hasExistingManagedPlugin || hasAnyInstalledPluginFile ? 'plugin' : 'mcp',
+    });
+  }
+
+  if (needsControlWrapperRefresh) {
+    await ensureManagedDirs(paths);
+    await applyControlWrapperWrite({
+      before,
+      desiredControl,
+      paths,
+      nextDigests,
+      changed,
+      refused,
+      changeTag: hasExistingManagedPlugin || hasAnyInstalledPluginFile ? 'plugin' : 'mcp',
+    });
   }
 
   if (changed.length > 0 || ownershipNeedsSync) {
@@ -1109,9 +1734,17 @@ export function publicAntigravityStatus(status) {
     files[key] = pub;
   }
   const { existingDoc: _doc, expectDigest: _digest, ...mcp } = status.mcp ?? {};
+  const waitWrapper = status.waitWrapper && typeof status.waitWrapper === 'object'
+    ? (({ expectDigest: _wDigest, installedTarget: _target, ...pubWait }) => pubWait)(status.waitWrapper)
+    : undefined;
+  const controlWrapper = status.controlWrapper && typeof status.controlWrapper === 'object'
+    ? (({ expectDigest: _cDigest, installedTarget: _cTarget, ...pubControl }) => pubControl)(status.controlWrapper)
+    : undefined;
   return {
     ...status,
     plugin: { ...(status.plugin ?? {}), files },
     mcp,
+    ...(waitWrapper !== undefined ? { waitWrapper } : {}),
+    ...(controlWrapper !== undefined ? { controlWrapper } : {}),
   };
 }

@@ -152,9 +152,8 @@ test('the shipped dispatcher tells the host when to pass continueFromTaskId', ()
   assert.match(instructions, /latest prior task id/u);
   assert.match(instructions, /Omit `continueFromTaskId` entirely for an unrelated task/u);
 
-  // It must also say what to do with a worktree parent, because "reuse the tree" is
-  // the one case where the right path is not the source checkout.
-  assert.match(instructions, /original managed tree/u);
+  // It must also say that the plugin reuses the parent session internally in the shared workspace.
+  assert.match(instructions, /reuses the parent session/u);
   // And that a refusal is reported, not worked around.
   assert.match(instructions, /do not retry as a new task/u);
   // The retired setting must not be described as available.

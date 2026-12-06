@@ -35,28 +35,8 @@ export declare const PLUGIN_BUNDLE_KEY: 'dsh-taskbridge';
 export declare const inject: readonly ['slots'];
 
 // ---------------------------------------------------------------------------
-// Native left navigation (G08)
+// Host session navigation helpers (used by 「任务记录」 tab)
 // ---------------------------------------------------------------------------
-
-/** The host shell slot that holds the sidebar's main entries (the icon). */
-export declare const MAIN_SLOT: 'main';
-
-/**
- * The host shell slot that lists the sidebar panels (the row). This registration adds only
- * the task entry; the shell's workspace region (`sidebar.workspaces`) is taken by a SEPARATE,
- * lower-priority registration ({@link registerWorkspacesBrowser}) that can fall back to DSH's
- * own browser. See `docs/workspace-grouping.md`.
- */
-export declare const SIDEBAR_PANEL_SLOT: 'sidebar.panellist';
-
-/** Shared id of the two registrations, namespaced against other sidebar plugins. */
-export declare const TASKS_NAV_KEY: 'dsh-taskbridge:taskbridge-tasks';
-
-/** Sort key of the row in `sidebar.panellist`. */
-export declare const TASKS_NAV_ORDER: number;
-
-/** Operator-facing label of the entry. */
-export declare const TASKS_NAV_LABEL: 'TaskBridge 任务';
 
 /**
  * The host's `uiWorkspace` service, or `null`. A host without it is the documented
@@ -72,31 +52,6 @@ export declare function resolveWorkspaces(ctx: unknown): unknown;
 
 /** Resolve a service passed either as a value or as a lazy getter (or `null`). */
 export declare function resolveService(value: unknown): object | null;
-
-/**
- * Register the FULL CONTENT PANEL on `main` and the SMALL ICON on
- * `sidebar.panellist`, sharing one id.
- *
- * This is the host's own split (0.2.2-rc.5): `main` carries
- * `{ name: 'main', key }` with the page component, and `sidebar.panellist` carries
- * `{ name: 'sidebar.panellist', id, order, label }` with the icon component, where
- * `label` is a function.
- *
- * Both slots are optional host capabilities: a missing `slots` service or an
- * undeclared slot simply registers nothing, and the settings page is unaffected.
- * `store` is the SAME instance the settings page uses; `uiWorkspace`/`workspaces`
- * may be values or lazy getters, resolved each time they are used.
- */
-export declare function registerTasksNavigation(
-  ctx: unknown,
-  options?: {
-    store?: unknown;
-    uiWorkspace?: unknown;
-    workspaces?: unknown;
-    registerPanel?: () => () => void;
-    registerIcon?: () => () => void;
-  },
-): () => void;
 
 /**
  * Where a recorded session id sits among the host's Workspaces:
@@ -128,50 +83,10 @@ export declare function taskSessionId(task: unknown): string | null;
 /** Short, stable display form of a session id. */
 export declare function shortSessionId(sessionId: string | null): string;
 
-/** One project group the navigation panel draws. */
-export interface DelegateNavGroup {
-  /** Host project key; two same-named projects stay two groups. */
-  key: string;
-  sessions: Array<{
-    taskId: string;
-    title: string;
-    sessionId: string | null;
-    status: { key: string; label: string; tone: string };
-    archived: boolean;
-  }>;
-}
-
-/** The navigation panel's model, projected from the page store and the host tree. */
-export interface DelegateNavView {
-  groups: DelegateNavGroup[];
-  archivedGroups: DelegateNavGroup[];
-  activeCount: number;
-  archivedCount: number;
-  total: number;
-  available: boolean;
-  meta: Map<string, { name: string | null; shortPath: string | null; unverified: boolean; nodeCount: number }>;
-}
-
-/** Project the store snapshot and the host's tree onto the panel's model. */
-export declare function navViewModel(snapshot: unknown): DelegateNavView;
-
-/** Fallback label of a project key the host did not name. */
-export declare function projectLabel(key: string): string;
-
-/** A group's title: the host's project name, else the key's fallback label. */
-export declare function groupTitle(group: DelegateNavGroup, meta: Map<string, unknown>): string;
-
-/** Why archived rows are listed separately (or `null` when none are). */
-export declare function archivedSourceNote(snapshot: unknown): string | null;
-
 /**
  * Open one recorded session through the host's own `uiWorkspace.openSession`.
  *
- * Verification comes first and `openSession` is called at most ONCE. Refused (with
- * readable copy, and without navigating) when: there is no `uiWorkspace`; the record
- * has no id; the snapshot is not ready; the id is in the host's
- * `archivedSessionIds`; a ready snapshot does not list it; or there is no
- * `workspaces` service to verify it against. Never renames, moves or archives.
+ * Verification comes first and `openSession` is called at most ONCE.
  */
 export declare function locateSession(
   uiWorkspace: unknown,
@@ -179,21 +94,9 @@ export declare function locateSession(
   workspaces?: unknown,
 ): Promise<{ ok: boolean; message: string }>;
 
-/** The small sidebar ICON registered on `sidebar.panellist`. */
-export declare function TaskbridgeSidebarIcon(): unknown;
-
-/**
- * The FULL CONTENT PANEL registered on `main`; receives
- * `{ store, uiWorkspace, workspaces }`, where the last two may be lazy getters.
- */
-export declare function TaskbridgeNavPanel(props: Record<string, unknown>): unknown;
-
 // ---------------------------------------------------------------------------
-// Grouped workspaces (the shell's `sidebar.workspaces` cell)
+// Per-session sidebar row marker
 // ---------------------------------------------------------------------------
-
-/** The host slot the grouped workspaces browser occupies. */
-export declare const WORKSPACES_SLOT: 'sidebar.workspaces';
 
 /**
  * The host's published CHILD slot of its workspace browser: a list rendered INSIDE every native
@@ -208,18 +111,6 @@ export declare const SESSION_ROW_ACTION_ID: string;
 /** Its order: after the host's own row actions (the host uses 100 and 200). */
 export declare const SESSION_ROW_ACTION_ORDER: number;
 
-/** @deprecated The plugin no longer registers on `sidebar.workspaces`. */
-export declare const WORKSPACES_PRIORITY: number;
-
-/** How the plugin's own grouping presents itself. */
-export declare const WORKSPACE_VIEWS: Readonly<{
-  grouped: 'grouped';
-  passthrough: 'passthrough';
-}>;
-
-/** Sections the grouping model can produce. */
-export declare const GROUP_KINDS: Readonly<{ container: 'container'; project: 'project' }>;
-
 /** One identity row as `GET /api/dsh-delegate/session-map` publishes it. */
 export interface DelegateSessionIdentity {
   taskId: string;
@@ -231,140 +122,15 @@ export interface DelegateSessionIdentity {
   updatedAt: number;
 }
 
-/** One conversation of a task workspace (level 3 of the tree): a real (workspace, session) pair. */
-export interface DelegateGroupedSession {
-  sessionId: string;
-  /** The native Workspace it really lives in; every action on this row addresses this pair. */
-  workspaceId: string;
-  taskId: string | null;
-  title: string;
-  isolation: string | null;
-  updatedAt: number;
-  archived: boolean;
-}
-
-/**
- * One TASK WORKSPACE (level 2): the native Workspace one dispatched chain lives in.
- *
- * Two chains of one project can share one native Workspace, so a project can hold two nodes with
- * the same `workspaceId`; the row's identity is `chainId`.
- */
-export interface DelegateGroupedWorkspace {
-  workspaceId: string;
-  /** The continuation chain this node stands for (its root task id, or a pair-derived key). */
-  chainId: string;
-  title: string;
-  /** The real execution path; a display node names the native record, it never impersonates it. */
-  path: string;
-  /**
-   * The Workspace also holds conversations this plugin cannot vouch for, so renaming or removing
-   * it as a whole would act on them: both operations are refused.
-   */
-  sharedWithOrdinary: boolean;
-  conversations: DelegateGroupedSession[];
-}
-
-/** One node of the tree: the TaskBridge container or one real source project. */
-export interface DelegateWorkspaceGroup {
-  kind: 'container' | 'project';
-  key: string;
-  name: string;
-  path: string;
-  workspaceCount: number;
-  conversationCount: number;
-  /** Projects of the container. */
-  projects?: DelegateWorkspaceGroup[];
-  /** A project's task workspaces (one per dispatched chain). */
-  workspaces?: DelegateGroupedWorkspace[];
-}
-
-/** The TaskBridge section view model. */
-export interface DelegateWorkspacesView {
-  ready: boolean;
-  groups: DelegateWorkspaceGroup[];
-  /** Native Workspaces the section does NOT claim; the native browser shows them itself. */
-  standalone: Array<{ workspaceId: string; title: string; path: string }>;
-  ungrouped: Array<{ sessionId: string; title: string; owned: boolean }>;
-  archived: Array<{ sessionId: string; title: string; workspaceId: string; taskId: string | null }>;
-  duplicates: Array<{ sessionId: string; workspaceId: string }>;
-  /** Task workspaces shown in the section. */
-  ownCount: number;
-  conversationCount: number;
-  workspaceCount: number;
-  /** Native Workspaces the section leaves to the browser because they also hold other ones. */
-  mixedCount: number;
-  standaloneCount: number;
-}
-
-/** Canonical key of one directory, folded exactly as `sessionPathKey` folds it. */
-export declare function sourcePathKey(value: unknown): string;
-
-/** Whether a path is the plugin's registered managed-worktree root. */
-export declare function isManagedRootPath(path: unknown): boolean;
-
-/** Short label of one path node (its last one or two segments). */
-export declare function projectNameOf(path: unknown): string;
-
-/** The host's Workspaces snapshot, or `null` when it cannot be read synchronously. */
-export declare function readWorkspacesSnapshot(workspaces: unknown): unknown;
-
-/** The snapshot normalized to the fields the model consumes. */
-export declare function workspaceItems(snapshot: unknown): {
-  ready: boolean;
-  items: Array<{ workspaceId: string; title: string; path: string; sessionIds: string[]; pinned: boolean }>;
-  archivedSessionIds: string[];
-  ungroupedSessionIds: string[];
-};
-
-/** Identity rows narrowed to rows that name both a Session and a Workspace. */
-export declare function identityRows(rows: unknown): DelegateSessionIdentity[];
-
-/** Session titles derived from `/tasks` rows (id stated by the record, never inferred). */
-export declare function sessionTitles(tasks: unknown): Map<string, string>;
-
-/** Task records indexed by the session/workspace pair they prove, plus their titles. */
-export declare function sessionIndex(tasks: unknown): {
-  titles: Map<string, string>;
-  pairs: Map<string, DelegateSessionIdentity>;
-  byTask: Map<string, DelegateSessionIdentity>;
-  /** Task id → the root task of its continuation chain. */
-  chainOf: Map<string, string>;
-};
-
-/** Build the TaskBridge section from the host snapshot, the identity map and task records. */
-export declare function workspaceGroups(input: {
-  snapshot?: unknown;
-  identities?: unknown;
-  titles?: Map<string, string>;
-  tasks?: unknown;
-}): DelegateWorkspacesView;
-
-/** Which presentation the plugin's own grouping calls for. */
-export declare function workspacesViewMode(input: {
-  ownCount?: number;
-}): 'grouped' | 'passthrough';
-
 /** Read the identity map from the operator plane; a refusal answers an empty list. */
 export declare function loadSessionMap(api: { getSessionMap: () => Promise<unknown> }): Promise<object[]>;
 
 /** Resolve one optional host service through `ctx.get`, or `null`. */
 export declare function hostService(ctx: unknown, name: string): object | null;
 
-/** Ask the operator for one line of text (the shell's dialog), or `null`. */
-export declare function askText(message: string, initial: string, shell?: unknown): string | null;
-
-/** Ask the operator to confirm a destructive action; an absent dialog answers NO. */
-export declare function askConfirm(message: string, shell?: unknown): boolean;
-
-/** Short display form of a session id. */
-export declare function shortId(sessionId: unknown): string;
-
-/** A host snapshot reused while its data is unchanged (safe for `useSyncExternalStore`). */
-export declare function stableSnapshot(snapshot: unknown, cache?: { key: string | null; value: object | null }): object | null;
-
 /** Session id → what proves it is a TaskBridge dispatch (identity row or record, plus its title). */
 export declare function dispatchProof(identities: unknown, tasks: unknown): {
-  bySession: Map<string, DelegateSessionIdentity & { title?: string }>;
+  bySession: Map<string, Partial<DelegateSessionIdentity> & { sessionId: string; title?: string; fromRecord?: true }>;
   ready: boolean;
 };
 
@@ -380,12 +146,6 @@ export declare function registerSessionRowMarker(
 
 /** The marker rendered inside one native session row (`sessionId` comes from the host). */
 export declare function DispatchedSessionMarker(props: Record<string, unknown>): unknown;
-
-/** The plugin's own grouping surface: TaskBridge → task workspace → conversation. */
-export declare function TaskbridgeGrouping(props: Record<string, unknown>): unknown;
-
-/** @deprecated Kept so an older import resolves; the plugin registers no such entry. */
-export declare function registerWorkspacesBrowser(...args: unknown[]): () => void;
 
 /** Options accepted by {@link registerBundleConfiguration}. */
 export interface DelegateBundleConfigOptions {
@@ -625,14 +385,10 @@ export declare function cleanupRequest(
  * "leave that alone".
  *
  * - `archiveSessions` archives the dispatched DSH conversation of each removed round.
- * - `removeWorktrees` removes a `worktree`-isolated task's managed tree and its
- *   temporary Workspace; a `shared` task's directory and the source checkout are
- *   never touched.
  * - `cleanPlans` removes planning nodes that no remaining task still references.
  */
 export interface DelegateCleanupOptions {
   archiveSessions?: boolean;
-  removeWorktrees?: boolean;
   cleanPlans?: boolean;
 }
 
@@ -640,7 +396,6 @@ export interface DelegateCleanupOptions {
 export interface DelegateCleanupRequest {
   chains: DelegateCleanupChain[];
   archiveSessions?: true;
-  removeWorktrees?: true;
   cleanPlans?: true;
 }
 
@@ -671,7 +426,7 @@ export declare function cleanupConfirmText(
   options?: DelegateCleanupOptions,
 ): string;
 
-/** Plain-Chinese description of one completed orphan worktree/session sweep. */
+/** Plain-Chinese description of one completed orphan session sweep. */
 export declare function describeOrphanCleanupOutcome(outcome: unknown): string;
 
 /** Stable fingerprint of a selection, for change detection across refreshes. */
@@ -754,51 +509,23 @@ export interface DelegateClientModule {
   executionOf: typeof executionOf;
   AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS: typeof AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS;
   AGENT_TEAMS_ORIGIN_LABELS: typeof AGENT_TEAMS_ORIGIN_LABELS;
-  /** G08 native left navigation: slot names, projection and navigation. */
-  MAIN_SLOT: typeof MAIN_SLOT;
-  SIDEBAR_PANEL_SLOT: typeof SIDEBAR_PANEL_SLOT;
-  TASKS_NAV_KEY: typeof TASKS_NAV_KEY;
-  TASKS_NAV_LABEL: typeof TASKS_NAV_LABEL;
+  /** Host session navigation helpers used by 「任务记录」 tab. */
   resolveUiWorkspace: typeof resolveUiWorkspace;
   resolveWorkspaces: typeof resolveWorkspaces;
   resolveService: typeof resolveService;
   workspacesSnapshot: typeof workspacesSnapshot;
   knownSessionIds: typeof knownSessionIds;
-  registerTasksNavigation: typeof registerTasksNavigation;
-  navViewModel: typeof navViewModel;
+  sessionPlacement: typeof sessionPlacement;
+  shortSessionId: typeof shortSessionId;
+  taskSessionId: typeof taskSessionId;
   locateSession: typeof locateSession;
-  TaskbridgeSidebarIcon: typeof TaskbridgeSidebarIcon;
-  TaskbridgeNavPanel: typeof TaskbridgeNavPanel;
-  /**
-   * The sidebar integration: the host's published per-session child slot, the marker it renders,
-   * and the plugin's own three-level grouping with its pure model.
-   */
+  /** Per-row dispatched-session marker registered into the host's published child slot. */
   SESSION_ROW_ACTION_SLOT: typeof SESSION_ROW_ACTION_SLOT;
   SESSION_ROW_ACTION_ID: typeof SESSION_ROW_ACTION_ID;
   SESSION_ROW_ACTION_ORDER: typeof SESSION_ROW_ACTION_ORDER;
-  WORKSPACES_SLOT: typeof WORKSPACES_SLOT;
-  WORKSPACES_PRIORITY: typeof WORKSPACES_PRIORITY;
-  WORKSPACE_VIEWS: typeof WORKSPACE_VIEWS;
-  GROUP_KINDS: typeof GROUP_KINDS;
   registerSessionRowMarker: typeof registerSessionRowMarker;
   DispatchedSessionMarker: typeof DispatchedSessionMarker;
-  TaskbridgeGrouping: typeof TaskbridgeGrouping;
   dispatchProof: typeof dispatchProof;
-  registerWorkspacesBrowser: typeof registerWorkspacesBrowser;
-  workspacesViewMode: typeof workspacesViewMode;
-  workspaceGroups: typeof workspaceGroups;
-  workspaceItems: typeof workspaceItems;
-  identityRows: typeof identityRows;
-  sessionTitles: typeof sessionTitles;
-  sessionIndex: typeof sessionIndex;
-  sourcePathKey: typeof sourcePathKey;
-  isManagedRootPath: typeof isManagedRootPath;
-  projectNameOf: typeof projectNameOf;
-  readWorkspacesSnapshot: typeof readWorkspacesSnapshot;
   loadSessionMap: typeof loadSessionMap;
   hostService: typeof hostService;
-  askText: typeof askText;
-  askConfirm: typeof askConfirm;
-  shortId: typeof shortId;
-  stableSnapshot: typeof stableSnapshot;
 }

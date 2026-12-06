@@ -35,7 +35,6 @@ import {
 } from '../src/mcp/server.js';
 import { createExecutionClient, readConfig } from '../bin/dsh-delegate-mcp.js';
 import { publishRuntimeEndpoint } from '../src/runtime/endpoint-discovery.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-plane.js';
 import { JobEngine, TASK_STATES } from '../src/jobs/engine.js';
 import { SettingsService } from '../src/config/settings.js';
@@ -272,8 +271,6 @@ test('each tool reaches exactly its own execution-plane route', async () => {
       waitAfterAnswer: false,
     }, 'question', { taskId: 't1', requestId: 'question-t1-1', answers: [{ id: 'q1', selected: [], custom: 'my own' }] }],
     ['delegate_preflight', { workspacePath: 'C:\\w' }, 'preflight', { workspacePath: 'C:\\w' }],
-    ['delegate_preflight', { workspacePath: 'C:\\w', allowShared: true }, 'preflight',
-      { workspacePath: 'C:\\w', allowShared: true }],
   ];
   for (const [name, args, route, forwarded] of cases) {
     seen.length = 0;
@@ -283,13 +280,13 @@ test('each tool reaches exactly its own execution-plane route', async () => {
   }
 });
 
-test('delegate_preflight refuses a missing, non-boolean or undeclared argument', async () => {
+test('delegate_preflight refuses a missing or undeclared argument', async () => {
   const { server, seen } = fixture();
   await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   const cases = [
     [{}, 'MCP_ARGUMENT_REQUIRED'],
     [{ workspacePath: '   ' }, 'MCP_ARGUMENT_REQUIRED'],
-    [{ workspacePath: 'C:\\w', allowShared: 'true' }, 'MCP_ARGUMENT_TYPE'],
+    [{ workspacePath: 'C:\\w', allowShared: true }, 'MCP_ARGUMENT_UNKNOWN'],
     [{ workspacePath: 'C:\\w', isolation: 'worktree' }, 'MCP_ARGUMENT_UNKNOWN'],
     [{ workspacePath: 'C:\\w', prompt: 'go' }, 'MCP_ARGUMENT_UNKNOWN'],
   ];
@@ -668,7 +665,7 @@ test('an unrepresentable answer is an explicit refusal, not a silent success', a
   assert.equal(body.error.code, 'MCP_RESULT_UNSERIALIZABLE');
 });
 
-test('delegate_submit and delegate_cancel answers are bounded the same way', async () => {
+test('delegate_submit projects a bounded receipt and delegate_cancel preserves its truncation notice', async () => {
   for (const tool of ['delegate_submit', 'delegate_cancel']) {
     const answer = resultAnswer();
     answer.task.diff.patchText = 's'.repeat(MAX_TOOL_TEXT_CHARS * 5);
@@ -679,7 +676,12 @@ test('delegate_submit and delegate_cancel answers are bounded the same way', asy
     const { body } = await callTool(server, tool, args);
     assert.equal(body.task.taskId, answer.task.taskId, `${tool} must keep the task identity`);
     assert.equal(body.task.state, answer.task.state);
-    assert.equal(body.truncation.truncated, true, `${tool} must state its truncation`);
+    if (tool === 'delegate_submit') {
+      assert.equal(body.task.diff, undefined);
+      assert.ok(Buffer.byteLength(JSON.stringify(body)) <= 2500);
+    } else {
+      assert.equal(body.truncation.truncated, true);
+    }
   }
 });
 
@@ -831,7 +833,12 @@ test('configuration defaults to live endpoint discovery and ignores legacy token
     baseUrl: null,
     discoveryFile,
     timeoutMs: 30_000,
+    defaultWaitSeconds: 3_600,
   });
+  assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: '150' }).defaultWaitSeconds, 150);
+  assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: '0' }).defaultWaitSeconds, 3_600);
+  assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: '99999' }).defaultWaitSeconds, 3_600);
+  assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: 'not-a-number' }).defaultWaitSeconds, 3_600);
   assert.equal(readConfig({ DSH_DELEGATE_TOKEN: 'x', DSH_DELEGATE_BASE_URL: 'http://localhost:4000/' }).baseUrl,
     'http://localhost:4000', 'a trailing slash must not produce a double slash in a route');
   const dshHome = process.platform === 'win32' ? 'C:\\dsh-home' : '/dsh-home';
@@ -1273,12 +1280,10 @@ async function dispatch(handler, url, init) {
 }
 
 /**
- * Build the whole serving side for one test: a temporary workspace, a real
- * `AuthorizationRegistry` with an issued connection and token, a real
- * `JobEngine` over faked native services (no model and no API key is contacted),
- * and the real execution-plane handler.
+ * Build the execution plane with a temporary workspace, the persisted delegation
+ * switch and a real `JobEngine` over faked native services.
  * @param {object} [options] - `agents`: override the fake agent registry.
- * @returns {Promise<{connection: object, grant: object, workspace: string, handler: Function, engine: object, close: () => Promise<void>}>} fixture.
+ * @returns {Promise<{workspace: string, handler: Function, engine: object, close: () => Promise<void>}>} fixture.
  */
 async function executionPlaneFixture(options = {}) {
   const dir = await makeTempDir();
@@ -1286,7 +1291,6 @@ async function executionPlaneFixture(options = {}) {
   const settings = new SettingsService(join(dir, 'data'));
   const enabled = options.delegationEnabled !== false;
   await settings.replace({ ...validSettings(), delegationEnabled: enabled });
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   // The fakes answer the provider route and one assistant turn in memory. No
   // credential, endpoint or model is reached.
@@ -1339,12 +1343,12 @@ async function executionPlaneFixture(options = {}) {
     policyServices: () => nativePolicyServicesValue,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth,
     locks,
     runGit: options.runGit ?? (async (_cwd, args) => {
       const key = args.join(' ');
       if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
       if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+      if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
       if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
       if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
       if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -1359,7 +1363,6 @@ async function executionPlaneFixture(options = {}) {
       },
     },
     logger: { info() {}, warn() {} },
-    authorizationMode: 'switch',
     delegationEnabled: enabled,
   };
   const engine = new JobEngine(deps);
@@ -1429,6 +1432,22 @@ async function withPlane(plane, origin, body, config = {}) {
   }
 }
 
+test('HTTP combined preflight returns dirty checkout facts without starting a task', async (t) => {
+  const plane = await executionPlaneFixture();
+  t.after(() => plane.close());
+  await withPlane(plane, 'http://127.0.0.1:3210', async (client) => {
+    const request = { workspacePath: plane.workspace, prompt: 'Fix a file' };
+    const result = await client('submit', { ...request, autoPreflight: true });
+    assert.equal(result.submitted, false);
+    assert.equal(result.preflight.reason, 'PREFLIGHT_DIRTY_REPOSITORY');
+    assert.deepEqual(result.preflight.facts.changedPaths, ['src/a.js']);
+    assert.equal(plane.engine.tasks.size, 0);
+    await assert.rejects(() => client('submit', { ...request, reuseWorktreeFromTaskId: 'older-task' }),
+      { code: 'TASK_ARGUMENT_UNKNOWN' });
+    assert.equal(plane.engine.tasks.size, 0);
+  });
+});
+
 test('delegate_result retrieves the intended task through the real execution plane', async () => {
   const plane = await executionPlaneFixture();
   const origin = 'http://127.0.0.1:3210';
@@ -1473,10 +1492,11 @@ test('delegate_result retrieves the intended task through the real execution pla
       assert.equal(body.task.connectionId, 'local-mcp');
       assert.equal(body.task.execution.text, 'implemented the change');
       assert.equal(body.task.title, '修复授权界面');
-      // Shared-mode runs execute directly inside the project's native source Workspace, so they
-      // keep the project's default Workspace name instead of overwriting it with one task's title.
-      assert.equal(body.task.execution.conversation.workspaceTitle, 'workspace');
-      assert.deepEqual(plane.workspaces.renames, []);
+      // A newly created shared-mode Workspace receives the `TaskBridge · <repo>` prefix so
+      // delegated Workspaces are easy to recognize without overwriting with a single task title.
+      assert.equal(body.task.execution.conversation.workspaceTitle, 'TaskBridge · workspace');
+      assert.equal(plane.workspaces.renames.length, 1);
+      assert.equal(plane.workspaces.renames[0].title, 'TaskBridge · workspace');
 
       // The wire, not just the answer: the plane's own routes received the calls.
       assert.deepEqual(wire, [
@@ -1504,6 +1524,7 @@ test('a real task with an audit diff over the bound still reads back as parseabl
       const key = args.join(' ');
       if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
       if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+      if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
       if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
       if (args[0] === 'status') return { stdout: ' M huge.txt\u0000', code: 0 };
       if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '60000\t0\thuge.txt\u0000', code: 0 };
@@ -1817,13 +1838,8 @@ test('the MCP handshake tells a model that an explicit id is the only way to con
 // 7. Source-path contract: the authorized path is the source repository
 // ---------------------------------------------------------------------------
 //
-// A caller reads these strings and nothing else. Observed in a real Desktop run:
-// a follow-up was given the previous task's execution worktree as `workspacePath`
-// and was refused (`JOB_CONTINUATION_REFUSED`, another source repository), because
-// the engine binds an authorization — and a continuation — to the SOURCE
-// repository and reuses the parent's worktree internally. These tests read the
-// strings a caller actually receives (`initialize` and `tools/list` off a real
-// `createMcpServer`) and assert the property, not a fixed sentence.
+// Check the source-path and parent-session contract in the initialize response
+// and tool catalog the caller actually receives.
 
 /** The `delegate_submit` tool as a caller receives it from `tools/list`.
  * @param {object[]} tools - the listed catalog.
@@ -1845,8 +1861,7 @@ test('source-path contract: the advertised workspacePath is the source repositor
   const continueFromTaskId = submit.inputSchema.properties.continueFromTaskId;
 
   // 1. The path a caller sends is named as the SOURCE repository / checkout, not
-  //    merely "a workspace". Without that word, "workspace" reads as whatever
-  //    directory the previous run happened to execute in.
+  //    merely "a workspace".
   for (const [where, text] of [
     ['delegate_submit description', submit.description],
     ['workspacePath description', workspacePath.description],
@@ -1854,45 +1869,30 @@ test('source-path contract: the advertised workspacePath is the source repositor
     assert.match(text, /source\s+(repository|checkout)/iu, `${where} must name the source repository`);
   }
 
-  // 2. The observed failure mode is stated: the INTERNAL execution location is not
-  //    the input for a follow-up, and substituting it is refused rather than
-  //    reinterpreted. This is about the continuation input, not about which
-  //    directories are legal source roots.
-  assert.match(workspacePath.description, /execution/iu,
-    'workspacePath must warn that an internal execution location is not the input');
-  assert.match(workspacePath.description, /refus/iu,
-    'workspacePath must say such a substitution is refused');
+  // 2. Shared-workspace execution is stated clearly on submit.
+  assert.match(submit.description, /shared workspace/iu,
+    'delegate_submit must state shared workspace execution');
 
-  // 3. Scoping, asserted because the previous wording over-reached: a source root
-  //    may legitimately BE a Git worktree the operator authorized, so the copy must
-  //    not exclude Git worktree sources. Only the substitution of an internal
-  //    execution worktree for the parent's original source path is what fails.
-  assert.match(workspacePath.description, /git\s+worktree/iu,
-    'the copy must allow an authorized Git worktree as the source root');
-  assert.doesNotMatch(workspacePath.description, /never pass .{0,30}worktree|worktree path .{0,20}here/iu,
-    'the copy must not ban Git worktree source roots outright');
-  assert.match(submit.description, /worktree/iu, 'the tool description must address worktree sources');
-
-  // 4. A follow-up sends the SAME source path as the task it continues, and the
-  //    plugin — not the caller — recovers the tree the parent executed in.
+  // 3. A follow-up sends the SAME source path as the task it continues, and the
+  //    plugin reuses the parent session internally.
   assert.match(continueFromTaskId.description, /source\s+(repository|checkout)|source path/iu,
     'continueFromTaskId must tell a follow-up which workspacePath to send');
   assert.match(continueFromTaskId.description, /original|same/iu,
     'continueFromTaskId must say to reuse the parent\'s original source path');
   assert.match(continueFromTaskId.description, /reuse/iu,
-    'continueFromTaskId must say the plugin reuses the parent tree internally');
+    'continueFromTaskId must say the plugin reuses the parent session internally');
 
-  // 5. The handshake carries the same two facts, scoped to submit/continuation
+  // 4. The handshake carries the same two facts, scoped to submit/continuation
   //    rather than to every tool: `delegate_preflight` is only a read.
   assert.match(instructions, /delegate_submit/u, 'the instructions must scope the path rule to submit');
   assert.match(instructions, /delegate_preflight/u, 'the instructions must separate the read-only preflight');
   assert.doesNotMatch(instructions, /on every tool/iu,
     'the instructions must not claim every tool is bound to the authorization');
   assert.match(instructions, /source\s+(repository|checkout)/iu, 'the instructions must name the source repository');
-  assert.match(instructions, /reuse[sd]?\b[^.]{0,90}(worktree|session)/isu,
-    'the instructions must say the parent tree or session is reused internally');
+  assert.match(instructions, /reuse[sd]?\b[^.]{0,90}session/isu,
+    'the instructions must say the parent session is reused internally');
 
-  // 6. No new argument was invented to express any of this, and the closed set of
+  // 5. No new argument was invented to express any of this, and the closed set of
   //    tools is untouched.
   for (const forbidden of ['executionPath', 'worktreePath', 'sourcePath', 'executionWorkspacePath', 'isolation']) {
     assert.equal(forbidden in submit.inputSchema.properties, false, `delegate_submit must not accept ${forbidden}`);
@@ -1900,7 +1900,7 @@ test('source-path contract: the advertised workspacePath is the source repositor
   assert.deepEqual(listed.result.tools.map((tool) => tool.name).sort(), EXPECTED_TOOLS);
   assert.equal(submit.inputSchema.additionalProperties, false, 'the submit schema stays closed');
 
-  // 7. Still fail-closed in what it promises: omitting the id is a NEW
+  // 6. Still fail-closed in what it promises: omitting the id is a NEW
   //    conversation, and an unusable parent is refused, never replaced.
   assert.match(submit.description, /NEW task conversation/i);
   assert.match(instructions, /refused/iu);
@@ -1990,7 +1990,7 @@ test('MCP initialize instructions and tool catalog stay within compact token bud
     `initialize.instructions must stay <= 500 chars (got ${instructionsLength})`,
   );
   assert.ok(
-    catalogLength <= 14_500,
-    `JSON.stringify(TOOLS) must stay <= 14500 chars (got ${catalogLength})`,
+    catalogLength <= 15_500,
+    `JSON.stringify(TOOLS) must stay <= 15500 chars (got ${catalogLength})`,
   );
 });

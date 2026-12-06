@@ -1,22 +1,12 @@
 // Read-only workspace preflight: the facts a dispatcher needs *before* work is
-// submitted, and the isolation it should therefore ask the plugin for.
+// submitted in shared-workspace mode.
 //
 // Why this module exists
 // ----------------------
-// The isolation setting is a property of the *job*, not of the workspace, so the
-// first thing that used to discover an unusable workspace was the job itself:
-// `WORKTREE_SOURCE_DIRTY` arrived after a task id was allocated, a grant was
-// consumed and a queue slot was taken. The dispatcher (Codex) then had to explain
-// a failure whose cause it could have measured in advance — and the natural
-// remedy, silently switching the job to shared isolation, is exactly the
-// downgrade `docs/workspace-contract.md` forbids.
-//
-// So the same facts are now measurable up front, by a tool that has no side
-// effects: this module runs only read-only git subcommands through the audit
-// seam, and returns a *recommendation* rather than an action. It never creates a
-// commit, a stash, a branch, a worktree or a task, and it is not authorization:
-// the switch, the grants and the engine remain the only things that decide
-// whether work runs.
+// Preflight runs only read-only git subcommands through the audit seam and
+// returns a recommendation (`shared` or `block`) plus repository cleanliness
+// facts (`changedFiles`, `changedPaths`, `sensitivePaths`) without side
+// effects. The local switch and job engine control admission.
 //
 // The decision table is deliberately small, stable and exhaustive. Every answer
 // carries a `reason` code from {@link PREFLIGHT_REASONS} so a caller (and a test)
@@ -24,52 +14,41 @@
 //
 //   git unavailable / not a repository / no commit   → block
 //   a directory inside a work tree that is not its
-//   top level (a subdirectory)                        → block (its own stable
-//                                                     reason: "this path is inside
-//                                                     a repository but is not its
-//                                                     root", which is why naming
-//                                                     it would put a tree inside
-//                                                     the user's checkout)
-//   clean                                             → worktree
-//   dirty, `allowShared` NOT given                    → block   (the caller must decide)
-//   dirty, `allowShared: true`                        → shared  (explicit, recorded)
-//
-// `allowShared` is a request parameter, not a configuration default: the operator
-// and the dispatcher decide per dispatch, the plugin never decides for them, and
-// the answer says which of the two happened (`sharedExplicit: true`).
-
-import { relative } from 'node:path';
+//   top level (a subdirectory)                        → block (name the repository root instead)
+//   clean                                             → shared (PREFLIGHT_CLEAN_REPOSITORY)
+//   dirty                                             → shared (PREFLIGHT_DIRTY_REPOSITORY, facts reported)
 
 import { AUDIT_CODES, AUDIT_LIMITS, createGitRunner, probeRepository, readStatus } from './audit.js';
 import { LOCK_CODES, WorkspaceError, resolveWorkspacePath } from './locks.js';
 
-/** The three isolation decisions this module can recommend. */
-export const PREFLIGHT_ISOLATIONS = Object.freeze(['worktree', 'shared', 'block']);
+/** The two preflight decisions this module can recommend. */
+export const PREFLIGHT_ISOLATIONS = Object.freeze(['shared', 'block']);
+
+/** Combined preflight can dispatch only a clean checkout. */
+export function canAutoSubmit(preflight) {
+  return preflight?.ok === true && preflight.isolation === 'shared'
+    && preflight.reason === PREFLIGHT_REASONS.cleanRepository;
+}
 
 /**
  * Stable reason codes. The set is closed: a caller may switch on it, and a
  * decision always names exactly one of these.
  */
 export const PREFLIGHT_REASONS = Object.freeze({
-  /** Not busy, git present, repository root, at least one commit, no changes. */
+  /** Git is available and the repository root has a commit and no changes. */
   cleanRepository: 'PREFLIGHT_CLEAN_REPOSITORY',
-  /** The repository root can be checked out from a commit, but it has uncommitted changes. */
+  /** The repository root has uncommitted changes; shared execution must preserve unrelated edits. */
   dirtyRepository: 'PREFLIGHT_DIRTY_REPOSITORY',
-  /** No `allowShared` request was made for a dirty repository, so shared is not implied. */
-  dirtyNeedsDecision: 'PREFLIGHT_DIRTY_NEEDS_DECISION',
-  /** A dirty repository was explicitly allowed to run in place. */
-  dirtySharedExplicit: 'PREFLIGHT_DIRTY_SHARED_EXPLICIT',
   /** git could not be executed here, so no fact about the workspace could be measured. */
   gitUnavailable: 'PREFLIGHT_GIT_UNAVAILABLE',
   /** The path exists but is not inside a git work tree at all. */
   notRepository: 'PREFLIGHT_NOT_A_REPOSITORY',
   /**
    * The path is inside a git work tree but is not that repository's top level.
-   * Naming it as the workspace would make an isolated tree land inside the user's
-   * checkout, so it is refused rather than recommended worktree or shared.
+   * Refused so the repository root is named explicitly for locking and audit diffs.
    */
   notRepositoryRoot: 'PREFLIGHT_NOT_A_REPOSITORY_ROOT',
-  /** The repository has no commit; a worktree can only be created from one. */
+  /** The repository has no commit yet. */
   noCommits: 'PREFLIGHT_NO_COMMITS',
   /** A read-only git invocation failed, so the state is unknown. */
   gitFailed: 'PREFLIGHT_GIT_FAILED',
@@ -91,9 +70,8 @@ export const PREFLIGHT_LIMITS = Object.freeze({
  * One decision, as it is published.
  *
  * The shape is fixed here so the module, the MCP tool and the document cannot
- * drift: `isolation` is the recommendation, `reason` the stable cause, `facts`
- * what was measured, and the flags state **how** the recommendation was reached
- * rather than only what it was.
+ * drift: `isolation` is the recommendation, `reason` the stable cause, and
+ * `facts` what was measured.
  * @param {object} options - decision inputs.
  * @returns {object} published decision.
  */
@@ -105,13 +83,6 @@ function decision(options) {
     workspacePath: options.workspacePath ?? null,
     isolation: options.isolation,
     reason: options.reason,
-    // Whether the recommendation came from an explicit request instead of the
-    // repository being clean. A caller can therefore tell "worktree because clean"
-    // from "shared because I said so", which are different audit stories.
-    sharedExplicit: options.sharedExplicit === true,
-    // True when shared isolation is genuinely usable for a dirty checkout AND the
-    // caller has to say so. False when there is nothing to decide.
-    decisionRequired: options.decisionRequired === true,
     facts: {
       gitAvailable: options.facts?.gitAvailable === true,
       repository: options.facts?.repository === true,
@@ -172,9 +143,6 @@ function classify(error) {
 /**
  * Guidance for a path that is inside a repository but is not its top level.
  *
- * The message must not suggest worktree or shared isolation, because neither is
- * safe for such a path: both would place agent writes somewhere under the user's
- * checkout. Only naming the repository root is a remedy, so only that is said.
  * @param {unknown} error - the audit error carrying `details.topLevel`.
  * @returns {string} one operator-facing sentence.
  */
@@ -196,7 +164,7 @@ function boundPath(value) {
 }
 
 /**
- * Inspect one workspace read-only and recommend an isolation.
+ * Inspect a checkout read-only and report whether it is a valid source workspace.
  *
  * Nothing in this function writes: no commit, no stash, no worktree, no task, no
  * lock, no settings change. The runs are the read-only subcommands
@@ -208,17 +176,14 @@ function boundPath(value) {
  * is refused).
  * @param {object} [deps] - dependency object; `runGit` defaults to the audit runner.
  *   Tests inject a failing runner to prove the refusal paths.
- * @param {object} request - `workspacePath` (absolute), optional `allowShared`.
+ * @param {object} request - `workspacePath` (absolute).
  * @returns {Promise<object>} the decision described by {@link PREFLIGHT_REASONS}.
  */
 export async function preflightWorkspace(deps = {}, request = {}) {
   const now = Date.now();
   const runGit = typeof deps?.runGit === 'function' ? deps.runGit : createGitRunner();
-  const allowShared = request?.allowShared === true;
 
-  // The absolute-path, resolution and directory checks are the ones the engine
-  // applies (`resolveWorkspacePath`), so a preflight that answers `worktree` can
-  // never be rejected by the job for naming a path the engine cannot use.
+  // Resolve the path with the same canonicalization used for admission.
   let workspacePath;
   try {
     workspacePath = await resolveWorkspacePath(request?.workspacePath);
@@ -264,12 +229,7 @@ export async function preflightWorkspace(deps = {}, request = {}) {
       gitAvailable: true,
     });
   }
-  // A path inside a work tree is not the same workspace as that work tree. The
-  // engine creates an isolated tree *for the supplied path*, so a subdirectory
-  // would put the agent's checkout inside the user's repository — the exact
-  // placement `WorktreeManager` refuses. The canonical top level is measured by
-  // `git rev-parse --show-toplevel`, so this is decided from git, not from string
-  // comparison against the supplied path.
+  // Locking and the Git audit use the checkout root as their common boundary.
   if (!facts.workTreeRoot) {
     return blockFor(
       workspacePath,
@@ -298,17 +258,21 @@ export async function preflightWorkspace(deps = {}, request = {}) {
     });
   }
 
-  const changedPaths = status.entries.slice(0, PREFLIGHT_LIMITS.changedPaths).map((entry) => boundPath(entry.path));
-  const sensitivePaths = uniqSorted(status.entries.flatMap((entry) => {
-    const names = [];
-    if (entry.sensitive === true) names.push(entry.path);
-    return names;
-  })).map(boundPath).slice(0, PREFLIGHT_LIMITS.changedPaths);
-  const measured = {
+  return checkoutPreflight(workspacePath, facts.head, status, now);
+}
+
+/** Project the status of a resolved, committed checkout. */
+export function checkoutPreflight(workspacePath, head, status, now = Date.now()) {
+  const entries = status.entries.slice(0, PREFLIGHT_LIMITS.changedPaths);
+  const changedPaths = entries.map((entry) => boundPath(entry.path));
+  const sensitivePaths = uniqSorted(entries.filter((entry) => entry.sensitive).map((entry) => entry.path)).map(boundPath);
+  const clean = status.total === 0;
+  const facts = {
     gitAvailable: true,
     repository: true,
     hasCommits: true,
-    head: typeof facts.head === 'string' ? facts.head : null,
+    head,
+    clean,
     changedFiles: status.total,
     changedPaths,
     // A path list shorter than the count is stated as truncated, never implied
@@ -317,42 +281,14 @@ export async function preflightWorkspace(deps = {}, request = {}) {
     sensitivePaths,
   };
 
-  if (status.total === 0) {
-    // A dirty source is refused by the worktree manager, so only a clean one may
-    // take that route. This is the same condition, measured earlier.
-    return decision({
-      workspacePath,
-      isolation: 'worktree',
-      reason: PREFLIGHT_REASONS.cleanRepository,
-      facts: { ...measured, clean: true },
-      guidance: 'the repository is clean; worktree isolation can be prepared from its current commit',
-      now,
-    });
-  }
-
-  if (allowShared !== true) {
-    // No implicit downgrade: a dirty checkout blocks until a human or the
-    // coordinator decides that running in place is acceptable for this dispatch.
-    return decision({
-      workspacePath,
-      isolation: 'block',
-      reason: PREFLIGHT_REASONS.dirtyNeedsDecision,
-      decisionRequired: true,
-      facts: { ...measured, clean: false },
-      guidance: 'the repository has uncommitted changes, so worktree isolation would fail; '
-        + 'commit them, or make the shared-isolation decision explicitly (allowShared) and record why',
-      now,
-    });
-  }
-
   return decision({
     workspacePath,
     isolation: 'shared',
-    reason: PREFLIGHT_REASONS.dirtySharedExplicit,
-    sharedExplicit: true,
-    facts: { ...measured, clean: false },
-    guidance: 'the repository has uncommitted changes and shared isolation was explicitly allowed; '
-      + 'the delegated run will mutate this checkout in place, and unrelated changes must be preserved',
+    reason: clean ? PREFLIGHT_REASONS.cleanRepository : PREFLIGHT_REASONS.dirtyRepository,
+    facts,
+    guidance: clean
+      ? 'the repository is clean; delegated work will run directly in this workspace'
+      : 'the repository has uncommitted changes; delegated work will run directly in this workspace and must preserve unrelated changes',
     now,
   });
 }
@@ -407,17 +343,6 @@ async function describeStart(target) {
  */
 function uniqSorted(values) {
   return [...new Set(values)].sort();
-}
-
-/**
- * The repository-relative path of a workspace, for a caller that wants to key
- * something by it. Exported so the MCP tool does not re-implement containment.
- * @param {string} root - repository root.
- * @param {string} target - candidate path.
- * @returns {string} relative path, or `''` when they are the same directory.
- */
-export function relativeTo(root, target) {
-  return relative(root, target);
 }
 
 /** Re-exported so a caller can report the same bound the audit layer uses. */

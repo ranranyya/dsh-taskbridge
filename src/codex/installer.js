@@ -114,7 +114,6 @@ import {
 /** Native Codex skill directory and file name inside `$CODEX_HOME/skills`. */
 export const SKILL_DIR_NAME = 'dsh-taskbridge';
 export const SKILL_FILENAME = 'SKILL.md';
-export const SKILL_RELATIVE_PATH = join('skills', SKILL_DIR_NAME, SKILL_FILENAME);
 
 /** Legacy retired subagent file names inside `$CODEX_HOME/agents` (recognised for safe cleanup). */
 export const AGENT_FILENAME = 'dsh-taskbridge.toml';
@@ -566,6 +565,9 @@ export const KNOWN_SKILL_TEMPLATES = [
   // Published 1.9.4 native Codex skill, in LF and CRLF.
   { version: '1.9.4', sha256: '5d98f8f7cd8addf81882057d5ac4bb9607912c811483e5fec30f795469214db0' },
   { version: '1.9.4', sha256: 'c1e1fcdd414c4dcf64f8c458629ccf46f193f0611267b5f845b1c45e421f8667' },
+  // Published 1.9.5 native Codex skill, in LF and CRLF.
+  { version: '1.9.5', sha256: '784fd11f8bf5abd75f259879fa0d0baf08448c9b9acf6a6f6857b6eb11e31c45' },
+  { version: '1.9.5', sha256: '45e6f62dfbeec622ce07bf356a7262673332a6b85835f0e43b376bc9f5e3fdb9' },
 ];
 
 /** The version provenance comment line inside a shipped Markdown Codex skill file. */
@@ -2965,8 +2967,6 @@ export function renderAgentFile(template, version) {
   return lines.join('\n');
 }
 
-export { renderAgentFile as renderSkillFile };
-
 /**
  * Read and parse the Codex config, or return an empty document.
  * @param {string} configPath - config file path.
@@ -4413,18 +4413,6 @@ export function publicCodexStatus(status) {
     : { state: 'absent', entries: [] };
   const { fingerprint: _receipt, ...mcp } = status.mcp ?? {};
   return { ...status, skill, agent, legacyAgents, mcp };
-}
-
-/**
- * Load the shipped Codex skill template (or legacy TOML template) and its instruction body.
- * @returns {Promise<{ text: string, instructions: string }>} template text and instructions.
- */
-export async function readAgentInstructions() {
-  const text = await readAgentTemplate();
-  const tomlMatch = /developer_instructions = """([\s\S]*?)"""/u.exec(text);
-  if (tomlMatch !== null) return { text, instructions: tomlMatch[1] };
-  const stripped = normalizeLineEndings(text).replace(/^---\n[\s\S]*?\n---\n/u, '');
-  return { text, instructions: stripped };
 }
 
 /**

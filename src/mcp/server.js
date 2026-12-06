@@ -102,14 +102,15 @@ import {
   MAX_PLAN_BATCH,
   PLAN_TITLE_MAX_CHARS,
 } from '../jobs/plan-store.js';
-import { waitForTask } from './wait.js';
+import { waitForRun, waitForTask } from './wait.js';
 import { QUESTION_ANSWER_KIND, createCallMetrics, correlationId } from './metrics.js';
 // The engine's own per-call permission bounds. Imported rather than re-stated so this
 // layer can never publish a SMALLER operation cap than the engine allowed: a smaller
 // one here re-cuts an operation the engine already published whole and turns a
 // reviewable request into an unapprovable one.
-import { PERMISSION_BOUNDS } from '../runtime/permissions.js';
+import { AUTO_FULL_ACCESS_DECIDER, PERMISSION_BOUNDS } from '../runtime/permissions.js';
 import { reportedVersion } from '../version.js';
+import { canAutoSubmit } from '../workspace/preflight.js';
 // The question answer's own bounds, re-exported so the MCP schema and the runtime agree on
 // the custom-text limit rather than restating it.
 import { QUESTION_BOUNDS } from '../runtime/questions.js';
@@ -117,6 +118,10 @@ import {
   decidedRequestMatcher,
   decisionReceipt,
 } from './continuation.js';
+import {
+  START_RUN_SCHEMA,
+  normalizeStartRunInput,
+} from './run-review-protocol.js';
 
 /** Protocol revisions this server can speak, newest first (as the SDK lists them). */
 export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
@@ -175,6 +180,9 @@ export const OBSERVE_WAIT_MS = 25_000;
 /** Default deadline of one `delegate_wait` call, in seconds (one hour). */
 export const DEFAULT_WAIT_SECONDS = 3_600;
 
+/** Optional environment variable to override default wait seconds per host (e.g. Antigravity 150s soft-limit). */
+export const DEFAULT_WAIT_SECONDS_ENV_VAR = 'DSH_DELEGATE_DEFAULT_WAIT_SECONDS';
+
 /** Longest deadline one `delegate_wait` call may ask for, in seconds (one hour). */
 export const MAX_WAIT_SECONDS = 3_600;
 
@@ -222,7 +230,7 @@ export const MAX_CALL_LOG = 256;
  * yet" signal, consumed by the wait loop and never surfaced as an answer.
  */
 export const ACTIONABLE_REASONS = Object.freeze([
-  'attention', 'permission', 'question', 'ready', 'failed', 'cancelled', 'interrupted',
+  'attention', 'permission', 'question', 'needs-verification', 'ready', 'failed', 'cancelled', 'interrupted',
 ]);
 
 /** The reason a wait that reached its own deadline reports. */
@@ -298,10 +306,8 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_submit',
     title: 'Submit delegated task',
-    description: 'Submit a task to DeepSeek Harness (DSH) for an authorized source repository (Git checkout/worktree); '
-      + 'non-idempotent ({ ok, task } with taskId, or wait state + submitReceipt when wait: true). '
-      + 'Omit continueFromTaskId for a NEW task conversation; set it for a follow-up, or reuseWorktreeFromTaskId for a fresh session (exclusive). '
-      + 'Prefer autoPreflight: true, wait: true to save 2 turns (on submitted: true with waitError, call delegate_wait — never resubmit); use delegate_preflight for read-only checks.',
+    description: 'Submit to DSH for an authorized source repository (runs directly in the shared workspace with an exclusive write lock). A NEW task conversation is the default; use continueFromTaskId for a follow-up. '
+      + 'Replay requestId after a lost receipt. On waitError with a taskId, call delegate_wait.',
     // It creates work, so it is not a read; it is not destructive of anything the
     // operator already has, and repeating it creates ANOTHER task (never idempotent).
     annotations: Object.freeze({
@@ -316,12 +322,18 @@ export const TOOLS = Object.freeze([
       properties: {
         workspacePath: {
           type: 'string',
-          description: 'Authorized source repository (Git checkout or Git worktree); substituting an internal execution path is refused.',
+          description: 'Authorized source repository root directory.',
         },
         prompt: {
           type: 'string',
           description: 'Scoped task brief, contracts, acceptance checks.',
         },
+        requestId: {
+          type: 'string', minLength: 1, maxLength: 128,
+          description: 'Caller-generated submission key.',
+        },
+        verificationPlan: { type: 'array', minItems: 1, maxItems: 5, items: { type: 'object', additionalProperties: true },
+          description: 'Register checks as {argv,cwd?,timeoutSeconds?,minPassed?,maxSkipped?}.' },
         title: { type: 'string', maxLength: 120, description: 'Short title for new Workspace.' },
         overrides: {
           type: 'object',
@@ -335,21 +347,11 @@ export const TOOLS = Object.freeze([
         },
         continueFromTaskId: {
           type: 'string',
-          description: 'Follow-up parent taskId; pass original source path (reuses worktree/session; invalid parent refused).',
-        },
-        reuseWorktreeFromTaskId: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 256,
-          description: 'Finished worktree taskId for fresh session.',
+          description: 'Follow-up parent taskId; pass original source path (reuses parent session; invalid parent refused).',
         },
         autoPreflight: {
           type: 'boolean',
-          description: 'Run preflight before submit (default false).',
-        },
-        allowShared: {
-          type: 'boolean',
-          description: 'Allow dirty shared root (requires autoPreflight: true).',
+          description: 'Run preflight before submit. A dirty checkout returns its preflight facts without starting a task (default false).',
         },
         wait: {
           type: 'boolean',
@@ -429,6 +431,10 @@ export const TOOLS = Object.freeze([
           type: 'boolean',
           description: 'Include patchText (default true; false when reviewing locally).',
         },
+        compact: {
+          type: 'boolean',
+          description: 'Compact summary without verbose permission evidence/activity (default false; implies includeDiff: false unless includeDiff: true).',
+        },
       },
       required: ['taskId'],
       additionalProperties: false,
@@ -438,8 +444,8 @@ export const TOOLS = Object.freeze([
     name: 'delegate_wait',
     title: 'Wait for a task to need you',
     description: 'Block via delegate_wait({ taskId }) until actionable or 3600s wait-limit, returning { ok, actionable, terminal, reason, task } (actionable: false — call again). '
-      + 'Internal 25 seconds cadence is not a polling rate; heartbeats are hidden. On client tool timeout, never submit a duplicate. '
-      + 'Use for live runs; use delegate_result once ended and delegate_status for switch posture.',
+      + 'Or pass runId for a managed run. Internal 25 seconds cadence is not a polling rate; heartbeats are hidden. '
+      + 'On client tool timeout, keep waiting on the same id and never submit a duplicate.',
     // A LONG read, and that is the point: `readOnlyHint` is what tells a
     // concurrency-aware client this call may be held for an hour without being a
     // mutating operation. A serialising host still ignores it; the independent
@@ -461,6 +467,7 @@ export const TOOLS = Object.freeze([
       type: 'object',
       properties: {
         taskId: { type: 'string', description: 'Task id.' },
+        runId: { type: 'string', minLength: 1, maxLength: 128 },
         waitSeconds: {
           type: 'integer',
           minimum: MIN_WAIT_SECONDS,
@@ -474,7 +481,7 @@ export const TOOLS = Object.freeze([
           description: 'Optional failure.eventId to ack redelivery.',
         },
       },
-      required: ['taskId'],
+      oneOf: [{ required: ['taskId'] }, { required: ['runId'] }],
       additionalProperties: false,
     }),
   }),
@@ -609,12 +616,8 @@ export const TOOLS = Object.freeze([
     name: 'delegate_review',
     title: 'Record the host review of a delivered task',
     description: 'Record final host review ("accepted" or "changes-requested" + note) on a delivered task. '
-      + 'Pure review leaves files untouched (identical replay idempotent; conflict refused); applyToSource: true (requires "accepted") syncs worktree to sourcePath without committing; receiptOnly: true returns compact { ok, taskId, reviewPersistence, sourceSync }. '
+      + 'receiptOnly: true returns only taskId and reviewPersistence. '
       + 'Use after delegate_result; use delegate_permission_decide mid-run.',
-    // It records a conclusion on an existing task. It can neither read a workspace nor
-    // start, stop or re-configure anything, and a replayed identical decision changes
-    // nothing — but a DIFFERENT second decision is a refusal, so it is not fully
-    // idempotent either.
     annotations: Object.freeze({
       title: 'Record the host review of a delivered task',
       readOnlyHint: false,
@@ -644,10 +647,7 @@ export const TOOLS = Object.freeze([
           codePointLength: true,
           description: 'Optional summary (<=2000 cp).',
         },
-        applyToSource: {
-          type: 'boolean',
-          description: 'Sync accepted worktree to sourcePath (default false; requires "accepted").',
-        },
+        candidate: { type: 'string', minLength: 64, maxLength: 64, description: 'Digest required after explicit reverify.' },
         receiptOnly: {
           type: 'boolean',
           description: 'Prefer true: compact receipt without full snapshot (default false).',
@@ -660,8 +660,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_plan',
     title: 'Manage multi-level task plan tree',
-    description: 'Manage durable task-plan hierarchy nodes (IDs prefixed "plan-"): mutating "create" (top-level title OR 1..32 nodes batch, never both; in nodes[], parentKey and parentNodeId are exclusive; requires delegation enabled), "update" (nodeId + changed fields; parentNodeId immutable), and "review" (nodeId + decision + note); read-only "get" (nodeId) and "list" (optional workspacePath) return { ok, node/nodes, tree }. '
-      + 'Use for multi-packet plans; use delegate_submit to run tasks and delegate_review for task runs.',
+    description: 'Create, read, update or review durable plan nodes. Use "start-run" with run to authorize an ordered shared-workspace plan once.',
     annotations: Object.freeze({
       title: 'Manage multi-level task plan tree',
       readOnlyHint: false,
@@ -674,9 +673,10 @@ export const TOOLS = Object.freeze([
       properties: {
         action: {
           type: 'string',
-          enum: ['create', 'update', 'review', 'get', 'list'],
+          enum: ['create', 'update', 'review', 'get', 'list', 'start-run'],
           description: 'Plan operation.',
         },
+        run: START_RUN_SCHEMA,
         nodeId: {
           type: 'string',
           minLength: 1,
@@ -750,7 +750,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_preflight',
     title: 'Inspect workspace before dispatch',
-    description: 'Inspect a directory with read-only Git checks before dispatch (works when delegation is disabled), returning { ok, isolation, reason, decisionRequired, facts }: "worktree" (clean root), "shared" (dirty root only with allowShared: true), or "block" (non-root, no commits, or dirty root needing decision). '
+    description: 'Inspect a directory with read-only Git checks before dispatch (works when delegation is disabled), returning { ok, isolation, reason, facts }: "shared" (valid repository root, clean or dirty — changedFiles reported in facts) or "block" (non-root, non-repo, or no commits). '
       + 'Use before delegate_submit; use delegate_status for switch posture.',
     // A read-only measurement of a directory: nothing is created or changed.
     annotations: Object.freeze({
@@ -764,10 +764,6 @@ export const TOOLS = Object.freeze([
       type: 'object',
       properties: {
         workspacePath: { type: 'string', description: 'Absolute path to inspect.' },
-        allowShared: {
-          type: 'boolean',
-          description: 'Allow dirty shared root (default false).',
-        },
       },
       required: ['workspacePath'],
       additionalProperties: false,
@@ -843,16 +839,10 @@ function canonicalizeToolDescription(tool, key, field) {
 }
 
 /**
- * The one argument this surface adds to a request it forwards.
- *
- * `waitAfterDecision` is a CONTROL field of the MCP call: it tells this server to keep
- * following the task after the decision. It is NOT part of the permission request, and
- * the decision route validates a closed field set, so forwarding it would turn every such
- * call into a refusal. It is stripped once — at the MCP boundary, in
- * {@link validateArgs} — and never reintroduced anywhere else.
+ * Control fields consumed by the MCP server before forwarding to the execution plane.
  */
 export const MCP_ONLY_ARGUMENTS = Object.freeze({
-  delegate_submit: Object.freeze(['autoPreflight', 'allowShared', 'wait', 'waitSeconds']),
+  delegate_submit: Object.freeze(['wait', 'waitSeconds']),
   delegate_result: Object.freeze(['includeDiff']),
   delegate_permission_decide: Object.freeze(['waitAfterDecision']),
   delegate_question_answer: Object.freeze(['waitAfterAnswer']),
@@ -883,6 +873,7 @@ function validateArrayItem(tool, key, items, entry, index) {
   if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new McpError('MCP_ARGUMENT_TYPE', `${where} must be an object`);
   }
+  if (items.additionalProperties === true) return entry;
   const allowed = Object.keys(items.properties ?? {});
   for (const field of Object.keys(entry)) {
     if (!allowed.includes(field)) {
@@ -957,6 +948,10 @@ function validateArgs(tool, args) {
     throw new McpError('MCP_ARGUMENTS_INVALID', `${tool.name} expects an object of arguments`);
   }
   const allowed = Object.keys(tool.inputSchema.properties ?? {});
+  if (tool.name === 'delegate_wait' && value.runId === undefined
+    && (typeof value.taskId !== 'string' || value.taskId.trim() === '')) {
+    throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_wait requires a non-empty taskId or runId');
+  }
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) {
       // An undeclared argument is a caller bug or an attempt to reach a parameter
@@ -1045,6 +1040,9 @@ function validateArgs(tool, args) {
       // then reject. Only the shapes this catalog declares are accepted: strings, or a
       // closed object with string/string-array fields and a bounded custom string.
       if (!Array.isArray(field)) throw new McpError('MCP_ARGUMENT_TYPE', `${tool.name}.${key} must be an array`);
+      if (field.length < (declared.minItems ?? 0) || field.length > (declared.maxItems ?? Infinity)) {
+        throw new McpError('MCP_ARGUMENT_RANGE', `${tool.name}.${key} has an invalid number of items`);
+      }
       out[key] = field.map((entry, index) => validateArrayItem(tool, key, declared.items ?? {}, entry, index));
     } else {
       out[key] = field;
@@ -1054,15 +1052,12 @@ function validateArgs(tool, args) {
     }
   }
   if (tool.name === 'delegate_submit') {
-    if (out.continueFromTaskId !== undefined && out.reuseWorktreeFromTaskId !== undefined) {
-      throw new McpError('MCP_ARGUMENTS_INVALID', 'delegate_submit cannot combine continueFromTaskId and reuseWorktreeFromTaskId');
-    }
     if (out.waitSeconds !== undefined && out.wait !== true) {
       throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_submit.waitSeconds requires wait: true');
     }
-    if (out.allowShared !== undefined && out.autoPreflight !== true) {
-      throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_submit.allowShared requires autoPreflight: true');
-    }
+  }
+  if (tool.name === 'delegate_wait' && ((!out.taskId && !out.runId) || (out.taskId !== undefined && out.runId !== undefined))) {
+    throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_wait requires exactly one taskId or runId');
   }
   if (tool.name === 'delegate_result') {
     if (out.reviewNoteLimit !== undefined && out.reviewNoteOffset === undefined) {
@@ -1075,18 +1070,27 @@ function validateArgs(tool, args) {
       throw new McpError('MCP_ARGUMENTS_INVALID', 'delegate_result cannot combine reviewNoteOffset and completionSummaryOffset');
     }
   }
-  if (tool.name === 'delegate_review') {
-    if (out.applyToSource === true && out.decision !== 'accepted') {
-      throw new McpError('MCP_ARGUMENTS_INVALID', 'delegate_review.applyToSource requires decision: "accepted"');
-    }
-  }
   if (tool.name === 'delegate_plan') {
     validatePlanArgs(out);
   }
   return out;
 }
 
+function validateStartRunArgs(run) {
+  normalizeStartRunInput(run, {
+    errorFactory(kind, message, details) {
+      const code = kind === 'UNKNOWN' ? 'MCP_ARGUMENT_UNKNOWN'
+        : kind === 'REQUIRED' ? 'MCP_ARGUMENT_REQUIRED'
+          : kind === 'TYPE' ? 'MCP_ARGUMENT_TYPE'
+            : kind === 'RANGE' ? 'MCP_ARGUMENT_RANGE'
+              : 'MCP_ARGUMENTS_INVALID';
+      return new McpError(code, `delegate_plan.run: ${message}`, details ? { details } : {});
+    },
+  });
+}
+
 const PLAN_ACTION_ALLOWED = Object.freeze({
+  'start-run': Object.freeze(['action', 'run']),
   create: Object.freeze(['action', 'title', 'goalDescription', 'parentNodeId', 'workspacePath', 'nodes']),
   update: Object.freeze(['action', 'nodeId', 'title', 'goalDescription', 'workspacePath']),
   review: Object.freeze(['action', 'nodeId', 'decision', 'note', 'completionSummary']),
@@ -1101,6 +1105,13 @@ function validatePlanArgs(out) {
     if (!allowed.includes(key)) {
       throw new McpError('MCP_ARGUMENTS_INVALID', `delegate_plan action "${action}" does not accept ${JSON.stringify(key)}`);
     }
+  }
+  if (action === 'start-run') {
+    if (out.run === undefined) {
+      throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_plan start-run requires run');
+    }
+    validateStartRunArgs(out.run);
+    return;
   }
   if (action === 'create') {
     if (out.nodes !== undefined) {
@@ -1273,6 +1284,18 @@ function boundedText(text, cap, path, out) {
   if (text.length <= cap) return text;
   out.push({ path, field: 'text', keptChars: cap, omittedChars: text.length - cap });
   return text.slice(0, cap);
+}
+
+/**
+ * Tail-preserving bounded text slice for worker execution output.
+ * In multi-turn runs, the worker's delivery summary, test counts, and reported
+ * blockers/scope conflicts live at the END of `execution.text`, whereas the
+ * beginning is usually intermediate narration ("I'll start by reading...").
+ */
+function boundedTailText(text, cap, path, out) {
+  if (text.length <= cap) return text;
+  out.push({ path, field: 'text', keptChars: cap, omittedChars: text.length - cap, keptFrom: 'tail' });
+  return text.slice(-cap);
 }
 
 /**
@@ -1544,9 +1567,29 @@ function projectWithStage(value, stage, collect) {
       target[key] = reduceHeavy(target[key], `${prefix}${key}`, collect);
     }
     if (target.execution !== null && typeof target.execution === 'object' && typeof target.execution.text === 'string') {
-      target.execution.text = boundedText(
-        target.execution.text, stage.executionText, `${prefix}execution.text`, collect,
-      );
+      const hasFinal = typeof target.execution.finalText === 'string' && target.execution.finalText.trim() !== '';
+      if (hasFinal && target.execution.text.length > stage.executionText) {
+        const finalText = target.execution.finalText;
+        const kept = finalText.length <= stage.executionText ? finalText : finalText.slice(-stage.executionText);
+        collect.push({
+          path: `${prefix}execution.text`,
+          field: 'text',
+          keptChars: kept.length,
+          omittedChars: Math.max(0, target.execution.text.length - kept.length),
+          keptFrom: 'final-turn',
+        });
+        target.execution.text = kept;
+        delete target.execution.finalText;
+      } else {
+        target.execution.text = boundedTailText(
+          target.execution.text, stage.executionText, `${prefix}execution.text`, collect,
+        );
+        if (hasFinal && target.execution.finalText.length > stage.executionText) {
+          target.execution.finalText = boundedTailText(
+            target.execution.finalText, stage.executionText, `${prefix}execution.finalText`, collect,
+          );
+        }
+      }
     }
     if (target.review !== null && typeof target.review === 'object' && typeof target.review.text === 'string') {
       target.review.text = boundedText(target.review.text, stage.reviewText, `${prefix}review.text`, collect);
@@ -1705,7 +1748,7 @@ function skeletonize(task, path, cap, collect, stage = {}) {
     if (value === undefined) continue;
     if (key === 'execution' && value !== null && typeof value === 'object') {
       out.execution = {};
-      for (const field of ['outcome', 'reasoningOnly', 'usage', 'turnEnd', 'agentId', 'cancelCause', 'error']) {
+      for (const field of ['outcome', 'reasoningOnly', 'usage', 'turnEnd', 'agentId', 'cancelCause', 'error', 'verification', 'handoff', 'observedFailures']) {
         if (field in value) out.execution[field] = boundValue(value[field], `${path}.execution.${field}`, cap, collect);
       }
     } else if (key === 'route' || key === 'reviewRoute') {
@@ -1897,7 +1940,7 @@ function pendingPermissionsOf(task, path, collect) {
   for (const key of ['requestId', 'taskId', 'toolName', 'callId', 'fingerprint', 'sessionId']) {
     if (pending[key] !== undefined) out[key] = pending[key];
   }
-  for (const key of ['state', 'completeness', 'argumentsComplete', 'allowBlocked', 'reasonSource', 'boundsApplied', 'omitted', 'requestedAccess', 'argumentKeys']) {
+  for (const key of PERMISSION_IDENTITY_KEYS) {
     if (pending[key] !== undefined) out[key] = pending[key];
   }
   // The two blobs get their own cap, stated when it fires. This is the only cut for
@@ -1936,6 +1979,7 @@ const PERMISSION_IDENTITY_KEYS = Object.freeze([
   'requestId', 'taskId', 'sessionId', 'toolName', 'callId', 'state', 'completeness',
   'argumentsComplete', 'allowBlocked', 'reasonSource', 'boundsApplied', 'omitted',
   'requestedAccess', 'argumentKeys', 'argumentsRedacted', 'fingerprint', 'standingModeUnchanged',
+  'standingSandboxMode', 'requestSource', 'automaticApprovalBlock',
 ]);
 
 /**
@@ -2121,7 +2165,7 @@ function boundPermissionBlock(permission, path, collect) {
  * @param {unknown} value - JSON-serializable answer.
  * @returns {{ text: string, isError: boolean }} bounded, valid JSON text.
  */
-function boundedJson(value) {
+export function boundedJson(value) {
   if (!isJsonProjectable(value)) {
     return refuseResult('MCP_RESULT_UNSERIALIZABLE', 'the delegated call answered with a value that cannot be represented as JSON');
   }
@@ -2131,7 +2175,21 @@ function boundedJson(value) {
   } catch {
     return refuseResult('MCP_RESULT_UNSERIALIZABLE', 'the delegated call answered with a value that could not be serialized');
   }
-  if (fitsBound(value)) return { text: JSON.stringify(redactDeepStrings(value)), isError: false };
+  if (fitsBound(value)) {
+    const out = redactDeepStrings(value);
+    if (out !== null && typeof out === 'object' && !Array.isArray(out)) {
+      if (out.permission !== undefined && out.permission !== null
+        && (out.reason === 'permission' || Object.hasOwn(out, 'permissionDecidable'))) {
+        out.permissionDecidable = isPermissionDecidable(out.permission);
+      }
+      if (out.question !== undefined && out.question !== null
+        && (out.reason === 'question' || Object.hasOwn(out, 'questionAnswerable'))) {
+        out.questionAnswerable = isQuestionAnswerable(out.question);
+        out.grantsAccess = false;
+      }
+    }
+    return { text: JSON.stringify(out), isError: false };
+  }
 
   const stages = [
     { executionText: TRUNCATED_FIELD_CAPS.executionTextChars, reviewText: TRUNCATED_FIELD_CAPS.reviewTextChars, lists: 50, permissionEvidence: 8 },
@@ -2274,7 +2332,8 @@ function minimalFailureAck(ack) {
 function minimalReceipt(receipt) {
   if (receipt === null || typeof receipt !== 'object' || Array.isArray(receipt)) return null;
   const out = {};
-  for (const key of ['receiptId', 'taskId', 'requestId', 'decision', 'fingerprint', 'applied', 'confirmation', 'outcome']) {
+  for (const key of ['receiptId', 'taskId', 'requestId', 'decision', 'fingerprint', 'applied', 'confirmation', 'outcome',
+    'standingSandboxMode', 'requestSource', 'scope']) {
     if (receipt[key] !== undefined) out[key] = receipt[key];
   }
   // An ANSWER receipt also carries the answer batch, which can be huge; its identity and
@@ -2301,6 +2360,10 @@ function rescueQuestion(value, fullTextChars) {
     const question = boundQuestionBlock(value.question, 'question', records, budget);
     const payload = {
       ok: value.ok,
+      ...(value.runId !== undefined ? { runId: value.runId } : {}),
+      ...(value.stage !== undefined ? { stage: value.stage } : {}),
+      ...(value.stageCount !== undefined ? { stageCount: value.stageCount } : {}),
+      ...(value.candidate !== undefined ? { candidate: value.candidate } : {}),
       taskId: value.taskId ?? value.task?.taskId ?? null,
       state: value.state ?? value.task?.state ?? null,
       phase: value.phase ?? value.task?.phase ?? null,
@@ -2433,6 +2496,10 @@ function permissionRescue(value, fullTextChars) {
     if (entries.length === 1 && entries[0].bare === true) {
       const payload = withReceipt({
         ok: value.ok,
+        ...(value.runId !== undefined ? { runId: value.runId } : {}),
+        ...(value.stage !== undefined ? { stage: value.stage } : {}),
+        ...(value.stageCount !== undefined ? { stageCount: value.stageCount } : {}),
+        ...(value.candidate !== undefined ? { candidate: value.candidate } : {}),
         taskId: entries[0].taskId,
         state: entries[0].state,
         phase: entries[0].phase,
@@ -2583,11 +2650,17 @@ function dedupeRecords(records) {
  * @returns {{ handle: Function, tools: readonly object[], calls: object[], isInitialized: () => boolean }} server.
  */
 export function createMcpServer(options) {
+  const progressAware = options.progressAware === true;
   if (typeof options?.callExecution !== 'function') {
     throw new TypeError('createMcpServer needs a callExecution function');
   }
   const callExecution = options.callExecution;
   const logger = options.logger ?? null;
+  const defaultWaitSeconds = Number.isInteger(options.defaultWaitSeconds)
+    && options.defaultWaitSeconds >= MIN_WAIT_SECONDS
+    && options.defaultWaitSeconds <= MAX_WAIT_SECONDS
+    ? options.defaultWaitSeconds
+    : DEFAULT_WAIT_SECONDS;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
   const sleep = typeof options.sleep === 'function'
     ? options.sleep
@@ -2669,13 +2742,17 @@ export function createMcpServer(options) {
     try {
       let result;
       if (name === 'delegate_wait') {
-        result = await waitAnswer(payload, context);
+        result = payload.runId === undefined ? await waitAnswer(payload, context) : await waitForRun({
+          callExecution, runId: payload.runId, signal: context?.signal, now,
+          waitMs: (payload.waitSeconds ?? defaultWaitSeconds) * 1000, ackFailureEventId: payload.ackFailureEventId,
+        });
       } else if (name === 'delegate_submit') {
         result = await submitAnswer(payload, context);
       } else if (name === 'delegate_result') {
-        const { includeDiff, ...resultBody } = payload;
+        const { includeDiff, compact, ...resultBody } = payload;
         result = await callExecution(route, resultBody);
-        if (includeDiff === false && result?.ok === true && result.task?.diff && typeof result.task.diff === 'object') {
+        const omitPatch = includeDiff === false || (compact === true && includeDiff !== true);
+        if (omitPatch && result?.ok === true && result.task?.diff && typeof result.task.diff === 'object') {
           result = {
             ...result,
             task: {
@@ -2687,6 +2764,12 @@ export function createMcpServer(options) {
                 omittedByRequest: true,
               },
             },
+          };
+        }
+        if (compact === true && result?.ok === true && result.task && typeof result.task === 'object') {
+          result = {
+            ...result,
+            task: compactResultTask(result.task, omitPatch),
           };
         }
       } else if (name === 'delegate_permission_decide') {
@@ -2704,15 +2787,6 @@ export function createMcpServer(options) {
             ok: true,
             taskId: result.task?.taskId ?? review.taskId,
             reviewPersistence: result.reviewPersistence ?? result.task?.reviewPersistence ?? null,
-            ...(result.sourceSync !== undefined ? { sourceSync: result.sourceSync } : {}),
-          };
-        } else if (result?.ok === true && result.reviewPersistence !== undefined) {
-          result = {
-            ok: true,
-            reviewPersistence: result.reviewPersistence,
-            ...(result.hostAcceptance !== undefined ? { hostAcceptance: result.hostAcceptance } : {}),
-            ...(result.sourceSync !== undefined ? { sourceSync: result.sourceSync } : {}),
-            ...result,
           };
         }
       } else {
@@ -2796,18 +2870,22 @@ export function createMcpServer(options) {
    */
   async function submitAnswer(payload, context) {
     throwIfRequestCancelled(context);
-    const { autoPreflight, allowShared, wait, waitSeconds, ...rawSubmitBody } = payload;
-    let submitBody = rawSubmitBody;
+    const { autoPreflight, wait, waitSeconds, ...rawSubmitBody } = payload;
+    const runId = options.runId;
+    const serverPreflight = rawSubmitBody.requestId !== undefined || runId !== undefined;
+    const submitBody = {
+      ...rawSubmitBody,
+      ...(runId === undefined ? {} : { runId }),
+      ...(autoPreflight === true && rawSubmitBody.continueFromTaskId === undefined ? { autoPreflight } : {}),
+    };
     let preflightResult = null;
-    if (autoPreflight === true
-      && submitBody.continueFromTaskId === undefined
-      && submitBody.reuseWorktreeFromTaskId === undefined) {
+    if (!serverPreflight && autoPreflight === true
+      && submitBody.continueFromTaskId === undefined) {
       try {
         preflightResult = await callExecution(
           'preflight',
           {
             workspacePath: submitBody.workspacePath,
-            ...(allowShared === true ? { allowShared: true } : {}),
           },
           ...(context?.signal !== undefined ? [{ signal: context.signal }] : []),
         );
@@ -2816,49 +2894,38 @@ export function createMcpServer(options) {
         throw error;
       }
       throwIfRequestCancelled(context);
-      const resolvedIso = preflightResult?.isolation ?? preflightResult?.preflight?.isolation ?? null;
-      if (preflightResult?.ok !== true || resolvedIso === 'block' || resolvedIso === null) {
-        return { ok: true, submitted: false, preflight: preflightResult };
-      }
-      if (resolvedIso === 'shared' && submitBody.overrides?.isolation === undefined) {
-        submitBody = {
-          ...submitBody,
-          overrides: { ...(submitBody.overrides ?? {}), isolation: 'shared' },
-        };
+      if (!canAutoSubmit(preflightResult)) {
+        return compactSubmitReply({ ok: true, submitted: false, preflight: preflightResult });
       }
     }
     throwIfRequestCancelled(context);
     const submitted = await callExecution('submit', submitBody);
+    preflightResult = submitted?.preflight ?? preflightResult;
+    if (submitted?.submitted === false) return compactSubmitReply(submitted);
     if (wait !== true) {
-      if (autoPreflight === true) {
-        return {
-          ...submitted,
-          submitted: true,
-          ...(preflightResult === null ? {} : { preflight: preflightResult }),
-        };
-      }
-      return submitted;
+      return compactSubmitReply({
+        ...submitted,
+        ...(autoPreflight === true ? { submitted: true } : {}),
+        ...(preflightResult === null ? {} : { preflight: preflightResult }),
+      });
     }
     const t = submitted?.task ?? {};
     const taskId = typeof t.taskId === 'string' && t.taskId !== '' ? t.taskId : null;
-    const submitReceipt = {
+    const submitReceipt = boundSubmitFields({
       taskId,
       sourcePath: t.sourcePath ?? null,
       executionWorkspacePath: t.executionWorkspacePath ?? t.workspacePath ?? null,
       isolation: t.isolation ?? null,
-      reusedWorktree: t.worktree?.reused === true,
-      ...(typeof t.reuseWorktreeFromTaskId === 'string' && t.reuseWorktreeFromTaskId !== ''
-        ? { reuseWorktreeFromTaskId: t.reuseWorktreeFromTaskId }
-        : {}),
       ...(typeof t.continueFromTaskId === 'string' && t.continueFromTaskId !== ''
         ? { continueFromTaskId: t.continueFromTaskId }
         : {}),
       agentTeams: t.agentTeams ?? null,
       ...(t.agentTeamsOrigin !== undefined ? { agentTeamsOrigin: t.agentTeamsOrigin } : {}),
-    };
+    });
+    preflightResult = compactPreflight(preflightResult);
     if (taskId === null) {
       return {
-        ...submitted,
+        ...compactSubmitReply(submitted),
         submitted: true,
         submitReceipt,
         ...(preflightResult === null ? {} : { preflight: preflightResult }),
@@ -2902,7 +2969,7 @@ export function createMcpServer(options) {
    * @returns {Promise<object>} `{ ok: true, ...answer }`.
    */
   async function waitAnswer(payload, context, options = {}) {
-    const waitSeconds = payload.waitSeconds ?? DEFAULT_WAIT_SECONDS;
+    const waitSeconds = payload.waitSeconds ?? defaultWaitSeconds;
     // The receiver's acknowledgment of an earlier reminder. It is consumed HERE and
     // forwarded to the internal observations; it never reaches the plane as part of
     // any other tool call.
@@ -2917,6 +2984,7 @@ export function createMcpServer(options) {
       callExecution,
       taskId: payload.taskId,
       waitMs: waitSeconds * 1_000,
+      progressAware: options.progressAware === true || progressAware,
       signal: context?.signal,
       now,
       sleep,
@@ -3324,9 +3392,10 @@ export function createMcpServer(options) {
             serverInfo: SERVER_INFO,
             instructions:
               'DSH TaskBridge MCP. For delegate_submit, workspacePath must be an authorized source repository '
-              + '(untrusted/invalid paths are refused); delegate_preflight is a separate read-only check. '
-              + 'Each submit starts a new task conversation unless continueFromTaskId is set, which reuses the parent worktree and session. '
-              + 'Runs have NO default total execution timeout, surface worker question/permission stops, and report completionSummary on delivery.',
+              + '(invalid paths are refused); delegate_preflight is a separate read-only check. '
+              + 'Tasks run directly in the shared workspace (serialized per workspace); each submit starts a new '
+              + 'task conversation unless continueFromTaskId reuses the parent session. NO default total execution timeout; '
+              + 'surfaces question/permission stops and completionSummary.',
           });
         }
         case 'notifications/initialized':
@@ -3697,4 +3766,353 @@ function completionSummaryPage(payload, result) {
       },
     reviewPersistence: task?.reviewPersistence ?? null,
   };
+}
+
+/**
+ * Compact projection for `delegate_result({ compact: true })`.
+ * Keeps every field required for pragmatic review and receipt verification while stripping
+ * repetitive auto-allowed permission evidence logs, duplicated conversation blocks, and
+ * verbose activity telemetry so the response stays well under ~4 KB.
+ * @param {object} task - raw task view from `/tasks/get`.
+ * @returns {object} compact task snapshot.
+ */
+function compactSubmitReply(result) {
+  const { ok, task, submitted, preflight } = result;
+  const out = {
+    ok,
+    ...(submitted === undefined ? {} : { submitted }),
+    ...(task ? { task: boundSubmitFields(Object.fromEntries([
+      'taskId', 'state', 'phase', 'runId', 'sourcePath', 'workspacePath', 'executionWorkspacePath',
+      'isolation', 'continueFromTaskId', 'planNodeId',
+      'parentNodeId', 'agentTeams', 'agentTeamsOrigin', 'goalDescription',
+    ].filter((key) => key in task).map((key) => [key, task[key]]))) } : {}),
+    ...(preflight ? { preflight: compactPreflight(preflight) } : {}),
+  };
+  if (Buffer.byteLength(JSON.stringify(out)) > 2400) {
+    return { ok, ...(submitted === undefined ? {} : { submitted }),
+      ...(task ? { task: { taskId: task.taskId, state: task.state, detailsOmitted: true } } : {}),
+      ...(preflight ? { preflight: { reason: preflight.reason, isolation: preflight.isolation, detailsOmitted: true } } : {}) };
+  }
+  return out;
+}
+
+function boundSubmitFields(value) {
+  const out = {};
+  for (const [key, field] of Object.entries(value)) {
+    if (field === undefined) continue;
+    if (key !== 'taskId' && typeof field === 'string' && Buffer.byteLength(field) > 400) {
+      out.detailsOmitted = true;
+    } else {
+      out[key] = field;
+    }
+  }
+  return out;
+}
+
+function compactPreflight(preflight) {
+  if (!preflight) return null;
+  const out = boundSubmitFields(Object.fromEntries([
+    'ok', 'reason', 'isolation', 'workspacePath', 'sourcePath', 'changedFiles', 'head', 'message',
+  ].filter((key) => key in preflight).map((key) => [key, preflight[key]])));
+  if (preflight.facts?.clean === false) {
+    const { changedFiles, changedPaths = [], sensitivePaths = [], changedPathsTruncated } = preflight.facts;
+    const sample = (paths) => paths.filter((path) => typeof path === 'string' && Buffer.byteLength(path) <= 120).slice(0, 6);
+    const changed = sample(changedPaths);
+    const sensitive = sample(sensitivePaths);
+    out.facts = { clean: false, changedFiles, changedPaths: changed, sensitivePaths: sensitive,
+      changedPathsTruncated: changedPathsTruncated === true || changed.length < changedPaths.length
+        || sensitive.length < sensitivePaths.length };
+  }
+  if (Object.keys(out).length < Object.keys(preflight).length) out.detailsOmitted = true;
+  return out;
+}
+
+function compactResultTask(task, omitPatch = false) {
+  if (task === null || typeof task !== 'object' || Array.isArray(task)) return task;
+  const out = {};
+  for (const key of [
+    'taskId', 'state', 'title', 'phase', 'createdAt', 'startedAt', 'endedAt', 'runId',
+    'sourcePath', 'workspacePath', 'executionWorkspacePath', 'isolation',
+    'route', 'diff', 'conversation', 'continueFromTaskId', 'planNodeId',
+    'error', 'cancelledBy', 'question', 'agentTeams', 'agentTeamsOrigin', 'team',
+    'hostAcceptance', 'reviewPersistence', 'selfApproved', 'goalDescription',
+  ]) {
+    if (key in task) out[key] = task[key];
+  }
+  const sessionId = task.execution?.sessionId ?? task.conversation?.sessionId
+    ?? task.sessionId ?? task.execution?.conversation?.sessionId;
+  const workspaceId = task.workspaceId ?? task.conversation?.workspaceId ?? task.execution?.conversation?.workspaceId;
+  if (sessionId != null) out.sessionId = sessionId;
+  if (workspaceId != null) out.workspaceId = workspaceId;
+  if (omitPatch && out.diff && typeof out.diff === 'object') {
+    const { files, changes, sensitivePaths, incremental, cumulative, ...summary } = out.diff;
+    const limit = (value) => Array.isArray(value) && value.length > 8 ? value.slice(0, 8) : value;
+    const content = (value) => ({ ...value,
+      ...(Array.isArray(value.files) ? { files: limit(value.files) } : {}),
+      truncated: value.truncated === true || (value.files?.length ?? 0) > 8 });
+    out.diff = { ...summary,
+      ...(files === undefined ? {} : { files: limit(files) }),
+      ...(changes === undefined ? {} : { changes: limit(changes) }),
+      ...(sensitivePaths === undefined ? {} : { sensitivePaths: limit(sensitivePaths) }),
+      ...(incremental ? { incremental: content(incremental) } : {}),
+      ...(cumulative ? { cumulative: content(cumulative) } : {}),
+      listsOmitted: [files, changes, sensitivePaths].some((value) => (value?.length ?? 0) > 8) };
+  }
+  if (task.worktree && typeof task.worktree === 'object' && !Array.isArray(task.worktree)) {
+    const wt = {};
+    for (const k of ['path', 'branch', 'head', 'baseHead', 'reusedFromTaskId']) {
+      if (k in task.worktree) wt[k] = task.worktree[k];
+    }
+    if (Object.keys(wt).length > 0) out.worktree = wt;
+  }
+  if (task.baseline && typeof task.baseline === 'object' && !Array.isArray(task.baseline)) {
+    out.baseline = {
+      ...(task.baseline.head !== undefined ? { head: task.baseline.head } : {}),
+      ...(task.baseline.dirtyBaseline !== undefined ? { dirtyBaseline: task.baseline.dirtyBaseline } : {}),
+    };
+  }
+  let taskHandoff;
+  if (task.execution && typeof task.execution === 'object' && !Array.isArray(task.execution)) {
+    const { conversation: _dupConv, finalText, handoff, ...execRest } = task.execution;
+    if (sessionId != null) execRest.sessionId = sessionId;
+    const MAX_COMPACT_EXEC_TEXT = 1600;
+    const hasHandoff = handoff !== null && typeof handoff === 'object' && !Array.isArray(handoff);
+    if (hasHandoff) {
+      taskHandoff = handoff;
+      // Dedicated host-facing `delivery.handoff` replaces verbose chat-box prose;
+      // omit chat text so the host receives only the concise summary and objective evidence.
+      if (handoff.stale !== true) {
+        execRest.text = '';
+        execRest.textMode = 'structured-handoff';
+      }
+    }
+    if ((!hasHandoff || handoff.stale === true) && typeof finalText === 'string' && finalText.trim() !== '') {
+      execRest.text = finalText.length <= MAX_COMPACT_EXEC_TEXT ? finalText : finalText.slice(-MAX_COMPACT_EXEC_TEXT);
+      execRest.textMode = 'final-turn';
+    } else if (typeof execRest.text === 'string' && execRest.text.length > MAX_COMPACT_EXEC_TEXT) {
+      execRest.text = execRest.text.slice(-MAX_COMPACT_EXEC_TEXT);
+      execRest.textMode = 'tail';
+    }
+    out.execution = execRest;
+  }
+  if (task.activity && typeof task.activity === 'object' && !Array.isArray(task.activity)) {
+    out.activity = {
+      ...(task.activity.lastActivityAt !== undefined ? { lastActivityAt: task.activity.lastActivityAt } : {}),
+      ...(task.activity.idleForMs !== undefined ? { idleForMs: task.activity.idleForMs } : {}),
+      ...(task.activity.waitingOn !== undefined ? { waitingOn: task.activity.waitingOn } : {}),
+    };
+  }
+  if (task.permission && typeof task.permission === 'object' && !Array.isArray(task.permission)) {
+    const perm = task.permission;
+    const rawEvidence = Array.isArray(perm.evidence) ? perm.evidence : [];
+    const nonAuto = [];
+    for (const item of rawEvidence) {
+      if (!item || typeof item !== 'object') continue;
+      if (item.decidedBy === 'policy-l1' || item.decidedBy === 'policy-task-command'
+        || item.decidedBy === AUTO_FULL_ACCESS_DECIDER) continue;
+      nonAuto.push({
+        ...(item.requestId !== undefined ? { requestId: item.requestId } : {}),
+        ...(item.toolName !== undefined ? { toolName: item.toolName } : {}),
+        ...(item.decidedBy !== undefined ? { decidedBy: item.decidedBy } : {}),
+        ...(item.outcome !== undefined ? { outcome: item.outcome } : {}),
+        ...(item.standingSandboxMode !== undefined ? { standingSandboxMode: item.standingSandboxMode } : {}),
+        ...(item.requestSource !== undefined ? { requestSource: item.requestSource } : {}),
+        ...(item.verified?.scope !== undefined ? { scope: item.verified.scope } : {}),
+        ...(item.verified?.policyRule !== undefined ? { policyRule: item.verified.policyRule } : {}),
+        ...(typeof item.decisionReason === 'string'
+          ? { decisionReason: item.decisionReason.length > 200 ? `${item.decisionReason.slice(0, 200)}…` : item.decisionReason }
+          : {}),
+      });
+    }
+    out.permission = {
+      ...(perm.bridged !== undefined ? { bridged: perm.bridged } : {}),
+      ...(perm.waiting !== undefined ? { waiting: perm.waiting } : {}),
+      ...(perm.pending !== undefined ? { pending: perm.pending } : {}),
+      ...(perm.summary !== undefined ? { summary: perm.summary } : {}),
+      ...(perm.pausedExecutionMs !== undefined ? { pausedExecutionMs: perm.pausedExecutionMs } : {}),
+      ...(perm.standingSandboxMode !== undefined ? { standingSandboxMode: perm.standingSandboxMode } : {}),
+      ...(perm.grantScope !== undefined ? { grantScope: perm.grantScope } : {}),
+      evidenceTotalCount: rawEvidence.length,
+      evidenceOmitted: rawEvidence.length > 0,
+      ...(nonAuto.length > 0 ? { nonAutoDecisions: nonAuto.slice(-8) } : {}),
+    };
+  }
+  // Unified compact delivery view combining objective verification/failures/permission blocks
+  // with the worker's single structured handoff report (when present).
+  const delivery = {
+    state: out.state ?? null,
+    ...(out.execution?.outcome !== undefined ? { outcome: out.execution.outcome } : {}),
+    ...(typeof out.diff?.fileCount === 'number' ? { changedFileCount: out.diff.fileCount } : {}),
+    ...(out.execution?.verification !== undefined ? { verification: out.execution.verification } : {}),
+    ...(Array.isArray(out.execution?.observedFailures) && out.execution.observedFailures.length > 0
+      ? { observedFailures: out.execution.observedFailures }
+      : {}),
+    ...(Array.isArray(out.permission?.nonAutoDecisions) && out.permission.nonAutoDecisions.length > 0
+      ? { permissionBlocks: out.permission.nonAutoDecisions }
+      : {}),
+    ...(taskHandoff !== undefined ? { handoff: taskHandoff } : {}),
+  };
+  if (Object.keys(delivery).length > 1) {
+    out.delivery = delivery;
+  }
+  if (omitPatch && Buffer.byteLength(JSON.stringify(out)) > 6000) {
+    const { state, taskId, executionWorkspacePath, sourcePath, isolation, route, error, reviewPersistence, hostAcceptance } = out;
+    const compactConversation = out.conversation && typeof out.conversation === 'object' && !Array.isArray(out.conversation)
+      ? {
+        ...(out.conversation.workspaceId !== undefined ? { workspaceId: out.conversation.workspaceId } : {}),
+        ...(out.conversation.sessionId !== undefined ? { sessionId: out.conversation.sessionId } : {}),
+      }
+      : null;
+    const compactHandoff = (handoff, limits) => {
+      if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)) return undefined;
+      const trimList = (items, maxItems) => (Array.isArray(items) && maxItems > 0
+        ? items.slice(0, maxItems)
+          .filter((entry) => typeof entry === 'string' && entry.trim() !== '')
+          .map((entry) => diagnostic(entry, limits.handoffItemLimit))
+        : []);
+      const problems = trimList(handoff.problems, 10);
+      const needsHostDecision = trimList(handoff.needsHostDecision, 6);
+      const legacySummary = [...(Array.isArray(handoff.completed) ? handoff.completed : []),
+        ...(Array.isArray(handoff.checks) ? handoff.checks : [])].join('; ');
+      const summary = diagnostic(handoff.summary || legacySummary, limits.summaryLimit);
+      const completed = trimList(handoff.completed, limits.handoffLegacyMax);
+      const checks = trimList(handoff.checks, Math.min(2, limits.handoffLegacyMax));
+      return {
+        ...(summary !== null ? { summary } : {}),
+        ...(completed.length > 0 ? { completed } : {}),
+        ...(checks.length > 0 ? { checks } : {}),
+        problems,
+        needsHostDecision,
+        ...(handoff.source !== undefined ? { source: handoff.source } : {}),
+        ...(handoff.stale === true ? { stale: true } : {}),
+      };
+    };
+    const compactErrorDetails = (rawError) => {
+      const raw = rawError?.details;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+      const details = {};
+      if (raw.providerFailure && typeof raw.providerFailure === 'object' && !Array.isArray(raw.providerFailure)) {
+        details.providerFailure = raw.providerFailure;
+      }
+      if (typeof raw.status === 'string' && raw.status !== '') details.status = diagnostic(raw.status, 40);
+      if (raw.turnEnd && typeof raw.turnEnd === 'object' && !Array.isArray(raw.turnEnd)) {
+        details.turnEnd = { reason: raw.turnEnd.reason ?? null };
+      }
+      if (raw.usage && typeof raw.usage === 'object' && !Array.isArray(raw.usage)) {
+        details.usage = raw.usage;
+      }
+      for (const key of ['operationDigest', 'toolName', 'policyRule', 'code', 'blockReason', 'failureReason']) {
+        if (typeof raw[key] === 'string' && raw[key] !== '') details[key] = diagnostic(raw[key], 120);
+      }
+      if (typeof raw.reason === 'string' && raw.reason !== '') details.reason = diagnostic(raw.reason, 180);
+      for (const key of ['exitCode', 'failedCases', 'repeats', 'passed', 'failed', 'skipped', 'total', 'minPassed', 'maxSkipped']) {
+        if (Number.isSafeInteger(raw[key])) details[key] = raw[key];
+      }
+      return Object.keys(details).length > 0 ? details : undefined;
+    };
+    const compactVerification = (verification, { commandLimit, cwdLimit, diagnosticLimit, includeText }) => ({
+      status: verification.status ?? null,
+      ...(verification.snapshot !== undefined ? { snapshot: verification.snapshot } : {}),
+      ...(['host', 'native'].includes(verification.source) ? { source: verification.source } : {}),
+      ...(Number.isSafeInteger(verification.editsObserved) ? { editsObserved: verification.editsObserved } : {}),
+      ...(Number.isSafeInteger(verification.testRuns) ? { testRuns: verification.testRuns } : {}),
+      ...(Number.isSafeInteger(verification.lastTestExitCode) || verification.lastTestExitCode === null
+        ? { lastTestExitCode: verification.lastTestExitCode } : {}),
+      ...(Number.isSafeInteger(verification.gateRetries) ? { gateRetries: verification.gateRetries } : {}),
+      ...(Array.isArray(verification.checks) ? {
+        checks: verification.checks.slice(0, 5)
+          .filter((check) => check && typeof check === 'object')
+          .map((check) => ({
+            ...Object.fromEntries([
+              'status', 'exitCode', 'blockReason', 'failureReason', 'passed', 'failed', 'skipped', 'total',
+              'minPassed', 'maxSkipped', 'countSource', 'sandboxEnforcement', 'source',
+            ].filter((key) => key in check && check[key] !== undefined).map((key) => [key, check[key]])),
+            ...(includeText && typeof check.command === 'string' && check.command !== ''
+              ? { command: diagnostic(check.command, commandLimit) } : {}),
+            ...(includeText && cwdLimit > 0 && typeof check.cwd === 'string' && check.cwd !== ''
+              ? { cwd: diagnostic(check.cwd, cwdLimit) } : {}),
+            ...(includeText && diagnosticLimit > 0 && typeof check.diagnostic === 'string' && check.diagnostic !== ''
+              ? { diagnostic: diagnostic(check.diagnostic, diagnosticLimit) } : {}),
+          })),
+      } : {}),
+    });
+    const compactObservedFailures = (items, { commandLimit, excerptLimit }) => items.slice(0, 5)
+      .filter((item) => item && typeof item === 'object')
+      .map((item) => ({
+        ...(typeof item.command === 'string' && item.command !== '' ? { command: diagnostic(item.command, commandLimit) } : {}),
+        ...(Number.isSafeInteger(item.exitCode) || item.exitCode === null ? { exitCode: item.exitCode } : {}),
+        ...(typeof item.blockReason === 'string' && item.blockReason !== '' ? { blockReason: item.blockReason } : {}),
+        ...(typeof item.latestBlockReason === 'string' && item.latestBlockReason !== ''
+          ? { latestBlockReason: item.latestBlockReason } : {}),
+        ...(typeof item.excerpt === 'string' && item.excerpt !== '' && excerptLimit > 0
+          ? { excerpt: diagnostic(item.excerpt, excerptLimit) } : {}),
+        ...(typeof item.latestBlockExcerpt === 'string' && item.latestBlockExcerpt !== '' && excerptLimit > 0
+          ? { latestBlockExcerpt: diagnostic(item.latestBlockExcerpt, excerptLimit) } : {}),
+      }));
+    const errDetails = compactErrorDetails(error);
+    const buildFallback = (limits) => {
+      const fbHandoff = compactHandoff(taskHandoff, limits);
+      const fbDiffFiles = Array.isArray(out.diff?.files)
+        ? out.diff.files.slice(0, limits.diffFilesLimit)
+        : undefined;
+      const fbPermission = out.permission
+        ? {
+          ...(out.permission.summary !== undefined ? { summary: out.permission.summary } : {}),
+          ...(out.permission.standingSandboxMode !== undefined ? { standingSandboxMode: out.permission.standingSandboxMode } : {}),
+          ...(limits.permissionDetails && Array.isArray(out.permission.nonAutoDecisions) && out.permission.nonAutoDecisions.length > 0
+            ? { nonAutoDecisions: out.permission.nonAutoDecisions.slice(-3).map(({ decisionReason, ...decision }) => ({ ...decision,
+              ...(decisionReason ? { decisionReason: diagnostic(decisionReason, limits.diagnosticLimit) } : {}) })) } : {}),
+        }
+        : null;
+      return {
+        ...boundSubmitFields({ state, taskId, executionWorkspacePath, sourcePath, isolation, sessionId, workspaceId }),
+        ...(route === undefined || !limits.includeMetadata ? {} : { route }),
+        ...(compactConversation && Object.keys(compactConversation).length > 0 ? { conversation: compactConversation } : {}),
+        ...(error ? { error: { code: error.code ?? 'JOB_ERROR', message: diagnostic(error.message, limits.errorLimit),
+          ...(errDetails && limits.includeMetadata ? { details: errDetails } : {}) } } : {}),
+        ...(reviewPersistence === undefined ? {} : { reviewPersistence: limits.includeMetadata ? reviewPersistence : {
+          state: reviewPersistence?.state, durable: reviewPersistence?.durable, accepted: reviewPersistence?.accepted } }),
+        ...(hostAcceptance ? { hostAcceptance: { state: hostAcceptance.state ?? null, accepted: hostAcceptance.accepted === true,
+          noteOmitted: true } } : {}),
+        ...(fbPermission && Object.keys(fbPermission).length > 0 ? { permission: fbPermission } : {}),
+        ...(out.diff ? { diff: { fileCount: out.diff.fileCount ?? null,
+          ...(fbDiffFiles !== undefined ? { files: fbDiffFiles,
+            listsOmitted: out.diff.listsOmitted === true || fbDiffFiles.length < out.diff.files.length } : {}),
+          candidate: out.diff.candidate ?? null,
+          ...(out.diff.incremental ? { incremental: { fileCount: out.diff.incremental.fileCount ?? null,
+            status: out.diff.incremental.status ?? null } } : {}), patchOmitted: true } } : {}),
+        ...(out.execution ? { execution: { sessionId: sessionId ?? null, outcome: out.execution.outcome ?? null,
+          ...(limits.includeMetadata ? { usage: out.execution.usage ?? null } : {}),
+          ...(out.execution.textMode !== undefined ? { textMode: out.execution.textMode } : {}),
+          text: limits.textLimit > 0 ? (out.execution.text ?? '').slice(-limits.textLimit) : '',
+          ...(out.execution.verification ? { verification: compactVerification(out.execution.verification, limits) } : {}),
+          ...(Array.isArray(out.execution.observedFailures) && out.execution.observedFailures.length > 0
+            ? { observedFailures: compactObservedFailures(out.execution.observedFailures, limits) } : {}),
+        } } : {}),
+        ...(fbHandoff !== undefined ? { delivery: { handoff: fbHandoff } } : {}),
+        detailsOmitted: true,
+      };
+    };
+    const limits = { textLimit: 480, errorLimit: 300, commandLimit: 120, cwdLimit: 80, diagnosticLimit: 160,
+      excerptLimit: 140, includeText: true, summaryLimit: 350, handoffItemLimit: 180, handoffLegacyMax: 3,
+      diffFilesLimit: 8, permissionDetails: true, includeMetadata: true };
+    let fallback = buildFallback(limits);
+    // Remove duplicated/optional detail before shortening any core evidence. Recheck the actual
+    // serialized UTF-8 size after each reduction, including JSON escaping overhead.
+    const reductions = [
+      { diagnosticLimit: 0, cwdLimit: 0, permissionDetails: false, handoffLegacyMax: 0, textLimit: 200 },
+      { excerptLimit: 60, errorLimit: 120, commandLimit: 90, includeMetadata: false },
+      { summaryLimit: 240, handoffItemLimit: 120, excerptLimit: 30, textLimit: 100 },
+      { summaryLimit: 160, handoffItemLimit: 80, excerptLimit: 0, commandLimit: 55 },
+      { summaryLimit: 100, handoffItemLimit: 32, textLimit: 60, commandLimit: 32, errorLimit: 60, diffFilesLimit: 4 },
+      { summaryLimit: 40, handoffItemLimit: 12, textLimit: 30, commandLimit: 12, errorLimit: 30, diffFilesLimit: 1, includeText: false },
+    ];
+    for (const reduction of reductions) {
+      if (Buffer.byteLength(JSON.stringify(fallback)) <= 6000) break;
+      Object.assign(limits, reduction);
+      fallback = buildFallback(limits);
+    }
+    return fallback;
+  }
+  return out;
 }

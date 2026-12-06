@@ -16,7 +16,6 @@ import { HistoryStore } from '../src/jobs/history.js';
 import { SessionStore } from '../src/runtime/session-placement.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { createExecutionHandler } from '../src/http/execution-plane.js';
 import { userPlaneRoutes, USER_PLANE_PREFIX } from '../src/http/user-plane.js';
 import { mockRequest, mockResponse } from './helpers/node-http-mocks.js';
@@ -45,6 +44,7 @@ function reviewGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -93,7 +93,6 @@ async function fixture() {
       policyServices: () => services,
       llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
       settings,
-      auth: new AuthorizationRegistry(),
       locks: new WorkspaceLocks(),
       runGit: reviewGit(),
       providerRegistry: {
@@ -106,7 +105,6 @@ async function fixture() {
       // `continueFromTaskId` opt-in supplies one. Nothing here changes the default.
       ...(options.sessionStore === undefined ? {} : { sessionStore }),
       delegationEnabled: options.delegationEnabled ?? true,
-      authorizationMode: options.authorizationMode ?? 'switch',
       logger: { info() {}, warn() {} },
     });
     engines.push({ engine, store, sessionStore });
@@ -688,18 +686,20 @@ test('unknown, foreign and ownerless rows answer one 404 through the real route'
   const f = await fixture();
   try {
     const first = await f.boot();
-    // Seed a durable row belonging to a token identity. Switch-mode execution
-    // deliberately normalizes every submission to local-mcp.
-    const auth = first.engine.auth;
-    const owner = auth.issueConnection({ label: 'owner' });
-    const stranger = auth.issueConnection({ label: 'stranger' });
-    const started = await first.engine.start({
-      connectionId: owner.connectionId,
+    const ownStarted = await first.engine.start({
+      connectionId: 'local-mcp',
       workspacePath: f.workspace,
-      prompt: 'go',
+      prompt: 'go own',
     });
-    await first.engine.tasks.get(started.taskId).settled;
-    await first.store.update(started.taskId, (row) => ({ ...row, connectionId: owner.connectionId }));
+    await first.engine.tasks.get(ownStarted.taskId).settled;
+    const foreignStarted = await first.engine.start({
+      connectionId: 'local-mcp',
+      workspacePath: f.workspace,
+      prompt: 'go foreign',
+    });
+    await first.engine.tasks.get(foreignStarted.taskId).settled;
+    // Simulate a legacy row owned by a foreign historical connection id.
+    await first.store.update(foreignStarted.taskId, (row) => ({ ...row, connectionId: 'conn-legacy-other' }));
     await first.store.flush();
     await first.engine.dispose();
 
@@ -719,19 +719,13 @@ test('unknown, foreign and ownerless rows answer one 404 through the real route'
     await store.dispose();
     await first.store.dispose();
 
-    const next = await f.boot({ authorizationMode: 'grants' });
-    const deps = { ...f.deps(next.engine), auth };
+    const next = await f.boot();
+    const deps = f.deps(next.engine);
     const answers = [];
-    for (const [taskId, token] of [
-      ['no-such-task', stranger.token],
-      [started.taskId, stranger.token],
-      [ownerless, stranger.token],
-      [ownerless, owner.token],
-      ['no-such-task', owner.token],
-    ]) {
+    for (const taskId of ['no-such-task', foreignStarted.taskId, ownerless]) {
       for (const path of ['/tasks/get', '/tasks/observe', '/tasks/review']) {
         const body = path === '/tasks/review' ? { taskId, decision: 'accepted', note: 'x' } : { taskId };
-        answers.push({ path, ...(await callPlane(deps, path, body, token)) });
+        answers.push({ path, ...(await callPlane(deps, path, body)) });
       }
     }
     for (const answer of answers) {
@@ -740,10 +734,10 @@ test('unknown, foreign and ownerless rows answer one 404 through the real route'
       // One shape and one message: nothing distinguishes "exists elsewhere" from "absent".
       assert.equal(answer.body.error.message, 'no such task for this connection');
     }
-    // The OWNER can still read its own task through the same route.
-    const own = await callPlane(deps, '/tasks/get', { taskId: started.taskId }, owner.token);
+    // The local owner can still read its own task through the same route.
+    const own = await callPlane(deps, '/tasks/get', { taskId: ownStarted.taskId });
     assert.equal(own.status, 200);
-    assert.equal(own.body.task.taskId, started.taskId);
+    assert.equal(own.body.task.taskId, ownStarted.taskId);
   } finally {
     await f.close();
   }
@@ -901,6 +895,7 @@ for (const fail of [false, true]) {
 // ---------------------------------------------------------------------------
 
 test('a saved live review preserves the session identity through a restart', async () => {
+  const { createMcpServer } = await import('../src/mcp/server.js');
   const f = await fixture();
   try {
     const first = await f.boot({ sessionStore: new SessionStore(join(f.dir, 'data')) });
@@ -922,6 +917,31 @@ test('a saved live review preserves the session identity through a restart', asy
     }
     const [listed] = await pageRecords({ ...f.deps(second.engine), history: second.store }, taskId);
     assert.equal(listed.sessionId, identity.sessionId);
+
+    const server = createMcpServer({
+      async callExecution(route, payload) {
+        const result = await callPlane(f.deps(second.engine), '/tasks/get', payload);
+        assert.equal(result.status, 200);
+        return result.body;
+      },
+    });
+    await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    for (const large of [false, true]) {
+      if (large) {
+        await second.store.update(taskId, (row) => ({
+          ...row, hostAcceptance: { ...row.hostAcceptance, note: '已复核'.repeat(1000) },
+        }));
+      }
+      const result = await server.handle({
+        jsonrpc: '2.0', id: large ? 3 : 2, method: 'tools/call',
+        params: { name: 'delegate_result', arguments: { taskId, compact: true, includeDiff: false } },
+      });
+      const compact = JSON.parse(result.result.content[0].text).task;
+      assert.equal(compact.detailsOmitted === true, large);
+      assert.equal(compact.sessionId, identity.sessionId);
+      assert.equal(compact.workspaceId, identity.workspaceId);
+      assert.equal(compact.execution.sessionId, identity.sessionId);
+    }
   } finally {
     await f.close();
   }

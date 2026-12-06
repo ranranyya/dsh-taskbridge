@@ -21,8 +21,9 @@
 // empty diff — "no changes" and "could not tell" must never look alike.
 
 import { execFile } from 'node:child_process';
-import { lstat } from 'node:fs/promises';
-import { resolve as resolvePath, win32 } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstat, readFile, readlink, realpath } from 'node:fs/promises';
+import { dirname, resolve as resolvePath, win32 } from 'node:path';
 
 import { isSensitivePath, redactText } from '../config/redact.js';
 import { isInside } from './locks.js';
@@ -229,7 +230,7 @@ export async function readRepositoryTopLevel(runGit, workspacePath) {
  * `facts.repository` is true for any directory *inside* a work tree, not only
  * for its root; `facts.workTreeRoot` records whether the named path is itself
  * the top level. Callers that require a repository root — the preflight and the
- * worktree manager both do — must read `workTreeRoot` (or compare against
+ * workspace preflight both do — must read `workTreeRoot` (or compare against
  * {@link readRepositoryTopLevel}) rather than `repository`.
  *
  * The top-level read is skipped when the path is not a work tree, so a
@@ -431,9 +432,10 @@ export function gitRunnerFrom(deps) {
  * id, not the string `HEAD`, because the agent under audit can move `HEAD`.
  * @param {object} deps - `runGit` runner.
  * @param {string} workspacePath - resolved workspace path.
+ * @param {(head: string, status: object) => void} [checkStatus] - validate the measured checkout before returning.
  * @returns {Promise<object>} baseline snapshot usable by {@link captureDiff}.
  */
-export async function captureBaseline(deps, workspacePath) {
+export async function captureBaseline(deps, workspacePath, checkStatus) {
   const facts = await probeRepository(deps.runGit, workspacePath);
   if (!facts.repository || !facts.hasCommits) {
     throw new AuditError(AUDIT_CODES.notRepository, 'the workspace is not a git repository with a commit', {
@@ -441,7 +443,13 @@ export async function captureBaseline(deps, workspacePath) {
       hasCommits: facts.hasCommits,
     });
   }
+  if (!facts.workTreeRoot) {
+    throw new AuditError(AUDIT_CODES.notRepositoryRoot, 'the workspace must be the root of its git checkout', {
+      topLevel: facts.topLevel,
+    });
+  }
   const status = await readStatus(deps, workspacePath);
+  checkStatus?.(facts.head, status);
   return {
     // The pinned commit the diff is measured against.
     head: facts.head,
@@ -455,6 +463,82 @@ export async function captureBaseline(deps, workspacePath) {
     statusTruncated: status.truncated,
     statusFormat: 'porcelain-v1-z',
     capturedAt: Date.now(),
+  };
+}
+
+const SNAPSHOT_LIMIT = 256 * 1024 * 1024;
+const SNAPSHOT_FILES = 20_000;
+
+/** Internal content evidence. Per-path hashes stay private. */
+export async function captureContentSnapshot(deps, workspacePath, { inputs = [], unrelatedPaths = [] } = {}) {
+  const runGit = gitRunnerFrom(deps);
+  const read = async (args) => {
+    const result = requireResult(await runGit(workspacePath, args), args[0]);
+    if (result.code !== 0) throw gitFailure(args[0], result);
+    return result.stdout;
+  };
+  const list = () => Promise.all([
+    read(['rev-parse', '--verify', 'HEAD']),
+    read(['ls-files', '--stage', '-z']),
+    read(['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  const [head, index, others] = await list();
+  const indexFiles = new Map();
+  for (const row of index.split('\0').filter(Boolean)) {
+    const tab = row.indexOf('\t');
+    if (tab < 0 || row.includes('\uFFFD') || !/^[0-7]{6} [a-f0-9]+ 0$/u.test(row.slice(0, tab))
+      || row.startsWith('160000 ')) throw new Error('workspace index cannot be fully verified');
+    indexFiles.set(row.slice(tab + 1), row.slice(0, tab));
+  }
+  const excluded = new Set(unrelatedPaths);
+  const required = new Set(inputs);
+  const names = [...new Set([...indexFiles.keys(), ...others.split('\0').filter(Boolean), ...inputs])]
+    .filter((name) => !excluded.has(name)).sort();
+  if (names.length > SNAPSHOT_FILES) throw new Error('workspace file count exceeds the content snapshot limit');
+  let bytes = 0;
+  const entries = new Map();
+  for (const name of names) {
+    if (name.includes('\uFFFD')) throw new Error('workspace contains a path Git did not decode');
+    const path = resolvePath(workspacePath, name);
+    if (!isInside(workspacePath, path) || path === workspacePath) throw new Error('workspace contains an unsafe path');
+    let blob = 'missing';
+    try {
+      const parent = await realpath(dirname(path));
+      if (parent !== workspacePath && !isInside(workspacePath, parent)) throw new Error('workspace path escapes through a link');
+      const info = await lstat(path);
+      bytes += info.size;
+      if (bytes > SNAPSHOT_LIMIT || (!info.isFile() && !info.isSymbolicLink())
+        || (required.has(name) && (!info.isFile() || parent !== dirname(path)))) {
+        throw new Error('workspace entry exceeds content snapshot limits');
+      }
+      const content = info.isSymbolicLink() ? await readlink(path, { encoding: 'buffer' }) : await readFile(path);
+      const after = await lstat(path);
+      if (info.ino !== after.ino || info.size !== after.size || info.mtimeMs !== after.mtimeMs || info.mode !== after.mode) {
+        throw new Error('workspace entry changed while capturing the snapshot');
+      }
+      blob = [info.mode & 0o177777, createHash('sha256').update(content).digest('hex')];
+    } catch (error) {
+      if (error?.code !== 'ENOENT' || required.has(name)) throw error;
+    }
+    entries.set(name, JSON.stringify([indexFiles.get(name) ?? null, blob]));
+  }
+  const after = await list();
+  if (after[0] !== head || after[1] !== index || after[2] !== others) {
+    throw new Error('workspace paths or index changed while capturing the snapshot');
+  }
+  const digest = createHash('sha256').update(JSON.stringify([head.trim(), [...entries]])).digest('hex');
+  return { digest, head: head.trim(), entries };
+}
+
+export function compareContentSnapshots(before, after) {
+  if (!before || !after) return { status: 'unavailable' };
+  const names = new Set([...before.entries.keys(), ...after.entries.keys()]);
+  const files = [...names].filter((name) => before.entries.get(name) !== after.entries.get(name)).sort();
+  return {
+    status: 'captured', before: before.digest, after: after.digest,
+    headChanged: before.head !== after.head,
+    fileCount: files.length, files: files.slice(0, AUDIT_LIMITS.files),
+    truncated: files.length > AUDIT_LIMITS.files,
   };
 }
 
@@ -561,14 +645,22 @@ async function inspectUntracked(workspacePath, relPath, statPath) {
   const target = resolvePath(root, relPath);
   // A path that escapes the repository is never read; the file list already
   // records it, which is all the evidence a reviewer needs.
-  if (!isInside(root, target)) return { skip: true, note: null };
+  if (!isInside(root, target)) return { skip: true, note: null, reason: 'untracked-outside-workspace' };
   const facts = await statPath(target);
-  if (facts?.kind !== 'file') return { skip: true, note: null };
+  if (facts?.kind === 'symlink') {
+    return { skip: true, note: `diff -- omitted ${relPath}: symlink cannot be rendered`, reason: 'untracked-symlink' };
+  }
+  if (facts?.kind !== 'file') return { skip: true, note: null, reason: `untracked-${facts?.kind ?? 'unrenderable'}` };
   const size = typeof facts.size === 'number' ? facts.size : 0;
   if (size > AUDIT_LIMITS.patchBytes) {
-    return { skip: true, note: `diff -- omitted ${relPath}: ${size} bytes exceeds the patch budget` };
+    return {
+      skip: true,
+      note: `diff -- omitted ${relPath}: ${size} bytes exceeds the patch budget`,
+      reason: 'untracked-exceeds-patch-budget',
+      size,
+    };
   }
-  return { skip: false, note: null };
+  return { skip: false, note: null, reason: null };
 }
 
 /**
@@ -579,12 +671,24 @@ async function inspectUntracked(workspacePath, relPath, statPath) {
  * @param {string} baseHead - pinned commit id.
  * @param {string[]} sensitivePaths - paths to exclude from the patch.
  * @param {string[]} untrackedPaths - non-sensitive untracked files.
- * @returns {Promise<{text: string, truncated: boolean}>} bounded patch.
+ * @param {boolean} [untrackedListTruncated] - whether untracked file listing exceeded the file cap.
+ * @returns {Promise<{text: string, truncated: boolean, omittedUntracked: object[], omittedUntrackedCount: number, incompleteReasons: string[]}>} bounded patch.
  */
-async function readBoundedPatch(runGit, statPath, workspacePath, baseHead, sensitivePaths, untrackedPaths) {
+async function readBoundedPatch(
+  runGit,
+  statPath,
+  workspacePath,
+  baseHead,
+  sensitivePaths,
+  untrackedPaths,
+  untrackedListTruncated = false,
+) {
   const chunks = [];
   let bytes = 0;
   let truncated = false;
+  const omittedUntracked = [];
+  let omittedUntrackedCount = 0;
+  const incompleteReasons = new Set();
   const add = (text) => {
     if (text === '') return;
     chunks.push(text);
@@ -599,20 +703,39 @@ async function readBoundedPatch(runGit, statPath, workspacePath, baseHead, sensi
   const diff = requireResult(await runGit(workspacePath, diffArgs), 'diff');
   if (diff.code !== 0) throw gitFailure('diff', diff);
   add(diff.stdout.trim() === '' ? '' : diff.stdout);
-  if (bytes > AUDIT_LIMITS.patchBytes) truncated = true;
+  if (bytes > AUDIT_LIMITS.patchBytes) {
+    truncated = true;
+    incompleteReasons.add('patch-byte-budget');
+  }
+  if (untrackedListTruncated) {
+    truncated = true;
+    incompleteReasons.add('untracked-file-limit');
+  }
 
   let rendered = 0;
   for (const relPath of untrackedPaths) {
     if (bytes >= AUDIT_LIMITS.patchBytes) {
       truncated = true;
+      incompleteReasons.add('patch-byte-budget');
       break;
     }
     if (rendered >= AUDIT_LIMITS.patchFiles) {
       truncated = true;
+      incompleteReasons.add('patch-file-limit');
       break;
     }
     const decision = await inspectUntracked(workspacePath, relPath, statPath);
     if (decision.skip) {
+      truncated = true;
+      incompleteReasons.add(decision.reason ?? 'untracked-unrenderable');
+      omittedUntrackedCount += 1;
+      if (omittedUntracked.length < AUDIT_LIMITS.patchFiles) {
+        omittedUntracked.push({
+          path: relPath,
+          reason: decision.reason ?? 'untracked-unrenderable',
+          ...(decision.size === undefined ? {} : { size: decision.size }),
+        });
+      }
       if (decision.note !== null) add(decision.note);
       continue;
     }
@@ -641,12 +764,25 @@ async function readBoundedPatch(runGit, statPath, workspacePath, baseHead, sensi
   const combined = redactText(chunks.join('\n'));
   const payload = Buffer.from(combined, 'utf8');
   if (payload.byteLength <= AUDIT_LIMITS.patchBytes) {
-    return { text: combined, truncated };
+    return {
+      text: combined,
+      truncated,
+      omittedUntracked,
+      omittedUntrackedCount,
+      incompleteReasons: [...incompleteReasons],
+    };
   }
+  incompleteReasons.add('patch-byte-budget');
   // Cut on a byte boundary, then drop the possibly split trailing code point so
   // the retained text stays valid UTF-8 for JSON transport.
   const slice = payload.subarray(0, AUDIT_LIMITS.patchBytes).toString('utf8').replace(/\uFFFD$/, '');
-  return { text: `${slice}\n… patch truncated at ${AUDIT_LIMITS.patchBytes} bytes`, truncated: true };
+  return {
+    text: `${slice}\n… patch truncated at ${AUDIT_LIMITS.patchBytes} bytes`,
+    truncated: true,
+    omittedUntracked,
+    omittedUntrackedCount,
+    incompleteReasons: [...incompleteReasons],
+  };
 }
 
 /**
@@ -702,12 +838,13 @@ export async function captureDiff(deps, workspacePath, baseline) {
   );
   if (untrackedResult.code !== 0) throw gitFailure('ls-files', untrackedResult);
   // Withholding everything also means nothing untracked may be rendered.
-  const untrackedPaths = withheldAll
+  const allUntracked = withheldAll
     ? []
     : untrackedResult.stdout
       .split('\0')
-      .filter((entry) => entry !== '' && !isSensitivePath(entry))
-      .slice(0, AUDIT_LIMITS.files);
+      .filter((entry) => entry !== '' && !isSensitivePath(entry));
+  const untrackedListTruncated = allUntracked.length > AUDIT_LIMITS.files;
+  const untrackedPaths = allUntracked.slice(0, AUDIT_LIMITS.files);
 
   const numstatArgs = ['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', baseHead];
   if (!withheldAll && sensitivePaths.length > 0) numstatArgs.push('--', ...exclusionPathspecs(sensitivePaths));
@@ -725,8 +862,29 @@ export async function captureDiff(deps, workspacePath, baseline) {
     ? {
       text: withheldAllReason(sensitive.count, status.truncated),
       truncated: true,
+      omittedUntracked: [],
+      omittedUntrackedCount: 0,
+      incompleteReasons: [
+        ...(status.truncated ? ['status-truncated'] : []),
+        ...(sensitive.count > AUDIT_LIMITS.sensitivePaths ? ['sensitive-limit-exceeded'] : []),
+      ],
     }
-    : await readBoundedPatch(runGit, statPath, workspacePath, baseHead, sensitivePaths, untrackedPaths);
+    : await readBoundedPatch(
+      runGit,
+      statPath,
+      workspacePath,
+      baseHead,
+      sensitivePaths,
+      untrackedPaths,
+      untrackedListTruncated,
+    );
+
+  const patchIncompleteReasons = [...new Set([
+    ...(patch.incompleteReasons ?? []),
+    ...(status.truncated ? ['status-truncated'] : []),
+    ...(status.total > files.length ? ['file-list-truncated'] : []),
+    ...(sensitive.count > 0 ? ['sensitive-content-withheld'] : []),
+  ])];
 
   return {
     // Which fixed commit this evidence is measured against.
@@ -746,30 +904,11 @@ export async function captureDiff(deps, workspacePath, baseline) {
     patchText: patch.text,
     patchTruncated: patch.truncated,
     patchBytes: Buffer.byteLength(patch.text, 'utf8'),
+    ...(patch.omittedUntrackedCount > 0 ? {
+      omittedUntracked: patch.omittedUntracked,
+      omittedUntrackedCount: patch.omittedUntrackedCount,
+    } : {}),
+    ...(patchIncompleteReasons.length > 0 ? { patchIncompleteReasons } : {}),
     capturedAt: Date.now(),
   };
-}
-
-/**
- * Verify that a worktree isolation request can be honoured.
- *
- * Worktree isolation needs a committed repository; when that is not the case
- * the request is refused. Silently falling back to shared isolation would
- * execute a job with weaker isolation than the operator asked for.
- * @param {object} deps - `runGit` runner.
- * @param {string} workspacePath - resolved workspace path.
- * @returns {Promise<object>} facts, or a refusal.
- */
-export async function assertWorktreeCapable(deps, workspacePath) {
-  const facts = await probeRepository(deps.runGit, workspacePath);
-  if (!facts.git) {
-    throw new AuditError(AUDIT_CODES.gitUnavailable, 'worktree isolation requires git', {});
-  }
-  if (!facts.repository) {
-    throw new AuditError(AUDIT_CODES.notRepository, 'worktree isolation requires a git work tree', {});
-  }
-  if (!facts.hasCommits) {
-    throw new AuditError(AUDIT_CODES.noCommits, 'worktree isolation requires at least one commit', {});
-  }
-  return facts;
 }

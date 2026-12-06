@@ -27,7 +27,6 @@ import { SessionStore } from '../src/runtime/session-placement.js';
 import { configureDelegatedSession } from '../src/runtime/sandbox.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-plane.js';
 import { USER_PLANE_PREFIX, wrapUserPlaneRoutes } from '../src/http/user-plane.js';
 import { LATEST_PROTOCOL_VERSION, createMcpServer } from '../src/mcp/server.js';
@@ -54,6 +53,7 @@ function fakeGitClean() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.40.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/feature.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '3\t1\tsrc/feature.js\u0000', code: 0 };
@@ -108,7 +108,6 @@ async function createFullHarness(options = {}) {
     policyServices: () => services,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth: new AuthorizationRegistry(),
     locks: new WorkspaceLocks(),
     runGit: fakeGitClean(),
     providerRegistry: {
@@ -119,7 +118,6 @@ async function createFullHarness(options = {}) {
     history,
     plans,
     delegationEnabled: options.delegationEnabled ?? true,
-    authorizationMode: 'switch',
     logger: { info() {}, warn() {} },
   });
 

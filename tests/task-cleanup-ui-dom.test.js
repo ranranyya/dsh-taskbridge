@@ -17,7 +17,7 @@
 //      re-reads the list through the normal refresh;
 //   6. a refused batch is reported as a failure with nothing removed, and the page
 //      re-reads rather than pretending the rows went away;
-//   7. the status shortcuts and the three linked-cleanup ticks narrow and widen the
+//   7. the status shortcuts and the linked-cleanup ticks narrow and widen the
 //      same selection, and the request carries a flag only when it was ticked;
 //   8. the residual sweep is its own explicit request to its own route.
 
@@ -180,8 +180,6 @@ async function makeStore(options = {}) {
           orphanSessionsForgotten: 1,
           cleaned: {
             archivedSessionIds: ['sess-orphan-1'],
-            removedWorktreePaths: ['C:\\worktrees\\task-orphan-1234abcd'],
-            removedWorkspaceIds: ['ws-orphan-temp'],
           },
           retained: { sourceFiles: true },
         });
@@ -456,11 +454,11 @@ test('DOM cleanup: a preset fills the selection, the linked ticks widen it, and 
     );
     assert.equal(calls.cleanup.length, 0, 'choosing a shortcut sends nothing');
 
-    // 2. Narrow back to one single-round chain, then tick all three linked choices.
+    // 2. Narrow back to one single-round chain, then tick both linked choices.
     await page.click(page.root.querySelector('[data-dshdg-cleanup-preset="failed-cancelled"]'));
     const options = page.all('[data-dshdg-cleanup-opt]').map((input) => input.getAttribute('data-dshdg-cleanup-opt'));
-    assert.deepEqual(options.sort(), ['archiveSessions', 'cleanPlans', 'removeWorktrees']);
-    for (const flag of ['archiveSessions', 'removeWorktrees', 'cleanPlans']) {
+    assert.deepEqual(options.sort(), ['archiveSessions', 'cleanPlans']);
+    for (const flag of ['archiveSessions', 'cleanPlans']) {
       const box = page.root.querySelector(`[data-dshdg-cleanup-opt="${flag}"]`);
       assert.equal(box.checked, false, `${flag} starts unticked: linked deletion is opt-in`);
       await page.toggle(box);
@@ -473,24 +471,22 @@ test('DOM cleanup: a preset fills the selection, the linked ticks widen it, and 
     const dialog = page.text('[data-dshdg-cleanup-confirm-dialog]');
     assert.match(dialog, /确认永久删除 1 条执行链、共 1 轮/u);
     assert.match(dialog, /归档对应的 DSH 派工对话/u);
-    assert.match(dialog, /删除隔离任务的工作树目录与临时工作区/u);
-    assert.match(dialog, /共享工作区绝不删除/u);
     assert.match(dialog, /清理已无关联任务的空规划节点/u);
+    assert.match(dialog, /主项目源文件与共享工作区不会被删除/u);
 
-    // 4. One request, carrying the chains and exactly those three booleans.
+    // 4. One request, carrying the chains and exactly those two booleans.
     await page.click(page.root.querySelector('[data-dshdg-cleanup-confirm]'));
     assert.deepEqual(calls.cleanup, [{
       confirm: true,
       chains: [{ chainId: 'task-missing-plan', taskIds: ['task-missing-plan'] }],
       archiveSessions: true,
-      removeWorktrees: true,
       cleanPlans: true,
     }]);
     // The mode closed on success and the linked choices reset, so a second batch can
     // never inherit an irreversible choice by accident.
     assert.equal(page.all('[data-dshdg-cleanup-check]').length, 0);
     await page.click(page.root.querySelector('[data-dshdg-cleanup-toggle]'));
-    for (const flag of ['archiveSessions', 'removeWorktrees', 'cleanPlans']) {
+    for (const flag of ['archiveSessions', 'cleanPlans']) {
       assert.equal(page.root.querySelector(`[data-dshdg-cleanup-opt="${flag}"]`).checked, false, `${flag} was reset`);
     }
 
@@ -517,23 +513,21 @@ test('DOM cleanup: the residual sweep is one explicit request to its own route',
 
     const sweep = page.root.querySelector('[data-dshdg-cleanup-orphans]');
     assert.ok(sweep !== null, 'the residual sweep is offered beside the cleanup action');
-    assert.match(sweep.textContent, /清理残留工作区与对话/u);
+    assert.match(sweep.textContent, /清理残留派工对话/u);
     assert.match(sweep.getAttribute('title') ?? '', /绝不触碰共享工作区与源码/u);
     assert.equal(calls.cleanupOrphans.length, 0, 'opening the page sweeps nothing');
 
     await page.click(sweep);
 
-    // Exactly one POST, to the orphan route, carrying the two opt-out flags as `true`.
+    // Exactly one POST, to the orphan route, carrying archiveSessions as `true`.
     assert.equal(calls.cleanupOrphans.length, 1);
-    assert.deepEqual(calls.cleanupOrphans[0], { confirm: true, archiveSessions: true, removeWorktrees: true });
+    assert.deepEqual(calls.cleanupOrphans[0], { confirm: true, archiveSessions: true });
     assert.deepEqual(calls.cleanup, [], 'the residual sweep never uses the record-cleanup route');
 
     // The outcome is stated from the host's counts, and the list is re-read.
     const notices = store.getSnapshot().notices.map((notice) => notice.text).join('\n');
     assert.match(notices, /已完成残留清理/u);
     assert.match(notices, /归档 1 个已删记录的派工对话/u);
-    assert.match(notices, /清理 1 个残留隔离工作树/u);
-    assert.match(notices, /移除 1 个临时工作区/u);
     assert.match(notices, /主项目源文件与共享工作区均未删除/u);
     assert.ok(calls.listTasks > readsBefore, 'a sweep re-reads the task list');
   } finally {

@@ -29,7 +29,6 @@ import { join } from 'node:path';
 
 import { LlmRuntime } from '@deepseek-ai/dsh-llm';
 
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { SettingsService } from '../src/config/settings.js';
 import { JobEngine, JOB_CODES, TASK_STATES } from '../src/jobs/engine.js';
 import { createOpenAiAdapter } from '../src/model/openai-adapter.js';
@@ -173,6 +172,7 @@ function engineGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '1\t0\tsrc/a.js\u0000', code: 0 };
@@ -304,7 +304,6 @@ async function engineWire(options = {}) {  const wired = wire();
   const workspace = await realpath(await mkdir(join(dir, 'workspace'), { recursive: true }).then(() => join(dir, 'workspace')));
   const settings = new SettingsService(join(dir, 'data'));
   await settings.replace(settingsDocument([workbuddy()]));
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   const agents = fakeAgents();
   // A worker run is placed in a Workspace and drives the agent the session
@@ -327,7 +326,6 @@ async function engineWire(options = {}) {  const wired = wire();
     policyServices: () => policyServices,
     llm: options.llm ?? wired.llm,
     settings,
-    auth,
     locks,
     runGit: engineGit(),
     providerRegistry: options.providerRegistry ?? wired.registry,
@@ -335,19 +333,14 @@ async function engineWire(options = {}) {  const wired = wire();
     // registration, which is a different code path. A case that is specifically
     // about the registry's own `ensure` omits it with `useRouteSeam: false`.
     ensureRoutes: wired.ensureRoutes,
+    delegationEnabled: true,
     logger: { info() {}, warn() {} },
   };
   if (options.useRouteSeam === false) delete deps.ensureRoutes;
   const engine = new JobEngine(deps);
 
-  /**
-   * Issue a connection and a grant covering this harness's workspace.
-   * @returns {{ connectionId: string, grantId: string }} authorization.
-   */
   function authorize() {
-    const connection = auth.issueConnection({ label: 'codex' });
-    const grant = auth.issueGrant(connection.connectionId, { kind: 'task', workspacePath: workspace, ttlSeconds: 600 });
-    return { connectionId: connection.connectionId, grantId: grant.grantId };
+    return { connectionId: 'local-mcp' };
   }
 
   return {
@@ -355,7 +348,6 @@ async function engineWire(options = {}) {  const wired = wire();
     dir,
     workspace,
     settings,
-    auth,
     engine,
     // The harness's `agents` is the carrier of the gated turns, which for a
     // PLACED run is the session controller's resolved-agent side. Tests read
@@ -791,7 +783,6 @@ test('a native-only configuration passes a real engine preflight without refusin
   const settings = new SettingsService(join(dir, 'data'));
   const document = settingsDocument([nativeWorkbuddy()]);
   await settings.replace(document);
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   const workspace = await realpath(await mkdir(join(dir, 'workspace'), { recursive: true }).then(() => join(dir, 'workspace')));
   // The native route is owned by the harness, so DSH has to have registered it:
@@ -817,19 +808,16 @@ test('a native-only configuration passes a real engine preflight without refusin
     policyServices: () => policyServices,
     llm: wired.llm,
     settings,
-    auth,
     locks,
     runGit: engineGit(),
     providerRegistry: wired.registry,
     ensureRoutes: wired.ensureRoutes,
+    delegationEnabled: true,
     logger: { info() {}, warn() {} },
   });
   try {
-    const connection = auth.issueConnection({ label: 'codex' });
-    const grant = auth.issueGrant(connection.connectionId, { kind: 'task', workspacePath: workspace, ttlSeconds: 600 });
     const started = await engine.start({
-      connectionId: connection.connectionId,
-      grantId: grant.grantId,
+      connectionId: 'local-mcp',
       workspacePath: workspace,
       prompt: 'go',
     });
@@ -961,11 +949,8 @@ test('a second job on the same configuration is admitted while the first runs', 
     // A second workspace, because the workspace lease is the one thing that must
     // still refuse two jobs at once; the provider set is what must be shared.
     const other = await realpath(await mkdir(join(h.dir, 'second'), { recursive: true }).then(() => join(h.dir, 'second')));
-    const secondConnection = h.auth.issueConnection({ label: 'codex' });
-    const secondGrant = h.auth.issueGrant(secondConnection.connectionId, { kind: 'task', workspacePath: other, ttlSeconds: 600 });
     const two = await h.engine.start({
-      connectionId: secondConnection.connectionId,
-      grantId: secondGrant.grantId,
+      connectionId: 'local-mcp',
       workspacePath: other,
       prompt: 'second',
     });
@@ -1007,12 +992,9 @@ test('a task refused for a different pinned configuration releases everything an
 
     // A second workspace, so the refusal can only come from the provider set.
     const other = await realpath(await mkdir(join(h.dir, 'second'), { recursive: true }).then(() => join(h.dir, 'second')));
-    const secondConnection = h.auth.issueConnection({ label: 'codex' });
-    const secondGrant = h.auth.issueGrant(secondConnection.connectionId, { kind: 'task', workspacePath: other, ttlSeconds: 600 });
     await assert.rejects(
       () => h.engine.start({
-        connectionId: secondConnection.connectionId,
-        grantId: secondGrant.grantId,
+        connectionId: 'local-mcp',
         workspacePath: other,
         prompt: 'second',
       }),
@@ -1093,7 +1075,6 @@ test('a timed-out preflight returns the provider set and does not block the next
   // `preflightTimeoutMs` is a construction dependency, not a stored setting.
   const document = settingsDocument([workbuddy()]);
   await settings.replace({ ...document, worker: { ...document.worker, timeoutSeconds: 30 } });
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   const workspace = await realpath(await mkdir(join(dir, 'workspace'), { recursive: true }).then(() => join(dir, 'workspace')));
   const engine = new JobEngine({
@@ -1103,19 +1084,17 @@ test('a timed-out preflight returns the provider set and does not block the next
     sessions: { async flush() {} },
     llm: wired.llm,
     settings,
-    auth,
     locks,
     runGit: engineGit(),
     providerRegistry: wired.registry,
     ensureRoutes,
+    delegationEnabled: true,
     preflightTimeoutMs: 50,
     logger: { info() {}, warn() {} },
   });
   try {
-    const connection = auth.issueConnection({ label: 'codex' });
-    const grant = auth.issueGrant(connection.connectionId, { kind: 'task', workspacePath: workspace, ttlSeconds: 600 });
     await assert.rejects(
-      () => engine.start({ connectionId: connection.connectionId, grantId: grant.grantId, workspacePath: workspace, prompt: 'go' }),
+      () => engine.start({ connectionId: 'local-mcp', workspacePath: workspace, prompt: 'go' }),
       (error) => error.code === JOB_CODES.timeout,
     );
     assert.equal(wired.registry.heldLease(), null, 'a timed-out start must return the pinned set');

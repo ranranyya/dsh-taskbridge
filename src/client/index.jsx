@@ -56,7 +56,6 @@ import {
   EFFORT_LABELS,
   EFFORT_UNSET,
   ISOLATION_LABELS,
-  ISOLATION_MODES,
   LIMITS,
   PERMISSION_DECISION_LABELS,
   PERMISSION_OUTCOME_LABELS,
@@ -86,6 +85,7 @@ import {
   isAwaitingPermission,
   isCancellable,
   executionOf,
+  WORKER_SANDBOX_LABELS,
   AGENT_TEAMS_ORIGIN_LABELS,
   hasLiveTasks,
   formatDuration,
@@ -119,7 +119,7 @@ import {
 import { injectStyles } from './styles.js';
 import {
   locateSession, resolveService, resolveUiWorkspace, resolveWorkspaces, taskSessionId,
-} from './sidebar.jsx';
+} from './session-nav.js';
 import { registerSessionRowMarker } from './workspaces-browser.jsx';
 import {
   cleanupCandidates,
@@ -133,7 +133,6 @@ import {
 } from './task-cleanup.js';
 import { projectTaskView } from './task-view.js';
 import { TaskRecordsTable } from './task-records-table.jsx';
-import { registerWorkspacesBrowser } from './workspaces-browser.jsx';
 
 /** Plugins-manager config slot this page occupies. */
 export const PLUGIN_CONFIG_SLOT = 'plugins.bundle.config';
@@ -184,47 +183,11 @@ export function apply(ctx) {
     workspaces: () => resolveWorkspaces(ctx),
   };
   ctx.effect(() => registerBundleConfiguration(ctx, navigation), 'dsh-delegate: bundle configuration');
-  // NO standalone sidebar row for task records.
-  //
-  // `registerTasksNavigation` registers TWO entries at once — the content panel on `main` AND the
-  // row on `sidebar.panellist` — so the row cannot be removed while the panel is kept by any
-  // smaller change. Both are therefore not mounted: the operator reaches the task records through
-  // the plugin's own settings page (`plugins.bundle.config` → 「任务记录」tab), which is the
-  // single, already-shipped entry point, and the sidebar keeps ONLY the host's native workspace
-  // tree (工作区 → TaskBridge → 隔离任务工作区 → 对话). The module stays exported and tested, so a
-  // later host that wants the row back needs one line, not a rewrite.
   // The TaskBridge sidebar integration. The shell's workspace region stays the HOST's: this
   // registers only the published per-row child slot (`sidebar.workspaces.session.row.action`), so
   // every native row, name, order, search box, menu and action is exactly as shipped, and a
   // dispatched conversation gains one quiet marker inside its own native row.
   ctx.effect(() => registerSessionRowMarker(ctx, { store }), 'dsh-delegate: dispatched session marker');
-}
-
-/**
- * The host's own `sidebar.workspaces` entry, when this build can reach it.
- *
- * The shell keeps the shipped registration in its slot ledger, and a lower-priority entry can
- * render that component itself instead of re-implementing (or replacing) it. What is reachable
- * depends on the host: the shipped entry exposes no component through a published contract, so
- * this returns `null` unless a host offers one. `null` is the honest answer — the section is then
- * drawn alone, and the host browser is not claimed.
- * @param {object} ctx - client context.
- * @returns {Function | null} the shipped component, or null.
- */
-export function resolveNativeWorkspaceEntry(ctx) {
-  const get = ctx !== null && typeof ctx === 'object' ? ctx.get : null;
-  if (typeof get !== 'function') return null;
-  for (const name of ['uiWorkspace', 'workspaces']) {
-    let service = null;
-    try {
-      service = get.call(ctx, name);
-    } catch {
-      service = null;
-    }
-    const entry = service?.nativeEntry ?? service?.WorkspaceBrowser ?? null;
-    if (typeof entry === 'function') return entry;
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -547,8 +510,10 @@ function EffectiveSummary({ label, effective, note }) {
         </dd>
         <dt>最大并发</dt>
         <dd>{worker.maxParallelism ?? '—'}</dd>
-        <dt>工作区隔离</dt>
+        <dt>工作区模式</dt>
         <dd>{ISOLATION_LABELS[worker.isolation] ?? worker.isolation ?? '—'}</dd>
+        <dt>Worker 沙箱权限</dt>
+        <dd>{WORKER_SANDBOX_LABELS[worker.sandboxMode] ?? '未采集到'}</dd>
         <dt>对话</dt>
         <dd>{CONVERSATION_POLICY_LABEL}</dd>
         <dt>静默监控</dt>
@@ -581,6 +546,7 @@ function PresetsCard({ store, snapshot }) {
   const [importError, setImportError] = useState('');
   const [exportCopied, setExportCopied] = useState('');
   const [overridePath, setOverridePath] = useState('');
+  const [overrideSandboxMode, setOverrideSandboxMode] = useState('');
   const [overrideJson, setOverrideJson] = useState('');
   const [overrideError, setOverrideError] = useState('');
   const [editingPath, setEditingPath] = useState('');
@@ -727,7 +693,6 @@ function PresetsCard({ store, snapshot }) {
               store.editDraft((current) => {
                 current.providers = next.providers;
                 current.worker = next.worker;
-                current.authorization = next.authorization;
                 current.projectOverrides = next.projectOverrides;
                 current.presets = next.presets;
               });
@@ -744,20 +709,22 @@ function PresetsCard({ store, snapshot }) {
       </div>
 
       <h4>项目覆盖</h4>
-      <p className="dshdg-hint">为某个绝对路径单独指定执行/审查覆盖；任务生效值会显示实际用了哪一层。</p>
+      <p className="dshdg-hint">按 Git 根目录设置。任务开始时锁定 Worker 和登记验收命令的执行权限。</p>
       {Object.keys(overrides).length === 0 ? <p className="dshdg-faint">还没有项目覆盖。</p> : (
         <div className="dshdg-list">
           {Object.entries(overrides).map(([path, block]) => (
             <div className="dshdg-item" key={path}>
               <div className="dshdg-item-head">
                 <span className="dshdg-mono">{path}</span>
+                <span>{WORKER_SANDBOX_LABELS[block.sandboxMode] ?? '继承全局'}</span>
                 <span className="dshdg-spacer" />
                 <button
                   type="button"
                   onClick={() => {
                     setEditingPath(path);
                     setOverridePath(path);
-                    setOverrideJson(`${JSON.stringify(block, null, 2)}\n`);
+                    setOverrideSandboxMode(block.sandboxMode ?? '');
+                    setOverrideJson(`${JSON.stringify(block.worker ? { worker: block.worker } : {}, null, 2)}\n`);
                     setOverrideError('');
                   }}
                 >
@@ -796,6 +763,20 @@ function PresetsCard({ store, snapshot }) {
           onChange={(event) => setOverridePath(event.target.value)}
         />
       </Field>
+      <Field label="执行权限" htmlFor="dshdg-override-sandbox-mode">
+        <select
+          id="dshdg-override-sandbox-mode"
+          value={overrideSandboxMode}
+          onChange={(event) => setOverrideSandboxMode(event.target.value)}
+        >
+          <option value="">继承全局</option>
+          <option value="workspace-write">工作区写入</option>
+          <option value="danger-full-access">完全权限</option>
+        </select>
+        {overrideSandboxMode === 'danger-full-access' && (
+          <p className="dshdg-hint">Worker 和验收命令可以使用当前登录账户的文件和网络权限。仅用于信任的项目。</p>
+        )}
+      </Field>
       <Field
         label="执行覆盖内容（JSON）"
         htmlFor="dshdg-override-json"
@@ -820,28 +801,36 @@ function PresetsCard({ store, snapshot }) {
               setOverrideError(`无法解析：${String(error?.message ?? error).slice(0, 160)}`);
               return;
             }
+            if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              setOverrideError('执行覆盖内容必须是 JSON 对象。');
+              return;
+            }
             const unknown = Object.keys(parsed).filter((key) => key !== 'worker');
             if (unknown.length > 0) {
               setOverrideError(`不支持的字段：${unknown.join('、')}`);
               return;
             }
             setOverrideError('');
-            const path = overridePath.trim().replace(/[\\/]+$/, '');
+            const path = overridePath.trim();
             store.editDraft((current) => {
               const copy = { ...current.projectOverrides };
               if (editingPath !== '' && editingPath !== path) delete copy[editingPath];
-              copy[path] = parsed;
+              copy[path] = {
+                ...parsed,
+                ...(overrideSandboxMode === '' ? {} : { sandboxMode: overrideSandboxMode }),
+              };
               current.projectOverrides = copy;
             });
             setEditingPath('');
             setOverrideJson('');
             setOverridePath('');
+            setOverrideSandboxMode('');
           }}
         >
           {editingPath === '' ? '添加覆盖' : '保存覆盖'}
         </button>
         {editingPath === '' ? null : (
-          <button type="button" onClick={() => { setEditingPath(''); setOverrideJson(''); setOverridePath(''); setOverrideError(''); }}>
+          <button type="button" onClick={() => { setEditingPath(''); setOverrideJson(''); setOverridePath(''); setOverrideError(''); setOverrideSandboxMode(''); }}>
             取消编辑
           </button>
         )}
@@ -1120,9 +1109,13 @@ function ExecutionPanel({ store, snapshot }) {
   // There is no conversation-mode control any more: the policy is per submission
   // (new by default, continue only the task named by `continueFromTaskId`), so the
   // panel states it instead of offering a setting that no longer exists.
-  // Global preview only: which project a task will run in is decided at submit
-  // time, so previewing against an arbitrary override key would be a guess.
-  const preview = draft === null ? null : previewEffective(draft, null);
+  const projectPath = snapshot.catalogProjectPath ?? null;
+  const projectPaths = new Set([
+    ...Object.keys(draft?.projectOverrides ?? {}),
+    ...Object.keys(snapshot.settings?.projectOverrides ?? {}),
+  ]);
+  if (projectPath !== null) projectPaths.add(projectPath);
+  const preview = draft === null ? null : previewEffective(draft, projectPath);
   const served = snapshot.catalog?.effective ?? null;
   if (draft === null) return <p className="dshdg-faint">正在读取设置…</p>;
   return (
@@ -1148,25 +1141,15 @@ function ExecutionPanel({ store, snapshot }) {
           value={worker.maxParallelism}
           min={LIMITS.maxParallelismMin}
           max={LIMITS.maxParallelismMax}
-          hint={`${LIMITS.maxParallelismMin}–${LIMITS.maxParallelismMax}，超出会被拒绝而不是自动调整。限制的是本插件同时接纳的派工数：按到达顺序争取名额，超出会被拒绝而不是排队；准备中、运行中和等待授权的任务都算占用，执行器确认结束后才让位。每个独立工作包各占一个名额；同一来源的隔离任务可开成独立会话并行，共享目录一次只跑一个；智能体协作的子智能体只在会话内部，不计入名额。`}
+          hint={`${LIMITS.maxParallelismMin}–${LIMITS.maxParallelismMax}，超出会被拒绝而不是自动调整。限制的是本插件同时接纳的派工数：按到达顺序争取名额，超出会被拒绝而不是排队；准备中、运行中和等待授权的任务都算占用，执行器确认结束后才让位。每个独立工作包各占一个名额；同一工作区一次只跑一个任务（串行互斥），不同工作区可在名额内并行；智能体协作的子智能体只在会话内部，不计入名额。`}
           onChange={(value) => {
             store.editDraft((current) => { current.worker.maxParallelism = value; });
           }}
         />
-        <Field label="工作区隔离" htmlFor="dshdg-worker-isolation" hint="默认独立工作树；共享工作区需要你明确选择。两种模式均要求目标目录为已初始化且至少有 1 次 commit 的 Git 仓库根目录。">
-          <select
-            id="dshdg-worker-isolation"
-            value={worker.isolation ?? ISOLATION_MODES[0]}
-            onChange={(event) => {
-              // A SELECT is one discrete decision: save it at once instead of waiting
-              // for the text debounce.
-              store.editDraft((current) => { current.worker.isolation = event.target.value; }, { immediate: true });
-            }}
-          >
-            {ISOLATION_MODES.map((mode) => (
-              <option key={mode} value={mode}>{ISOLATION_LABELS[mode]}</option>
-            ))}
-          </select>
+        <Field label="工作区模式" htmlFor="dshdg-worker-isolation" hint="固定为共享工作区：任务直接在授权的 Git 仓库根目录执行（要求已初始化且至少有 1 次 commit），同一工作区串行互斥。">
+          <p id="dshdg-worker-isolation" className="dshdg-hint">
+            {ISOLATION_LABELS.shared}
+          </p>
         </Field>
         <Field
           label="对话"
@@ -1189,8 +1172,31 @@ function ExecutionPanel({ store, snapshot }) {
       <p className="dshdg-hint">
         目录级的「复用上一对话」设置已移除：它曾经让同目录的第二个任务自动接续上一次会话，现在不会发生。
         需要续接时由派工方在 <code>delegate_submit</code> 里带上 <code>continueFromTaskId</code>，
-        指向要继续的那条任务历史；隔离工作树的跟进任务必须回到同一棵工作树，否则会被拒绝。
+        指向要继续的那条任务历史。
       </p>
+      <Field label="全局 Worker 沙箱权限" htmlFor="dshdg-worker-sandbox-mode">
+        <select
+          id="dshdg-worker-sandbox-mode"
+          value={executionOf(snapshot.settings).sandboxMode}
+          disabled={snapshot.loading.save === true || snapshot.loading.execution === true}
+          onChange={(event) => { void store.executionSettings.setSandboxMode(event.target.value); }}
+        >
+          <option value="danger-full-access">完全权限（默认）</option>
+          <option value="workspace-write">工作区写入</option>
+        </select>
+      </Field>
+      {projectPaths.size > 0 && (
+        <Field label="查看项目生效设置" htmlFor="dshdg-effective-project">
+          <select
+            id="dshdg-effective-project"
+            value={projectPath ?? ''}
+            onChange={(event) => { void store.loadCatalog(event.target.value || null); }}
+          >
+            <option value="">全局设置</option>
+            {[...projectPaths].map((path) => <option value={path} key={path}>{path}</option>)}
+          </select>
+        </Field>
+      )}
       {preview === null ? null : (
         <EffectiveSummary
           label="保存后生效（当前草稿预览）"
@@ -1202,6 +1208,22 @@ function ExecutionPanel({ store, snapshot }) {
       )}
       <MonitoringCard store={store} snapshot={snapshot} />
       <AgentTeamsCard store={store} snapshot={snapshot} />
+      <div className="dshdg-card">
+        <label className="dshdg-row" htmlFor="dshdg-auto-approve-full-access">
+          <input
+            id="dshdg-auto-approve-full-access"
+            type="checkbox"
+            checked={executionOf(snapshot.settings).autoApproveFullAccess === true}
+            disabled={snapshot.loading.save === true || snapshot.loading.execution === true}
+            onChange={(event) => { void store.executionSettings.setAutoApproveFullAccess(event.target.checked); }}
+          />
+          <span>自动放行工作区写入模式的单次提权</span>
+        </label>
+        <p className="dshdg-hint">
+          默认开启。工作区写入模式下，符合权限策略的常规构建和测试可单次获得完全权限。
+          原生复核拒绝由派工方逐次确认。
+        </p>
+      </div>
       {served === null ? (
         <p className="dshdg-faint">宿主尚未回报实际生效值（模型目录不可用或尚未加载）。</p>
       ) : (
@@ -1377,6 +1399,62 @@ function OpenTaskSession({ store, taskId }) {
   );
 }
 
+function TaskVerification({ store, task }) {
+  const [running, setRunning] = useState(false);
+  const [feedback, setFeedback] = useState(null);
+  const verification = task.execution?.verification;
+  const pending = task.state === 'awaiting-host-verification';
+  const plan = verification?.hostVerification?.plan;
+  const candidate = task.diff?.candidate?.digest;
+  if (!pending && verification?.source !== 'host'
+    && !verification?.checks?.some((check) => check.sandboxEnforcement === 'partial')) return null;
+
+  async function verify() {
+    setRunning(true);
+    setFeedback(null);
+    try {
+      const result = await store.verifyOnHost(task.taskId, candidate);
+      if (result.status === 'stale') setFeedback('复验期间候选或检查输入发生变化。');
+      if (result.status === 'blocked') setFeedback('宿主复验仍受阻，原因见检查结果。');
+    } catch (error) {
+      setFeedback(describeError(error));
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <div className="dshdg-card" data-dshdg-host-verification="">
+      <h4>登记验收</h4>
+      {(verification?.checks ?? []).map((check, index) => (
+        <p key={index}>
+          <code>{check.command}</code>{' · '}
+          {check.status === 'passed' ? '通过' : check.status === 'failed' ? '失败' : '受阻'}
+          {Number.isInteger(check.passed) ? ' · 通过 ' + check.passed + ' 项' : ''}
+          {check.sandboxEnforcement === 'partial' ? ' · 部分隔离' : ''}
+          {check.diagnostic ? ' · ' + check.diagnostic : ''}
+        </p>
+      ))}
+      {pending && Array.isArray(plan) && candidate ? (
+        <>
+          <p>确认后，以下登记检查会在 DSH Desktop 当前用户权限下运行。</p>
+          <p className="dshdg-mono">{task.executionWorkspacePath}</p>
+          <p className="dshdg-mono">{candidate}</p>
+          <ul>
+            {plan.map((check, index) => (
+              <li key={index}><code>{JSON.stringify(check.argv)}</code>{' · '}{check.cwd}</li>
+            ))}
+          </ul>
+          <button type="button" disabled={running} onClick={() => { void verify(); }}>
+            {running ? '正在复验…' : '确认运行宿主复验'}
+          </button>
+        </>
+      ) : null}
+      {feedback ? <p role="status">{feedback}</p> : null}
+    </div>
+  );
+}
+
 /**
  * One task's details: effective config, diff, evidence, usage, review outcome.
  * @param {object} props - `store`, `task`.
@@ -1427,6 +1505,7 @@ function TaskDetail({ store, task }) {
       </div>
       <p className="dshdg-muted">{outcome.note}</p>
       <OpenTaskSession key={task.taskId} store={store} taskId={task.taskId} />
+      <TaskVerification key={'verification-' + task.taskId} store={store} task={task} />
 
       <div className="dshdg-card" data-dshdg-task-progress="">
         <h4>进展</h4>
@@ -1562,16 +1641,16 @@ function TaskDetail({ store, task }) {
                 {`${entry.requestId} · ${entry.toolName ?? '—'} · `
                   + `${PERMISSION_STATE_LABELS[entry.state] ?? entry.state ?? '—'} · `
                   + `${PERMISSION_OUTCOME_LABELS[entry.outcome] ?? entry.outcome ?? '—'}`
-                  + `${entry.decidedBy === 'commander' ? ` · ${PERMISSION_DECISION_LABELS[entry.outcome === 'allowed-once' ? 'allow-once' : 'reject'] ?? '宿主端'}` : ''}`}
+                  + `${entry.decidedBy === 'commander' ? ` · ${PERMISSION_DECISION_LABELS[entry.outcome === 'allowed-once' ? 'allow-once' : 'reject'] ?? '宿主端'}` : ''}`
+                  + `${entry.decidedBy === 'policy-auto-full-access' ? ' · TaskBridge 自动放行' : ''}`}
               </li>
             ))}
           </ul>
         </>
       )}
       <p className="dshdg-hint">
-        逐次授权只覆盖当前调用。后续调用如需扩大权限，须重新核对参数并审批。它不能创建或扩大任何跨任务或长期有效的授权（“长期有效”指跨会话持久的授权），不能修改设置、凭据、本机调用开关、提供方、模型或隔离方式；
-        工作进程的常规沙箱权限始终保持 workspace-write。此界面不提供手工批准按钮，决定由宿主端通过
-        delegate_permission_decide 作出。
+        单次授权仅覆盖记录中的调用。TaskBridge 按执行设置自动放行符合条件的完全权限申请，并在这里保留记录。
+        需要逐次审批时，由派工方通过 <code>delegate_permission_decide</code> 处理。
       </p>
 
       <p className="dshdg-hint">
@@ -1600,8 +1679,6 @@ function useTaskAutoRefresh({ store, snapshot }) {
   const [refreshError, setRefreshError] = useState(null);
 
   useEffect(() => {
-    // The SAME loop the sidebar view uses: one policy for every surface showing the
-    // shared task records, so neither can miss a task dispatched from outside.
     return startRecordsReadLoop({
       store,
       readState: () => latest.current,
@@ -2006,7 +2083,6 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
   const [cleanupConfirm, setCleanupConfirm] = useState(false);
   const [cleanupOptions, setCleanupOptions] = useState({
     archiveSessions: false,
-    removeWorktrees: false,
     cleanPlans: false,
   });
   if (view === null) {
@@ -2073,7 +2149,7 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
   function leaveCleanup() {
     setCleanupMode(false);
     clearSelection();
-    setCleanupOptions({ archiveSessions: false, removeWorktrees: false, cleanPlans: false });
+    setCleanupOptions({ archiveSessions: false, cleanPlans: false });
   }
   function onToggleChain(candidate) {
     setCleanupSelection((old) => toggleCleanupSelection(old, withSelectionState(candidate, old[candidate.chainId])));
@@ -2146,10 +2222,10 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
             type="button"
             data-dshdg-cleanup-orphans=""
             disabled={orphanSweepBusy || cleanupBusy}
-            title="扫描并清理任务记录已删除后残留的隔离工作树目录、DSH 临时工作区及已删记录对应的派工对话（绝不触碰共享工作区与源码）"
+            title="归档任务记录已删除的派工对话（绝不触碰共享工作区与源码）"
             onClick={() => { void runOrphanSweep(); }}
           >
-            {orphanSweepBusy ? '正在清理残留…' : '清理残留工作区与对话'}
+            {orphanSweepBusy ? '正在清理残留…' : '清理残留派工对话'}
           </button>
         ) : null}
         {canCleanup ? (
@@ -2246,17 +2322,7 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
                 disabled={cleanupBusy}
                 onChange={() => toggleCleanupOption('archiveSessions')}
               />
-              <span>同时归档对应的 DSH 派工对话（共享与隔离模式均适用，不影响你自己的普通对话）</span>
-            </label>
-            <label className="dshdg-check">
-              <input
-                type="checkbox"
-                data-dshdg-cleanup-opt="removeWorktrees"
-                checked={cleanupOptions.removeWorktrees}
-                disabled={cleanupBusy}
-                onChange={() => toggleCleanupOption('removeWorktrees')}
-              />
-              <span>同时删除隔离任务的工作树目录与 DSH 临时工作区（仅作用于独立工作树，绝不删除共享工作区与源文件）</span>
+              <span>同时归档对应的 DSH 派工对话（不影响你自己的普通对话）</span>
             </label>
             <label className="dshdg-check">
               <input
@@ -2363,10 +2429,10 @@ function emptyPlanRow(overrides = {}) {
  *   * success reads the records back through the normal refresh, so nothing here
  *     invents ids, order or statuses;
  *   * it never dispatches, authorizes or approves execution — the text says so.
- * @param {object} props - `store`, `snapshot`, `view`.
+ * @param {object} props - `createPlans`, `snapshot`, `view`.
  * @returns {object} the form.
  */
-function PlanCreateForm({ store, snapshot, view }) {
+function PlanCreateForm({ createPlans, snapshot, view }) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(() => ({
     title: '',
@@ -2432,7 +2498,7 @@ function PlanCreateForm({ store, snapshot, view }) {
     const request = planCreateRequest(draft);
     setProblems(request.problems);
     if (request.problems.length > 0) return;
-    const outcome = await store.createPlans(request.body);
+    const outcome = await createPlans(request.body);
     if (outcome?.ok !== true) return;
     // ONLY a confirmed create clears the form. A refusal keeps everything, so the
     // operator fixes the one field the host objected to instead of retyping a batch.
@@ -2700,7 +2766,7 @@ function TasksPanel({ store, snapshot }) {
         </div>
       )}
       <TaskTreePanel store={store} snapshot={snapshot} onOpen={openTask} />
-      <PlanCreateForm store={store} snapshot={snapshot} view={treeView} />
+      <PlanCreateForm createPlans={store.createPlans} snapshot={snapshot} view={treeView} />
       {flatOnly && tasks.length === 0 ? <p className="dshdg-faint">还没有任务记录。</p> : null}
       {flatOnly ? (
         <div className="dshdg-list" data-dshdg-flat-list="">
@@ -2825,6 +2891,8 @@ function CodexPanel({ store, snapshot }) {
       <p className="dshdg-muted">
         {'点下面的按钮，把原生技能 '}
         <span className="dshdg-mono">skills/dsh-taskbridge/SKILL.md</span>
+        {' 及同目录规则附页 '}
+        <span className="dshdg-mono">rules-reference-*.md</span>
         {' 装进 Codex 目录，并在 Codex 的 '}
         <span className="dshdg-mono">config.toml</span>
         {' 里登记本插件的 stdio MCP 服务（全套 11 个 delegate_* 工具：delegate_status / delegate_preflight / delegate_plan / delegate_submit / delegate_wait / delegate_permission_decide / delegate_question_answer / delegate_result / delegate_review / delegate_cancel / delegate_metrics）。'
@@ -2923,7 +2991,13 @@ function AntigravityPanel({ store, snapshot }) {
         <span className="dshdg-mono">plugin.json</span>
         {'、按需加载的 '}
         <span className="dshdg-mono">skills/dsh-taskbridge/SKILL.md</span>
-        {'、后台派工子智能体 '}
+        {'、只读后台等待与控制包装（'}
+        <span className="dshdg-mono">bin/wait.*</span>
+        {' / '}
+        <span className="dshdg-mono">bin/control.*</span>
+        {'）、托管预审工作流 '}
+        <span className="dshdg-mono">workflows/taskbridge-review.py</span>
+        {'、兜底子智能体 '}
         <span className="dshdg-mono">agents/dsh-taskbridge.md</span>
         {' 以及插件内独立 '}
         <span className="dshdg-mono">mcp_config.json</span>
@@ -2974,8 +3048,8 @@ function AntigravityPanel({ store, snapshot }) {
       )}
       <p className="dshdg-hint">
         {'安装后 Antigravity 会自动发现插件（或在重启 / 新开对话后加载新的 MCP 工具与技能）。'
-          + '你可以在 Antigravity 对话中通过 @dsh-taskbridge 或明确要求“交给 DSH 执行”触发派工，也可由主智能体通过后台子智能体并行盯梢多个独立隔离任务。'
-          + '本页不会替你打开顶部的本机调用开关；被你手动编辑过的 SKILL.md、子智能体或 MCP 配置会被保留并报告，不会被覆盖或删除。'}
+          + '你可以在 Antigravity 对话中直接说明“用 TaskBridge 交给 DSH 执行”（自动按需加载技能），或输入 @ 选择 @[plugin:dsh-taskbridge] 触发派工：默认由主控直调 MCP 并挂只读 CLI 后台零 Token 等待（无终端权限时回退轻量后台子智能体，多阶段托管可按需启用预审工作流）。'
+          + '本页不会替你打开顶部的本机调用开关；被你手动编辑过的 SKILL.md、工作流、包装脚本、子智能体或 MCP 配置会被保留并报告，不会被覆盖或删除。'}
       </p>
     </section>
   );
@@ -3139,26 +3213,12 @@ export {
 
 
 /**
- * Re-exported so a consumer (and `lib/client.d.ts`) reaches the native navigation through the
- * one module the bundle exports, rather than a second module identity.
- *
- * `registerTasksNavigation` is kept even though `apply` no longer mounts it: it is a published
- * helper of this bundle (and `lib/client.d.ts` declares it), and a host or a future build may
- * still mount the record panel itself. The task records are reached from the plugin's own
- * settings page (`plugins.bundle.config` → 「任务记录」), not from a sidebar row.
+ * Session navigation helpers used by the Settings page's 「任务记录」 tab.
  */
 export {
-  MAIN_SLOT,
-  SIDEBAR_PANEL_SLOT,
-  TASKS_NAV_KEY,
-  TASKS_NAV_LABEL,
-  archivedSourceNote,
-  groupTitle,
+  hostService,
   knownSessionIds,
   locateSession,
-  navViewModel,
-  projectLabel,
-  registerTasksNavigation,
   resolveService,
   resolveUiWorkspace,
   resolveWorkspaces,
@@ -3166,47 +3226,17 @@ export {
   shortSessionId,
   taskSessionId,
   workspacesSnapshot,
-  TaskbridgeNavPanel,
-  TaskbridgeSidebarIcon,
-} from './sidebar.jsx';
+} from './session-nav.js';
 
 /**
- * The TaskBridge sidebar integration and its pure view model.
- *
- * Re-exported for the same reason as the navigation above: one module identity, so a consumer
- * and `lib/client.d.ts` reach the same functions. `registerSessionRowMarker` is the ONLY thing
- * this bundle registers inside the shell's workspace area — a per-row marker in the host's own
- * published child slot. The parent slot stays the host's.
+ * Per-row dispatched-session marker registered into the host's published child slot.
  */
 export {
   DispatchedSessionMarker,
   SESSION_ROW_ACTION_ID,
   SESSION_ROW_ACTION_ORDER,
   SESSION_ROW_ACTION_SLOT,
-  TaskbridgeGrouping,
-  WORKSPACES_PRIORITY,
-  WORKSPACES_SLOT,
-  WORKSPACE_VIEWS,
-  askConfirm,
-  askText,
   dispatchProof,
-  hostService,
   loadSessionMap,
   registerSessionRowMarker,
-  registerWorkspacesBrowser,
-  shortId,
-  stableSnapshot,
-  workspacesViewMode,
 } from './workspaces-browser.jsx';
-export {
-  GROUP_KINDS,
-  identityRows,
-  isManagedRootPath,
-  projectNameOf,
-  readWorkspacesSnapshot,
-  sessionIndex,
-  sessionTitles,
-  sourcePathKey,
-  workspaceGroups,
-  workspaceItems,
-} from './workspace-groups.js';

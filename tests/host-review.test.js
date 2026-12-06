@@ -17,7 +17,6 @@ import { JobEngine, JOB_CODES, TASK_STATES } from '../src/jobs/engine.js';
 import { HistoryStore } from '../src/jobs/history.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { createExecutionHandler } from '../src/http/execution-plane.js';
 import { mockRequest, mockResponse } from './helpers/node-http-mocks.js';
 import { createMcpServer, MAX_REVIEW_NOTE_CHARS, MAX_TASK_DESCRIPTION_CHARS } from '../src/mcp/server.js';
@@ -46,6 +45,7 @@ function reviewGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -98,7 +98,6 @@ async function harness(options = {}) {
     policyServices: () => services,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth: new AuthorizationRegistry(),
     locks: new WorkspaceLocks(),
     runGit: reviewGit(),
     providerRegistry: {
@@ -108,7 +107,6 @@ async function harness(options = {}) {
     },
     history,
     delegationEnabled: true,
-    authorizationMode: 'switch',
     logger: { info() {}, warn() {} },
   });
   return {
@@ -252,7 +250,7 @@ test('a running task is refused, and can be reviewed once it actually finishes',
     record.native.settled = true;
 
     // A task that is not in the review state at all is refused for its own reason.
-    const failedTask = h.engine.createTask('x', 'switch');
+    const failedTask = h.engine.createTask('x');
     failedTask.connectionId = 'local-mcp';
     failedTask.state = TASK_STATES.failed;
     h.engine.tasks.set(failedTask.taskId, failedTask);
@@ -628,9 +626,8 @@ test('the MCP catalog advertises delegate_review with a closed schema, and its r
   assert.ok(review !== undefined, 'delegate_review must be advertised');
   assert.deepEqual(
     Object.keys(review.inputSchema.properties).sort(),
-    ['applyToSource', 'completionSummary', 'decision', 'note', 'receiptOnly', 'taskId'],
+    ['candidate', 'completionSummary', 'decision', 'note', 'receiptOnly', 'taskId'],
   );
-  assert.equal(review.inputSchema.properties.applyToSource.type, 'boolean');
   assert.equal(review.inputSchema.properties.receiptOnly.type, 'boolean');
   assert.deepEqual(review.inputSchema.required, ['taskId', 'decision', 'note']);
   assert.equal(review.inputSchema.additionalProperties, false);
@@ -722,34 +719,6 @@ test('receipt-only host review sends the same write and returns the current pers
   persistence = { state: 'timed-out', decision: 'accepted', accepted: false, durable: false, retryable: false };
   assert.deepEqual(await review({ receiptOnly: true }), {
     ok: true, taskId: 't1', reviewPersistence: persistence,
-  });
-
-  // When `applyToSource: true` returns `sourceSync`, receiptOnly preserves it alongside reviewPersistence.
-  const sourceSync = { applied: true, reason: 'synced', changedFiles: ['src/a.js'], conflictingPaths: [] };
-  const serverWithSync = createMcpServer({
-    async callExecution(route, payload) {
-      assert.equal(route, 'review');
-      assert.equal(payload.applyToSource, true);
-      return {
-        ok: true,
-        task: { taskId: 't1' },
-        hostAcceptance,
-        reviewPersistence: { state: 'saved', decision: 'accepted', accepted: true, durable: true },
-        sourceSync,
-      };
-    },
-  });
-  await serverWithSync.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
-  const syncRes = await serverWithSync.handle({
-    jsonrpc: '2.0', id: 2, method: 'tools/call',
-    params: { name: 'delegate_review', arguments: { ...args, receiptOnly: true, applyToSource: true } },
-  });
-  assert.equal(syncRes.result.isError, undefined);
-  assert.deepEqual(JSON.parse(syncRes.result.content[0].text), {
-    ok: true,
-    taskId: 't1',
-    reviewPersistence: { state: 'saved', decision: 'accepted', accepted: true, durable: true },
-    sourceSync,
   });
 });
 

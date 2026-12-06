@@ -31,8 +31,7 @@
 // the answerer: `ctx.approval.request()` dispatches `approval/request` as an
 // agent-scoped waterfall, the bridge decides whether the request is its own, and
 // the commander decides `allow-once`/`reject` out of band. The standing sandbox
-// mode is NOT widened by this: a grant applies to the single call that asked, and
-// `workspace-write` stays the Session's mode for the whole run.
+// mode is selected before the run and is independent of any per-call answer.
 //
 // The two facts are verified together, and a bridge that is present but not armed
 // is treated as NO bridge (the run keeps `never`) rather than as a promise to
@@ -45,9 +44,10 @@
 // only ever called for a delegated worker run.
 
 import { sameSessionPath } from './session-placement.js';
+import { FULL_WORKER_SANDBOX_MODE, WORKER_SANDBOX_MODES, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 
 /** Stable delegated-session policy values. */
-export const DELEGATE_SANDBOX_MODE = 'workspace-write';
+export const DELEGATE_SANDBOX_MODE = WORKSPACE_WRITE_SANDBOX_MODE;
 /** The stance of a delegated run with NO permission bridge: deterministic rejection. */
 export const DELEGATE_APPROVAL_POLICY = 'never';
 /** The stance of a delegated run whose ARMED bridge answers its own requests. */
@@ -163,14 +163,11 @@ function sessionOf(agentOrSession) {
  *    bound elsewhere — gets `never`, which the native service resolves by
  *    rejecting the ask before any answerer runs.
  *
- * Either way the SAME read-back proves what was installed, and `workspace-write`
- * is installed and verified exactly as before. Nothing here ever writes a wider
- * sandbox mode: a bridge can only answer a per-call escalation the native tool
- * asked for, and that grant never becomes the Session's standing mode.
+ * Read the selected sandbox mode and approval policy back from the native services.
  * @param {object} agentOrSession - native Agent or Session.
  * @param {object} [services] - `{ sandboxPolicy, approval }`; both are natively available
  *   and are required for the policy to be verifiable.
- * @param {object} [options] - `bridge`: the run's {@link PermissionBridge}, when it has one.
+ * @param {object} [options] - the bound permission bridge and operator-selected sandbox mode.
  * @returns {{ mode: string, approvalPolicy: string, workspaceRoot: string, bridged: boolean }} verified facts.
  * @throws {SandboxPolicyError} when the Session cannot accept the events, when either
  *   service is missing, or when either service does not read the policy back.
@@ -186,6 +183,10 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   }
   const sandboxPolicy = services?.sandboxPolicy ?? null;
   const approval = services?.approval ?? null;
+  const mode = options.sandboxMode ?? DELEGATE_SANDBOX_MODE;
+  if (!WORKER_SANDBOX_MODES.includes(mode)) {
+    throw new SandboxPolicyError(SANDBOX_CODES.unavailable, 'unsupported delegated sandbox mode');
+  }
   // Capability checks come BEFORE anything is written: a run that could not be
   // verified must not leave a half-installed policy on a live Session.
   assertCapability(sandboxPolicy, 'resolve', REASONS.noPolicyService,
@@ -198,6 +199,11 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   // that fails any of those is treated as no bridge (see {@link REASONS.bridgeUnarmed}).
   const bridge = options?.bridge ?? null;
   const bridged = bridgeUsableFor(bridge, agentOrSession, session);
+  if (mode === FULL_WORKER_SANDBOX_MODE && !bridged) {
+    throw new SandboxPolicyError('RUN_PERMISSION_BRIDGE_UNAVAILABLE',
+      'full access requires an armed native approval bridge for this session',
+      { reason: REASONS.bridgeUnarmed });
+  }
   const stance = bridged ? DELEGATE_BRIDGED_APPROVAL_POLICY : DELEGATE_APPROVAL_POLICY;
 
   // `sandbox/mode` carries the whole post-change state (the whole-value event
@@ -207,7 +213,7 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   // approval either — it delegates the question to the composed answerers, of
   // which this run's bridge is one, and an unanswerable question still fails closed.
   try {
-    session.append('sandbox/mode', { mode: DELEGATE_SANDBOX_MODE });
+    session.append('sandbox/mode', { mode });
     session.append('approval/policy', { policy: stance });
   } catch (error) {
     throw new SandboxPolicyError(
@@ -220,11 +226,11 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   const resolved = readSandboxPolicy(sandboxPolicy, session);
   const observed = readApprovalPolicy(approval, session);
 
-  if (resolved.mode !== DELEGATE_SANDBOX_MODE) {
+  if (resolved.mode !== mode) {
     throw new SandboxPolicyError(
       SANDBOX_CODES.unavailable,
       'the DSH sandbox policy does not resolve as installed, so the worker was not started',
-      { reason: REASONS.sandboxMismatch, expected: DELEGATE_SANDBOX_MODE, observed: resolved.mode },
+      { reason: REASONS.sandboxMismatch, expected: mode, observed: resolved.mode },
     );
   }
   // A `workspace-write` session with no workspace root would write nowhere; a root

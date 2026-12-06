@@ -8,23 +8,20 @@
 //   3. the editable settings draft and its non-secret projections, and
 //   4. a small observable store the React page subscribes to.
 //
-// Two rules shape everything here, and both are security properties rather than
-// style preferences:
-//
-//   * A credential value and a connection token are *never* part of persisted or
-//     rendered state. The credential value travels from a controlled input
-//     straight into one request and is dropped. The connection token lives in
-//     this in-memory store only until the operator dismisses it; it is not
-//     written to a URL, storage, log or clipboard unless the operator explicitly
-//     presses copy.
-//   * The user plane's authentication is the native browser-session carrier, not
-//     something this client adds. Requests therefore carry no `Authorization`
-//     header; they rely on `credentials: 'same-origin'`.
+// Credential values travel from a controlled input straight into one request.
+// The user plane authenticates requests through the native browser session
+// using `credentials: 'same-origin'`.
 //
 // Nothing here decides whether a provider/model/effort combination is legal:
 // the settings service on the host is the authority, and its refusals are shown
 // verbatim. The few checks below exist to keep the operator from submitting an
 // obviously broken form, and every one of them is re-checked server-side.
+
+import {
+  DEFAULT_AUTO_APPROVE_FULL_ACCESS,
+  DEFAULT_WORKER_SANDBOX_MODE,
+  WORKER_SANDBOX_MODES,
+} from '../config/defaults.js';
 
 // Task-record cleanup helpers. The page draws the checkbox state from these and the
 // store builds its request with them, so both sides share ONE projection. They are
@@ -88,13 +85,9 @@ export const ROUTES = Object.freeze({
   // cannot touch DSH's global agent-teams switch.
   execution: `${USER_PLANE_PREFIX}/execution`,
   catalog: `${USER_PLANE_PREFIX}/catalog`,
-  connections: `${USER_PLANE_PREFIX}/connections`,
-  connectionsRevoke: `${USER_PLANE_PREFIX}/connections/revoke`,
-  grants: `${USER_PLANE_PREFIX}/grants`,
-  grantsRevoke: `${USER_PLANE_PREFIX}/grants/revoke`,
-  revokeAll: `${USER_PLANE_PREFIX}/authorization/revoke-all`,
   tasks: `${USER_PLANE_PREFIX}/tasks`,
   tasksGet: `${USER_PLANE_PREFIX}/tasks/get`,
+  tasksVerifyOnHost: `${USER_PLANE_PREFIX}/tasks/verify-on-host`,
   tasksCancel: `${USER_PLANE_PREFIX}/tasks/cancel`,
   // One explicit action: remove the durable records of the selected finished
   // execution chains. It is a `POST`, never a load-time or refresh-time write, and it
@@ -106,8 +99,7 @@ export const ROUTES = Object.freeze({
   plans: `${USER_PLANE_PREFIX}/plans`,
   displayArchive: `${USER_PLANE_PREFIX}/tasks/display-archive`,
   // The durable task → Workspace/Session identity map, narrowed to identity fields.
-  // The grouped sidebar reads it to know which real DSH sessions this plugin created;
-  // it is a read of the operator plane and never a task action.
+  // The native session-row marker reads it to identify dispatches.
   sessionMap: `${USER_PLANE_PREFIX}/session-map`,
   models: `${USER_PLANE_PREFIX}/models`,
   credentialsStatus: `${USER_PLANE_PREFIX}/credentials/status`,
@@ -251,7 +243,7 @@ export function createApi(options = {}) {
      *
      * The host re-validates: the value must be a real boolean, and an absent block means
      * the documented OFF default. This cannot reach DSH's global agent-teams switch.
-     * @param {{ agentTeamsDefault: boolean }} execution - the block as the operator set it.
+     * @param {{ agentTeamsDefault?: boolean, autoApproveFullAccess?: boolean, sandboxMode?: string }} execution - execution preferences to update.
      * @returns {Promise<object>} `{ execution, settings }`.
      */
     async putExecution(execution) {
@@ -264,54 +256,6 @@ export function createApi(options = {}) {
      */
     async getCatalog(body = {}) {
       return await request('POST', ROUTES.catalog, body);
-    },
-    /** @returns {Promise<object>} `{ connections }`. */
-    async listConnections() {
-      return await request('GET', ROUTES.connections);
-    },
-    /**
-     * Issue a connection. The response is the only place a token is ever visible.
-     * @param {string} label - display label.
-     * @returns {Promise<object>} `{ connection, token, tokenReturnedOnce }`.
-     */
-    async issueConnection(label) {
-      return await request('POST', ROUTES.connections, { label });
-    },
-    /**
-     * Revoke one connection and its grants.
-     * @param {string} connectionId - server-issued identity.
-     * @returns {Promise<object>} `{ grantsRevoked }`.
-     */
-    async revokeConnection(connectionId) {
-      return await request('POST', ROUTES.connectionsRevoke, { connectionId });
-    },
-    /**
-     * List one connection's grants.
-     * @param {string} connectionId - server-issued identity.
-     * @returns {Promise<object>} `{ grants }`.
-     */
-    async listGrants(connectionId) {
-      return await request('GET', `${ROUTES.grants}?${new URLSearchParams({ connectionId })}`);
-    },
-    /**
-     * Issue one grant.
-     * @param {object} body - `{ connectionId, kind, workspacePath, ttlSeconds? }`.
-     * @returns {Promise<object>} `{ grant }`.
-     */
-    async issueGrant(body) {
-      return await request('POST', ROUTES.grants, body);
-    },
-    /**
-     * Revoke one grant.
-     * @param {string} grantId - grant identity.
-     * @returns {Promise<object>} `{ grant }`.
-     */
-    async revokeGrant(grantId) {
-      return await request('POST', ROUTES.grantsRevoke, { grantId });
-    },
-    /** @returns {Promise<object>} `{ grantsRevoked }`. */
-    async revokeAll() {
-      return await request('POST', ROUTES.revokeAll, {});
     },
     /**
      * List tasks (never carrying a prompt).
@@ -330,11 +274,14 @@ export function createApi(options = {}) {
     async getTask(taskId) {
       return await request('POST', ROUTES.tasksGet, { taskId });
     },
+    async verifyOnHost(taskId, candidate) {
+      return await request('POST', ROUTES.tasksVerifyOnHost, { taskId, candidate });
+    },
     /**
      * Read the durable task → Workspace/Session identity map.
      *
-     * Identity only: paths, digests, Workspace, Session, isolation. It is what lets the
-     * grouped sidebar attribute a real session to this plugin after its task records
+     * Identity only: paths, digests, Workspace, Session, isolation. The row marker
+     * uses this to identify dispatches after their task records
      * were cleaned or hidden, without guessing from a title or a directory.
      * @returns {Promise<object>} `{ sessions }`.
      */
@@ -364,14 +311,12 @@ export function createApi(options = {}) {
       const chains = Array.isArray(body?.chains) ? body.chains : [];
       const payload = { confirm: true, chains };
       if (body?.archiveSessions === true) payload.archiveSessions = true;
-      if (body?.removeWorktrees === true) payload.removeWorktrees = true;
       if (body?.cleanPlans === true) payload.cleanPlans = true;
       return await request('POST', ROUTES.tasksCleanup, payload);
     },
     async cleanupOrphans(options = {}) {
       const payload = { confirm: true };
       if (typeof options?.archiveSessions === 'boolean') payload.archiveSessions = options.archiveSessions;
-      if (typeof options?.removeWorktrees === 'boolean') payload.removeWorktrees = options.removeWorktrees;
       return await request('POST', ROUTES.tasksCleanupOrphans, payload);
     },
     /**
@@ -494,13 +439,10 @@ export const EFFORT_LABELS = Object.freeze({
 /** Sentinel used by a `<select>` for "no explicit effort". */
 export const EFFORT_UNSET = '';
 
-/** Workspace isolation modes, strongest first. */
-export const ISOLATION_MODES = Object.freeze(['worktree', 'shared']);
-
-/** Chinese labels for isolation modes. */
+/** Chinese labels for workspace modes (including legacy worktree history rows). */
 export const ISOLATION_LABELS = Object.freeze({
-  worktree: '独立工作树（临时 git worktree，不碰当前检出）',
   shared: '共享工作区（直接修改所选目录）',
+  worktree: '旧版独立工作树（历史记录）',
 });
 
 /**
@@ -631,15 +573,6 @@ export function minutesToSeconds(minutes) {
   return Math.round(value * 60);
 }
 
-/** Grant scopes. */
-export const GRANT_KINDS = Object.freeze(['task', 'session']);
-
-/** Chinese labels for grant scopes. */
-export const GRANT_KIND_LABELS = Object.freeze({
-  task: '单次任务（用掉即失效）',
-  session: '本连接会话（限时、可撤销）',
-});
-
 /**
  * Chinese labels for the per-call permission states a task can report.
  *
@@ -684,13 +617,14 @@ export const TASK_PHASE_LABELS = Object.freeze({
   // label must not read as an authorization either.
   'awaiting-question': '等待回答问题',
   review: '旧版模型复审',
+  'awaiting-host-verification': '等待宿主复验',
   'awaiting-host-review': '等待宿主审查',
   failed: '已失败',
   cancelled: '已取消',
 });
 
 /** Task states, exactly as the engine reports them. */
-export const TASK_STATES = Object.freeze(['pending', 'running', 'awaiting-host-review', 'failed', 'cancelled']);
+export const TASK_STATES = Object.freeze(['pending', 'running', 'awaiting-host-verification', 'awaiting-host-review', 'failed', 'cancelled']);
 
 /**
  * Chinese labels for task states.
@@ -701,6 +635,7 @@ export const TASK_STATES = Object.freeze(['pending', 'running', 'awaiting-host-r
 export const TASK_STATE_LABELS = Object.freeze({
   pending: '排队中',
   running: '执行中',
+  'awaiting-host-verification': '等待宿主复验',
   'awaiting-host-review': '等待宿主审查',
   failed: '执行失败',
   cancelled: '已取消',
@@ -741,10 +676,6 @@ export const LIMITS = Object.freeze({
   timeoutSecondsMax: 7200,
   maxParallelismMin: 1,
   maxParallelismMax: 8,
-  taskGrantTtlSecondsMin: 30,
-  taskGrantTtlSecondsMax: 3600,
-  sessionGrantTtlSecondsMin: 60,
-  sessionGrantTtlSecondsMax: 43200,
   providers: 32,
   // No-progress thresholds. Mirrors `LIMITS` in `src/config/defaults.js`; the host is
   // still the authority, these only drive input attributes and the local precheck.
@@ -800,24 +731,28 @@ export const AGENT_TEAMS_ORIGIN_LABELS = Object.freeze({
 /**
  * The execution block a draft carries, normalized.
  *
- * A document written before this block existed, and a host that never served one, both
- * open at the OFF default — never "on" and never a blank control. A stored value that is
- * not a real boolean is passed through unchanged so the precheck can refuse it instead of
- * the page quietly showing "off" for something the host would reject.
+ * Omitted values use the server defaults. Explicit values reach the draft check.
  * @param {object | null} source - served document, draft, or raw block.
- * @returns {{ agentTeamsDefault: boolean | unknown }} normalized block.
+ * @returns {{ agentTeamsDefault: unknown, autoApproveFullAccess: unknown, sandboxMode: unknown }} normalized block.
  */
 export function executionOf(source) {
   const block = source?.execution;
-  if (block === null || typeof block !== 'object' || Array.isArray(block)) {
-    return { agentTeamsDefault: AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS };
-  }
+  const value = block && typeof block === 'object' && !Array.isArray(block) ? block : {};
   return {
-    agentTeamsDefault: block.agentTeamsDefault === undefined
+    agentTeamsDefault: value.agentTeamsDefault === undefined
       ? AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS
-      : block.agentTeamsDefault,
+      : value.agentTeamsDefault,
+    autoApproveFullAccess: value.autoApproveFullAccess === undefined
+      ? DEFAULT_AUTO_APPROVE_FULL_ACCESS
+      : value.autoApproveFullAccess,
+    sandboxMode: value.sandboxMode === undefined ? DEFAULT_WORKER_SANDBOX_MODE : value.sandboxMode,
   };
 }
+
+export const WORKER_SANDBOX_LABELS = Object.freeze({
+  'workspace-write': '工作区写入',
+  'danger-full-access': '完全权限',
+});
 
 /** Chinese labels for the self-check verdicts the host publishes. */
 export const SELF_CHECK_LABELS = Object.freeze({
@@ -983,7 +918,7 @@ export function describeCodexOutcome(outcome) {
 export const ANTIGRAVITY_ACTIONS = Object.freeze(['install', 'repair', 'remove']);
 
 export const ANTIGRAVITY_TARGETS = Object.freeze([
-  { key: 'plugin', label: 'Antigravity 插件与规则（Skill + 子智能体）' },
+  { key: 'plugin', label: 'Antigravity 插件包（Skill + 等待/控制 CLI + 工作流 + 子智能体）' },
   { key: 'mcp', label: 'Antigravity 插件 MCP 配置' },
   { key: 'switch', label: 'DSH 本机调用开关' },
 ]);
@@ -1034,7 +969,9 @@ export function describeAntigravityOutcome(outcome) {
   const changed = Array.isArray(outcome.changed) ? outcome.changed.map((key) => names[key] ?? key) : [];
   const refused = Array.isArray(outcome.refused) ? outcome.refused : [];
   const parts = [];
-  if (changed.length > 0) parts.push(`已写入：${changed.join('、')}`);
+  if (changed.length > 0) {
+    parts.push(`${outcome.action === 'remove' ? '已移除' : '已写入'}：${changed.join('、')}`);
+  }
   if (refused.length > 0) parts.push(`未改动：${refused.map((entry) => names[entry?.target] ?? entry?.target ?? '未知').join('、')}`);
   if (parts.length === 0) {
     return outcome.action === 'remove' ? '没有需要移除的插件托管文件。' : '已是最新，没有需要写入的内容。';
@@ -1069,16 +1006,13 @@ export function defaultDraft() {
       reasoningEffort: null,
       timeoutSeconds: 1800,
       maxParallelism: 1,
-      isolation: 'worktree',
+      isolation: 'shared',
     },
-    authorization: { taskGrantTtlSeconds: 900, sessionGrantTtlSeconds: 14400 },
     // Silence thresholds. Present in a fresh draft so the controls render without a
     // second load, and normalized from the served document below so an older host
     // (or an older stored file) still opens with the documented defaults.
     monitoring: { ...MONITORING_DEFAULTS },
-    // The operator's default for NEW tasks only: OFF, so a fresh install and an upgrade
-    // both start without agent collaboration. It never opens DSH's global switch.
-    execution: { agentTeamsDefault: AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS },
+    execution: executionOf(null),
     projectOverrides: {},
     presets: [],
     // Deprecated and inert, kept only so a save round-trips the stored document
@@ -1119,7 +1053,6 @@ export function draftFromSettings(document) {
       }))
       : [],
     worker: { ...base.worker, ...(source.worker ?? {}) },
-    authorization: { ...base.authorization, ...(source.authorization ?? {}) },
     // A document written before this block existed has no `monitoring` key at all,
     // and a host that predates it never serves one. Both open with the documented
     // defaults instead of a blank control, and the values are coerced to whole
@@ -1130,8 +1063,11 @@ export function draftFromSettings(document) {
     // installation never presents agent collaboration as already decided on.
     execution: executionOf(source),
     projectOverrides: Object.fromEntries(Object.entries(source.projectOverrides ?? {})
-      .filter(([, block]) => block?.review === undefined || block.worker !== undefined)
-      .map(([path, block]) => [path, block?.worker === undefined ? {} : { worker: clone(block.worker) }])),
+      .filter(([, block]) => block?.review === undefined || block.worker !== undefined || block.sandboxMode !== undefined)
+      .map(([path, block]) => [path, {
+        ...(block?.worker === undefined ? {} : { worker: clone(block.worker) }),
+        ...(block?.sandboxMode === undefined ? {} : { sandboxMode: block.sandboxMode }),
+      }])),
     presets: Array.isArray(source.presets)
       ? source.presets.filter((preset) => preset.worker != null).map((preset) => ({
         id: String(preset.id ?? ''),
@@ -1172,7 +1108,6 @@ export function documentFromDraft(draft) {
       };
     }),
     worker: { ...source.worker },
-    authorization: { ...source.authorization },
     // Sent on every save, normalized to whole seconds: the host refuses anything
     // else, and a document that omitted the block would store the defaults.
     monitoring: monitoringOf(source),
@@ -1192,7 +1127,7 @@ export function documentFromDraft(draft) {
 }
 
 /**
- * Nonsecret export text: exactly the public document, formatted for reading.
+ * Nonsecret export text without machine-local project trust.
  *
  * There is no credential value anywhere in a settings document, so an export is
  * safe by construction; the label says so to stop anyone assuming otherwise.
@@ -1200,7 +1135,8 @@ export function documentFromDraft(draft) {
  * @returns {string} JSON text with a trailing newline.
  */
 export function exportDocument(draft) {
-  return `${JSON.stringify(documentFromDraft(draft), null, 2)}\n`;
+  const document = documentFromDraft(draft);
+  return `${JSON.stringify(document, null, 2)}\n`;
 }
 
 /**
@@ -1217,17 +1153,20 @@ export function exportDocument(draft) {
 export function previewEffective(draft, projectPath = null) {
   const applied = [];
   let worker = { ...(draft?.worker ?? {}) };
+  let sandboxMode = executionOf(draft).sandboxMode;
   const overrides = draft?.projectOverrides ?? {};
   if (typeof projectPath === 'string' && projectPath.trim() !== '') {
-    const wanted = projectPath.trim().replace(/[\\/]+$/, '');
-    const key = Object.keys(overrides).find((candidate) => (
-      candidate === wanted || candidate.toLowerCase() === wanted.toLowerCase()
-    ));
+    const wanted = previewProjectKey(projectPath);
+    const key = Object.keys(overrides).find((candidate) => previewProjectKey(candidate) === wanted);
     if (key !== undefined) {
       const block = overrides[key] ?? {};
       if (block.worker !== undefined && block.worker !== null) {
         worker = { ...worker, ...block.worker };
         applied.push('项目覆盖：执行设置');
+      }
+      if (block.sandboxMode !== undefined) {
+        sandboxMode = block.sandboxMode;
+        applied.push('项目覆盖：Worker 沙箱权限');
       }
     }
   }
@@ -1237,6 +1176,7 @@ export function previewEffective(draft, projectPath = null) {
     // the preview never presents it as a budget the run gets.
     worker: {
       ...worker,
+      sandboxMode,
       providerRoute: worker.providerId ?? null,
       executionTimeoutSeconds: null,
     },
@@ -1245,6 +1185,23 @@ export function previewEffective(draft, projectPath = null) {
     monitoring: monitoringOf(draft),
     applied,
   };
+}
+
+function previewProjectKey(value) {
+  let path = value.trim();
+  const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(path);
+  if (windows) path = path.replaceAll('\\', '/').toLowerCase();
+  const root = windows && path.startsWith('//') ? 2 : 1;
+  const segments = path.split('/').filter(Boolean);
+  const parts = windows ? segments.splice(0, root) : [];
+  for (const part of segments) {
+    if (part === '..') {
+      if (parts.length > (windows ? root : 0)) parts.pop();
+    } else if (part !== '.') {
+      parts.push(part);
+    }
+  }
+  return windows ? (root === 2 ? '//' : '') + parts.join('/') : '/' + parts.join('/');
 }
 
 /**
@@ -1328,9 +1285,18 @@ export function precheckDraft(draft) {
   // The new-task Agent Teams default must be a real boolean. A UI switch can only ever
   // produce one, so this only fires for a hand-edited or imported document — and the
   // host would refuse it too, which is why the page says so before sending.
-  const teamDefault = executionOf(draft).agentTeamsDefault;
+  const { agentTeamsDefault: teamDefault, autoApproveFullAccess, sandboxMode } = executionOf(draft);
   if (typeof teamDefault !== 'boolean') {
     problems.push('「新任务默认开启智能体协作」只能是开启或关闭');
+  }
+  if (typeof autoApproveFullAccess !== 'boolean') {
+    problems.push('「自动放行 Worker 的完全权限申请」只能是开启或关闭');
+  }
+  if (!WORKER_SANDBOX_MODES.includes(sandboxMode)) problems.push('请选择有效的全局 Worker 沙箱权限');
+  for (const [path, block] of Object.entries(draft.projectOverrides ?? {})) {
+    if (block?.sandboxMode !== undefined && !WORKER_SANDBOX_MODES.includes(block.sandboxMode)) {
+      problems.push('请选择有效的项目 Worker 沙箱权限（' + path + '）');
+    }
   }
   return problems;
 }
@@ -1430,13 +1396,13 @@ export function permissionSummary(task) {
     const pending = pendingPermission(task);
     const tool = pending?.toolName ?? '未知工具';
     const access = pending?.requestedAccess?.mode;
+    const standing = pending?.standingSandboxMode ?? permission?.standingSandboxMode;
     return {
       waiting: true,
       label: '等待本次调用授权决定',
-      note: access === null || access === undefined
-        ? `工作进程暂停在 ${tool} 这一次调用上，等待宿主端决定。任务仍在运行，未失败，也未完成。`
-        : `工作进程暂停在 ${tool} 这一次调用上，请求把该次调用的沙箱权限提升到 ${access}，等待宿主端决定。`
-          + '无论是否允许，会话的常规权限（workspace-write）保持不变。',
+      note: '工作进程暂停在 ' + tool + ' 的本次调用上，等待宿主端决定。'
+        + '常驻权限为 ' + (WORKER_SANDBOX_LABELS[standing] ?? '未采集到') + '。'
+        + (access ? '本次调用请求 ' + access + '。' : ''),
       detail: `请求编号 ${pending?.requestId ?? '—'} · 调用 ${pending?.callId ?? '—'}`,
     };
   }
@@ -1770,7 +1736,7 @@ export function taskOutcome(task) {
   const decided = (acceptance !== null && acceptance !== undefined)
     && (persistence === null || persistence === undefined || persistence.durable !== false);
   const accepted = decided && acceptance?.accepted === true;
-  const executed = state === 'awaiting-host-review' || decided;
+  const executed = state === 'awaiting-host-review' || state === 'awaiting-host-verification' || decided;
   let label;
   let tone;
   let note;
@@ -1802,6 +1768,11 @@ export function taskOutcome(task) {
     label = '审查结论保存失败';
     tone = 'warn';
     note = '审查结论未能写入，未记录为已验收；可对同一任务重试。';
+    phaseLabel = null;
+  } else if (state === 'awaiting-host-verification') {
+    label = '等待宿主复验';
+    tone = 'warn';
+    note = 'Worker 已交付候选，原生沙箱阻断了登记检查。';
     phaseLabel = null;
   } else if (state === 'awaiting-host-review') {
     label = '等待宿主审查';
@@ -1994,12 +1965,7 @@ export function recordRefreshPlan(input = {}) {
 }
 
 /**
- * The next read of a visible records surface: when to do it, and why not.
- *
- * ONE plan for every surface that shows the shared task records — the records page
- * and the sidebar's TaskBridge view alike — so an open list that is waiting for a
- * task dispatched from OUTSIDE (Codex, an MCP host) is discovered by both, on the same
- * bounded rates, instead of each surface inventing its own policy:
+ * Schedule the next read of the task records, including tasks dispatched from an MCP host.
  *
  *   * the first read after mount is IMMEDIATE (`delayMs: 0`): a panel that opens on an
  *     empty list must not wait a whole idle interval to learn whether anything exists;
@@ -2027,10 +1993,7 @@ export function nextRecordsRead(input = {}) {
 /**
  * Drive the records reads of ONE live surface for as long as it stays mounted.
  *
- * The single loop behind both surfaces that show the shared task records (the records
- * page and the sidebar's TaskBridge view). It reads through `store.refreshTasks`, so
- * the two surfaces never issue duplicate requests for the same store, it never reads a
- * row on its own, and it stops completely on dispose:
+ * The task records page reads through `store.refreshTasks` until the loop is disposed.
  *
  *   * the first read is scheduled at once (an empty panel must not sit empty for a
  *     whole interval while a task is waiting to be discovered);
@@ -2180,19 +2143,6 @@ export function formatTime(value) {
 }
 
 /**
- * State of one grant, derived from its four timestamps.
- * @param {object} grant - grant view.
- * @param {number} now - current epoch milliseconds.
- * @returns {{ key: string, label: string }} state.
- */
-export function grantState(grant, now = Date.now()) {
-  if (grant?.revokedAt !== null && grant?.revokedAt !== undefined) return { key: 'revoked', label: '已撤销' };
-  if (grant?.consumedAt !== null && grant?.consumedAt !== undefined) return { key: 'consumed', label: '已使用（单次授权已用完）' };
-  if (typeof grant?.expiresAt === 'number' && grant.expiresAt <= now) return { key: 'expired', label: '已过期' };
-  return { key: 'live', label: '有效' };
-}
-
-/**
  * Chinese, actionable description of one failure.
  * @param {unknown} error - `ApiError` or anything else.
  * @returns {string} message with the stable code appended for support purposes.
@@ -2324,6 +2274,7 @@ export const TREE_STATUS_LABELS = Object.freeze({
   'awaiting-permission': '等待逐次授权',
   'awaiting-question': '等待回答问题',
   'awaiting-host-review': '等待宿主审查',
+  'awaiting-host-verification': '等待宿主复验',
   'changes-requested': '需要修正',
   accepted: '审查通过',
   'children-accepted': '子项均已通过，等待汇总审查',
@@ -2342,6 +2293,7 @@ export const TREE_STATUS_TONES = Object.freeze({
   'children-accepted': 'warn',
   'in-progress': 'off',
   'awaiting-host-review': 'warn',
+  'awaiting-host-verification': 'warn',
   'awaiting-permission': 'warn',
   'awaiting-question': 'warn',
   'changes-requested': 'warn',
@@ -2620,6 +2572,7 @@ export function createStore(options = {}) {
   let saveInFlight = false;
   /** Every draft edit bumps this; a straggler response may only clear `dirty` for it. */
   let draftGeneration = 0;
+  let catalogRequest = 0;
   /** Pending debounce handle, or null. */
   let saveTimer = null;
   /** Explicit discard marker: the next debounce tick must not resurrect edits. */
@@ -2656,11 +2609,9 @@ export function createStore(options = {}) {
     saveError: null,
     saveProblems: [],
     catalog: null,
+    catalogProjectPath: null,
     catalogError: null,
     modelCatalog: {},
-    connections: [],
-    selectedConnectionId: null,
-    grants: [],
     tasks: [],
     /**
      * The host's task-tree projection, exactly as `/tasks` served it.
@@ -2677,7 +2628,7 @@ export function createStore(options = {}) {
     /**
      * Whether a `/tasks` read has ever SUCCEEDED in this store.
      *
-     * The records surfaces (the page and the sidebar) decide whether their first tick
+     * The task records page decides whether its first tick
      * must read at once or may wait a full interval: a store that already holds a
      * published list does not need an immediate read, an UNREAD one does. A list of
      * zero tasks cannot express that distinction by itself — "empty" and "never read"
@@ -2702,8 +2653,6 @@ export function createStore(options = {}) {
      * recomposes `taskDetail`) never steals focus.
      */
     taskDetailView: 0,
-    token: null,
-    tokenConnectionId: null,
     credentials: {},
     connectivity: {},
     // Codex integration. `codex` holds the last served status document,
@@ -2822,6 +2771,36 @@ export function createStore(options = {}) {
     }, Math.max(0, ms));
   }
 
+  async function saveExecutionPatch(update, successMessage) {
+    if (disposed) return { ok: false };
+    if (saveInFlight) return { ok: false, pending: true };
+    saveInFlight = true;
+    return await track('execution', async () => {
+      try {
+        const body = await api.putExecution(update);
+        const settings = body.settings ?? {
+          ...state.settings,
+          execution: { ...executionOf(state.settings), ...update, ...body.execution },
+        };
+        const execution = executionOf(settings);
+        const saved = Object.fromEntries(Object.keys(update).map((key) => [key, execution[key]]));
+        const draft = state.draft === null
+          ? draftFromSettings(settings)
+          : { ...state.draft, execution: { ...executionOf(state.draft), ...saved } };
+        patch({ settings, draft });
+        if (Object.hasOwn(update, 'sandboxMode')) void store.loadCatalog(state.catalogProjectPath);
+        notify('success', successMessage);
+        return { ok: true, execution };
+      } catch (error) {
+        notify('error', describeError(error));
+        return { ok: false, error };
+      } finally {
+        saveInFlight = false;
+        if (!disposed && state.dirty) scheduleAutoSave(saveDebounceMs);
+      }
+    });
+  }
+
   /**
    * Validate the CURRENT draft and write the whole document, serialized.
    *
@@ -2877,6 +2856,7 @@ export function createStore(options = {}) {
         next.dirty = false;
       }
       patch(next);
+      if (state.catalogProjectPath !== null) void store.loadCatalog(state.catalogProjectPath);
       return { ok: true };
     } catch (error) {
       // The refusals arrive verbatim (the host is the authority); nothing is guessed.
@@ -2977,181 +2957,16 @@ export function createStore(options = {}) {
     },
 
     /** Read the served catalog (models, effort capabilities, effective config). */
-    async loadCatalog(projectPath = null) {
+    async loadCatalog(projectPath = state.catalogProjectPath) {
+      const request = ++catalogRequest;
+      patch({ catalogProjectPath: projectPath, catalog: null, catalogError: null });
       return await track('catalog', async () => {
         try {
           const body = await api.getCatalog(projectPath === null ? {} : { projectPath });
-          patch({ catalog: body, catalogError: null });
+          if (request === catalogRequest) patch({ catalog: body, catalogError: null });
           return { ok: true, catalog: body };
         } catch (error) {
-          patch({ catalogError: { code: error?.code ?? '', text: describeError(error) } });
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /** Read the connection list. */
-    async loadConnections() {
-      return await track('connections', async () => {
-        try {
-          const body = await api.listConnections();
-          const connections = Array.isArray(body.connections) ? body.connections : [];
-          const live = connections.filter((entry) => entry.revoked !== true);
-          const selected = connections.some((entry) => entry.connectionId === state.selectedConnectionId && entry.revoked !== true)
-            ? state.selectedConnectionId
-            : (live[0]?.connectionId ?? null);
-          patch({ connections, selectedConnectionId: selected });
-          if (selected !== null && selected !== state.selectedConnectionId) await store.loadGrants(selected);
-          return { ok: true, connections };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /**
-     * Issue a connection. The token is kept in memory, tied to its connection id.
-     * @param {string} label - display label.
-     */
-    async issueConnection(label) {
-      return await track('issueConnection', async () => {
-        try {
-          const body = await api.issueConnection(String(label ?? '').trim() || 'codex');
-          patch({
-            token: typeof body.token === 'string' ? body.token : null,
-            tokenConnectionId: body.connection?.connectionId ?? null,
-            selectedConnectionId: body.connection?.connectionId ?? state.selectedConnectionId,
-          });
-          await store.loadConnections();
-          notify('success', '连接已签发。授权令牌只显示这一次，请立即复制到 MCP 宿主配置。');
-          return { ok: true, connection: body.connection, token: body.token };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /** Drop the one-time token from memory. */
-    clearToken() {
-      patch({ token: null, tokenConnectionId: null });
-    },
-
-    /**
-     * Revoke one connection (and every grant it holds).
-     * @param {string} connectionId - server-issued identity.
-     */
-    async revokeConnection(connectionId) {
-      return await track('revokeConnection', async () => {
-        try {
-          const body = await api.revokeConnection(connectionId);
-          if (state.tokenConnectionId === connectionId) patch({ token: null, tokenConnectionId: null });
-          await store.loadConnections();
-          await store.refreshStatus();
-          notify('success', `已撤销该连接及其授权（${body.grantsRevoked ?? 0} 条授权）。`);
-          return { ok: true, grantsRevoked: body.grantsRevoked ?? 0 };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /** Revoke every grant and connection ("stop everything now"). */
-    async revokeAll() {
-      return await track('revokeAll', async () => {
-        try {
-          const body = await api.revokeAll();
-          patch({ token: null, tokenConnectionId: null, grants: [] });
-          await store.loadConnections();
-          await store.refreshStatus();
-          notify('success', `已撤销全部授权与连接（${body.grantsRevoked ?? 0} 条授权）。当前委托已关闭。`);
-          return { ok: true, grantsRevoked: body.grantsRevoked ?? 0 };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /**
-     * Select a server-issued connection identity and load its grants.
-     * @param {string} connectionId - connection id from the served list.
-     */
-    async selectConnection(connectionId) {
-      patch({ selectedConnectionId: connectionId, grants: [] });
-      return await store.loadGrants(connectionId);
-    },
-
-    /**
-     * Load the grants of one connection.
-     * @param {string} connectionId - connection id.
-     */
-    async loadGrants(connectionId) {
-      return await track('grants', async () => {
-        try {
-          const body = await api.listGrants(connectionId);
-          patch({ grants: Array.isArray(body.grants) ? body.grants : [] });
-          return { ok: true, grants: body.grants ?? [] };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /**
-     * Issue one grant for the selected connection.
-     * @param {object} form - `{ connectionId, kind, workspacePath, ttlSeconds }`.
-     */
-    async issueGrant(form) {
-      const connectionId = form?.connectionId ?? state.selectedConnectionId;
-      const workspacePath = String(form?.workspacePath ?? '').trim();
-      const kind = form?.kind === 'session' ? 'session' : 'task';
-      if (typeof connectionId !== 'string' || connectionId === '') {
-        notify('error', '请先签发并选择一个连接，授权只能绑定到宿主签发的连接身份。');
-        return { ok: false };
-      }
-      if (workspacePath === '') {
-        notify('error', '请填写授权的绝对工作区路径。');
-        return { ok: false };
-      }
-      return await track('issueGrant', async () => {
-        try {
-          const body = {
-            connectionId,
-            kind,
-            workspacePath,
-          };
-          const ttl = Number(form?.ttlSeconds);
-          if (Number.isInteger(ttl) && ttl > 0) body.ttlSeconds = ttl;
-          const answer = await api.issueGrant(body);
-          await store.loadGrants(connectionId);
-          await store.refreshStatus();
-          notify('success', kind === 'task' ? '已签发单次任务授权（用掉即失效）。' : '已签发本连接会话授权（限时、可撤销）。');
-          return { ok: true, grant: answer.grant };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /**
-     * Revoke one grant.
-     * @param {string} grantId - grant identity.
-     */
-    async revokeGrant(grantId) {
-      return await track('revokeGrant', async () => {
-        try {
-          await api.revokeGrant(grantId);
-          if (state.selectedConnectionId !== null) await store.loadGrants(state.selectedConnectionId);
-          await store.refreshStatus();
-          notify('success', '已撤销该授权。');
-          return { ok: true };
-        } catch (error) {
-          notify('error', describeError(error));
+          if (request === catalogRequest) patch({ catalogError: { code: error?.code ?? '', text: describeError(error) } });
           return { ok: false, error };
         }
       });
@@ -3632,25 +3447,20 @@ export function createStore(options = {}) {
         notify('error', `未保存：${problems.join('；')}`);
         return { ok: false, problems };
       }
-      if (saveInFlight) return { ok: false, pending: true };
-      saveInFlight = true;
-      return await track('execution', async () => {
-        try {
-          const body = await api.putExecution({ agentTeamsDefault: enabled });
-          const committed = body.settings ?? null;
-          const draft = state.draft === null
-            ? draftFromSettings(committed)
-            : { ...state.draft, execution: executionOf(committed ?? { execution: { agentTeamsDefault: enabled } }) };
-          patch({ settings: committed, draft });
-          notify('success', '新任务的智能体协作默认已保存。只影响之后没有单独指定协作选择的新派工。');
-          return { ok: true, execution: body.execution ?? { agentTeamsDefault: enabled } };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        } finally {
-          saveInFlight = false;
-        }
-      });
+      return await saveExecutionPatch({ agentTeamsDefault: enabled },
+        '新任务的智能体协作默认已保存。只影响之后没有单独指定协作选择的新派工。');
+    },
+
+    executionSettings: {
+      async setSandboxMode(sandboxMode) {
+        if (!WORKER_SANDBOX_MODES.includes(sandboxMode)) return { ok: false };
+        return await saveExecutionPatch({ sandboxMode }, '全局 Worker 沙箱权限已保存。');
+      },
+      async setAutoApproveFullAccess(enabled) {
+        if (typeof enabled !== 'boolean') return { ok: false };
+        return await saveExecutionPatch({ autoApproveFullAccess: enabled },
+          enabled ? 'Worker 完全权限自动放行已开启。' : 'Worker 完全权限自动放行已关闭。');
+      },
     },
 
     /**
@@ -3834,6 +3644,13 @@ export function createStore(options = {}) {
       patch({ taskDetail: null, taskDetailLoading: false, taskDetailError: null });
     },
 
+    async verifyOnHost(taskId, candidate) {
+      const result = await api.verifyOnHost(taskId, candidate);
+      await this.refreshTasks();
+      if (state.taskDetail?.taskId === taskId) await this.openTask(taskId);
+      return result;
+    },
+
     /**
      * Cancel one task as the operator.
      * @param {string} taskId - task identity.
@@ -3895,7 +3712,7 @@ export function createStore(options = {}) {
       });
     },
 
-    /** Sweep residual worktrees and dispatched sessions whose task records were already removed. */
+    /** Sweep residual dispatched sessions whose task records were already removed. */
     async cleanupOrphans(options = {}) {
       if (typeof api.cleanupOrphans !== 'function') {
         notify('error', '当前宿主未提供残留清理接口。');
@@ -3905,14 +3722,13 @@ export function createStore(options = {}) {
         try {
           const outcome = await api.cleanupOrphans({
             archiveSessions: options?.archiveSessions !== false,
-            removeWorktrees: options?.removeWorktrees !== false,
           });
           if (outcome?.cleaned && options?.hostWorkspaces) {
             await reconcileHostWorkspacesWithCleaned(options.hostWorkspaces, outcome.cleaned);
           }
           const sentence = typeof cleanup.describeOrphans === 'function'
             ? cleanup.describeOrphans(outcome)
-            : '已完成残留隔离工作树与已删记录派工对话清理。';
+            : '已完成已删记录派工对话清理。';
           notify('success', sentence || '已完成残留清理。');
           await store.refreshTasks('manual');
           return { ok: true, outcome };
@@ -3999,23 +3815,16 @@ export function createStore(options = {}) {
       return await run;
     },
 
-    /** Release subscriptions and drop the one-time token. */
+    /** Release subscriptions. */
     dispose() {
       cancelPendingSave();
       disposed = true;
       if (typeof cancelInitRetryWait === 'function') cancelInitRetryWait();
-      state = { ...state, token: null, tokenConnectionId: null };
       listeners.clear();
     },
   };
 
   return store;
-}
-
-function normalizeClientPathKey(pathValue) {
-  if (typeof pathValue !== 'string') return '';
-  const trimmed = pathValue.trim().replace(/[\\/]+$/u, '');
-  return trimmed.toLowerCase();
 }
 
 async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleaned) {
@@ -4036,51 +3845,6 @@ async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleane
         } catch {
           // Best-effort client-side session archive.
         }
-      }
-    }
-  }
-
-  let snapshot = null;
-  try {
-    snapshot = wsService.list?.getSnapshot?.() ?? null;
-  } catch {
-    snapshot = null;
-  }
-  const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
-  const itemById = new Map();
-  for (const item of items) {
-    if (typeof item?.workspaceId === 'string' && item.workspaceId !== '') {
-      itemById.set(item.workspaceId, item);
-    }
-  }
-
-  const removedWorkspaceIds = Array.isArray(cleaned.removedWorkspaceIds) ? cleaned.removedWorkspaceIds : [];
-  const workspaceSet = new Set(removedWorkspaceIds);
-
-  if (Array.isArray(cleaned.removedWorktreePaths) && cleaned.removedWorktreePaths.length > 0 && items.length > 0) {
-    const removedPathKeys = new Set(cleaned.removedWorktreePaths.map(normalizeClientPathKey).filter(Boolean));
-    for (const item of items) {
-      const key = normalizeClientPathKey(item?.path);
-      if (key !== '' && removedPathKeys.has(key) && typeof item.workspaceId === 'string' && !workspaceSet.has(item.workspaceId)) {
-        workspaceSet.add(item.workspaceId);
-        removedWorkspaceIds.push(item.workspaceId);
-      }
-    }
-    cleaned.removedWorkspaceIds = removedWorkspaceIds;
-  }
-
-  if (typeof wsService.delete === 'function' && removedWorkspaceIds.length > 0) {
-    for (const workspaceId of removedWorkspaceIds) {
-      if (typeof workspaceId !== 'string' || workspaceId === '') continue;
-      const item = itemById.get(workspaceId) ?? null;
-      if (item !== null && typeof item.path === 'string' && /[\\/]worktrees[\\/]*$/iu.test(item.path.trim())) {
-        // Never remove the parent TaskBridge worktrees root container workspace itself.
-        continue;
-      }
-      try {
-        await wsService.delete(workspaceId);
-      } catch {
-        // Best-effort client-side workspace removal.
       }
     }
   }

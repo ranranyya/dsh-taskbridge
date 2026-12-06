@@ -1,7 +1,7 @@
 // dsh-delegate — native DSH plugin entry point.
 //
 // Load order matters and is visible here: services are injected, configuration is
-// read, the native provider/adapter/worktree/history machinery is constructed,
+// read, the provider, workspace locks and history services are constructed,
 // both HTTP planes are registered on their respective carriers immediately, and
 // byte-exact shipped Codex / Antigravity integrations are refreshed in parallel.
 // The persisted local-call switch is restored at startup and defaults to OFF;
@@ -29,23 +29,23 @@
 // `cannot set property "…" without provide` in Cordis, and provide/effect is what
 // makes the face disappear again on unload.
 
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import z from '@deepseek-ai/schemastery';
 
 import { SCHEMA_VERSION } from './config/defaults.js';
 import { SettingsService } from './config/settings.js';
-import { AuthorizationRegistry } from './auth/grants.js';
 import { bindAllowsExternalConnections } from './auth/fence.js';
 import { JobEngine } from './jobs/engine.js';
 import { HistoryStore } from './jobs/history.js';
+import { ExecutionControl } from './jobs/execution-control.js';
 import { PlanStore } from './jobs/plan-store.js';
 import { TaskDisplayStore } from './jobs/task-display.js';
 import { WorkspaceLocks } from './workspace/locks.js';
 import { createGitRunner } from './workspace/audit.js';
-import { WorktreeManager } from './workspace/worktrees.js';
+import { ensureWindowsWorkspaceWriteOwner } from './workspace/windows-acl.js';
 import { createCredentialGateway } from './credentials/seam.js';
 import { createOpenAiAdapter } from './model/openai-adapter.js';
 import { createProviderRegistry, nativeProvidersOf, managedProvidersOf } from './model/providers.js';
@@ -55,8 +55,14 @@ import { probeModel } from './model/probe.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from './http/execution-plane.js';
 import { wrapUserPlaneRoutes } from './http/user-plane.js';
 import { diagnostic } from './runtime/agent-runner.js';
-import { ensureWorkspace, SessionStore, liveControllerAccessor } from './runtime/session-placement.js';
-import { publishRuntimeEndpoint, resolveDefaultEndpointDiscoveryPath } from './runtime/endpoint-discovery.js';
+import { SessionStore, liveControllerAccessor } from './runtime/session-placement.js';
+import { ENDPOINT_DISCOVERY_FILE, publishRuntimeEndpoint } from './runtime/endpoint-discovery.js';
+import {
+  REVIEWER_AUTH_FILE,
+  RunReviewerCapabilities,
+  publishReviewerAuth,
+} from './runtime/run-reviewer-capabilities.js';
+import { RunCoordinator } from './jobs/run-coordinator.js';
 import { resolveCodexActionSeam } from './codex/seam.js';
 import { resolveAntigravityActionSeam } from './antigravity/seam.js';
 import { configureDelegatedSession, policyServicesOf } from './runtime/sandbox.js';
@@ -112,6 +118,7 @@ export const Config = z.object({
 export async function apply(ctx, config = {}) {
   const logger = ctx.logger;
   const dataDir = await resolveDataDir(ctx, config);
+  const discoveryFile = resolve(dataDir, ENDPOINT_DISCOVERY_FILE);
   // Re-read THIS build's manifest on every activation.
   //
   // A host can replace the installed package on disk while this module stays loaded (a
@@ -131,7 +138,6 @@ export async function apply(ctx, config = {}) {
   const credentialsService = ctx.get('credentials', false) ?? null;
   const agentPresets = ctx.get('agentPresets', false) ?? null;
 
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   const runGit = createGitRunner();
 
@@ -157,12 +163,10 @@ export async function apply(ctx, config = {}) {
   const history = new HistoryStore(dataDir);
   const plans = new PlanStore(dataDir);
   const taskDisplay = new TaskDisplayStore(dataDir);
-  const worktrees = new WorktreeManager({ runGit }, { rootDir: join(dataDir, 'worktrees') });
   // The task-thread identity map: task id -> the DSH Workspace/Session that task
-  // drove, plus the paths and (for an isolated run) the tree ownership facts a
-  // `continueFromTaskId` follow-up is validated against. Keyed by task, never by
-  // directory, so nothing here can make a new submission continue an old
-  // conversation. Stores identities only, never transcript content.
+  // drove, plus the paths a `continueFromTaskId` follow-up is validated against.
+  // Keyed by task, never by directory, so nothing here can make a new submission
+  // continue an old conversation. Stores identities only, never transcript content.
   const sessionStore = new SessionStore(dataDir, { logger });
 
   /**
@@ -180,46 +184,6 @@ export async function apply(ctx, config = {}) {
   const warnControllerRead = (serviceName, error) => {
     logger?.warn?.(`dsh-delegate: the DSH ${serviceName} could not be read (${diagnostic(error?.message ?? error, 200)})`);
   };
-
-  // DSH's Workspace Tree computes parents from registered directories. The plugin
-  // already puts isolated checkouts below this root, so no task directory moves.
-  //
-  // The root is the managed worktrees directory the manager itself owns
-  // (`<data>/dsh-delegate/worktrees`), which `WorktreeManager.ensureRoot` creates with
-  // the same 0o700 mode a first isolated run would use — nothing from an earlier
-  // version has to move, and no user Workspace is renamed or reparented. Registering it
-  // is what makes DSH's own "按工作区树" (视图选项 → 分组方式) nest every isolated task
-  // Workspace under one TaskBridge group; the plugin never draws that tree itself.
-  //
-  // Registration is idempotent and reversible: one pending attempt at a time, a success
-  // is remembered (so a later failure cannot loop), and the disposer forgets it. It
-  // never deletes a Workspace, so no user data is touched.
-  let worktreeWorkspaceRegistration = null;
-  let worktreeWorkspaceRegistered = false;
-  function registerWorktreeWorkspace() {
-    if (worktreeWorkspaceRegistered) return Promise.resolve({ registered: true });
-    if (worktreeWorkspaceRegistration !== null) return worktreeWorkspaceRegistration;
-    worktreeWorkspaceRegistration = (async () => {
-      try {
-        const workspaces = deps.workspaces.current;
-        if (typeof workspaces?.create !== 'function') return { registered: false, reason: 'WORKSPACES_UNAVAILABLE' };
-        // Create-if-missing, then resolve: DSH compares real paths when it derives the
-        // tree, and every containment check below already works on real paths.
-        const path = await worktrees.ensureRoot();
-        if (!(await stat(path)).isDirectory()) return { registered: false, reason: 'ROOT_NOT_A_DIRECTORY' };
-        const workspace = await ensureWorkspace(workspaces, path, 'TaskBridge');
-        if (workspace.namingError) logger?.warn?.('dsh-delegate: could not name the TaskBridge workspace', workspace.namingError);
-        worktreeWorkspaceRegistered = true;
-        return { registered: true, workspaceId: workspace.workspaceId, path };
-      } catch (error) {
-        if (error?.code !== 'ENOENT') {
-          logger?.warn?.('dsh-delegate: could not register the TaskBridge workspace', diagnostic(error?.message ?? error, 200));
-        }
-        return { registered: false, reason: typeof error?.code === 'string' ? error.code : 'REGISTRATION_FAILED' };
-      }
-    })().finally(() => { worktreeWorkspaceRegistration = null; });
-    return worktreeWorkspaceRegistration;
-  }
 
   const deps = {
     agents: ctx.agents,
@@ -245,23 +209,23 @@ export async function apply(ctx, config = {}) {
     llm: ctx.llm,
     tools: ctx.tools,
     settings,
-    auth,
     locks,
     runGit,
-    worktrees,
-    registerWorktreeWorkspace,
+    ensureWorkspaceAcl: ensureWindowsWorkspaceWriteOwner,
     history,
+    executionControl: new ExecutionControl(dataDir),
+    getSandbox: () => ctx.get('sandbox', false),
     plans,
     taskDisplay,
     providerRegistry,
     credentials,
     logger,
     delegationEnabled: initialSettings.delegationEnabled === true,
-    authorizationMode: 'switch',
     // Startup only refreshes an agent file whose bytes match a shipped template.
     // Agent creation and MCP registration remain explicit settings-page actions.
     codex: resolveCodexActionSeam({
       version: pluginVersion,
+      discoveryFile,
       // The automatic upgrade's protected backup location, inside this activation's own
       // data directory: never the package, never the Codex home, never a user home. The
       // seam supplies it to a caller that does not pass one, so the unattended MCP write
@@ -270,6 +234,7 @@ export async function apply(ctx, config = {}) {
     }),
     antigravity: resolveAntigravityActionSeam({
       version: pluginVersion,
+      discoveryFile,
     }),
     configureDelegatedSession,
     // `ctx.sandboxPolicy` and `ctx.approval` own the two facts the delegated
@@ -285,6 +250,7 @@ export async function apply(ctx, config = {}) {
     // plugin must never install an `ask` it cannot answer.
     permissionBridge: createPermissionBridgeFactory({
       getApprovalService: () => readOptionalApprovalService(ctx),
+      autoApproveFullAccess: () => settings.autoApproveFullAccess,
       logger,
     }),
     // The ordinary-question bridge factory. It does NOT depend on the approval service:
@@ -411,6 +377,9 @@ export async function apply(ctx, config = {}) {
 
   const engine = new JobEngine(deps);
   deps.engine = engine;
+  deps.reviewerCapabilities = new RunReviewerCapabilities();
+  deps.runCoordinator = new RunCoordinator(deps);
+  await deps.runCoordinator.recover();
   deps.describeRuntime = () => ({
     plugin: name,
     version: pluginVersion,
@@ -459,11 +428,22 @@ export async function apply(ctx, config = {}) {
     ctx.effect(() => dispose);
     try {
       const endpointLease = await publishRuntimeEndpoint({
-        filePath: resolveDefaultEndpointDiscoveryPath(),
+        filePath: discoveryFile,
         host: ctx.webServer?.host,
         port: ctx.webServer?.port,
       });
       ctx.effect(() => () => endpointLease.dispose());
+      deps.reviewerCapabilities.setInstanceId(endpointLease.instanceId);
+      try {
+        const reviewerAuthLease = await publishReviewerAuth({
+          filePath: resolve(dataDir, REVIEWER_AUTH_FILE),
+          instanceId: endpointLease.instanceId,
+          registrationSecret: deps.reviewerCapabilities.registrationSecret,
+        });
+        ctx.effect(() => () => reviewerAuthLease.dispose());
+      } catch (error) {
+        logger?.warn?.(`dsh-delegate: could not publish local reviewer handshake auth (${diagnostic(error?.message, 200)})`);
+      }
     } catch (error) {
       logger?.warn?.(`dsh-delegate: could not publish MCP endpoint discovery (${diagnostic(error?.message, 200)})`);
     }
@@ -476,14 +456,9 @@ export async function apply(ctx, config = {}) {
     );
   }
 
-  // Register the managed root at every activation, so a fresh install (no worktree yet)
-  // gets the TaskBridge group too, and an upgrade groups the child Workspaces that
-  // already exist under it. An isolate that has not created its tree is what this makes
-  // possible: the directory is created inside the plugin's own managed data directory.
-  void registerWorktreeWorkspace();
-
   // ---- stop everything on unload ------------------------------------------
   ctx.effect(() => async () => {
+    deps.runCoordinator.dispose();
     await engine.dispose();
     // History is flushed before the store is closed so a task that finished during
     // teardown is still durable. The session map is flushed on the same terms.
@@ -491,7 +466,6 @@ export async function apply(ctx, config = {}) {
     await plans.dispose();
     await sessionStore.dispose();
     providerRegistry.dispose();
-    auth.revokeAll();
     locks.releaseAll();
   });
 
@@ -502,13 +476,11 @@ export async function apply(ctx, config = {}) {
   // way to add a property, and its disposer removes the face on unload.
   ctx.provide('dshDelegate', {
     settings,
-    auth,
     engine,
     locks,
     history,
     plans,
     sessionStore,
-    worktrees,
     providerRegistry,
     credentials,
     deps,
@@ -658,6 +630,10 @@ function createPermissionBridgeFactory(options) {
       return new PermissionBridge({
         taskId: request?.taskId,
         connectionId: request?.connectionId,
+        workspacePath: request?.workspacePath ?? null,
+        standingSandboxMode: request?.standingSandboxMode,
+        snapshotInputs: request?.snapshotInputs,
+        autoApproveFullAccess: options?.autoApproveFullAccess,
         timeoutMs: PERMISSION_DEFAULT_TIMEOUT_MS,
         // BOTH halves of redaction: the scalar patterns AND the key-aware predicate.
         // The second one is what stops `{"apiKey":"…"}` being published verbatim,
@@ -670,6 +646,7 @@ function createPermissionBridgeFactory(options) {
         createUserMessage: approvalFeedbackMessage,
         onPending: request?.onPending,
         onSettled: request?.onSettled,
+        onBlocked: request?.onBlocked,
         logger: options?.logger ?? null,
       });
     } catch (error) {

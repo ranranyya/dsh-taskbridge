@@ -131,7 +131,7 @@ const TERMINAL_REASONS = new Set(['ready', 'failed', 'cancelled', 'interrupted']
  * @type {ReadonlySet<string>}
  */
 const ACTIONABLE_ANSWER_REASONS = new Set([
-  'attention', 'permission', 'question', 'ready', 'failed', 'cancelled', 'interrupted',
+  'attention', 'permission', 'question', 'needs-verification', 'ready', 'failed', 'cancelled', 'interrupted',
 ]);
 
 /**
@@ -160,6 +160,7 @@ const TERMINAL_STATE_REASONS = new Set(['ready', 'failed', 'cancelled']);
  * unrecoverable interruption.
  */
 const SETTLED_STATE_REASONS = Object.freeze({
+  'awaiting-host-verification': 'needs-verification',
   'awaiting-host-review': 'ready',
   failed: 'failed',
   cancelled: 'cancelled',
@@ -193,6 +194,13 @@ export function compactTask(task, options = {}) {
   for (const key of TASK_FIELDS) {
     if (interactivePause && INTERACTIVE_PAUSE_DROP.has(key)) continue;
     if (task[key] !== undefined) out[key] = task[key];
+  }
+  if (task.error?.details?.providerFailure) {
+    out.error = { code: task.error.code, details: { providerFailure: task.error.details.providerFailure } };
+  }
+  if (task.stopRequested === true) {
+    out.stopRequested = true;
+    out.nativeStopped = task.nativeStopped === true;
   }
   // A wait NEVER carries the review note body: the conclusion's state, time and length are
   // what a host needs to act, and the body is read on demand through `delegate_result`.
@@ -297,9 +305,9 @@ function instructionFor(reason, facts = {}) {
         + 'no decision is needed. Call delegate_wait again with the same taskId (omit waitSeconds); do not '
         + 'review, resubmit, restart or cancel the task on account of this answer.';
     case 'permission':
-      return 'A per-call permission request is pending. Decide it with delegate_permission_decide using '
-        + 'permission.requestId (and permission.fingerprint for allow-once), or reject it. The task is still '
-        + 'running and waiting.';
+      return 'A native tool call is paused. Review permission.requestSource, standingSandboxMode and the complete operation. '
+        + 'Decide with delegate_permission_decide using permission.requestId and the fingerprint for allow-once, or reject. '
+        + 'Use once for native Auto Review denials and unknown sources. Task-command reuse is limited to eligible workspace-write escalations.';
     case 'attention':
       if (facts.checkpoint === REPEATED_FAILURE_KIND || facts.failureKind === REPEATED_FAILURE_KIND) {
         return 'The worker has repeated the SAME tool operation and failed the same way several times in a row, '
@@ -330,6 +338,10 @@ function instructionFor(reason, facts = {}) {
         + 'is still running. This is a progress check, not a verdict that the run is stuck: inspect the current '
         + 'activity and elapsed state, and keep waiting on the same taskId unless you find a concrete error or '
         + 'drift from the goal.';
+    case 'needs-verification':
+      return 'The candidate is waiting for its registered checks. Retry the same candidate when its environment is ready, '
+        + 'or use the authorized host verification action in DSH Desktop when available. A stale candidate needs fresh review. '
+        + 'Keep waiting on the same task or run and leave downstream work paused until verification passes.';
     case 'ready':
       return 'The run ended and is awaiting host review. Read delegate_result for the diff and evidence; '
         + 'completion is not host acceptance.';
@@ -431,7 +443,8 @@ export function resolveInterruption(observation) {
     // The REAL outcome, not the interruption: `awaiting-host-review` is `ready`, so a
     // completed run still reaches host review. Its own review reason wins over the word
     // `interrupted`, which describes only the ended observation.
-    return { reason: SETTLED_STATE_REASONS[reported], terminal: true, state: reported, kind };
+    const reason = SETTLED_STATE_REASONS[reported];
+    return { reason, terminal: TERMINAL_REASONS.has(reason), state: reported, kind };
   }
   // `observation`: a live record whose observer ended. `unknown`: a missing state, an
   // unrecognized one, or a contradictory live-with-`endedAt` record — never claimed as
@@ -619,6 +632,7 @@ export async function waitForTask(options) {
         observation = await callExecution('observe', {
           taskId,
           waitMs: perRequest,
+          ...(options.progressAware === true ? { progressAware: true } : {}),
           ...(ackFailureEventId === null || ackFailureResult !== undefined
             ? {}
             : { ackFailureEventId }),
@@ -735,8 +749,16 @@ export async function waitForTask(options) {
     // refused) acknowledgment still hands the host that fact, instead of leaving it
     // to guess whether the ack landed. It is carried exactly as the engine stated it
     // — never rewritten into a success.
-    if (ackFailureResult !== undefined && error !== null && typeof error === 'object') {
-      error.failureAck = ackFailureResult;
+    const recoveredAck = ackFailureResult
+      ?? error?.failureAck
+      ?? (error?.details && typeof error.details === 'object' ? error.details.failureAck : undefined);
+    if (recoveredAck !== undefined && error !== null && typeof error === 'object') {
+      error.failureAck = recoveredAck;
+      if (error.details === undefined || error.details === null || typeof error.details !== 'object') {
+        error.details = { failureAck: recoveredAck };
+      } else if (error.details.failureAck === undefined) {
+        error.details = { ...error.details, failureAck: recoveredAck };
+      }
     }
     failureCode = typeof error?.code === 'string' ? error.code : 'MCP_CALL_FAILED';
     report(null);
@@ -753,14 +775,20 @@ export async function waitForTask(options) {
    * @returns {object} compact answer.
    */
   function answer(reason, observation, facts = {}) {
-    const task = compactTask(observation?.task, {
+    const fullTask = compactTask(observation?.task, {
       interactivePause: reason === 'permission' || reason === 'question',
     });
     // A resolved interruption carries the state and terminal flag its resolution decided;
     // every other answer derives them from the reason and the published task.
     const state = facts.resolved === true
       ? (facts.resolvedState ?? null)
-      : resolvedTaskState(task, reason);
+      : resolvedTaskState(fullTask, reason);
+    // For a non-actionable `wait-limit`, keep only the minimal timing/identity fields in `task`
+    // so repeated soft-timeout waits (e.g. 150 s host limits) do not bloat context with ~3 KB
+    // of unchanged route/monitoring metadata every turn.
+    const task = reason === WAIT_LIMIT_REASON
+      ? compactWaitLimitTask(fullTask, taskId)
+      : fullTask;
     // The repeated-failure diagnostic, when THAT is what the reminder was about. It is
     // what lets a host tell the run progress check from "kept failing the same call",
     // which need different decisions. Only the bounded fields the engine produced travel.
@@ -826,39 +854,10 @@ export async function waitForTask(options) {
     // the observation directly, with the task-view wrapper honoured for a harness
     // that nests it under `pending`.
     if (reason === 'permission') {
-      const block = observation?.permission;
-      const pendingOperation = block !== null && typeof block === 'object' && block.pending !== undefined
-        ? block.pending
-        : block;
-      if (pendingOperation !== null && typeof pendingOperation === 'object') {
-        out.permission = pendingOperation;
-        // Stated so a host does not have to re-derive the rule, and — importantly —
-        // derived from the OPERATION AS PUBLISHED by this answer. `boundedJson` runs
-        // after this function and may shorten the operation, in which case its own
-        // flag-flipping (and the rescue path's forced `permissionDecidable: false`)
-        // makes the published answer say "not decidable"; the value here is the
-        // pre-bound one and is the truth when nothing has to be cut.
-        out.permissionDecidable = isPermissionDecidable(pendingOperation);
-      }
+      Object.assign(out, projectPermissionGate(observation?.permission));
     }
-    // The question block is carried WHOLE for the same reason the permission block is:
-    // the host must be able to ANSWER from this one answer. It carries the questions,
-    // their options, the identity a reply is bound to, and no reasoning stream or
-    // transcript — `questionAnswerable` states that answering this cannot grant access.
     if (reason === 'question') {
-      const block = observation?.question;
-      const pendingQuestion = block !== null && typeof block === 'object' && block.questions === undefined
-        && block.pending !== undefined
-        ? block.pending
-        : block;
-      if (pendingQuestion !== null && typeof pendingQuestion === 'object') {
-        out.question = pendingQuestion;
-        // Derived from the ANSWER AS PUBLISHED, by the same rule the bounded projection
-        // uses, so a block replaced with an explicit omission is never advertised as
-        // answerable. A question is answerable and grants nothing.
-        out.questionAnswerable = isQuestionAnswerable(pendingQuestion);
-        out.grantsAccess = false;
-      }
+      Object.assign(out, projectQuestionGate(observation?.question));
     }
     if (observation?.wait !== null && typeof observation?.wait === 'object') out.longPoll = observation.wait;
     return out;
@@ -900,6 +899,132 @@ export async function waitForTask(options) {
   }
 }
 
+function projectPermissionGate(block) {
+  const pendingOperation = block !== null && typeof block === 'object' && block.pending !== undefined
+    ? block.pending
+    : block;
+  if (pendingOperation === null || typeof pendingOperation !== 'object') return {};
+  return {
+    permission: pendingOperation,
+    permissionDecidable: isPermissionDecidable(pendingOperation),
+  };
+}
+
+function projectQuestionGate(block) {
+  const pendingQuestion = block !== null && typeof block === 'object' && block.questions === undefined
+    && block.pending !== undefined
+    ? block.pending
+    : block;
+  if (pendingQuestion === null || typeof pendingQuestion !== 'object') return {};
+  return {
+    question: pendingQuestion,
+    questionAnswerable: isQuestionAnswerable(pendingQuestion),
+    grantsAccess: false,
+  };
+}
+
+function projectRunObservation(result, runId, failureAck) {
+  const reason = typeof result?.reason === 'string' ? result.reason : 'attention';
+  const interactivePause = reason === 'permission' || reason === 'question';
+  const out = {
+    ok: true,
+    runId: typeof result?.runId === 'string' ? result.runId : runId,
+    reason,
+    ...(result?.taskId !== undefined ? { taskId: result.taskId } : {}),
+    ...(typeof result?.actionable === 'boolean' ? { actionable: result.actionable } : { actionable: reason !== 'wait-limit' && reason !== 'interrupted' && reason !== 'heartbeat' }),
+    ...(typeof result?.terminal === 'boolean' ? { terminal: result.terminal } : { terminal: reason === 'ready' || reason === 'blocked' }),
+    ...(result?.stage !== undefined ? { stage: result.stage } : {}),
+    ...(result?.stageCount !== undefined ? { stageCount: result.stageCount } : {}),
+    ...(result?.policyVersion !== undefined ? { policyVersion: result.policyVersion } : {}),
+    ...(result?.reviewPolicy !== undefined ? { reviewPolicy: result.reviewPolicy } : {}),
+    ...(result?.candidate !== undefined ? { candidate: result.candidate } : {}),
+    ...(result?.pauseId !== undefined ? { pauseId: result.pauseId } : {}),
+    ...(result?.block !== undefined ? { block: result.block } : {}),
+    ...(result?.prereview !== undefined ? { prereview: result.prereview } : {}),
+    ...(result?.findings !== undefined ? { findings: result.findings } : {}),
+    ...(result?.suggestions !== undefined ? { suggestions: result.suggestions } : {}),
+    ...(result?.finalPrereview !== undefined ? { finalPrereview: result.finalPrereview } : {}),
+    ...(result?.finalFlashReview !== undefined ? { finalFlashReview: result.finalFlashReview } : {}),
+    ...(result?.failure !== undefined && result.failure !== null ? { failure: result.failure } : {}),
+    ...(result?.checkpoint !== undefined && result.checkpoint !== null ? { checkpoint: result.checkpoint } : {}),
+    ...(result?.progress !== undefined && result.progress !== null ? { progress: result.progress } : {}),
+  };
+  if (result?.task !== undefined && result.task !== null && typeof result.task === 'object') {
+    out.task = compactTask(result.task, { interactivePause });
+  }
+  if (reason === 'permission') {
+    Object.assign(out, projectPermissionGate(result?.permission));
+  }
+  if (reason === 'question') {
+    Object.assign(out, projectQuestionGate(result?.question));
+  }
+  if (failureAck !== undefined) {
+    out.failureAck = failureAck;
+  }
+  return out;
+}
+
+export async function waitForRun({
+  callExecution,
+  runId,
+  waitMs,
+  observeWaitMs = OBSERVE_WAIT_MS,
+  signal,
+  ackFailureEventId,
+  now = Date.now,
+  sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
+}) {
+  const deadline = now() + waitMs;
+  let pendingAck = typeof ackFailureEventId === 'string' && ackFailureEventId.trim() !== ''
+    ? ackFailureEventId.trim()
+    : null;
+  let ackFailureResult = undefined;
+  let lastTaskId = null;
+
+  try {
+    while (!signal?.aborted && now() < deadline) {
+      const started = now();
+      const result = await callExecution('observeRun', {
+        runId,
+        waitMs: Math.max(1, Math.min(observeWaitMs, deadline - now())),
+        ...(pendingAck !== null && ackFailureResult === undefined ? { ackFailureEventId: pendingAck } : {}),
+      }, { signal });
+      if (typeof result?.taskId === 'string' && result.taskId !== '') lastTaskId = result.taskId;
+      if (ackFailureResult === undefined && result?.failureAck !== undefined && result?.failureAck !== null) {
+        ackFailureResult = result.failureAck;
+        pendingAck = null;
+      }
+      if (result.reason !== 'heartbeat') {
+        return projectRunObservation(result, runId, ackFailureResult);
+      }
+      const cooldown = Math.min(deadline - now(), EARLY_HEARTBEAT_INTERVAL_MS - (now() - started));
+      if (cooldown > 0 && !signal?.aborted) await sleep(cooldown);
+    }
+    return {
+      ok: true,
+      runId,
+      ...(lastTaskId === null ? {} : { taskId: lastTaskId }),
+      reason: signal?.aborted ? 'interrupted' : 'wait-limit',
+      actionable: false,
+      terminal: false,
+      ...(ackFailureResult === undefined ? {} : { failureAck: ackFailureResult }),
+    };
+  } catch (error) {
+    const recoveredAck = ackFailureResult
+      ?? error?.failureAck
+      ?? (error?.details && typeof error.details === 'object' ? error.details.failureAck : undefined);
+    if (recoveredAck !== undefined && error !== null && typeof error === 'object') {
+      error.failureAck = recoveredAck;
+      if (error.details === undefined || error.details === null || typeof error.details !== 'object') {
+        error.details = { failureAck: recoveredAck };
+      } else if (error.details.failureAck === undefined) {
+        error.details = { ...error.details, failureAck: recoveredAck };
+      }
+    }
+    throw error;
+  }
+}
+
 /**
  * The reason an observation reported.
  * @param {object} observation - observation answer.
@@ -937,5 +1062,25 @@ function failureAnswer(error) {
   };
 }
 
-/** Re-exported so callers can assert the closed vocabulary without importing the server. */
+/**
+ * Minimal task projection for a non-actionable `wait-limit` return.
+ * Keeps identity, state, phase, and timing while dropping unchanged routing/monitoring blocks.
+ * @param {object} task - compacted task view.
+ * @param {string} fallbackTaskId - task id requested by the wait.
+ * @returns {object} minimal wait-limit task summary.
+ */
+function compactWaitLimitTask(task, fallbackTaskId) {
+  const out = {
+    taskId: typeof task?.taskId === 'string' ? task.taskId : fallbackTaskId,
+    state: task?.state ?? null,
+    phase: task?.phase ?? null,
+  };
+  if (typeof task?.elapsedMs === 'number' && Number.isFinite(task.elapsedMs)) out.elapsedMs = task.elapsedMs;
+  if (typeof task?.idleForMs === 'number' && Number.isFinite(task.idleForMs)) out.idleForMs = task.idleForMs;
+  return out;
+}
+
+/**
+ * Re-exported so callers can assert the closed vocabulary without importing the server.
+ */
 export { ACTIONABLE_REASONS, WAIT_LIMIT_REASON };

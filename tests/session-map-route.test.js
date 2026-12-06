@@ -25,7 +25,7 @@ import { wrapUserPlaneRoutes, USER_PLANE_PREFIX } from '../src/http/user-plane.j
  * so it is part of the contract under test, not a shortcut around it.
  */
 async function callRoute(deps, path) {
-  const routes = wrapUserPlaneRoutes({ ...deps, engine: { authorizationMode: 'switch' } });
+  const routes = wrapUserPlaneRoutes(deps);
   const route = routes.find((entry) => entry.path === `${USER_PLANE_PREFIX}/${path}`);
   assert.ok(route !== undefined, `the route ${path} is registered`);
   assert.deepEqual(route.methods, ['GET'], 'the map is a read');

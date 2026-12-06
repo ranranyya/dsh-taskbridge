@@ -339,21 +339,19 @@ test('the request carries a linked flag only when the operator ticked it', () =>
   assert.deepEqual(Object.keys(bare.body), ['chains']);
   assert.deepEqual(cleanupRequest(selection, candidates).body, bare.body, 'an omitted options object sends no flag');
 
-  // Each flag alone, then all three.
+  // Each flag alone, then both.
   assert.deepEqual(cleanupRequest(selection, candidates, { archiveSessions: true }).body.archiveSessions, true);
-  assert.equal('removeWorktrees' in cleanupRequest(selection, candidates, { archiveSessions: true }).body, false);
-  assert.equal(cleanupRequest(selection, candidates, { removeWorktrees: true }).body.removeWorktrees, true);
+  assert.equal('removeWorktrees' in cleanupRequest(selection, candidates, { archiveSessions: true, removeWorktrees: true }).body, false);
   assert.equal(cleanupRequest(selection, candidates, { cleanPlans: true }).body.cleanPlans, true);
-  const all = cleanupRequest(selection, candidates, { archiveSessions: true, removeWorktrees: true, cleanPlans: true }).body;
+  const all = cleanupRequest(selection, candidates, { archiveSessions: true, cleanPlans: true }).body;
   assert.deepEqual(all, {
     chains: [{ chainId: 'c-accepted', taskIds: ['c-accepted'] }],
     archiveSessions: true,
-    removeWorktrees: true,
     cleanPlans: true,
   });
 
   // A non-boolean is not a flag: the body stays closed rather than serializing junk.
-  const junk = cleanupRequest(selection, candidates, { archiveSessions: 'yes', removeWorktrees: 1, cleanPlans: null }).body;
+  const junk = cleanupRequest(selection, candidates, { archiveSessions: 'yes', cleanPlans: null }).body;
   assert.deepEqual(junk, { chains: [{ chainId: 'c-accepted', taskIds: ['c-accepted'] }] });
 
   // A selection the host would refuse still produces no body at all, flags or not.
@@ -375,14 +373,11 @@ test('the confirmation restates the ticked linked choices before anything is sen
   // One flag: only that consequence is named.
   const archived = cleanupConfirmText(summary, { archiveSessions: true });
   assert.match(archived, /同时归档对应的 DSH 派工对话/u);
-  assert.doesNotMatch(archived, /隔离任务的工作树/u);
   assert.doesNotMatch(archived, /空规划节点/u);
 
-  // All flags: the worktree sentence keeps the "shared is never deleted" promise.
-  const all = cleanupConfirmText(summary, { archiveSessions: true, removeWorktrees: true, cleanPlans: true });
+  // All flags: keeps the "shared workspace is never deleted" promise.
+  const all = cleanupConfirmText(summary, { archiveSessions: true, cleanPlans: true });
   assert.match(all, /归档对应的 DSH 派工对话/u);
-  assert.match(all, /删除隔离任务的工作树目录与临时工作区/u);
-  assert.match(all, /共享工作区绝不删除/u);
   assert.match(all, /清理已无关联任务的空规划节点/u);
   assert.match(all, /主项目源文件与共享工作区不会被删除/u);
   // Every variant still counts the batch the same way.
@@ -400,18 +395,14 @@ test('a completed batch is described from the host\'s own report, including what
   const cleaned = describeCleanupOutcome({
     chains: 2,
     deletedTaskIds: ['a', 'b', 'c'],
-    retained: { sessions: false, workspaces: false, worktrees: false, sourceFiles: true, plans: false },
+    retained: { sessions: false, workspaces: true, sourceFiles: true, plans: false },
     cleaned: {
       archivedSessionIds: ['s1', 's2'],
-      removedWorktreePaths: ['C:\\wt\\a'],
-      removedWorkspaceIds: ['w1'],
       removedPlanNodeIds: ['plan-1', 'plan-2'],
     },
   });
   assert.match(cleaned, /已永久删除 2 条执行链、共 3 轮/u);
   assert.match(cleaned, /同步归档 2 个派工对话/u);
-  assert.match(cleaned, /清理 1 个隔离工作树/u);
-  assert.match(cleaned, /移除 1 个临时工作区/u);
   assert.match(cleaned, /清理 2 个空规划节点/u);
   assert.match(cleaned, /主项目源文件与共享工作区均未删除/u);
 
@@ -420,10 +411,10 @@ test('a completed batch is described from the host\'s own report, including what
   const nothing = describeCleanupOutcome({
     chains: 1,
     deletedTaskIds: ['a'],
-    retained: { sessions: false, workspaces: false, worktrees: false, sourceFiles: true, plans: false },
-    cleaned: { archivedSessionIds: [], removedWorktreePaths: [], removedWorkspaceIds: [], removedPlanNodeIds: [] },
+    retained: { sessions: false, workspaces: true, sourceFiles: true, plans: false },
+    cleaned: { archivedSessionIds: [], removedPlanNodeIds: [] },
   });
-  assert.match(nothing, /无额外需归档的派工对话或隔离工作树/u);
+  assert.match(nothing, /无额外需归档的派工对话或空规划节点/u);
   assert.match(nothing, /主项目源文件与共享工作区均未删除/u);
 
   // Nothing removed is never described as a success.
@@ -436,32 +427,27 @@ test('the orphan sweep is described from its counts, and an empty sweep says so'
 
   const empty = describeOrphanCleanupOutcome({
     orphanSessionsForgotten: 0,
-    cleaned: { archivedSessionIds: [], removedWorktreePaths: [], removedWorkspaceIds: [] },
+    cleaned: { archivedSessionIds: [] },
   });
-  assert.match(empty, /未发现残留的隔离工作树或已删记录的派工对话/u);
+  assert.match(empty, /未发现已删记录的残留派工对话/u);
   assert.match(empty, /主项目源文件与共享工作区均未改动/u);
 
   const swept = describeOrphanCleanupOutcome({
     orphanSessionsForgotten: 2,
     cleaned: {
       archivedSessionIds: ['s1', 's2'],
-      removedWorktreePaths: ['C:\\wt\\orphan-1', 'C:\\wt\\orphan-2'],
-      removedWorkspaceIds: ['w1'],
     },
     retained: { sourceFiles: true },
   });
   assert.match(swept, /已完成残留清理/u);
   assert.match(swept, /归档 2 个已删记录的派工对话/u);
-  assert.match(swept, /清理 2 个残留隔离工作树/u);
-  assert.match(swept, /移除 1 个临时工作区/u);
   assert.match(swept, /主项目源文件与共享工作区均未删除/u);
 
-  // Trees but no conversations: the tree count is still reported.
-  const treesOnly = describeOrphanCleanupOutcome({
-    orphanSessionsForgotten: 0,
-    cleaned: { archivedSessionIds: [], removedWorktreePaths: ['C:\\wt\\orphan-1'], removedWorkspaceIds: [] },
+  const forgottenOnly = describeOrphanCleanupOutcome({
+    orphanSessionsForgotten: 2,
+    cleaned: { archivedSessionIds: [] },
   });
-  assert.match(treesOnly, /清理 1 个残留隔离工作树/u);
-  assert.match(treesOnly, /已完成残留清理/u);
-  assert.doesNotMatch(treesOnly, /未发现残留/u);
+  assert.match(forgottenOnly, /清理 2 条残留会话映射/u);
+  assert.match(forgottenOnly, /已完成残留清理/u);
+  assert.doesNotMatch(forgottenOnly, /未发现残留/u);
 });

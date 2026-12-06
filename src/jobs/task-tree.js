@@ -219,6 +219,8 @@ export function deriveChainStatus(rounds, continuedTaskIds = new Set(rounds.map(
       statuses.add('awaiting-question');
     } else if (round.state === 'pending' || round.state === 'running') {
       statuses.add('running');
+    } else if (round.state === 'awaiting-host-verification') {
+      statuses.add('awaiting-host-verification');
     } else if (round.state === 'awaiting-host-review' && !isSavedAcceptance(round)) {
       statuses.add('awaiting-host-review');
     } else if (!continuedTaskIds.has(round.taskId)) {
@@ -226,7 +228,7 @@ export function deriveChainStatus(rounds, continuedTaskIds = new Set(rounds.map(
       statuses.add(round.state === 'awaiting-host-review' ? acceptanceVerdictOf(round.hostAcceptance) : terminal);
     }
   }
-  const attention = ['awaiting-question', 'running', 'failed', 'changes-requested', 'awaiting-host-review', 'interrupted', 'cancelled', 'unknown'];
+  const attention = ['awaiting-question', 'running', 'awaiting-host-verification', 'failed', 'changes-requested', 'awaiting-host-review', 'interrupted', 'cancelled', 'unknown'];
   return attention.find((status) => statuses.has(status)) ?? (statuses.has('accepted') ? 'accepted' : 'unknown');
 }
 
@@ -540,7 +542,8 @@ function finalizeNodeStatus(node) {
     ...node.children.map((child) => child.nodeStatus),
   ];
 
-  for (const urgent of ['awaiting-permission', 'awaiting-question', 'running', 'failed', 'changes-requested', 'awaiting-host-review', 'interrupted', 'cancelled']) {
+  for (const urgent of ['awaiting-permission', 'awaiting-question', 'running', 'awaiting-host-verification', 'failed',
+    'changes-requested', 'awaiting-host-review', 'interrupted', 'cancelled']) {
     if (allSub.includes(urgent)) {
       node.nodeStatus = urgent;
       return;

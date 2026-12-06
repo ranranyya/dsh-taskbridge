@@ -325,8 +325,8 @@ test('the template makes preflight per chain, and does not demand it again for a
 
 test('the template requires a durable review write and one consolidated correction round', () => {
   const text = templateText().replace(/\s+/gu, ' ');
-  assert.match(text, /confirm `reviewPersistence\.state === "saved"`/u);
-  assert.match(text, /Consolidate defects into ONE follow-up via `continueFromTaskId`/u);
+  assert.match(text, /confirm `reviewPersistence\.state === "saved"`/iu);
+  assert.match(text, /consolidat(?:e|ed)\b[^.]*\bONE follow-up via `continueFromTaskId`/iu);
 });
 
 test('the template keeps approval anchored on the concrete operation and forbids local edits', () => {

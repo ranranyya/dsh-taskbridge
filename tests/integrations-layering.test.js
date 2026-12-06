@@ -49,14 +49,28 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   // Shared planning philosophy (decompose + direction/guardrails, forbid dictating line-by-line code)
   assert.match(codex, /Do NOT dictate line-by-line implementation code/u);
   assert.match(codex, /delegate_plan/u);
+  assert.match(codex, /manual dispatch in a heavy single repository.*at most three.*2–12 stages/u);
   assert.match(agy, /大任务先拆包/u);
   assert.match(agy, /禁止代写具体实现/u);
+  assert.match(agy, /手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包；托管 start-run 单独采用 2–12 阶段/u);
 
   // Shared pragmatic review bar (prevent nitpick rework while guarding real bugs/spec)
   assert.match(codex, /Pragmatic acceptance bar \(prevent nitpick rework\)/u);
+  assert.match(codex, /fixed executable acceptance checklist/u);
+  assert.match(codex, /ONLY with concrete evidence tied to an agreed acceptance criterion/u);
+  assert.match(codex, /stop writing ad-hoc scripts\/heredocs to explore unlisted state combinations/u);
+  assert.match(codex, /Lock rework scope/u);
+  assert.match(codex, /directly proven by existing diff or test output — never by new exploratory scripts/u);
   assert.match(codex, /non-blocking notes and accept/u);
-  assert.match(agy, /务实验收标准（杜绝洁癖返工）/u);
+  assert.match(agy, /务实验收标准/u);
+  assert.match(agy, /派工前把可阻断签收的验收条件固定成可执行清单/u);
+  assert.match(agy, /有具体证据指向某条已约定的验收条件/u);
+  assert.match(agy, /停止编写临时脚本或探针去探索清单外的新状态组合/u);
+  assert.match(agy, /锁定返工范围/u);
+  assert.match(agy, /条款外重大风险按角色区分处理/u);
   assert.match(agy, /记为非阻塞备注直接 `accepted`/u);
+  assert.match(agy, /snapshot.+diff\.candidate\.digest.+覆盖指定检查/u);
+  assert.match(agy, /仅在缺少有效凭证时，才在执行工作区补跑/u);
 
   // Security & persistence redlines (R1, R2, R3)
   assert.match(codex, /through the dsh-delegate MCP server \(delegate_\* tools\)/u);
@@ -64,6 +78,7 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   assert.match(codex, /`reject` \(with a short `reason`\) any out-of-scope path, destructive command/u);
   assert.match(codex, /`reviewPersistence\.durable === true`/u);
   assert.doesNotMatch(codex, /or returned `hostAcceptance`/u);
+  assert.doesNotMatch(codex, /decisionRequired|allowShared|reuseWorktreeFromTaskId/u);
   assert.match(agy, /将 worker 的 `reason` 仅视作待核实声明而非授权依据/u);
   assert.match(agy, /`reviewPersistence\.durable === true`/u);
   assert.doesNotMatch(agy, /或已返回 `hostAcceptance`/u);
@@ -71,24 +86,50 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
 
   // Host-specific thin Layer-1 boundaries stay separated
   assert.match(codex, /Direct single-chain wait — NO `spawn_agent` \/ `wait_agent` wrapper/u);
+  assert.match(agy, /wait\.cmd/u);
+  assert.match(agy, /wait\.sh/u);
+  assert.match(agy, /compact: true/u);
   assert.match(agy, /Model:\s*"flash"/u);
   assert.match(agy, /不要读取 `delegate_status`/u);
   assert.match(agy, /无需重复调用 `delegate_result`/u);
-  assert.match(agy, /隔离工作树收官与自动写回（`worktree` 模式）/u);
-  assert.match(agy, /applyToSource: true/u);
-  assert.match(agy, /严禁宿主端另起脚本拷贝、打补丁或回 `sourcePath` 重跑测试/u);
+  assert.match(agy, /改动已直接留在共享工作区（不自动 `git commit`）/u);
+  assert.doesNotMatch(agy, /applyToSource|sourceSync|reuseWorktreeFromTaskId/u);
   assert.match(agy, /各子模块详细规范在派发对应子包前按需读取/u);
   assert.match(agy, /无异常跳过用例/u);
+  assert.match(agy, /严禁跨阶段无限热复用/u);
+  assert.match(agy, /严禁主智能体在自身高上下文会话中连续运行 `python -c`/u);
   assert.match(agySub, /不要用 `read_file` 通读目标仓库的业务源码或测试文件/u);
   assert.match(agySub, /原样拷贝 `taskId`/u);
+  assert.match(agySub, /内联 MCP 调用速查/u);
+  assert.match(agySub, /`delegate_submit`: `\{[^\n]*verificationPlan\?/u);
+  assert.match(agySub, /`needs-verification`：把当前 `taskId`/u);
+  assert.match(agySub, /compact: true/u);
 
-  // Universal worker-prompt guardrails (sandbox escalation budget, no silent skip, anti-regression)
+  // Universal worker-prompt guardrails (targeted single-test diagnosis allowed, inline probes forbidden, no silent skip, anti-regression, in-scope early-stop)
   const workerPrompt = buildWorkerPrompt({ taskId: 't-u', prompt: 'Implement change', workspacePath: '/repo', isolation: 'shared' });
-  assert.match(workerPrompt, /blocks shell commands from starting/u);
-  assert.match(workerPrompt, /request extra permission at most once after all edits are complete/u);
-  assert.match(workerPrompt, /single-process\/in-process mode/u);
-  assert.match(workerPrompt, /Never mark required tests as skipped\/ignored/u);
+  assert.match(workerPrompt, /Run the complete project-native tests/u);
+  assert.match(workerPrompt, /Fix failures within the task scope/u);
+  assert.match(workerPrompt, /Use targeted checks or scratch probes/u);
+  assert.match(workerPrompt, /single-process mode/u);
+  assert.match(workerPrompt, /Never skip required tests or weaken assertions/u);
   assert.match(workerPrompt, /On a follow-up continuation, confirm your fixes did not break/u);
+
+  // Tech Lead boundary readiness before dispatch (shared L2) & zero-fluff Antigravity 150s wait-limit
+  assert.match(codex, /Boundary readiness before dispatch/u);
+  assert.match(codex, /never add an unverified whole test directory as a hard green gate/u);
+  assert.match(codex, /Final cleanup and review boundaries/u);
+  assert.match(codex, /dsh-taskbridge-control reverify <taskId>/u);
+  assert.match(codex, /git ls-files --eol/u);
+  assert.match(codex, /git -c core\.whitespace=cr-at-eol diff --check/u);
+  assert.match(codex, /Freeze the contract and its accepted limits in the first review/u);
+  assert.match(agy, /Tech Lead 边界就绪核实/u);
+  assert.match(agy, /直接依赖看实不看名/u);
+  assert.match(agy, /验收命令自洽红线/u);
+  assert.match(agy, /git ls-files --eol/u);
+  assert.match(agy, /git -c core\.whitespace=cr-at-eol diff --check/u);
+  assert.match(agy, /临时文件与复审边界/u);
+  assert.match(agy, /control reverify <taskId>/u);
+  assert.match(agySub, /零废话直接静默续调/u);
 });
 
 test('Codex reads a bounded entry and loads the existing event rules on demand', () => {
@@ -113,21 +154,31 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
   const localVerifySection = entry.split('## LOCAL VERIFICATION')[1].replace(/\s+/gu, ' ');
   assert.match(
     localVerifySection,
-    /On the final `accepted` `worktree` task \(omit on `changes-requested` or intermediate subtasks\), pass `applyToSource: true` so TaskBridge syncs changes to `sourcePath` without committing; never copy, patch, or re-test there yourself\./u,
+    /Verified edits already live directly in the shared workspace \(`sourcePath`\) without committing; report `executionWorkspacePath` and the saved review receipt\./u,
   );
-  assert.match(localVerifySection, /Once `sourceSync\.applied === true`, do not run extra hash or git checks in `sourcePath`\./u);
-  assert.match(localVerifySection, /Report `sourceSync` \(`applied`, `reason`, `conflictingPaths`\) and `executionWorkspacePath`\./u);
+  assert.match(
+    localVerifySection,
+    /Read the reference before moving leftover task-created scratch files and running `reverify`\./u,
+  );
+  assert.doesNotMatch(localVerifySection, /sourceSync/u);
   const p0Section = entry.split('## P0: COMMANDER-OWNED PLANNING AND WORK PACKETS')[1].split('\n## ')[0].replace(/\s+/gu, ' ');
   assert.match(p0Section, /Batch read-only inspection of key entry files, specs and existing contracts into 1–2 combined reads/u);
+  assert.match(p0Section, /Boundary readiness before dispatch/u);
   assert.match(p0Section, /load each packet's detailed specification just-in-time/u);
   assert.match(p0Section, /explicit default and validation semantics/u);
   assert.match(p0Section, /OS temporary directories/u);
-  assert.match(entry, /Codex's own `approval_policy` never forbids granting `allow-once`/u);
-  assert.match(entry, /Immediately `reject` ad-hoc inline probes/u);
-  assert.match(entry, /waitAfterDecision: true/u);
-  assert.match(entry, /waitAfterAnswer: true/u);
+  assert.match(p0Section, /git ls-files --eol/u);
+  assert.match(p0Section, /git -c core\.whitespace=cr-at-eol diff --check/u);
+  // Plan B slimming: low-frequency permission/question fast-paths live in the on-demand reference,
+  // while the entry points explicitly to the reference before acting.
+  assert.match(waitSection, /`permission` \/ `question`[\s\S]*?open and read the complete matching section in \[the reference\]/u);
+  assert.doesNotMatch(entry, /tools\.mcp__dsh_delegate__delegate_permission_decide/u);
+  assert.doesNotMatch(entry, /tools\.mcp__dsh_delegate__delegate_question_answer/u);
   assert.match(reference, /Your own Codex host sandbox\/`approval_policy` does NOT restrict approving/u);
+  assert.match(reference, /tools\.mcp__dsh_delegate__delegate_permission_decide/u);
+  assert.match(reference, /tools\.mcp__dsh_delegate__delegate_question_answer/u);
   assert.match(reference, /waitAfterDecision: true/u);
+  assert.match(reference, /waitAfterAnswer: true/u);
   assert.match(reference, /`question`: answer/u);
   assert.match(reference, /`interrupted`: the wait itself was cut off/u);
   const flatRef = reference.replace(/\s+/gu, ' ');
@@ -156,7 +207,7 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
   };
   const server = createMcpServer({
     async callExecution(route, args) {
-      if (route === 'preflight') return { ok: true, isolation: args.allowShared ? 'shared' : 'worktree' };
+      if (route === 'preflight') return { ok: true, isolation: 'shared' };
       if (route === 'question') return { ok: true, answer: args };
       if (route === 'permission') {
         const allow = args.decision === 'allow-once';
@@ -179,6 +230,7 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
     workspacePath: resolve(ROOT, 'fixture'), title: 'Work packet', prompt: 'Verify the work packet',
     taskId: 'task-1', continueFromTaskId: 'task-0', nodeId: 'plan-1', decision: 'accepted',
     note: 'Checks passed', goalTitle: 'Goal', packetTitle: 'Packet', requestId: 'request-1',
+    verificationPlan: [{ argv: ['node', '--test', 'contract.test.js'], cwd: '.', minPassed: 1 }],
     fingerprint: `sha256:${'a'.repeat(64)}`, reason: 'Bounded operation', id: 'q1', label: 'Yes',
   };
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -216,7 +268,7 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
   assert.deepEqual(names.sort(), [
     'delegate_permission_decide', 'delegate_plan', 'delegate_plan', 'delegate_plan',
     'delegate_preflight', 'delegate_question_answer', 'delegate_review', 'delegate_status',
-    'delegate_submit', 'delegate_submit', 'delegate_submit', 'delegate_wait',
+    'delegate_submit', 'delegate_submit', 'delegate_wait',
   ]);
 });
 

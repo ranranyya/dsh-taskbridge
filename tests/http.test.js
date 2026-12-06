@@ -34,7 +34,6 @@ import {
   userPlaneRoutes,
   wrapUserPlaneRoutes,
 } from '../src/http/user-plane.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { SettingsService } from '../src/config/settings.js';
 import { cleanup, makeTempDir, validSettings } from './helpers/fakes.js';
 
@@ -118,11 +117,9 @@ async function fixture() {
   const dir = await makeTempDir();
   const settings = new SettingsService(dir);
   await settings.replace(validSettings());
-  const auth = new AuthorizationRegistry();
   const engineCalls = [];
   let delegationEnabled = false;
   const engine = {
-    authorizationMode: 'grants',
     posture: () => ({
       authorized: delegationEnabled,
       reason: delegationEnabled ? null : 'delegation is off',
@@ -148,12 +145,11 @@ async function fixture() {
   };
   const deps = {
     settings,
-    auth,
     engine,
     logger: { warn() {} },
     describeRuntime: () => ({ plugin: 'dsh-delegate', version: '0.1.0' }),
   };
-  return { dir, deps, settings, auth, engine, engineCalls };
+  return { dir, deps, settings, engine, engineCalls };
 }
 
 function jsonRequest(method, path, body) {
@@ -315,7 +311,6 @@ test('the native provider selector lists only DSH-registered providers with decl
 test('the delegation endpoint is the only settings path that changes the switch', async () => {
   const { dir, deps, settings, engineCalls } = await fixture();
   try {
-    deps.engine.authorizationMode = 'switch';
     const originalSet = settings.setDelegationEnabled.bind(settings);
     let postureWhenPersisting;
     settings.setDelegationEnabled = async (enabled) => {
@@ -385,45 +380,6 @@ test('POST settings with an invalid document is refused, leaving the stored docu
   }
 });
 
-test('POST /api/dsh-delegate/grants/revoke revokes one grant', async () => {
-  const { dir, deps, auth } = await fixture();
-  try {
-    const connection = auth.issueConnection({ label: 'codex' });
-    const grant = auth.issueGrant(connection.connectionId, {
-      kind: 'task',
-      workspacePath: WORKSPACE,
-      ttlSeconds: 600,
-    });
-
-    const result = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/grants/revoke`, { grantId: grant.grantId });
-    assert.equal(result.status, 200);
-    assert.equal(result.body.ok, true);
-    assert.equal(result.body.grant.grantId, grant.grantId);
-    assert.notEqual(result.body.grant.revokedAt, null, 'the returned snapshot must show the revocation');
-    assert.equal(auth.isDelegationAuthorized(), false, 'the grant must actually be dead, not merely reported dead');
-    const listed = auth.listGrants(connection.connectionId);
-    assert.equal(listed[0].revokedAt === null, false);
-  } finally {
-    await cleanup(dir);
-  }
-});
-
-test('POST /api/dsh-delegate/grants/revoke requires a grant id and refuses an unknown one', async () => {
-  const { dir, deps } = await fixture();
-  try {
-    const routes = wrapUserPlaneRoutes(deps);
-    const missing = await call(routes, 'POST', `${USER_PLANE_PREFIX}/grants/revoke`, {});
-    assert.equal(missing.status, 400);
-    assert.equal(missing.body.error.code, 'GRANT_ID_REQUIRED');
-
-    const unknown = await call(routes, 'POST', `${USER_PLANE_PREFIX}/grants/revoke`, { grantId: 'grant-does-not-exist' });
-    assert.equal(unknown.status, 404);
-    assert.equal(unknown.body.error.code, 'GRANT_UNKNOWN');
-  } finally {
-    await cleanup(dir);
-  }
-});
-
 // ---------------------------------------------------------------------------
 // 3. Method handling on shared paths
 // ---------------------------------------------------------------------------
@@ -450,33 +406,12 @@ test('a method a shared path does not own is refused with 405 and an Allow heade
   }
 });
 
-test('a consumed-grant replay is refused by the registry, not by the handler', async () => {
-  const { dir, deps, auth } = await fixture();
+test('the user plane adds no admission of its own; bearer headers are ignored here', async () => {
+  const { dir, deps } = await fixture();
   try {
-    const connection = auth.issueConnection({ label: 'codex' });
-    const grant = auth.issueGrant(connection.connectionId, { kind: 'task', workspacePath: WORKSPACE, ttlSeconds: 600 });
-    auth.consumeTaskGrant({ connectionId: connection.connectionId, grantId: grant.grantId, taskId: 'task-1', workspacePath: WORKSPACE });
-
-    const result = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/grants/revoke`, { grantId: grant.grantId });
-    // A spent grant still exists briefly so the operator can be told why; the
-    // point of the assertion is that nothing issues a fresh authorization here.
-    assert.equal(result.status, 200);
-    assert.equal(auth.isDelegationAuthorized(), false);
-  } finally {
-    await cleanup(dir);
-  }
-});
-
-test('the user plane adds no admission of its own; connection tokens are not accepted here', async () => {
-  const { dir, deps, auth } = await fixture();
-  try {
-    const connection = auth.issueConnection({ label: 'codex' });
-    // A bearer token is the *execution* plane's credential. Presenting it to the
-    // user plane changes nothing: admission is the carrier's job, so this route
-    // neither honours nor inspects the header.
     const request = new Request(`http://127.0.0.1:3210${USER_PLANE_PREFIX}/status`, {
       method: 'GET',
-      headers: { authorization: `Bearer ${connection.token}` },
+      headers: { authorization: 'Bearer dummy-untrusted-token' },
     });
     const statusRoute = userPlaneRoutes(deps).find((route) => route.path === `${USER_PLANE_PREFIX}/status`);
     const response = await statusRoute.fetch(request);

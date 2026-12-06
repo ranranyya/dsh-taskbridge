@@ -65,14 +65,6 @@ export const USER_PLANE_PLAN_CONNECTION_ID = 'local-mcp';
 /** Body mode every user-plane route declares. Only `buffered`/`streaming` exist. */
 const BODY_MODE = 'buffered';
 
-const GRANT_CONTROL_PATHS = new Set([
-  `${USER_PLANE_PREFIX}/connections`,
-  `${USER_PLANE_PREFIX}/connections/revoke`,
-  `${USER_PLANE_PREFIX}/grants`,
-  `${USER_PLANE_PREFIX}/grants/revoke`,
-  `${USER_PLANE_PREFIX}/authorization/revoke-all`,
-]);
-
 /** Methods the native registry accepts on an exact fetch route. */
 export const ALLOWED_METHODS = Object.freeze(['GET', 'HEAD', 'POST']);
 
@@ -159,15 +151,8 @@ export function userPlaneRoutes(deps) {
         });
       },
     },
-    // One narrow route for the operator's execution choices — today, the Agent Teams
-    // default a NEW task gets when its dispatcher states no per-task choice.
-    //
-    // Like the monitoring route it is on the AUTHENTICATED operator plane, and the MCP
-    // surface never gains a settings write. It is deliberately narrow: it can set ONE
-    // task default and nothing else. It cannot turn on DSH's global agent-teams switch,
-    // cannot change a provider, a model, an effort, an isolation mode, a grant or the
-    // delegation switch, and it cannot change a task that already ran — those froze their
-    // own decision at admission. `setExecution` validates its own block.
+    // The authenticated operator plane can update TaskBridge execution preferences
+    // without replacing providers or the delegation switch.
     {
       path: `${USER_PLANE_PREFIX}/execution`,
       methods: ['POST'],
@@ -252,97 +237,6 @@ export function userPlaneRoutes(deps) {
           registration: resolved.error,
           secrets: { values_returned: false },
         });
-      },
-    },
-    // One path, two methods: list connections, or issue a new one.
-    {
-      path: `${USER_PLANE_PREFIX}/connections`,
-      methods: ['GET', 'POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const method = String(request.method ?? 'GET').toUpperCase();
-        if (method === 'GET') {
-          return jsonResponse(200, { ok: true, connections: deps.auth.listConnections() });
-        }
-        if (method !== 'POST') return methodRefusal(request, ['GET', 'POST']);
-        const body = await readJsonRequest(request);
-        const issued = deps.auth.issueConnection({
-          label: body.label,
-          peer: { address: 'operator-session' },
-        });
-        // The token is returned exactly once. It is never stored in the clear and
-        // never appears in a later listing.
-        return jsonResponse(201, {
-          ok: true,
-          connection: { connectionId: issued.connectionId, label: issued.label, createdAt: issued.createdAt },
-          token: issued.token,
-          tokenReturnedOnce: true,
-        });
-      },
-    },
-    {
-      path: `${USER_PLANE_PREFIX}/connections/revoke`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        if (typeof body.connectionId !== 'string') {
-          throw new HttpError(400, 'CONNECTION_ID_REQUIRED', 'connectionId is required');
-        }
-        const revoked = deps.auth.revokeConnection(body.connectionId);
-        return jsonResponse(200, { ok: true, grantsRevoked: revoked });
-      },
-    },
-    // One path, two methods: list grants for a connection, or issue a grant.
-    {
-      path: `${USER_PLANE_PREFIX}/grants`,
-      methods: ['GET', 'POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const method = String(request.method ?? 'GET').toUpperCase();
-        if (method === 'GET') {
-          const url = new URL(request.url, 'http://localhost');
-          const connectionId = url.searchParams.get('connectionId');
-          if (connectionId === null) {
-            throw new HttpError(400, 'CONNECTION_ID_REQUIRED', 'connectionId query parameter is required');
-          }
-          return jsonResponse(200, { ok: true, grants: deps.auth.listGrants(connectionId) });
-        }
-        if (method !== 'POST') return methodRefusal(request, ['GET', 'POST']);
-        const body = await readJsonRequest(request);
-        const settings = await deps.settings.read();
-        const ttl = body.kind === 'session'
-          ? settings.authorization.sessionGrantTtlSeconds
-          : settings.authorization.taskGrantTtlSeconds;
-        const grant = deps.auth.issueGrant(body.connectionId, {
-          kind: body.kind,
-          workspacePath: body.workspacePath,
-          ttlSeconds: body.ttlSeconds ?? ttl,
-          overrides: body.overrides ?? null,
-        });
-        return jsonResponse(201, { ok: true, grant });
-      },
-    },
-    {
-      path: `${USER_PLANE_PREFIX}/grants/revoke`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        if (typeof body.grantId !== 'string') {
-          throw new HttpError(400, 'GRANT_ID_REQUIRED', 'grantId is required');
-        }
-        const grant = deps.auth.revokeGrant({ grantId: body.grantId, allowOperator: true });
-        return jsonResponse(200, { ok: true, grant });
-      },
-    },
-    {
-      path: `${USER_PLANE_PREFIX}/authorization/revoke-all`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async () => {
-        const revoked = deps.auth.revokeAll();
-        return jsonResponse(200, { ok: true, grantsRevoked: revoked });
       },
     },
     // ---- task records ------------------------------------------------------
@@ -602,6 +496,57 @@ export function userPlaneRoutes(deps) {
         const body = await readJsonRequest(request);
         const outcome = await runOrphanCleanup(deps, body);
         return jsonResponse(200, { ok: true, ...outcome });
+      },
+    },
+    {
+      path: `${USER_PLANE_PREFIX}/tasks/verify-on-host`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const body = await readJsonRequest(request);
+        const { taskId, candidate } = body;
+        if (Object.keys(body).some((key) => key !== 'taskId' && key !== 'candidate')
+          || typeof taskId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/u.test(taskId)
+          || typeof candidate !== 'string' || !/^[0-9a-f]{64}$/u.test(candidate)) {
+          throw new HttpError(400, 'HOST_VERIFICATION_INVALID', 'taskId and the approved candidate digest are required');
+        }
+        const result = await deps.engine.verifyOnHost({
+          taskId, candidate, connectionId: USER_PLANE_PLAN_CONNECTION_ID, signal: request.signal,
+        });
+        return jsonResponse(200, { ok: true, ...result });
+      },
+    },
+    {
+      path: `${USER_PLANE_PREFIX}/runs/host-prereview`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const body = await readJsonRequest(request);
+        if (!deps.runCoordinator || typeof deps.runCoordinator.hostPrereview !== 'function') {
+          throw new HttpError(503, 'JOB_RUN_UNAVAILABLE', 'managed runs are unavailable');
+        }
+        const result = await deps.runCoordinator.hostPrereview(USER_PLANE_PLAN_CONNECTION_ID, {
+          ...body,
+          operatorSource: 'desktop-operator',
+          auditLabel: 'desktop-operator',
+        });
+        return jsonResponse(200, { ok: true, ...result });
+      },
+    },
+    {
+      path: `${USER_PLANE_PREFIX}/runs/reviewer/ready`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const body = await readJsonRequest(request);
+        const caps = deps.reviewerCapabilities ?? deps.runCoordinator?.reviewerCapabilities ?? null;
+        if (!caps || typeof caps.register !== 'function') {
+          throw new HttpError(503, 'JOB_RUN_REVIEWER_UNAVAILABLE', 'host reviewer readiness service is unavailable');
+        }
+        const result = caps.register(USER_PLANE_PLAN_CONNECTION_ID, body, {
+          trustedSurface: 'user-plane',
+        });
+        return jsonResponse(200, { ok: true, ...result });
       },
     },
     {
@@ -1754,10 +1699,7 @@ export function assertUserPlaneRoutes(routes) {
  */
 export function wrapUserPlaneRoutes(deps) {
   const routes = userPlaneRoutes(deps);
-  const activeRoutes = deps.engine?.authorizationMode === 'switch'
-    ? routes.filter((route) => !GRANT_CONTROL_PATHS.has(route.path))
-    : routes;
-  return assertUserPlaneRoutes(activeRoutes).map((route) => ({
+  return assertUserPlaneRoutes(routes).map((route) => ({
     ...route,
     fetch: async (request) => {
       try {

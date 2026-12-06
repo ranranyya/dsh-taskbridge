@@ -23,7 +23,7 @@
 //   * Every snapshot handed out (read, resolution of a mutator, hook argument)
 //     is deep-frozen, so an external caller cannot mutate service state.
 
-import { SETTINGS_FILE, SCHEMA_VERSION, defaultSettings } from './defaults.js';
+import { DEFAULT_WORKER_SANDBOX_MODE, SETTINGS_FILE, SCHEMA_VERSION, defaultSettings } from './defaults.js';
 import { JsonDocument, deepFreeze } from './store.js';
 import {
   ConfigError,
@@ -93,6 +93,12 @@ function projectOverrideIndex(projectOverrides) {
   return index;
 }
 
+export function resolveWorkerSandboxMode(settings, projectPath) {
+  const project = projectPath == null ? null
+    : projectOverrideIndex(settings.projectOverrides).get(projectKey(projectPath).key);
+  return project?.sandboxMode ?? settings.execution?.sandboxMode ?? DEFAULT_WORKER_SANDBOX_MODE;
+}
+
 /**
  * Compose the effective execution snapshot for one job.
  *
@@ -109,16 +115,13 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
   const applied = [];
   let worker = { ...settings.worker };
   const canonical = projectPath === null || projectPath === undefined ? null : projectKey(projectPath);
+  const projectBlock = canonical === null ? undefined : projectOverrideIndex(settings.projectOverrides).get(canonical.key);
 
-  if (canonical !== null) {
-    const projectBlock = projectOverrideIndex(settings.projectOverrides ?? {}).get(canonical.key);
-    if (projectBlock !== undefined) {
-      if (projectBlock.worker !== undefined) {
-        worker = mergeWorker(worker, projectBlock.worker);
-        applied.push('project:worker');
-      }
-    }
+  if (projectBlock?.worker !== undefined) {
+    worker = mergeWorker(worker, projectBlock.worker);
+    applied.push('project:worker');
   }
+  if (projectBlock?.sandboxMode !== undefined) applied.push('project:sandboxMode');
 
   const normalizedOverrides = validateJobOverrides(overrides, settings.providers);
   if (Object.keys(normalizedOverrides).length > 0) {
@@ -149,6 +152,7 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
       executionTimeoutSeconds: normalizedOverrides.timeoutSeconds ?? null,
       maxParallelism: worker.maxParallelism,
       isolation: worker.isolation,
+      sandboxMode: projectBlock?.sandboxMode ?? settings.execution?.sandboxMode ?? DEFAULT_WORKER_SANDBOX_MODE,
       // Explicit placeholder for the native provider route. In this stage the
       // route id is the profile id; the wire protocol and endpoint stay
       // server-side facts resolved at call time. The later routing step freezes
@@ -232,7 +236,6 @@ export function publicSettings(settings) {
       models: provider.models.map((model) => ({ ...model, efforts: [...model.efforts] })),
     })),
     worker: { ...settings.worker },
-    authorization: { ...settings.authorization },
     // Included so a settings surface (and an export/import round-trip) sees the
     // actual thresholds a new task will freeze. They are plain bounded integers,
     // never a secret.
@@ -321,6 +324,11 @@ export class SettingsService {
     return await this.loading;
   }
 
+  /** The approval bridge checks the last saved choice for each native request. */
+  get autoApproveFullAccess() {
+    return this.cached?.execution?.autoApproveFullAccess === true;
+  }
+
   /**
    * Load and validate the document without queuing.
    *
@@ -348,18 +356,26 @@ export class SettingsService {
   }
 
   /**
-   * Replace ordinary configuration while preserving the separately controlled
-   * delegation switch. The read and write share the same queue as switch edits,
-   * so a slow settings save cannot undo a concurrent disable.
+   * Replace ordinary configuration and preserve the separately saved delegation
+   * and permission choices, even when an older draft is saved afterward.
    * @param {unknown} candidate - settings-shaped object.
    * @returns {Promise<object>} committed settings.
    */
   async replaceConfiguration(candidate) {
     return await this.serialize(async () => {
       const previous = await this.snapshot();
-      const next = candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)
-        ? { ...candidate, delegationEnabled: previous.delegationEnabled }
-        : candidate;
+      if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        return await this.persistWithinQueue(candidate, previous);
+      }
+      const next = {
+        ...candidate,
+        delegationEnabled: previous.delegationEnabled,
+        execution: {
+          ...validateExecutionSettings(candidate.execution),
+          autoApproveFullAccess: previous.execution.autoApproveFullAccess,
+          sandboxMode: previous.execution.sandboxMode,
+        },
+      };
       return await this.persistWithinQueue(next, previous);
     });
   }
@@ -496,14 +512,6 @@ export class SettingsService {
     });
   }
 
-  /** Replace legacy grant TTL values when reading an older client document. */
-  async setAuthorization(candidate) {
-    return await this.serialize(async () => {
-      const previous = await this.snapshot();
-      return await this.persistWithinQueue({ ...previous, authorization: candidate }, previous);
-    });
-  }
-
   /**
    * Replace the activity-monitoring block.
    *
@@ -529,24 +537,16 @@ export class SettingsService {
   }
 
   /**
-   * Replace the operator's execution-choice block.
-   *
-   * Today that block holds one decision: whether a NEW delegated task should have
-   * DSH Agent Teams on when its dispatcher states no per-task choice. This is a
-   * TASK default only — it is not DSH's global switch, and it never overrides a
-   * per-task `agentTeams` value a dispatcher states.
-   *
-   * Shape validation is pure, so it happens before the turn is queued; the write
-   * then takes the same serialized queue as every other settings mutation, so it
-   * cannot lose a concurrent edit. A task already running keeps the snapshot it
-   * froze at admission; only a later submission reads the new default.
-   * @param {unknown} candidate - `{ agentTeamsDefault }`.
+   * Update operator execution preferences independently of the rest of the document.
+   * @param {unknown} candidate - the execution fields to update.
    * @returns {Promise<object>} committed settings.
    */
   async setExecution(candidate) {
-    const execution = validateExecutionSettings(candidate);
+    const validated = validateExecutionSettings(candidate);
+    const patch = Object.fromEntries(Object.keys(candidate ?? validated).map((key) => [key, validated[key]]));
     return await this.serialize(async () => {
       const previous = await this.snapshot();
+      const execution = { ...previous.execution, ...patch };
       return await this.persistWithinQueue({ ...previous, execution }, previous);
     });
   }

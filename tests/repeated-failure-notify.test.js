@@ -51,7 +51,6 @@ import {
   nativePolicyServices,
   validSettings,
 } from './helpers/fakes.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { createExecutionHandler } from '../src/http/execution-plane.js';
 import { JobEngine, OBSERVE_TASK_REASONS, TASK_STATES } from '../src/jobs/engine.js';
 import { SettingsService } from '../src/config/settings.js';
@@ -69,6 +68,7 @@ function gitRunner() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -96,7 +96,6 @@ async function loopbackFixture(options = {}) {
     // Two live tasks at once, so the double-task isolation case can run.
     worker: { ...validSettings().worker, maxParallelism: 2 },
   });
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   const agents = fakeAgents({ respond: { text: 'implemented the change' } });
   const workspaces = fakeWorkspaceController();
@@ -123,12 +122,10 @@ async function loopbackFixture(options = {}) {
     policyServices: () => policyServices,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth,
     locks,
     runGit: gitRunner(),
     providerRegistry: { async ensure(providers) { const routes = new Map(); for (const p of providers) routes.set(p.id, `${p.id}-native`); return { routes }; } },
     logger: { info() {}, warn() {} },
-    authorizationMode: 'switch',
     delegationEnabled: true,
   };
   const engine = new JobEngine(deps);
@@ -180,15 +177,10 @@ async function loopbackFixture(options = {}) {
   // The real MCP execution client, configured against the real loopback server.
   const client = createExecutionClient({ baseUrl: origin, timeoutMs: 5_000 });
 
-  const connection = auth.issueConnection({ label: 'test' });
-  const grant = auth.issueGrant(connection.connectionId, { kind: 'session', workspacePath: workspace, ttlSeconds: 3_600 });
-  // A SECOND workspace under the same grant scope, so a second task can run
-  // concurrently (one workspace holds exactly one live job).
+  // A SECOND workspace, so a second task can run concurrently (one workspace holds one live job).
   const workspace2 = await realpath(await mkdir(join(dir, 'workspace-2'), { recursive: true }).then(() => join(dir, 'workspace-2')));
-  auth.issueGrant(connection.connectionId, { kind: 'session', workspacePath: workspace2, ttlSeconds: 3_600 });
   const started = await engine.start({
-    connectionId: connection.connectionId,
-    grantId: grant.grantId,
+    connectionId: 'local-mcp',
     workspacePath: workspace,
     prompt: 'long job',
   });
@@ -220,8 +212,7 @@ async function loopbackFixture(options = {}) {
 
   return {
     engine, task, client, origin, server, dropped,
-    connectionId: connection.connectionId,
-    grantId: grant.grantId,
+    connectionId: 'local-mcp',
     workspace,
     workspace2,
     failOnce,
@@ -238,6 +229,40 @@ async function loopbackFixture(options = {}) {
 // ---------------------------------------------------------------------------
 // The end-to-end defect: response generated, answer lost, retry must recover
 // ---------------------------------------------------------------------------
+
+test('persistent native pytest failure ends the task and leaves a terminal blocker on the wait path', async () => {
+  const fixture = await loopbackFixture();
+  const { engine, task, client } = fixture;
+  try {
+    const waiting = client('observe', { taskId: task.taskId, waitMs: 1000 }, { retry: false });
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const callId = `pytest-${attempt}`;
+      engine.onExecutionEvent(task, {
+        type: 'tool/call',
+        data: { name: 'pwsh', callId, arguments: '{"command":"python -m pytest -q --tb=short tests"}' },
+      });
+      engine.onExecutionEvent(task, {
+        type: 'job/settled',
+        data: { toolCall: { callId }, status: 'completed', detail: 'exit code: 1' },
+      });
+      engine.onExecutionEvent(task, {
+        type: 'tool/result',
+        data: { message: { toolCallId: callId, isError: false, content: [
+          { type: 'text', text: 'FAILED tests/test_sample.py::test_example - AssertionError\n1 failed in 0.2s' },
+        ] } },
+      });
+    }
+    await task.settled;
+    await waiting;
+    const observed = await client('observe', { taskId: task.taskId, waitMs: 1 }, { retry: false });
+    assert.equal(observed.reason, 'failed');
+    assert.equal(task.error.code, 'JOB_LOCAL_EXECUTION_BLOCKED');
+    assert.equal(task.error.details.repeats, 5);
+    assert.ok(task.diff);
+  } finally {
+    await fixture.close();
+  }
+});
 
 test('a lost observe answer does not lose the reminder: the retry and every later failure get the same eventId', async () => {
   const f = await loopbackFixture({ dropResponses: 1 });

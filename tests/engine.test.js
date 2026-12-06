@@ -15,10 +15,11 @@ import assert from 'node:assert/strict';
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { JobEngine, JOB_CODES, OBSERVE_TASK_REASONS, TASK_STATES } from '../src/jobs/engine.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
+import { preflightWorkspace } from '../src/workspace/preflight.js';
+import { ExecutionControl } from '../src/jobs/execution-control.js';
 import { DEFAULT_MAX_TOKENS } from '../src/runtime/agent-runner.js';
 import {
   cleanup,
@@ -44,6 +45,39 @@ const HEAD = 'a'.repeat(40);
  */
 const NATIVE_ROUTES = Object.freeze({ relay: 'relay-native' });
 
+test('combined preflight refuses a checkout that became dirty before the locked baseline', async () => {
+  const git = engineGit();
+  let clean = true;
+  const h = await harness({ executionControl: true, git: (path, args) => (
+    clean && args[0] === 'status' ? { stdout: '', code: 0 } : git(path, args)
+  ) });
+  try {
+    const request = {
+      requestId: 'request-preflight-race', workspacePath: h.workspace, prompt: 'Run only on a clean checkout',
+      autoPreflight: true,
+      async prepareSubmission(request) {
+        assert.equal((await preflightWorkspace({ runGit: h.deps.runGit }, request)).facts.clean, true);
+        clean = false;
+        return request;
+      },
+    };
+    const blocked = (error) => {
+      assert.equal(error.code, 'JOB_AUTO_PREFLIGHT_BLOCKED');
+      assert.equal(error.details.preflight.reason, 'PREFLIGHT_DIRTY_REPOSITORY');
+      assert.deepEqual(error.details.preflight.facts.changedPaths, ['src/a.js']);
+      return true;
+    };
+    await assert.rejects(() => h.engine.start(request), blocked);
+    clean = true;
+    await assert.rejects(() => h.engine.start(request), blocked);
+    assert.equal(clean, true, 'a retry replays the recorded refusal');
+    assert.equal(h.workspaces.creates.length, 0);
+    assert.equal(h.deps.locks.isLocked(h.workspace), false);
+  } finally {
+    await h.close();
+  }
+});
+
 /**
  * Build a git runner that answers in the NUL-delimited format the audit layer
  * parses. A line-format answer is refused by the parser, which is why the fixture
@@ -57,6 +91,7 @@ function engineGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -132,7 +167,6 @@ async function harness(options = {}) {
   const workspace = await realpath(await mkdir(join(dir, 'workspace'), { recursive: true }).then(() => join(dir, 'workspace')));
   const settings = new SettingsService(join(dir, 'data'));
   await settings.replace(options.settings ?? validSettings());
-  const auth = new AuthorizationRegistry();
   const locks = new WorkspaceLocks();
   const agents = options.agents ?? fakeAgents({ respond: { text: 'implemented the change' } });
   const providerRegistry = options.providerRegistry ?? fakeProviderRegistry();
@@ -170,7 +204,6 @@ async function harness(options = {}) {
     // route the harness will be asked to resolve.
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth,
     locks,
     runGit: options.git ?? engineGit(),
     providerRegistry,
@@ -188,34 +221,20 @@ async function harness(options = {}) {
     // The scheduler seam for the monitor's own scheduled self-check, so a test can fire
     // it at the instant it was armed for instead of waiting ten real minutes.
     ...(options.timers === undefined ? {} : { timers: options.timers }),
-    authorizationMode: options.authorizationMode ?? 'grants',
-    delegationEnabled: options.delegationEnabled === true,
+    delegationEnabled: options.delegationEnabled ?? true,
+    ...(options.executionControl ? { executionControl: new ExecutionControl(join(dir, 'data')) } : {}),
     logger: { info() {}, warn() {} },
   };
   const engine = new JobEngine(deps);
 
-  /**
-   * Issue a connection plus a grant covering this harness's workspace.
-   * @param {'task'|'session'} [kind] - grant kind.
-   * @param {object} [input] - extra `issueGrant` fields (e.g. `overrides`).
-   * @returns {object} connection and grant records.
-   */
-  function authorize(kind = 'task', input = {}) {
-    const connection = auth.issueConnection({ label: 'codex' });
-    const grant = auth.issueGrant(connection.connectionId, {
-      kind,
-      workspacePath: workspace,
-      ttlSeconds: 600,
-      ...input,
-    });
-    return { connectionId: connection.connectionId, token: connection.token, grant };
+  function authorize() {
+    return { connectionId: 'local-mcp', grant: { grantId: null } };
   }
 
   return {
     dir,
     workspace,
     engine,
-    auth,
     settings,
     agents,
     deps,
@@ -260,13 +279,12 @@ async function settle(engine, taskId, attempts = 200) {
   return engine.get(taskId);
 }
 
-test('a job refuses to start with no authorization at all', async () => {
-  const h = await harness();
+test('a job refuses to start when delegation is disabled', async () => {
+  const h = await harness({ delegationEnabled: false });
   try {
     await assert.rejects(
       () => h.engine.start({
-        connectionId: 'conn-none',
-        grantId: 'grant-none',
+        connectionId: 'local-mcp',
         workspacePath: h.workspace,
         prompt: 'do work',
       }),
@@ -346,42 +364,12 @@ test('the effective configuration is captured immutably on the task', async () =
   }
 });
 
-test('replaying a spent task grant cannot start a second task', async () => {
-  const h = await harness();
-  try {
-    const { connectionId, grant } = h.authorize();
-    const started = await h.engine.start({
-      connectionId,
-      grantId: grant.grantId,
-      workspacePath: h.workspace,
-      prompt: 'first',
-    });
-    await settle(h.engine, started.taskId);
-
-    await assert.rejects(
-      () => h.engine.start({
-        connectionId,
-        grantId: grant.grantId,
-        workspacePath: h.workspace,
-        prompt: 'second',
-      }),
-      (error) => error.code === 'GRANT_CONSUMED' || error.code === JOB_CODES.notAuthorized,
-    );
-    assert.equal(h.agents.created.length, 0, 'a placed run creates no agent through the registry');
-    assert.equal(h.sessionController.creates.length, 1, 'exactly one conversation may exist for one grant');
-  } finally {
-    await h.close();
-  }
-});
-
 test('starting never happens without a configured provider', async () => {
   const h = await harness({ settings: { schemaVersion: 1, providers: [] } });
   try {
-    const { connectionId, grant } = h.authorize();
     await assert.rejects(
       () => h.engine.start({
-        connectionId,
-        grantId: grant.grantId,
+        connectionId: 'local-mcp',
         workspacePath: h.workspace,
         prompt: 'go',
       }),
@@ -399,15 +387,12 @@ test('an unsupported effort in settings refuses the job before an agent exists',
   // override that carries the same bad triple into the effective snapshot.
   const h = await harness();
   try {
-    const { connectionId, grant } = h.authorize('task', {
-      overrides: { model: 'deepseek-reasoner', reasoningEffort: 'low' },
-    });
     await assert.rejects(
       () => h.engine.start({
-        connectionId,
-        grantId: grant.grantId,
+        connectionId: 'local-mcp',
         workspacePath: h.workspace,
         prompt: 'go',
+        overrides: { model: 'deepseek-reasoner', reasoningEffort: 'low' },
       }),
       (error) => error.code === JOB_CODES.routingRefused,
     );
@@ -436,19 +421,12 @@ test('saving an unsupported effort is refused by the settings document itself', 
 test('a task override that names an undeclared model is refused', async () => {
   const h = await harness();
   try {
-    const connection = h.auth.issueConnection({});
-    const grant = h.auth.issueGrant(connection.connectionId, {
-      kind: 'task',
-      workspacePath: h.workspace,
-      ttlSeconds: 600,
-      overrides: { model: 'ghost-model' },
-    });
     await assert.rejects(
       () => h.engine.start({
-        connectionId: connection.connectionId,
-        grantId: grant.grantId,
+        connectionId: 'local-mcp',
         workspacePath: h.workspace,
         prompt: 'go',
+        overrides: { model: 'ghost-model' },
       }),
       (error) => error.code === 'JOB_ROUTING_REFUSED',
     );
@@ -458,32 +436,7 @@ test('a task override that names an undeclared model is refused', async () => {
   }
 });
 
-test('a grant for another workspace cannot be spent here', async () => {
-  const h = await harness();
-  try {
-    const connection = h.auth.issueConnection({});
-    const elsewhere = process.platform === 'win32' ? 'C:\\work\\elsewhere' : '/work/elsewhere';
-    const grant = h.auth.issueGrant(connection.connectionId, {
-      kind: 'task',
-      workspacePath: elsewhere,
-      ttlSeconds: 600,
-    });
-    await assert.rejects(
-      () => h.engine.start({
-        connectionId: connection.connectionId,
-        grantId: grant.grantId,
-        workspacePath: h.workspace,
-        prompt: 'go',
-      }),
-      (error) => error.code === 'GRANT_MISMATCH',
-    );
-    assert.equal(h.agents.created.length, 0);
-  } finally {
-    await h.close();
-  }
-});
-
-test('worktree isolation is refused instead of silently downgraded', async () => {
+test('legacy persisted worktree setting normalizes to shared while per-job isolation override is refused', async () => {
   const h = await harness({ settings: validSettings({ worker: { isolation: 'worktree' } }) });
   try {
     const { connectionId, grant } = h.authorize();
@@ -493,10 +446,20 @@ test('worktree isolation is refused instead of silently downgraded', async () =>
         grantId: grant.grantId,
         workspacePath: h.workspace,
         prompt: 'go',
+        overrides: { isolation: 'worktree' },
       }),
-      (error) => error.code === JOB_CODES.isolationRefused,
+      (error) => error.code === JOB_CODES.overrideInvalid,
     );
     assert.equal(h.agents.created.length, 0);
+
+    const second = h.authorize();
+    const started = await h.engine.start({
+      connectionId: second.connectionId,
+      grantId: second.grant.grantId,
+      workspacePath: h.workspace,
+      prompt: 'go',
+    });
+    assert.equal(started.isolation, 'shared');
   } finally {
     await h.close();
   }
@@ -527,16 +490,9 @@ test('a nonexistent workspace is refused', async () => {
   const h = await harness();
   try {
     const missing = join(h.dir, 'does-not-exist');
-    const connection = h.auth.issueConnection({});
-    const grant = h.auth.issueGrant(connection.connectionId, {
-      kind: 'task',
-      workspacePath: missing,
-      ttlSeconds: 600,
-    });
     await assert.rejects(
       () => h.engine.start({
-        connectionId: connection.connectionId,
-        grantId: grant.grantId,
+        connectionId: 'local-mcp',
         workspacePath: missing,
         prompt: 'go',
       }),
@@ -696,7 +652,7 @@ test('capacity is not returned while the native executor may still be running', 
     // confirmed it stopped. This is the one state the release gate exists for; the
     // fakes cannot reach it through a real cancel, because cancelling makes the
     // runner settle immediately.
-    const task = h.engine.createTask('held job', 'task');
+    const task = h.engine.createTask('held job');
     h.engine.tasks.set(task.taskId, task);
     const lease = h.engine.locks.acquire(h.workspace, { taskId: task.taskId });
     task.leases.push({ path: h.workspace, nonce: lease.nonce });
@@ -733,7 +689,7 @@ test('capacity is not returned while the native executor may still be running', 
 test('finalize is idempotent when several terminal paths race', async () => {
   const h = await harness();
   try {
-    const task = h.engine.createTask('raced job', 'task');
+    const task = h.engine.createTask('raced job');
     h.engine.tasks.set(task.taskId, task);
     const lease = h.engine.locks.acquire(h.workspace, { taskId: task.taskId });
     task.leases.push({ path: h.workspace, nonce: lease.nonce });
@@ -825,7 +781,7 @@ test('cancelling a running task reaches the agent and states why', async () => {
 
 test('the master switch blocks new work while off and cancels live work when disabled', async () => {
   const sessionController = busySessionController();
-  const h = await harness({ authorizationMode: 'switch', delegationEnabled: false, sessionController });
+  const h = await harness({ delegationEnabled: false, sessionController });
   try {
     assert.deepEqual(h.engine.posture(), { authorized: false, reason: 'delegation is disabled', mode: 'switch' });
     await assert.rejects(
@@ -849,6 +805,152 @@ test('the master switch blocks new work while off and cancels live work when dis
       (error) => error.code === JOB_CODES.notAuthorized,
     );
   } finally {
+    await h.close();
+  }
+});
+
+test('keyed submissions survive lost receipts and a restart without creating duplicates', async () => {
+  const h = await harness({ executionControl: true });
+  try {
+    const request = { connectionId: 'local-mcp',
+      workspacePath: h.workspace, requestId: 'packet-1', prompt: 'do this packet' };
+    const [first, second] = await Promise.all([h.engine.start(request), h.engine.start({ ...request, waitSeconds: 20 })]);
+    assert.equal(first.taskId, second.taskId);
+    await assert.rejects(() => h.engine.start({ ...request, prompt: 'different packet' }), { code: 'JOB_REQUEST_ID_CONFLICT' });
+    await settle(h.engine, first.taskId);
+    const restarted = new JobEngine({ ...h.deps, executionControl: new ExecutionControl(join(h.dir, 'data')) });
+    try {
+      const replay = await restarted.start(request);
+      assert.equal(replay.taskId, first.taskId);
+      assert.equal(replay.state, 'interrupted');
+      assert.equal(await restarted.storedTaskRow(first.taskId, 'conn-foreign'), null);
+      assert.notEqual((await restarted.start({ ...request, requestId: 'packet-2' })).taskId, first.taskId);
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('an explicit account pool outage blocks the frozen provider before creating another task', async () => {
+  const h = await harness({ executionControl: true, delegationEnabled: true,
+    agents: fakeAgents({ respond: { error: { status: 503, message: 'HTTP 503 no_available_account' } } }) });
+  try {
+    const request = { workspacePath: h.workspace, prompt: 'work' };
+    const first = await h.engine.start(request);
+    const result = await settle(h.engine, first.taskId);
+    assert.equal(result.error.code, 'JOB_EXECUTION_FAILED');
+    assert.equal(result.error.details.providerFailure.kind, 'pool-unavailable');
+    assert.equal(result.error.details.providerFailure.httpStatus, 503);
+    await assert.rejects(() => h.engine.start(request), { code: 'JOB_PROVIDER_BLOCKED' });
+    assert.equal(h.engine.list().length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a generic 503 on a pool recovery probe extends the persisted block for that route', async () => {
+  let now = Date.now();
+  const respond = { error: { status: 503, message: 'HTTP 503 no_available_account', recoveryHint: 'earliest recovery unclear' } };
+  const h = await harness({ executionControl: true, delegationEnabled: true,
+    now: () => now, agents: fakeAgents({ respond }) });
+  try {
+    const request = { workspacePath: h.workspace, prompt: 'work' };
+    const run = async (engine, input = request) => {
+      const { taskId } = await engine.start(input);
+      return await settle(engine, taskId);
+    };
+    const original = (await run(h.engine)).error.details.providerFailure;
+    now = original.retryAllowedAt + 1;
+    respond.error = { status: 503, message: 'HTTP 503 upstream unavailable' };
+    const probe = await run(h.engine, { ...request, overrides: { providerId: 'relay', model: 'deepseek-chat' } });
+    assert.equal(probe.error.details.providerFailure.kind, 'upstream-error');
+
+    const restarted = new JobEngine({ ...h.deps, executionControl: new ExecutionControl(join(h.dir, 'data')) });
+    try {
+      await assert.rejects(() => restarted.start(request), (error) => {
+        const failure = error.details?.providerFailure;
+        assert.equal(error.code, 'JOB_PROVIDER_BLOCKED');
+        assert.equal(failure.recoveryHint, original.recoveryHint);
+        assert.equal(failure.retryAllowedAt, now + 300_000);
+        assert.equal(failure.recoveryTimeConfirmed, false);
+        assert.deepEqual(failure.lastProbe, { kind: 'upstream-error', httpStatus: 503, at: now });
+        return true;
+      });
+      now += 300_001;
+      delete respond.error;
+      respond.text = 'recovered';
+      assert.equal((await run(restarted)).state, TASK_STATES.awaitingHostReview);
+      assert.equal((await run(restarted)).state, TASK_STATES.awaitingHostReview);
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a paused run rejects submissions after late completion and does not pause another run', async () => {
+  const h = await harness({ executionControl: true, delegationEnabled: true });
+  try {
+    const request = { workspacePath: h.workspace, runId: 'benchmark-1', prompt: 'work' };
+    const first = await h.engine.start(request);
+    await settle(h.engine, first.taskId);
+    const receipt = await h.engine.pauseRun('local-mcp', request.runId);
+    assert.equal(receipt.stopped, true);
+    assert.deepEqual(receipt.tasks.map(({ taskId }) => taskId), [first.taskId]);
+    await assert.rejects(() => h.engine.start(request), { code: 'JOB_RUN_PAUSED' });
+    const next = await h.engine.start({ ...request, runId: 'benchmark-2' });
+    assert.notEqual(next.taskId, first.taskId);
+    await settle(h.engine, next.taskId);
+    const restarted = new JobEngine({ ...h.deps, executionControl: new ExecutionControl(join(h.dir, 'data')) });
+    try {
+      await assert.rejects(() => restarted.resumeRun('local-mcp', request.runId, 'other-pause'), { code: 'JOB_RUN_STOP_UNCONFIRMED' });
+      assert.deepEqual(await restarted.resumeRun('local-mcp', request.runId, receipt.pauseId),
+        { runId: request.runId, pauseId: receipt.pauseId, resumed: true });
+      const resumed = await restarted.start(request);
+      assert.notEqual(resumed.taskId, first.taskId);
+      await settle(restarted, resumed.taskId);
+    } finally {
+      await restarted.dispose();
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a scoped pause keeps the execution lease until the native agent reports idle', async () => {
+  const workspaces = fakeWorkspaceController();
+  const controller = fakeSessionController({ workspaces });
+  const resolveAgent = controller.resolveAgent.bind(controller);
+  const started = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const stopped = Promise.withResolvers();
+  controller.resolveAgent = async (id) => {
+    const found = await resolveAgent(id);
+    let running = false;
+    found.agent.followup = () => { running = true; started.resolve(); };
+    found.agent.whenIdle = async () => { if (running) await stopped.promise; };
+    found.agent.cancel = () => { cancelled.resolve(); };
+    return found;
+  };
+  const h = await harness({ executionControl: true, delegationEnabled: true,
+    sessionController: controller, workspaces });
+  try {
+    const task = await h.engine.start({ workspacePath: h.workspace, runId: 'running-benchmark', prompt: 'work' });
+    await started.promise;
+    const stopping = h.engine.pauseRun('local-mcp', 'running-benchmark');
+    await cancelled.promise;
+    assert.equal(h.engine.get(task.taskId).nativeStopped, false);
+    assert.equal(h.engine.locks.isLocked(h.workspace), true);
+    stopped.resolve();
+    const receipt = await stopping;
+    assert.equal(receipt.tasks[0].stopped, true);
+    assert.equal(receipt.tasks[0].state, TASK_STATES.cancelled);
+    assert.equal(h.engine.locks.isLocked(h.workspace), false);
+  } finally {
+    stopped.resolve();
     await h.close();
   }
 });
@@ -1100,18 +1202,15 @@ test('the task view never contains provider endpoints or secrets', async () => {
 test('listing tasks filters by connection', async () => {
   const h = await harness();
   try {
-    const mine = h.authorize();
-    const other = h.authorize();
     const started = await h.engine.start({
-      connectionId: mine.connectionId,
-      grantId: mine.grant.grantId,
+      connectionId: 'local-mcp',
       workspacePath: h.workspace,
       prompt: 'go',
     });
     await settle(h.engine, started.taskId);
 
-    assert.equal(h.engine.list({ connectionId: mine.connectionId }).length, 1);
-    assert.equal(h.engine.list({ connectionId: other.connectionId }).length, 0);
+    assert.equal(h.engine.list({ connectionId: 'local-mcp' }).length, 1);
+    assert.equal(h.engine.list({ connectionId: 'conn-other' }).length, 0);
   } finally {
     await h.close();
   }
@@ -1274,11 +1373,8 @@ test('the runner feeds the monitor, and reasoning-only progress counts', async (
 test('observing an unknown or another connection\'s task is one identical refusal', async () => {
   const h = await harness({ sessionController: busySessionController() });
   try {
-    const mine = h.authorize();
-    const theirs = h.authorize();
     const started = await h.engine.start({
-      connectionId: mine.connectionId,
-      grantId: mine.grant.grantId,
+      connectionId: 'local-mcp',
       workspacePath: h.workspace,
       prompt: 'long job',
     });
@@ -1292,8 +1388,8 @@ test('observing an unknown or another connection\'s task is one identical refusa
       }
       assert.fail('the observation should have been refused');
     };
-    const unknown = await collect('task-does-not-exist', mine.connectionId);
-    const foreign = await collect(started.taskId, theirs.connectionId);
+    const unknown = await collect('task-does-not-exist', 'local-mcp');
+    const foreign = await collect(started.taskId, 'conn-foreign');
     const anonymous = await collect(started.taskId, null);
     assert.equal(unknown.code, JOB_CODES.taskNotFound);
     // Indistinguishable in everything that could reveal existence: the code, the

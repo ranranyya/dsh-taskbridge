@@ -37,6 +37,7 @@ import {
   fakeAgents,
   fakeSessionController,
   fakeWorkspaceController,
+  isolatePluginHomes,
   makeTempDir,
   nativePolicyServices,
   validSettings,
@@ -153,18 +154,13 @@ async function mountWithoutControllers(options = {}) {
 
   ctx.llm = new LlmRuntime(ctx);
 
-  const previousHome = process.env.DSH_HOME;
-  const previousCodexHome = process.env.CODEX_HOME;
-  process.env.DSH_HOME = directory;
-  process.env.CODEX_HOME = join(directory, 'codex-home');
+  const restoreHomes = isolatePluginHomes(directory);
   let published = null;
   ctx.provide = (serviceName, value) => { published = value; };
   try {
     await apply(ctx, { dataDir: directory });
   } finally {
-    process.env.DSH_HOME = previousHome;
-    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = previousCodexHome;
+    restoreHomes();
   }
 
   return {
@@ -323,6 +319,7 @@ function fakeGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: '', code: 0 };
     if (args[0] === 'diff') return { stdout: '', code: 0 };
@@ -598,12 +595,21 @@ test('continueFromTaskId continues that task thread through the real engine', as
 
     const worker = sessionController.agents.get(root.execution.conversation.sessionId);
     assert.equal(worker.followups.length, 3, 'each submission drives one worker turn');
+    assert.match(worker.followups[0].content[0].text, /## Checks/u, 'first turn keeps full rules');
+    assert.match(worker.followups[0].content[0].text, /## Working rules/u);
+    for (let i = 1; i < worker.followups.length; i += 1) {
+      const text = worker.followups[i].content[0].text;
+      assert.match(text, /^Continue as the delegated worker in this session\./u);
+      assert.match(text, /Continuing from: task-/u);
+      assert.match(text, /## Working rules/u, 'continuation retains Working rules for small-model focus');
+      assert.match(text, /## Checks/u, 'continuation receives the current mode rules');
+    }
     for (const message of worker.followups) {
       const completion = message.content[0].text.split('\n## Completion\n').at(-1);
-      assert.match(completion, /Before delivery, do one self-review/u);
-      assert.match(completion, /review your diff, new files, and test results/u);
-      assert.match(completion, /Fix concrete in-scope issues and rerun affected checks/u);
-      assert.match(completion, /check findings against the evidence and keep the work read-only/u);
+      assert.match(completion, /Self-review your diff, new files, and test results before delivery/u);
+      assert.match(completion, /missed requirements, out-of-scope edits, or check gaps/u);
+      assert.match(completion, /fix in-scope issues and rerun checks/u);
+      assert.match(completion, /Keep verification-only tasks read-only/u);
     }
 
     // The map holds identity and provenance only — no prompt, no model output.
@@ -618,9 +624,9 @@ test('continueFromTaskId continues that task thread through the real engine', as
   }
 });
 
-test('a worktree follow-up reuses the parent tree and its uncommitted changes', async () => {
+test('a shared follow-up reuses the parent session in the same workspace', async () => {
   const handle = await mountWithoutControllers({
-    providers: { ...validSettings(), delegationEnabled: true, worker: { ...validSettings().worker, isolation: 'worktree' } },
+    providers: { ...validSettings(), delegationEnabled: true, worker: { ...validSettings().worker, isolation: 'shared' } },
     controllers: { agentPresets: fakeAgentPresets() },
   });
   try {
@@ -628,35 +634,7 @@ test('a worktree follow-up reuses the parent tree and its uncommitted changes', 
     const { sessionController } = await publishPair(handle, agents);
     const { engine } = handle.published;
     engine.deps.runGit = fakeGit();
-    const source = await realDirectory(handle.directory, 'worktree-source');
-    const treePath = await realDirectory(handle.directory, 'managed-tree');
-    const calls = { prepare: 0, get: 0, complete: 0 };
-    let managedTree = null;
-    engine.deps.worktrees = {
-      async prepare({ taskId, sourcePath }) {
-        calls.prepare += 1;
-        managedTree = {
-          taskId,
-          workspacePath: treePath,
-          sourcePath,
-          baseHead: 'a'.repeat(40),
-          isolated: true,
-          detached: true,
-          state: 'active',
-        };
-        return { ...managedTree };
-      },
-      get(path) {
-        calls.get += 1;
-        return managedTree !== null && path === treePath ? { ...managedTree } : null;
-      },
-      markComplete(path) {
-        assert.equal(path, treePath);
-        calls.complete += 1;
-        managedTree.state = 'awaiting-host-review';
-        return { ...managedTree };
-      },
-    };
+    const source = await realDirectory(handle.directory, 'shared-source');
     await engine.deps.ensureRoutes(await handle.published.settings.read());
 
     const runTask = async (prompt, extra = {}) => {
@@ -664,101 +642,19 @@ test('a worktree follow-up reuses the parent tree and its uncommitted changes', 
       return await settleTask(engine, started.taskId);
     };
 
-    const parent = await runTask('create the first isolated change');
+    const parent = await runTask('create the first shared change');
     assert.equal(parent.state, 'awaiting-host-review');
-    // `treePath` lives under this session's platform temp root, which is itself an
-    // id-shaped profile directory on some hosts, so the PUBLIC view may carry the
-    // redaction placeholder where that segment was. The tree identity is what matters
-    // here, and it is asserted on the raw path via the worktree block below.
-    assert.equal(redactedPathIs(treePath, parent.execution.workspacePath), true,
-      `the view must name this tree (view: ${parent.execution.workspacePath})`);
+    assert.equal(redactedPathIs(source, parent.execution.workspacePath), true);
     assert.equal(parent.execution.conversation.kind, 'new');
     assert.equal(parent.conversationSaved, true);
 
     const followUp = await runTask('improve that same change', { continueFromTaskId: parent.taskId });
     assert.equal(followUp.state, 'awaiting-host-review');
-    assert.equal(redactedPathIs(treePath, followUp.execution.workspacePath), true, 'the follow-up mutates the original tree');
+    assert.equal(redactedPathIs(source, followUp.execution.workspacePath), true);
     assert.equal(followUp.execution.conversation.kind, 'continuation');
     assert.equal(followUp.execution.conversation.sessionId, parent.execution.conversation.sessionId);
     assert.equal(followUp.execution.conversation.workspaceId, parent.execution.conversation.workspaceId);
-    assert.equal(followUp.worktree.taskId, parent.taskId, 'tree ownership stays with the task that created it');
-    assert.equal(calls.prepare, 1, 'a continuation must not create a clean replacement tree');
-    assert.equal(calls.get, 2, 'the engine and DSH placement each verify the managed tree');
-    assert.equal(calls.complete, 2, 'both turns leave the retained tree ready for host review');
     assert.equal(sessionController.creates.length, 1, 'the follow-up resumes the same Session');
-  } finally {
-    await handle.dispose();
-  }
-});
-
-test('a worktree follow-up refuses when the original managed tree is no longer available', async () => {
-  const handle = await mountWithoutControllers({
-    providers: { ...validSettings(), delegationEnabled: true, worker: { ...validSettings().worker, isolation: 'worktree' } },
-    controllers: { agentPresets: fakeAgentPresets() },
-  });
-  try {
-    const agents = fakeAgents({ respond: { text: 'turn' } });
-    const { sessionController } = await publishPair(handle, agents);
-    const { engine } = handle.published;
-    engine.deps.runGit = fakeGit();
-    const source = await realDirectory(handle.directory, 'missing-tree-source');
-    const treePath = await realDirectory(handle.directory, 'missing-managed-tree');
-    let available = true;
-    let taskId = null;
-    engine.deps.worktrees = {
-      async prepare(request) {
-        taskId = request.taskId;
-        return {
-          taskId,
-          workspacePath: treePath,
-          sourcePath: request.sourcePath,
-          baseHead: 'a'.repeat(40),
-          isolated: true,
-          detached: true,
-          state: 'active',
-        };
-      },
-      get() {
-        if (!available) return null;
-        return {
-          taskId,
-          workspacePath: treePath,
-          sourcePath: source,
-          baseHead: 'a'.repeat(40),
-          isolated: true,
-          detached: true,
-          state: 'awaiting-host-review',
-        };
-      },
-      markComplete() { return { taskId, state: 'awaiting-host-review' }; },
-    };
-    await engine.deps.ensureRoutes(await handle.published.settings.read());
-
-    const started = await engine.start({ connectionId: 'local-mcp', workspacePath: source, prompt: 'start isolated work' });
-    const parent = await settleTask(engine, started.taskId);
-    assert.equal(parent.state, 'awaiting-host-review');
-    available = false;
-
-    await assert.rejects(
-      () => engine.start({
-        connectionId: 'local-mcp',
-        workspacePath: source,
-        prompt: 'continue isolated work',
-        continueFromTaskId: parent.taskId,
-      }),
-      (error) => {
-        assert.equal(error.code, 'JOB_CONTINUATION_REFUSED');
-        assert.equal(error.details.session, SESSION_CODES.continuationUnavailable);
-        return true;
-      },
-    );
-    const refused = engine.list().find((task) => task.continueFromTaskId === parent.taskId);
-    assert.ok(refused !== undefined);
-    assert.equal(refused.state, 'failed');
-    assert.equal(refused.error.code, 'JOB_CONTINUATION_REFUSED');
-    assert.equal(refused.error.details.session, SESSION_CODES.continuationUnavailable);
-    assert.equal(refused.execution, null, 'the absent tree is never replaced by a fresh checkout');
-    assert.equal(sessionController.creates.length, 1, 'no unrelated conversation is created');
   } finally {
     await handle.dispose();
   }

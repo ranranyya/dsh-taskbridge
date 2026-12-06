@@ -42,7 +42,16 @@
 // progress deterministically instead of sleeping.
 
 import { createHash, randomBytes } from 'node:crypto';
+import { relative } from 'node:path';
+import { WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
+import { redactText } from '../config/redact.js';
 import { REPEATED_FAILURE_KIND } from './diagnostics.js';
+import { compactCommandLabel, extractFailureExcerpt } from './delivery-report.js';
+import {
+  editContentDigest, hasEmptyTestSummary, hasPassingTestSummary, isNodeDirectoryInvocationError,
+  isTempScratchEdit, isTempScratchTest, isWorkspaceCommandDirectory, stripTrailingStderrRedirect,
+  unwrapTsxTestCommand, verificationSegments, workspaceEditTarget,
+} from './verification-observation.js';
 
 /**
  * How one event kind is classified for idleness.
@@ -64,6 +73,295 @@ const MAX_KIND_COUNTS = 32;
 
 /** Bound on a recorded tool name or call id; they are identifiers, not content. */
 const MAX_IDENTIFIER_CHARS = 200;
+
+/** Default maximum number of automatic in-session verification gate follow-ups per task. */
+export const MAX_VERIFICATION_GATE_RETRIES = 2;
+
+const EDIT_TOOL_NAMES = Object.freeze(new Set([
+  'write',
+  'write_file',
+  'edit',
+  'edit_file',
+  'multi_edit',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'apply_patch',
+  'patch',
+  'create_file',
+  'delete_file',
+  'notebook_edit',
+]));
+
+const SHELL_TOOL_NAMES = Object.freeze(new Set([
+  'pwsh',
+  'powershell',
+  'bash',
+  'sh',
+  'zsh',
+  'cmd',
+  'shell',
+]));
+
+const VERIFICATION_TEST_SEGMENT_RE = new RegExp(
+  [
+    /^(?:&\s+)?(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s;&|]+)\s+-m\s+(?:pytest|unittest)(?:\s|$)/.source,
+    /^(?:&\s+)?(?:pytest|unittest|vitest|jest|mocha|ava|tap|uvu|rspec|phpunit|ctest)(?:\.exe|\.cmd|\.bat)?(?:\s|$)/.source,
+    /^(?:&\s+)?(?:"[^"\r\n]*node(?:\.exe)?"|'[^'\r\n]*node(?:\.exe)?'|node(?:\.exe)?|tsx(?:\.cmd|\.exe)?)\s+(?:[^\r\n]*\s)?--test(?:\s|$)/.source,
+    /^(?:&\s+)?(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:test(?:\s|$)|run\s+(?:test|check|verify|pre-commit|precommit|ci)(?:[:_-][^\s;&|]*)?(?:\s|$))/.source,
+    /^(?:&\s+)?(?:npx|pnpx)(?:\.cmd|\.exe)?\s+(?:vitest|jest|mocha|ava|tap|playwright\s+test)(?:\s|$)/.source,
+    /^(?:&\s+)?(?:cargo|go|dotnet|mvn|gradle|\.\/gradlew|gradlew(?:\.bat)?|mix|swift|make|just)(?:\.exe|\.cmd|\.bat)?\s+test(?:\s|$)/.source,
+  ].join('|'),
+  'iu',
+);
+
+function stripShellPreamble(segment) {
+  let current = String(segment ?? '').trim();
+  for (let i = 0; i < 6; i += 1) {
+    const next = current
+      .replace(/^(?:Set-Location|cd|Push-Location)\s+(?:-LiteralPath\s+|-Path\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)[ \t]*(?:&&|;|\r?\n)\s*/iu, '')
+      .replace(/^\$env:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)[ \t]*(?:;|\r?\n)\s*/iu, '')
+      .replace(/^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s;&|]+)\s+/u, '')
+      .trim();
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Whether a shell command string runs a recognized test/verification runner.
+ * Used by the L3 pre-delivery verification gate to observe real test runs without
+ * spawning extra unsandboxed processes outside DSH.
+ * @param {unknown} command - raw shell command string.
+ * @param {string} [workspacePath] - execution workspace used to identify diagnostic-only runs.
+ * @returns {boolean} true when any command segment invokes a workspace test runner.
+ */
+export function isVerificationTestCommand(command, workspacePath) {
+  if (typeof command !== 'string' || command.trim() === '') return false;
+  return verificationCommandSegments(command, '', workspacePath).some((segment) => isTestSegment(segment, workspacePath));
+}
+
+function verificationCommandSegments(command, cwd, workspacePath) {
+  return verificationSegments(command, cwd, workspacePath)
+    .map((segment) => ({ ...segment, text: stripShellPreamble(segment.text) }));
+}
+
+function isTestSegment(segment, workspacePath) {
+  return !segment.usesScratch && VERIFICATION_TEST_SEGMENT_RE.test(unwrapTsxTestCommand(segment.text))
+    && !isTempScratchTest(segment.text, workspacePath, segment.cwd);
+}
+
+function testExitReportLabel(segments, invocation) {
+  const suffix = segments.slice(segments.indexOf(invocation) + 1);
+  const report = suffix.pop();
+  if (report?.separator !== ';' || suffix.some(({ separator }) => separator !== '|')) return null;
+  // An immediate PowerShell status report can preserve the test's exit code
+  // when an output pipeline or the reporting command returns success itself.
+  return /^(?:Write-Host|Write-Output|echo)[ \t]+"([A-Za-z][A-Za-z0-9_ -]{0,48}:[ \t]*)\$LASTEXITCODE[ \t]*"$/iu.exec(report.text)?.[1]?.trimEnd() ?? null;
+}
+
+function reportedTestExitCode(output, label) {
+  if (label === null) return null;
+  for (const line of output.trimEnd().split(/\r?\n/u).reverse()) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith(label)) continue;
+    const code = trimmed.slice(label.length).trim();
+    if (/^-?\d+$/u.test(code) && Number.isSafeInteger(Number(code))) return Number(code);
+  }
+  return null;
+}
+
+function hasRealTestFailureSignals(plain, failedCases) {
+  if (Array.isArray(failedCases) && failedCases.length > 0) return true;
+  if (/\b(?:AssertionError|ExpectationError|ComparisonFailure)\b/u.test(plain)) return true;
+  if (/^(?:#|ℹ)\s+(?:fail|cancelled) [1-9]\d*\s*$/mu.test(plain)) return true;
+  if (/(?:^|\n)[ \t=]*[1-9]\d*\s+failed\b/mu.test(plain)) return true;
+  return false;
+}
+
+const NON_EPERM_CODE_ERROR_RE = /\b(?:AssertionError|ExpectationError|ComparisonFailure|TypeError|SyntaxError|ReferenceError|RangeError|URIError|EvalError|ERR_ASSERTION|ERR_MODULE_NOT_FOUND|ERR_UNKNOWN_FILE_EXTENSION)\b/u;
+const TEST_FILE_RE = /\.(?:[cm]?[jt]s|[jt]sx)$/iu;
+const SPAWN_FRAME_RE = /^[ \t]+[^\r\n]*(?:node:(?:internal\/)?child_process:\d+|\bnode_modules[/\\](?:esbuild|tsx)[/\\][^\r\n]*:\d+:\d+)/mu;
+const LOADER_FRAME_RE = /^[ \t]+(?:at[ \t]+)?[^\r\n]*(?:node:internal\/modules\/(?:esm|cjs)\/|\bnode_modules[/\\](?:esbuild|tsx)[/\\])/mu;
+
+function reportedTestFile(label) {
+  return label.trim().replace(/^(['"])(.*)\1$/u, '$2').replace(/\s+\(\d+(?:\.\d+)?ms\)$/u, '')
+    .replace(/^file:\/+/iu, '/').replace(/[\\/]+/gu, '/').replace(/^\.\//u, '')
+    .replace(/^\/(?=[a-z]:\/)/iu, '');
+}
+
+function isFileLoadFailure(label, location) {
+  const path = reportedTestFile(label);
+  const at = reportedTestFile(location);
+  if (!TEST_FILE_RE.test(path) || !at.endsWith(':1:1')) return false;
+  const file = at.slice(0, -4);
+  return file === path || file.endsWith('/' + path);
+}
+
+function hasSpawnEpermStack(trace) {
+  const errors = [...trace.matchAll(/^[ \t]*Error:[ \t]+([^\r\n]+)$/gmu)];
+  return errors.length === 1 && errors[0][1].trim() === 'spawn EPERM' && SPAWN_FRAME_RE.test(trace);
+}
+
+function isChildLoaderEperm(trace) {
+  return /^Node\.js v\d+\.\d+\.\d+[^\r\n]*$/mu.test(trace)
+    && LOADER_FRAME_RE.test(trace) && hasSpawnEpermStack(trace);
+}
+
+function onlyTapFileLoadFailures(plain, expected) {
+  const results = [...plain.matchAll(/^(not ok|ok) \d+ - ([^\r\n]+)\r?$/gmu)];
+  if (results.filter(([, status]) => status === 'not ok').length !== expected) return false;
+  return results.every((result, index) => {
+    if (result[1] === 'ok') return true;
+    const afterHeader = result.index + result[0].length;
+    const body = plain.slice(afterHeader, results[index + 1]?.index);
+    const diagnostic = /^\r?\n  ---[ \t]*\r?\n([\s\S]*?)^  \.\.\.[ \t]*\r?$/mu.exec(body)?.[1];
+    if (diagnostic === undefined) return false;
+    const location = /^  location:[ \t]+([^\r\n]+)$/mu.exec(diagnostic)?.[1] ?? '';
+    if (!isFileLoadFailure(result[2], location)) return false;
+    if (/^  error:[ \t]+['"]?(?:Error:[ \t]+)?spawn EPERM['"]?[ \t]*\r?$/mu.test(diagnostic)) {
+      const stack = /^  stack:[^\r\n]*\r?\n([\s\S]+)/mu.exec(diagnostic)?.[1] ?? '';
+      return SPAWN_FRAME_RE.test(stack);
+    }
+    if (!/^  error:[ \t]+['"]test failed['"][ \t]*\r?$/mu.test(diagnostic)
+      || !/^  code:[ \t]+['"]ERR_TEST_FAILURE['"][ \t]*\r?$/mu.test(diagnostic)) return false;
+
+    // With process isolation, Node emits the child's stderr as TAP comments before
+    // this result. Only use the comments since the preceding result.
+    const prev = results[index - 1];
+    const comments = plain.slice(prev ? prev.index + prev[0].length : 0, result.index)
+      .match(/^# [^\r\n]*/gmu) ?? [];
+    return isChildLoaderEperm(comments.map((line) => line.slice(2)).join('\n'));
+  });
+}
+
+function onlySpecFileLoadFailures(plain, expected) {
+  const detailsAt = plain.search(/^test at /mu);
+  const overview = detailsAt < 0 ? plain : plain.slice(0, detailsAt);
+  const results = [...overview.matchAll(/^([✔✖﹣]) ((?!failing tests:)[^\r\n]+)\r?$/gmu)];
+  const childFailures = new Set();
+  for (let i = 0; i < results.length; i += 1) {
+    const [, status, label] = results[i];
+    if (status !== '✖') continue;
+    const prev = results[i - 1];
+    const trace = overview.slice(prev ? prev.index + prev[0].length : 0, results[i].index);
+    if (isChildLoaderEperm(trace)) childFailures.add(reportedTestFile(label));
+  }
+
+  if (detailsAt >= 0) {
+    const details = plain.slice(detailsAt).split(/^test at /mu).slice(1);
+    return details.length === expected && details.every((detail) => {
+      const header = /^([^\r\n]+)\r?\n✖ ([^\r\n]+)\r?$/mu.exec(detail);
+      if (!header || header.index !== 0 || !isFileLoadFailure(header[2], header[1])) return false;
+      const trace = detail.slice(header[0].length);
+      return hasSpawnEpermStack(trace) || (/^[ \t]*'test failed'[ \t]*\r?$/mu.test(trace)
+        && childFailures.has(reportedTestFile(header[2])));
+    });
+  }
+
+  if (results.filter(([, status]) => status === '✖').length !== expected) return false;
+  return results.every((result, index) => {
+    const [line, status, label] = result;
+    if (status !== '✖') return true;
+    const path = reportedTestFile(label);
+    const trace = overview.slice(result.index + line.length, results[index + 1]?.index);
+    return TEST_FILE_RE.test(path) && (childFailures.has(path)
+      || (/^\r?\n[ \t]+Error:[ \t]+spawn EPERM\b/u.test(trace) && hasSpawnEpermStack(trace)));
+  });
+}
+
+/**
+ * Determine whether a `node --test` (spec or TAP) failure output consists EXCLUSIVELY
+ * of file-load-phase `spawn EPERM` sandbox errors across EVERY reported failure item.
+ * Mixed outputs (e.g. one file hitting EPERM and another hitting TypeError/AssertionError)
+ * or truncated failure lists always return `false`.
+ * @param {string} plain - ANSI-stripped test runner output.
+ * @param {number | null} [expectedFailedCount] - explicit failed count when known.
+ * @returns {boolean}
+ */
+export function isOnlyNodeTestSpawnEperm(plain, expectedFailedCount = null) {
+  if (typeof plain !== 'string' || plain.trim() === '') return false;
+  if (NON_EPERM_CODE_ERROR_RE.test(plain)) return false;
+
+  const tap = /^(?:TAP version \d+|not ok \d+ - )/mu.test(plain);
+  const counts = tap ? plain.matchAll(/^# fail[ \t]+(\d+)[ \t]*\r?$/gmu)
+    : plain.matchAll(/^[ℹi][ \t]+fail[ \t]+(\d+)[ \t]*\r?$/gmu);
+  const expected = Number([...counts].at(-1)?.[1]);
+  if (!Number.isSafeInteger(expected) || expected < 1
+    || (expectedFailedCount !== null && expected !== expectedFailedCount)) return false;
+  return tap ? onlyTapFileLoadFailures(plain, expected) : onlySpecFileLoadFailures(plain, expected);
+}
+
+export function isOnlyNodeTestHookSpawnEperm(plain) {
+  if (NON_EPERM_CODE_ERROR_RE.test(plain)) return false;
+  const counts = Object.fromEntries([...plain.matchAll(/^ℹ (tests|pass|fail|cancelled) (\d+)[ \t]*\r?$/gmu)]
+    .map(([, name, count]) => [name, Number(count)]));
+  if (!(counts.tests > 0) || counts.pass !== 0 || counts.fail !== 0 || counts.cancelled !== counts.tests) return false;
+  const [header, ...items] = plain.split(/^test at [^\r\n]+\r?$/mu);
+  if (!/^✖ failing tests:[ \t]*\r?$/mu.test(header)) return false;
+  const cancelled = items.filter((item) => /^\s*✖ [^\r\n]+\r?\n[ \t]+['"]test did not finish before its parent and was cancelled['"][ \t]*\r?\n?\s*$/u.test(item));
+  const hookFailures = items.filter((item) => hasSpawnEpermStack(item)
+    && /\b(?:TestHook\.run|Suite\.runHook) \(node:internal\/test_runner\//u.test(item));
+  return cancelled.length === counts.cancelled && hookFailures.length > 0
+    && items.length === cancelled.length + hookFailures.length;
+}
+
+function isOnlyPytestTempWinError5(plain, exitCode) {
+  if (exitCode === 3
+    && /^INTERNALERROR>.*_pytest[/\\]tmpdir\.py.*\bgetbasetemp\b/mu.test(plain)
+    && /^INTERNALERROR>\s+PermissionError: \[WinError 5\]/mu.test(plain)) {
+    return true;
+  }
+  const sections = plain.split(/^_{3,} (.*?) _{3,}\r?$/mu);
+  if (sections.length > 1) {
+    let errorSections = 0;
+    let confirmed = 0;
+    for (let index = 1; index < sections.length; index += 2) {
+      if (!sections[index].startsWith('ERROR at setup of ')) continue;
+      errorSections += 1;
+      const trace = sections[index + 1].split(/^={3,} /mu, 1)[0];
+      const exception = trace.match(/^E[ \t]+.+$/gmu)?.at(-1);
+      if (/_pytest[/\\]tmpdir\.py[^\r\n]*\bgetbasetemp\b/u.test(trace)
+        && /^E[ \t]+PermissionError: \[WinError 5\]/u.test(exception ?? '')) {
+        confirmed += 1;
+      }
+    }
+    if (errorSections > 0 && confirmed === errorSections) return true;
+  }
+  return false;
+}
+
+function isShellSandboxPreparationError(plain) {
+  return /\b(?:SetNamedSecurityInfoW|CreateRestrictedToken|SANDBOX_UNAVAILABLE|SANDBOX_PREPARATION_FAILED|SANDBOX_INVALID_TEMP_ROOT)\b/u.test(plain)
+    || /(?:native sandbox is unavailable|sandbox could not confirm|failed to prepare (?:windows )?sandbox)/iu.test(plain);
+}
+
+/**
+ * Classify confirmed sandbox or environment blockers in an observed test failure
+ * so the unscheduled self-check gate stops nagging the worker into the same wall.
+ * Never suppresses real test assertion failures.
+ * @param {string} outputText
+ * @param {number | null} exitCode
+ * @param {string[]} [failedCases]
+ * @returns {string | null}
+ */
+export function detectObservedEnvironmentBlocker(outputText, exitCode, failedCases = []) {
+  const plain = String(outputText ?? '').replace(/\x1b\[[0-9;]*m/gu, '');
+  if (plain.trim() === '') return null;
+  if (isOnlyNodeTestSpawnEperm(plain) || (exitCode === 1 && isOnlyNodeTestHookSpawnEperm(plain))) {
+    return 'sandbox-runner';
+  }
+  if (hasRealTestFailureSignals(plain, failedCases)) return null;
+  if (isShellSandboxPreparationError(plain)) return 'sandbox-preparation';
+  if (isOnlyPytestTempWinError5(plain, exitCode)) return 'sandbox-runner';
+  if (/(?:sandbox denied|\[sandbox:\s*[^\]]*denied|blocked by (?:the )?sandbox|denied by (?:local )?policy|permission (?:request )?(?:was )?rejected|requested access was rejected|(?:the user )?rejected escalating this command)/iu.test(plain)) {
+    return 'sandbox-denied';
+  }
+  if (/(?:\bMODULE_NOT_FOUND\b|\bERR_MODULE_NOT_FOUND\b|No module named\b|is not recognized as the name of a cmdlet|is not recognized as an internal or external command|\bcommand not found\b)/u.test(plain)) {
+    return 'dependency';
+  }
+  return null;
+}
 
 /** Settled call ids remembered so a completion can be matched to its start. */
 const MAX_TRACKED_CALL_IDS = 64;
@@ -794,6 +1092,7 @@ export const OBSERVE_REASONS = Object.freeze({
   // The worker asked a human an ordinary question. It is its own reason because answering
   // it grants nothing, and it must be reported at once rather than as silence.
   question: 'question',
+  needsVerification: 'needs-verification',
   ready: 'ready',
   failed: 'failed',
   cancelled: 'cancelled',
@@ -836,6 +1135,7 @@ const INTERNAL_REASONS = Object.freeze(new Set([OBSERVE_REASONS.heartbeat]));
  * finished run.
  */
 const TERMINAL_REASON = Object.freeze({
+  'awaiting-host-verification': OBSERVE_REASONS.needsVerification,
   'awaiting-host-review': OBSERVE_REASONS.ready,
   failed: OBSERVE_REASONS.failed,
   cancelled: OBSERVE_REASONS.cancelled,
@@ -912,6 +1212,29 @@ export class TaskMonitor {
      * thresholds on purpose: it counts distinct failed operations, not quiet time.
      */
     this.failures = new RepeatedFailureTracker({ threshold: options.repeatFailureThreshold });
+    this.onTestStall = typeof options.onTestStall === 'function' ? options.onTestStall : null;
+    this.captureVerificationSnapshot = options.captureVerificationSnapshot ?? null;
+    this.lastTestSnapshot = null;
+    this.pytestCalls = new Map();
+    this.pytestFailures = new Map();
+    this.verifyCalls = new Map();
+    this.shellCalls = new Map();
+    this.editCalls = new Map();
+    this.sandboxPreparationSeq = 0;
+    this.sandboxSuccessSeq = 0;
+    this.confirmedChecks = new Set();
+    this.confirmedProgress = { sequence: 0, at: null };
+    this.confirmedProgressReported = null;
+    this.activeCheck = null;
+    this.lastTest = null;
+    this.verifySeq = 0;
+    this.lastVerificationNudge = null;
+    this.verification = {
+      editsObserved: 0,
+      lastEditSeq: 0,
+      testRuns: 0,
+      gateRetries: 0,
+    };
     /**
      * The one failure reminder waiting to be DELIVERED AND ACKNOWLEDGED, or null.
      *
@@ -1064,6 +1387,8 @@ export class TaskMonitor {
     // It never feeds the silence clock, and a modelled output delta never clears it.
     try {
       this.observeFailure(event, at);
+      this.observePytest(event);
+      this.observeVerification(event, at);
     } catch {
       // Same rule as above: bookkeeping must never disturb the run.
     }
@@ -1108,6 +1433,346 @@ export class TaskMonitor {
       // reminder belonged to, so that reminder is no longer news.
       else if (!this.failures.isCurrent(this.pendingFailure)) this.pendingFailure = null;
     }
+  }
+
+  observePytest(event) {
+    if (this.onTestStall === null || this.failures.threshold === 0) return;
+    const data = payloadOf(event);
+    if (event.type === 'tool/call' && ['pwsh', 'powershell', 'bash', 'sh', 'shell'].includes(data.name)) {
+      const args = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : data.arguments;
+      const command = typeof args?.command === 'string'
+        ? args.command.split(/\s+2>&1\s*\|\s*Select-(?:String|Object)\b/iu, 1)[0].trim()
+        : '';
+      if (!/^(?:&\s+)?(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s;&|]+)\s+-m\s+pytest(?:\s|$)|^pytest(?:\s|$)/iu.test(command)) return;
+      const id = identifier(data.callId);
+      if (id === null) return;
+      this.pytestCalls.set(id, { suite: sha256Hex(JSON.stringify([args.cwd ?? args.workdir ?? '', command])).slice(0, 16) });
+      if (this.pytestCalls.size > MAX_TRACKED_FAILURES) this.pytestCalls.delete(this.pytestCalls.keys().next().value);
+    } else if (event.type === 'job/settled') {
+      const call = this.pytestCalls.get(data.toolCall?.callId);
+      if (!call || data.status !== 'completed') return;
+      // Read the exit code from native job metadata rather than the formatted tool output.
+      const exitCode = /^exit code: (-?\d+)(?:$|;)/u.exec(data.detail ?? '');
+      call.exitCode = Number.isSafeInteger(data.exitCode) ? data.exitCode : (exitCode ? Number(exitCode[1]) : null);
+    } else if (event.type === 'tool/result') {
+      const callId = data.message?.toolCallId ?? data.callId;
+      const call = this.pytestCalls.get(callId);
+      if (!call) return;
+      this.pytestCalls.delete(callId);
+      if (call.exitCode === 0) {
+        this.pytestFailures.delete(call.suite);
+        return;
+      }
+      if (call.exitCode !== 1) return;
+      const output = (Array.isArray(data.message?.content) ? data.message.content : [])
+        .filter((block) => typeof block?.text === 'string')
+        .map((block) => block.text)
+        .join('\n');
+      const failures = [...new Set([...output.matchAll(/^\s*FAILED\s+([^\r\n]+?)(?= - |\r?$)/gmu)]
+        .map((match) => match[1].trim()))].sort();
+      const total = /(?:^|\n)[ \t=]*(\d+) failed(?:,\s*\d+ (?:passed|skipped|deselected|warnings?))*\s+in\s+\d+(?:\.\d+)?s/mu.exec(output);
+      if (!total || failures.length === 0 || Number(total[1]) !== failures.length) return;
+      const signature = sha256Hex(failures.join('\u0000'));
+      const previous = this.pytestFailures.get(call.suite);
+      const count = previous?.signature === signature ? previous.count + 1 : 1;
+      this.pytestFailures.delete(call.suite);
+      this.pytestFailures.set(call.suite, { signature, count });
+      if (this.pytestFailures.size > MAX_TRACKED_FAILURES) this.pytestFailures.delete(this.pytestFailures.keys().next().value);
+      if (count === this.failures.threshold || count === this.failures.threshold + 2) {
+        this.onTestStall(count === this.failures.threshold ? 'steer' : 'stop', {
+          operationDigest: call.suite,
+          exitCode: call.exitCode,
+          failedCases: failures.length,
+          repeats: count,
+        });
+      }
+    }
+  }
+
+  /**
+   * Observe workspace edits and recognized test commands for the L3 pre-delivery
+   * verification gate. Never throws and never retains tool outputs.
+   * @param {object} event - native session event.
+   * @returns {void}
+   */
+  observeVerification(event, at = this.now()) {
+    if (event === null || typeof event !== 'object') return;
+    const data = payloadOf(event);
+    if (event.type === 'tool/call') {
+      const name = typeof data.name === 'string' ? data.name.trim().toLowerCase() : '';
+      if (EDIT_TOOL_NAMES.has(name)) {
+        const id = identifier(data.callId);
+        if (id === null || this.editCalls.has(id)) return;
+        if (isTempScratchEdit(data.arguments, this.task.executionPath)) return;
+        const target = workspaceEditTarget(data.arguments, this.task.executionPath);
+        if (target === null) return;
+        this.editCalls.set(id, { target, digest: editContentDigest(target) });
+        if (this.editCalls.size > MAX_TRACKED_FAILURES) this.editCalls.delete(this.editCalls.keys().next().value);
+        return;
+      }
+      if (!SHELL_TOOL_NAMES.has(name)) return;
+      let args = data.arguments;
+      if (typeof args === 'string') {
+        try {
+          args = JSON.parse(args);
+        } catch {
+          return;
+        }
+      }
+      const id = identifier(data.callId);
+      if (id === null || typeof args?.command !== 'string') return;
+      const cwd = args.cwd ?? args.workdir ?? '';
+      if (typeof cwd !== 'string') return;
+      const standingMode = this.task.effective?.worker?.sandboxMode ?? WORKSPACE_WRITE_SANDBOX_MODE;
+      const workspaceSandbox = standingMode === WORKSPACE_WRITE_SANDBOX_MODE
+        && (args.sandbox_permissions ?? standingMode) === standingMode
+        && isWorkspaceCommandDirectory(this.task.executionPath, cwd);
+      const call = { exitCode: null, startedSeq: ++this.verifySeq, workspaceSandbox };
+      const segments = verificationCommandSegments(args.command, cwd, this.task.executionPath);
+      const tests = segments.filter((segment) => isTestSegment(segment, this.task.executionPath));
+      if (tests.length === 0 || tests.some((test) => !test.cwd || !isWorkspaceCommandDirectory(this.task.executionPath, test.cwd))) {
+        this.shellCalls.set(id, call);
+        if (this.shellCalls.size > MAX_TRACKED_FAILURES) {
+          this.shellCalls.delete(this.shellCalls.keys().next().value);
+        }
+        return;
+      }
+      const [test] = tests;
+      const compound = tests.length !== 1 || test.text !== stripShellPreamble(args.command);
+      const command = compactCommandLabel(args.command);
+      const directCommand = stripTrailingStderrRedirect(test.text);
+      const rerunCommand = tests.length === 1 && directCommand.length <= 800 && redactText(directCommand) === directCommand
+        ? directCommand : null;
+      const directory = compactCommandLabel(relative(this.task.executionPath, test.cwd) || '.');
+      this.verifyCalls.set(id, { ...call, command, rerunCommand, cwd: test.cwd, directory, compound,
+        exitReportLabel: tests.length === 1 ? testExitReportLabel(segments, test) : null });
+      if (this.verifyCalls.size > MAX_TRACKED_FAILURES) {
+        this.verifyCalls.delete(this.verifyCalls.keys().next().value);
+      }
+      return;
+    }
+    if (event.type === 'job/settled') {
+      const call = this.verifyCalls.get(data.toolCall?.callId) ?? this.shellCalls.get(data.toolCall?.callId);
+      if (!call || data.status !== 'completed') return;
+      const parsed = /^exit code: (-?\d+)(?:$|;)/u.exec(data.detail ?? '');
+      call.exitCode = Number.isSafeInteger(data.exitCode)
+        ? data.exitCode
+        : (parsed ? Number(parsed[1]) : null);
+      return;
+    }
+    if (event.type === 'tool/result') {
+      const callId = data.message?.toolCallId ?? data.callId;
+      const edit = this.editCalls.get(callId);
+      if (edit) {
+        this.editCalls.delete(callId);
+        const currentTarget = workspaceEditTarget({ path: edit.target }, this.task.executionPath);
+        const current = editContentDigest(currentTarget);
+        if (edit.digest !== null && current !== null && current !== edit.digest) this.noteWorkspaceEdit();
+        return;
+      }
+      const call = this.verifyCalls.get(callId);
+      const shellCall = call ? null : this.shellCalls.get(callId);
+      if (!call && !shellCall) return;
+      if (call) this.verifyCalls.delete(callId);
+      else this.shellCalls.delete(callId);
+      const isError = data.isError === true || data.message?.isError === true;
+      const outputText = Array.isArray(data.message?.content)
+        ? data.message.content
+          .filter((block) => typeof block?.text === 'string')
+          .map((block) => block.text)
+          .join('\n')
+        : '';
+      let exitCode = (call ?? shellCall).exitCode;
+      if (exitCode === null) {
+        if (Number.isSafeInteger(data.exitCode)) exitCode = data.exitCode;
+        else if (Number.isSafeInteger(data.details?.exitCode)) exitCode = data.details.exitCode;
+      }
+      if (exitCode === null && outputText !== '') {
+        const markers = outputText.matchAll(/^[ \t]*(?:\[exit code:[ \t]*(-?\d+)\]|exit code:[ \t]*(-?\d+)(?:[ \t]*;[^\r\n]*)?)[ \t]*\r?$/gimu);
+        const last = [...markers].at(-1);
+        const reported = Number(last?.[1] ?? last?.[2]);
+        if (Number.isSafeInteger(reported)) exitCode = reported;
+      }
+      const plain = outputText.replace(/\x1b\[[0-9;]*m/gu, '');
+      const processFailed = isError || (exitCode !== null && exitCode !== 0);
+      const shell = call ?? shellCall;
+      if (shell.workspaceSandbox && exitCode === 0 && !processFailed) {
+        this.noteSandboxRecovery(shell.startedSeq);
+      }
+      if (!call) {
+        if (processFailed && shell.workspaceSandbox && isShellSandboxPreparationError(plain)) {
+          this.sandboxPreparationSeq = Math.max(this.sandboxPreparationSeq, shell.startedSeq);
+        }
+        return;
+      }
+
+      this.verification.testRuns += 1;
+      const testExit = call.compound ? reportedTestExitCode(plain, call.exitReportLabel) : exitCode;
+      const { failedCases, excerpt } = extractFailureExcerpt(outputText);
+      const testFailure = hasRealTestFailureSignals(plain, failedCases);
+      const runnerFailed = testExit !== null && testExit !== 0;
+      let blockReason = null;
+      if (processFailed || runnerFailed || testFailure) {
+        blockReason = testExit === 1 && call.rerunCommand
+          && isNodeDirectoryInvocationError(call.rerunCommand, call.cwd, plain)
+          ? 'test-invocation' : detectObservedEnvironmentBlocker(plain, testExit ?? exitCode, failedCases);
+      }
+      const failed = runnerFailed || testFailure || (!call.compound && processFailed);
+      const passed = testExit === 0 && !processFailed && !failed && blockReason === null
+        && (call.compound ? hasPassingTestSummary(plain) : !hasEmptyTestSummary(plain));
+
+      // Filtered or incomplete output cannot replace a confirmed result.
+      if (!passed && !failed && blockReason === null) return;
+      if (call.startedSeq < (this.lastTest?.startedSeq ?? 0)) return;
+      if (blockReason === 'sandbox-preparation' && call.workspaceSandbox) {
+        if (call.startedSeq < this.sandboxSuccessSeq) return;
+        this.sandboxPreparationSeq = Math.max(this.sandboxPreparationSeq, call.startedSeq);
+      }
+      const status = passed ? 'passed' : blockReason === null ? 'failed' : 'blocked';
+      const evidence = status === 'passed' ? null : {
+        command: call.command,
+        exitCode: runnerFailed ? testExit : null,
+        ...(blockReason !== null ? { blockReason } : {}),
+        ...(failedCases.length > 0 && blockReason === null ? { failedCases } : {}),
+        ...(excerpt !== '' ? { excerpt } : {}),
+      };
+      this.lastTest = { status, startedSeq: call.startedSeq, exitCode: passed ? 0 : evidence.exitCode, evidence,
+        rerunCommand: call.rerunCommand, directory: call.directory, workspaceSandbox: call.workspaceSandbox };
+      if (status !== 'blocked' && this.captureVerificationSnapshot) {
+        this.lastTestSnapshot = { seq: call.startedSeq, snapshot: this.captureVerificationSnapshot() };
+      }
+      if (passed) this.noteVerifiedProgress(call.startedSeq, at);
+    }
+  }
+
+  noteWorkspaceEdit() {
+    this.verification.editsObserved += 1;
+    this.verification.lastEditSeq = ++this.verifySeq;
+  }
+
+  async reconcileWorkspaceEdits(baseline) {
+    const tested = this.lastTestSnapshot;
+    const reference = tested ? await tested.snapshot : baseline;
+    const current = reference && await this.captureVerificationSnapshot?.();
+    if (!current || reference.digest === current.digest) return;
+    if (this.verification.lastEditSeq > (tested?.seq ?? 0)) return;
+    this.noteWorkspaceEdit();
+  }
+
+  get shellSandboxBlocked() {
+    return this.sandboxPreparationSeq > this.sandboxSuccessSeq;
+  }
+
+  noteSandboxRecovery(startedSeq) {
+    if (startedSeq <= this.sandboxSuccessSeq) return;
+    this.sandboxSuccessSeq = startedSeq;
+    const last = this.lastTest;
+    if (last?.workspaceSandbox && last.evidence?.blockReason === 'sandbox-preparation' && last.startedSeq < startedSeq) {
+      this.lastTest = { ...last, status: 'untested', exitCode: null, evidence: null };
+    }
+  }
+
+  noteVerifiedProgress(key, at = this.now()) {
+    if (this.confirmedChecks.has(key) || this.confirmedChecks.size >= MAX_TRACKED_FAILURES) return;
+    if (!Number.isFinite(at) || (this.confirmedProgress.at ?? 0) > at) return;
+    this.confirmedChecks.add(key);
+    this.confirmedProgress = { sequence: this.confirmedProgress.sequence + 1, at };
+  }
+
+  shortProgress() {
+    return {
+      taskId: this.task.taskId,
+      phase: this.task.phase,
+      sequence: this.confirmedProgress.sequence,
+      confirmedAt: this.confirmedProgress.at,
+      ...(this.activeCheck === null ? {} : { activeCheck: this.activeCheck }),
+    };
+  }
+
+  confirmedAttentionAt() {
+    if (!enabled(this.attentionMs)) return Infinity;
+    const origin = Math.max(this.progressOrigin(), this.confirmedProgress.at ?? 0);
+    const episode = `${origin}:${this.confirmedProgress.sequence}`;
+    if (this.confirmedProgressReported === episode) return Infinity;
+    return Math.max(origin + this.attentionMs, this.activeCheck?.deadlineAt ?? 0);
+  }
+
+  /** Compact failure or blocker from the latest confirmed test on the current workspace. */
+  observedFailures() {
+    const last = this.lastTest;
+    if (!last?.evidence || last.startedSeq < this.verification.lastEditSeq) return [];
+    const { failedCases, ...evidence } = last.evidence;
+    return [{ ...evidence, ...(failedCases ? { failedCases: [...failedCases] } : {}) }];
+  }
+
+  /** Compact objective verification summary observed during this run. */
+  verificationSummary() {
+    const { editsObserved, lastEditSeq, testRuns, gateRetries } = this.verification;
+    const last = this.lastTest;
+    let status;
+    if (last && last.startedSeq >= lastEditSeq && last.status !== 'untested') status = last.status;
+    else if (editsObserved === 0 && testRuns === 0) status = 'not-applicable';
+    else if (this.shellSandboxBlocked) status = 'blocked';
+    else status = last && last.startedSeq < lastEditSeq ? 'stale' : 'untested';
+    return { status, editsObserved, testRuns, lastTestExitCode: last?.exitCode ?? null, gateRetries };
+  }
+
+  /**
+   * Decide whether the worker may finish delivery or needs one automatic
+   * in-session follow-up to run/fix workspace tests.
+   * @param {{ maxRetries?: number }} [options]
+   * @returns {{ allow: boolean, summary: object, followupPrompt?: string, reason?: string }}
+   */
+  evaluateVerificationGate(options = {}) {
+    const maxRetries = Number.isInteger(options.maxRetries) && options.maxRetries >= 0
+      ? options.maxRetries
+      : MAX_VERIFICATION_GATE_RETRIES;
+    const summary = this.verificationSummary();
+    if (summary.status === 'not-applicable' || summary.status === 'passed') {
+      this.lastVerificationNudge = null;
+      return { allow: true, summary };
+    }
+    if (summary.status === 'blocked' || (summary.status === 'failed' && this.shellSandboxBlocked)) {
+      return { allow: true, summary, reason: 'environment-blocked' };
+    }
+    if (this.verification.gateRetries >= maxRetries) {
+      return { allow: true, summary, reason: 'max-retries-reached' };
+    }
+    let followupPrompt;
+    if (summary.status === 'untested') {
+      const missingResult = summary.testRuns === 0
+        ? 'you edited files in this workspace, but no test command was observed. '
+        : 'no standalone completed test result confirms the current workspace changes (piped or chained shell calls are not counted). ';
+      followupPrompt = `TaskBridge Verification gate: ${missingResult}`
+        + 'Run the required workspace tests now as one standalone command (without pipes or chained commands) and verify exit code 0 before delivering. '
+        + 'If tests cannot run due to a concrete sandbox or missing-dependency blocker, report the exact error plainly.';
+    } else if (summary.status === 'stale') {
+      followupPrompt = 'TaskBridge Verification gate: you edited files after your last test run. '
+        + 'Re-run the affected workspace tests as one standalone command (without pipes or chained commands) to confirm your latest changes pass (exit code 0) before delivering.';
+    } else {
+      const { evidence, rerunCommand, directory } = this.lastTest;
+      const failureDetail = evidence.exitCode !== null ? `exit code ${evidence.exitCode}` : 'tool error';
+      const directoryHint = directory && directory !== '.' ? ` (cwd ${directory})` : '';
+      const rerunDirective = rerunCommand
+        ? `re-run ${rerunCommand} directly (without pipes or shell wrappers)${directoryHint}`
+        : `re-run the assigned test command directly${directoryHint}`;
+      followupPrompt = `TaskBridge Verification gate: ${evidence.command} failed (${failureDetail}). `
+        + `Fix only in-scope failures and ${rerunDirective} to confirm exit code 0 before delivering. `
+        + 'Do NOT edit out-of-scope files to force a broken unrelated or legacy suite green; '
+        + 'if remaining failures are strictly outside your assigned scope or caused by a concrete sandbox or missing-dependency blocker, '
+        + 'keep your in-scope work and unit tests clean and report that exact blocker plainly.';
+    }
+    const nudgeKey = JSON.stringify([this.verification.lastEditSeq, followupPrompt, this.lastTest?.evidence?.excerpt]);
+    if (nudgeKey === this.lastVerificationNudge) {
+      return { allow: true, summary, reason: 'unchanged-verification' };
+    }
+    this.lastVerificationNudge = nudgeKey;
+    this.verification.gateRetries += 1;
+    return {
+      allow: false,
+      summary: this.verificationSummary(),
+      followupPrompt,
+    };
   }
 
   /**
@@ -1996,6 +2661,8 @@ export class TaskMonitor {
    */
   async observe(options = {}) {
     const signal = options.signal ?? null;
+    const progressAware = options.progressAware === true;
+    const nextAttention = () => progressAware ? this.confirmedAttentionAt() : this.nextAttentionAt();
     // A terminal outcome is a READ of the task record, so it is answered even by a
     // disposed monitor: engine teardown stops the observation loops, but it must
     // never turn a finished run into "interrupted".
@@ -2074,8 +2741,12 @@ export class TaskMonitor {
         // single bounded wait routinely spans that instant: a caller must be told as soon as
         // the wait ends instead of keeping quiet. The diagnostic is still reported at THIS
         // reading, so the span it states is the time that has really passed.
-        const dueAt = this.nextAttentionAt();
-        if (Number.isFinite(dueAt) && dueAt <= at && this.claimAttention(dueAt)) {
+        const dueAt = nextAttention();
+        if (Number.isFinite(dueAt) && dueAt <= at && (progressAware || this.claimAttention(dueAt))) {
+          if (progressAware) {
+            const origin = Math.max(this.progressOrigin(), this.confirmedProgress.at ?? 0);
+            this.confirmedProgressReported = `${origin}:${this.confirmedProgress.sequence}`;
+          }
           return this.outcome(
             OBSERVE_REASONS.attention,
             activitySinceWait,
@@ -2098,7 +2769,7 @@ export class TaskMonitor {
         // The slice is a TIME TO WAIT, so it is floored at 1 ms even when the next reminder
         // is already due: waking in the same millisecond would spin on a due instant the loop
         // is about to handle, which is how an interval could be claimed between two readings.
-        const untilNext = Math.max(1, this.nextAttentionAt() - at);
+        const untilNext = Math.max(1, nextAttention() - at);
         const slice = Math.max(1, Math.min(this.waitSliceMs, waitMs - elapsed, untilNext));
         try {
           await this.wait(slice, { signal: waiter.controller.signal });
@@ -2214,6 +2885,10 @@ export class TaskMonitor {
     // Open calls can never produce a result for a run that has ended; the reported
     // trail stays as bounded evidence. The undelivered reminder is dropped with it.
     this.failures.dispose();
+    this.pytestCalls.clear();
+    this.pytestFailures.clear();
+    this.verifyCalls.clear();
+    this.editCalls.clear();
     this.pendingFailure = null;
     this.ackedEventId = null;
     this.releaseWaiters();

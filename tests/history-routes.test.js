@@ -33,7 +33,6 @@ import {
   assertUserPlaneRoutes,
   wrapUserPlaneRoutes,
 } from '../src/http/user-plane.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { SettingsService } from '../src/config/settings.js';
 import { HistoryStore } from '../src/jobs/history.js';
 import { JobEngine } from '../src/jobs/engine.js';
@@ -137,7 +136,6 @@ function storedView(overrides = {}) {
 async function buildDeps(dir) {
   const settings = new SettingsService(dir);
   await settings.replace(validSettings());
-  const auth = new AuthorizationRegistry();
   const history = new HistoryStore(dir);
   const locks = new WorkspaceLocks();
   const counters = { agentCalls: 0, toolCalls: 0, cancelCalls: 0 };
@@ -164,13 +162,13 @@ async function buildDeps(dir) {
     llm: fakeLlm({ providers: { relay: { 'deepseek-chat': ['low', 'medium', 'high'] } } }),
     tools,
     settings,
-    auth,
     locks,
     runGit: fakeGit(),
     worktrees: null,
     history,
     providerRegistry: null,
     allowLegacyProviderRoutes: true,
+    delegationEnabled: false,
   });
   const cancel = engine.cancel.bind(engine);
   engine.cancel = async (...args) => {
@@ -180,7 +178,6 @@ async function buildDeps(dir) {
 
   const deps = {
     settings,
-    auth,
     engine,
     history,
     llm: null,
@@ -190,7 +187,7 @@ async function buildDeps(dir) {
     logger: { warn() {}, info() {} },
     describeRuntime: () => ({ plugin: 'dsh-delegate' }),
   };
-  return { deps, settings, auth, history, engine, locks, counters, tools, agents };
+  return { deps, settings, history, engine, locks, counters, tools, agents };
 }
 
 /**
@@ -248,7 +245,7 @@ async function call(deps, method, path, body) {
  * @returns {object} the record now held by the engine.
  */
 function attachLiveTask(engine, { taskId, connectionId, createdAt, state = 'awaiting-host-review' }) {
-  const record = engine.createTask('a live prompt', 'task');
+  const record = engine.createTask('a live prompt');
   engine.tasks.set(taskId, { ...record, taskId });
   const task = engine.tasks.get(taskId);
   task.state = state;
@@ -387,7 +384,7 @@ test('after a restart the user plane lists archived records, interrupted include
     // ---- second process: same directory, empty engine, empty authorization ----
     const second = await buildDeps(dir);
     try {
-      assert.equal(second.auth.isDelegationAuthorized(), false, 'a restart must not carry authorization');
+      assert.equal(second.engine.posture().authorized, false, 'a restart starts with delegation disabled unless enabled');
       assert.deepEqual(second.engine.list(), [], 'the fresh engine starts empty');
 
       const list = await call(second.deps, 'GET', `${USER_PLANE_PREFIX}/tasks`);
@@ -465,25 +462,23 @@ test('a new external connection cannot read archived ids, and the execution plan
 
     const second = await buildDeps(dir);
     try {
-      // A connection issued after the restart: fresh id, fresh token, no history.
-      const issued = second.auth.issueConnection({ label: 'after-restart' });
       const operatorList = await call(second.deps, 'GET', `${USER_PLANE_PREFIX}/tasks`);
       assert.equal(operatorList.body.tasks.length, 1, 'the operator sees the archive');
 
       // The execution plane's own list route is imported and driven with the same
-      // deps and a verified connection, so "unchanged" is observed, not assumed.
+      // deps, so "unchanged" is observed, not assumed.
       const executionPlane = await readExecutionPlane();
       if (executionPlane === null) {
         // Announced in TAP; the engine assertions below still hold.
-        assert.equal(second.engine.list({ connectionId: issued.connectionId }).length, 0);
+        assert.equal(second.engine.list({ connectionId: 'local-mcp' }).length, 0);
       } else {
-        const externalList = await driveExecutionPlane(executionPlane, second.deps, issued.token, 'GET', '/tasks');
+        const externalList = await driveExecutionPlane(executionPlane, second.deps, null, 'GET', '/tasks');
         assert.equal(externalList.status, 200);
-        assert.deepEqual(externalList.body.tasks, [], 'a new connection sees no restart history');
+        assert.deepEqual(externalList.body.tasks, [], 'local execution plane sees no restart history');
 
-        // The previous process's task is not reachable through the external plane
+        // The previous process's foreign-owned task is not reachable through the external plane
         // either: `get` reports it absent for this connection.
-        const externalGet = await driveExecutionPlane(executionPlane, second.deps, issued.token, 'POST', '/tasks/get', { taskId: 'task-archived-a' });
+        const externalGet = await driveExecutionPlane(executionPlane, second.deps, null, 'POST', '/tasks/get', { taskId: 'task-archived-a' });
         assert.equal(externalGet.status, 404);
         assert.equal(externalGet.body.error.code, 'JOB_TASK_NOT_FOUND');
       }

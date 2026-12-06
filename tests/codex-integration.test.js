@@ -110,7 +110,7 @@ for (const version of ['1.4.3-test.1', '1.4.3-test.2']) test(`local ${version} m
     assert.equal(isKnownPriorTemplate(`${text}\n# User edit\n`), false);
   }
 });
-const DELIVERABLE_VERSION = '1.9.5';
+const DELIVERABLE_VERSION = '1.9.6';
 
 test('the 1.5.0 template allow-list keeps the PUBLISHED bytes, not the edited working-tree text', () => {
   const released = Object.freeze([
@@ -153,7 +153,7 @@ for (const ending of ['LF', 'CRLF']) test(`the installed test.2 ${ending} compan
     assert.deepEqual(refreshed.changed, ['agent', 'legacyAgent']);
     assert.deepEqual(refreshed.refused, []);
     assert.equal(refreshed.status.agent.state, 'installed');
-    assert.match(readFileSync(fixture.skillPath, 'utf8'), /^<!-- dsh-taskbridge-version: 1\.9\.5 -->$/mu);
+    assert.match(readFileSync(fixture.skillPath, 'utf8'), /^<!-- dsh-taskbridge-version: 1\.9\.6 -->$/mu);
     assert.equal(existsSync(fixture.legacyAgentPath), false, 'untouched legacy agent must be retired');
     assert.equal(readFileSync(fixture.configPath, 'utf8'), config);
   } finally {
@@ -3850,13 +3850,13 @@ test('the skill no longer points at a repository checkout and covers the exact d
   assert.match(template, /switch is off/u);
   assert.match(template, /Never open the switch yourself/u);
   assert.match(template, /fall back to another execution route/u, 'a fallback must be explicitly forbidden');
-  // Only shared isolation may be overridden for a dirty workspace; routing stays
+  // Shared-workspace execution without per-job isolation overrides; routing stays
   // entirely under the DSH Delegate plugin settings.
-  assert.match(template, /`overrides: \{ isolation: "shared" \}` and omit `allowShared`/u);
+  assert.match(template, /PREFLIGHT_DIRTY_REPOSITORY/u);
   assert.match(template, /Never override the configured provider, model or reasoning effort/u);
   assert.match(template, /There is NO default total execution timeout/u);
   assert.match(template, /never send `overrides\.timeoutSeconds` unless the operator explicitly asked for a cap/u);
-  assert.match(template, /project override/u);
+  assert.match(template, /exclusive per-workspace serialization/u);
   // Poll the same task; no duplicates.
   assert.match(template, /delegate_result/u);
   assert.match(template, /never submit a duplicate/u);
@@ -3871,7 +3871,7 @@ test('the skill no longer points at a repository checkout and covers the exact d
   assert.doesNotMatch(template, /workbuddy|deepseek-v4\.1-flash/u, 'the skill must follow DSH plugin routing, not a fixed route');
 });
 
-test('the skill inspects the workspace before dispatching and makes an explicit isolation decision', () => {
+test('the skill inspects the workspace before dispatching in shared-workspace mode', () => {
   const template = codexRuleText().replace(/\s+/gu, ' ');
 
   // 1. Status first, preflight second, in that order.
@@ -3881,18 +3881,16 @@ test('the skill inspects the workspace before dispatching and makes an explicit 
   assert.ok(statusAt > 0, 'the template must call delegate_status first');
   assert.ok(preflightAt > statusAt, 'the preflight must come after the status check');
 
-  // 2. All three isolation modes and key decision/block codes are named.
-  for (const isolation of ['"worktree"', '"shared"', '"block"']) {
+  // 2. Both preflight isolation outcomes and key reason/block codes are named.
+  for (const isolation of ['"shared"', '"block"']) {
     assert.ok(template.includes(isolation), `the template must name isolation ${isolation}`);
   }
-  assert.ok(template.includes('PREFLIGHT_DIRTY_NEEDS_DECISION'));
+  assert.ok(template.includes('PREFLIGHT_CLEAN_REPOSITORY'));
+  assert.ok(template.includes('PREFLIGHT_DIRTY_REPOSITORY'));
   assert.ok(template.includes('PREFLIGHT_NOT_A_REPOSITORY_ROOT'));
 
-  // 3. A dirty repository is never silently downgraded.
-  assert.match(template, /Do NOT downgrade to shared isolation silently/u);
-  assert.match(template, /`allowShared: true`/u);
-  assert.match(template, /`overrides: \{ isolation: "shared" \}` and omit `allowShared`/u);
-  assert.match(template, /`allowShared` requires `autoPreflight: true`/u);
+  // 3. Dirty repositories preserve unrelated user changes and never override provider/model/effort.
+  assert.match(template, /preserve unrelated user changes/u);
   assert.match(template, /Never override the configured provider, model or reasoning effort/u);
   assert.match(template, /stop and report the reason code/u);
 
@@ -3905,7 +3903,7 @@ test('the skill\'s rule block agrees with the code: every named isolation and pr
   for (const isolation of PREFLIGHT_ISOLATIONS) {
     assert.ok(template.includes(`"${isolation}"`), `the template must name isolation ${isolation}`);
   }
-  for (const reason of [PREFLIGHT_REASONS.dirtyNeedsDecision, PREFLIGHT_REASONS.notRepositoryRoot]) {
+  for (const reason of [PREFLIGHT_REASONS.cleanRepository, PREFLIGHT_REASONS.dirtyRepository, PREFLIGHT_REASONS.notRepositoryRoot]) {
     assert.ok(template.includes(reason), `the template must name ${reason}`);
   }
 });
@@ -4172,7 +4170,7 @@ test('the installed 1.5.1-test.1 bytes are a real, enumerated prior build', () =
     && entry.sha256 === 'c1e1fcdd414c4dcf64f8c458629ccf46f193f0611267b5f845b1c45e421f8667'), true);
   assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => /-(?:test|pre|preview)/iu.test(entry.version)), false);
   // The public version matches this formal release; historical identity registration is separate.
-  assert.equal(DELIVERABLE_VERSION, '1.9.5');
+  assert.equal(DELIVERABLE_VERSION, '1.9.6');
 });
 
 test('an untouched 1.5.1-test.1 install (LF and CRLF) migrates to native skill, idempotently', async () => {

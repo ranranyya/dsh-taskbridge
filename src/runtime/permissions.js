@@ -6,11 +6,9 @@
 // prompt: any escalation was rejected deterministically and the worker could never
 // ask for anything wider for a single call.
 //
-// This module is the ONE addition that changes that, and it is deliberately the
-// narrowest thing that could: while the commander is actively following a task,
-// a native DSH approval request pauses that exact tool call, is surfaced to the
-// commander through the existing MCP result/status view, and is decided by the
-// NEW bounded tool `delegate_permission_decide` as `allow-once` or `reject`.
+// A native DSH approval request pauses that exact tool call. The bridge can
+// grant a native full-access escalation once under the saved TaskBridge
+// approval setting, or surface a pending request for a commander decision.
 //
 // What it is NOT, stated here because the rest of the product depends on it:
 //
@@ -25,9 +23,6 @@
 //     `callId`, to one task, to one Session, to one tool name, and to an exact
 //     fingerprint of the real tool arguments. It is consumed by the decision, and
 //     the next escalation asks again;
-//   * it is not a human-click workflow, an automatic allow-all rule, or an
-//     LLM/API reviewer. The decision is the commander's, taken by an external
-//     bounded call.
 //
 // ## The one native API this is built on (recorded evidence)
 //
@@ -91,6 +86,24 @@
 // only and is never replayed into a new call.
 
 import { createHash } from 'node:crypto';
+import { FULL_WORKER_SANDBOX_MODE, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
+import {
+  POLICY_REVIEW_REQUIRED,
+  POLICY_LIMITS,
+  evaluatePermissionPolicy,
+  inspectTaskCommandGrant,
+} from './permission-policy.js';
+
+export const AUTO_FULL_ACCESS_DECIDER = 'policy-auto-full-access';
+const NATIVE_FULL_ACCESS_REASON = `escalate sandbox to ${FULL_WORKER_SANDBOX_MODE}: `;
+const NATIVE_AUTO_REVIEW_DENIAL = 'Auto review denied tool';
+
+function nativeRequestSource(reason, requestedMode) {
+  if (typeof reason !== 'string') return 'unknown';
+  if (reason.startsWith(NATIVE_AUTO_REVIEW_DENIAL)) return 'native-auto-review-denial';
+  return requestedMode === FULL_WORKER_SANDBOX_MODE && reason.startsWith(NATIVE_FULL_ACCESS_REASON)
+    ? 'native-sandbox-escalation' : 'unknown';
+}
 
 /** Fixed default lifetime of one permission request, in milliseconds (10 minutes). */
 export const PERMISSION_DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
@@ -633,8 +646,9 @@ export function rejectionFeedbackText(pending, reason) {
   const stated = typeof reason === 'string' && reason.trim() !== ''
     ? reason.trim()
     : 'no reason was given';
+  const reviewer = pending?.decidedBy === 'policy-reject' ? 'The local permission policy' : 'The commander';
   return [
-    `The commander REJECTED your ${tool} call (task ${taskId}, request ${requestId}, call id ${callId}).`,
+    `${reviewer} REJECTED your ${tool} call (task ${taskId}, request ${requestId}, call id ${callId}).`,
     `Reason for rejecting this one operation: ${stated}`,
     'The rejection stands: this call was not approved and will not run.',
     'Nothing was granted or widened. Sandbox permissions, the delegation switch, the session policy and your standing sandbox mode are unchanged.',
@@ -698,7 +712,34 @@ export class PermissionBridge {
       : PERMISSION_DEFAULT_TIMEOUT_MS;
     this.onPending = typeof options.onPending === 'function' ? options.onPending : null;
     this.onSettled = typeof options.onSettled === 'function' ? options.onSettled : null;
+    this.onBlocked = typeof options.onBlocked === 'function' ? options.onBlocked : null;
+    this.autoApproveFullAccess = typeof options.autoApproveFullAccess === 'function' ? options.autoApproveFullAccess : null;
+    this.standingSandboxMode = options.standingSandboxMode === FULL_WORKER_SANDBOX_MODE
+      ? FULL_WORKER_SANDBOX_MODE : WORKSPACE_WRITE_SANDBOX_MODE;
+    this.snapshotInputs = typeof options.snapshotInputs === 'function' ? options.snapshotInputs : null;
+    this.lastAutoApproval = null;
+    this.resolvingLocalPolicy = false;
     this.logger = options.logger ?? null;
+    this.workspacePath = typeof options.workspacePath === 'string' && options.workspacePath.trim() !== ''
+      ? options.workspacePath.trim()
+      : null;
+    this.maxConsecutiveIdentical = Number.isInteger(options.maxConsecutiveIdentical) && options.maxConsecutiveIdentical > 0
+      ? options.maxConsecutiveIdentical
+      : POLICY_LIMITS.maxConsecutiveIdentical;
+    this.maxTaskCommandReuses = Number.isInteger(options.maxTaskCommandReuses) && options.maxTaskCommandReuses > 0
+      ? options.maxTaskCommandReuses
+      : POLICY_LIMITS.maxTaskCommandReuses;
+    this.commanderReviews = [];
+    this.localRefusal = null;
+    this.localAdvice = new Set();
+    /** @type {Map<string, { commandSignature: string, pinnedFiles: Record<string, string | null>, remainingUses: number, grantedByRequestId: string, toolName: string }>} */
+    this.taskCommandGrants = new Map();
+    this.summary = {
+      policyAllowed: 0,
+      policyRejected: 0,
+      taskCommandReused: 0,
+      commanderDecided: 0,
+    };
     // The lifecycle latch. `armed` is what the policy writer reads: only an armed
     // bridge may have `ask` installed for its Session, and `dispose()` clears it
     // before the policy is restored.
@@ -901,8 +942,8 @@ export class PermissionBridge {
    *  * `rejected` — the deadline expired, the request had no call identity, or no
    *    `tool/call` matching it could be read. The operation is refused; the
    *    diagnostics say which check failed.
-   *  * `allowed-once` — ONLY a commander decision that matched this exact
-   *    fingerprint.
+   *  * `allowed-once` — the live request matched an approval policy or a
+   *    commander decision.
    *
    * @param {object} request - `{ agent, toolName, callId?, reason?, signal? }`.
    * @returns {Promise<string>} one of {@link APPROVAL_OUTCOMES}.
@@ -910,7 +951,7 @@ export class PermissionBridge {
   async answer(request) {
     if (this.armed !== true || this.disposed === true) return 'unavailable';
     if (!this.owns(request)) return 'unavailable';
-    if (this.pending !== null) {
+    if (this.pending !== null || this.resolvingLocalPolicy) {
       this.logger?.warn?.('dsh-delegate: a second approval request arrived while one was pending; refusing it');
       return 'unavailable';
     }
@@ -928,7 +969,176 @@ export class PermissionBridge {
       this.recordRejectedBinding(request, PERMISSION_REASONS.argumentsUnusable);
       return 'rejected';
     }
+    if (this.workspacePath !== null && (pending.allowBlocked !== null || pending.argumentsComplete !== true)) {
+      return this.rejectLocally(pending, { code: 'POLICY_UNVERIFIABLE_OPERATION',
+        reason: 'Request one complete, verifiable workspace operation.' });
+    }
+    let localOutcome = this.tryLocalPolicyResolution(pending, signal);
+    if (localOutcome instanceof Promise) {
+      this.resolvingLocalPolicy = true;
+      try {
+        localOutcome = await localOutcome;
+      } finally {
+        this.resolvingLocalPolicy = false;
+      }
+    }
+    if (localOutcome !== null) {
+      if (localOutcome === 'allowed-once') this.localRefusal = null;
+      return localOutcome;
+    }
+    this.localRefusal = null;
     return await this.waitForDecision(pending, signal);
+  }
+
+  /**
+   * Apply the local policy before reserving a commander review.
+   * @param {object} pending - freshly created pending record.
+   * @param {AbortSignal | undefined} signal - native request cancellation.
+   * @returns {Promise<string | null>} settled outcome, or `null` to escalate to the host.
+   */
+  tryLocalPolicyResolution(pending, signal) {
+    if (this.workspacePath === null) return null;
+    const verdict = evaluatePermissionPolicy({
+      toolName: pending.toolName, parsedArgs: pending.parsedArguments, workspacePath: this.workspacePath,
+    });
+    if (verdict.code !== POLICY_REVIEW_REQUIRED) return this.rejectLocally(pending, verdict);
+    if (this.reverifyOperation(pending) !== null) {
+      return this.rejectLocally(pending, { code: 'POLICY_UNVERIFIABLE_OPERATION',
+        reason: 'The live operation could not be verified. Request one complete operation.' });
+    }
+    const requestedGrant = inspectTaskCommandGrant({ toolName: pending.toolName,
+      parsedArgs: pending.parsedArguments, workspacePath: this.workspacePath });
+    const compatibleEscalation = this.canReuseTaskCommand(pending);
+    if (compatibleEscalation && requestedGrant.reusableEligible
+      && pending.turnAtAsk !== null && (pending.turn === null || pending.turn === pending.turnAtAsk)
+      && this.autoApproveFullAccess?.() === true) {
+      if (this.summary.policyAllowed >= POLICY_LIMITS.maxAutoFullAccessApprovals) {
+        pending.automaticApprovalBlock = 'task-budget';
+      } else {
+        const finish = (inputs) => {
+          if (signal?.aborted || this.disposed) return 'cancelled';
+          if (this.reverifyOperation(pending) !== null) {
+            return this.rejectLocally(pending, { code: 'POLICY_UNVERIFIABLE_OPERATION',
+              reason: 'The live operation changed while checking its inputs.' });
+          }
+          if (!inputs) {
+            pending.automaticApprovalBlock = 'inputs-unconfirmed';
+          } else {
+            const operation = fingerprintOf([requestedGrant.signature, inputs]);
+            if (operation === this.lastAutoApproval) {
+              pending.automaticApprovalBlock = 'repeated-without-progress';
+            } else if (this.autoApproveFullAccess?.() === true) {
+              this.lastAutoApproval = operation;
+              return this.allowAutomatically(pending);
+            }
+          }
+          return this.reviewOperation(pending, requestedGrant, verdict);
+        };
+        return this.snapshotInputs === null ? finish(fingerprintOf(requestedGrant.pinnedFiles))
+          : Promise.resolve().then(() => this.snapshotInputs()).then(finish, () => finish(null));
+      }
+    }
+    return this.reviewOperation(pending, requestedGrant, verdict);
+  }
+
+  reviewOperation(pending, requestedGrant, verdict) {
+    if (this.canReuseTaskCommand(pending) && !pending.automaticApprovalBlock
+      && typeof verdict.commandSignature === 'string' && this.taskCommandGrants.has(verdict.commandSignature)) {
+      const grant = this.taskCommandGrants.get(verdict.commandSignature);
+      const intact = grant.remainingUses > 0 && requestedGrant.reusableEligible
+        && canonicalJson(grant.pinnedFiles) === canonicalJson(requestedGrant.pinnedFiles);
+      if (intact) {
+        grant.remainingUses -= 1;
+        if (grant.remainingUses <= 0) this.taskCommandGrants.delete(verdict.commandSignature);
+        this.summary.taskCommandReused += 1;
+        this.settle(pending, PERMISSION_STATES.decided, 'allowed-once', {
+          reason: `reused task-command grant from ${grant.grantedByRequestId} (pinned files unchanged)`,
+          decidedBy: 'task-command',
+          verified: {
+            argumentsComplete: true,
+            callReread: true,
+            turnOpen: true,
+            scope: 'task-command',
+            grantedByRequestId: grant.grantedByRequestId,
+            pinnedFilesVerified: true,
+            boundsApplied: [...pending.boundsApplied],
+          },
+        });
+        return 'allowed-once';
+      }
+      this.taskCommandGrants.delete(verdict.commandSignature);
+    }
+
+    const reviewKey = requestedGrant.signature ? fingerprintOf([requestedGrant.signature, requestedGrant.pinnedFiles])
+      : fingerprintOf([pending.toolName, pending.parsedArguments]);
+    const duplicate = this.commanderReviews.some((review) => review.callId === pending.callId
+      || (review.operationKey === reviewKey && review.outcome !== 'allowed-once'));
+    if (duplicate) {
+      return this.rejectLocally(pending, { ...verdict, code: 'POLICY_DUPLICATE_REVIEW',
+        reason: 'The commander already reviewed this operation. Use the existing result or report the blocker.' });
+    }
+    if (this.commanderReviews.length >= POLICY_LIMITS.maxReviewRequests) {
+      return this.rejectLocally(pending, { ...verdict, code: 'POLICY_REVIEW_BUDGET',
+        reason: 'This task has used its commander review budget. Report any remaining permission blocker.' });
+    }
+    pending.commanderReview = { callId: pending.callId, operationKey: reviewKey, outcome: null };
+    this.commanderReviews.push(pending.commanderReview);
+    pending.reviewGrant = requestedGrant;
+    return null;
+  }
+
+  canReuseTaskCommand(pending) {
+    return this.standingSandboxMode === WORKSPACE_WRITE_SANDBOX_MODE
+      && pending.requestSource === 'native-sandbox-escalation';
+  }
+
+  allowAutomatically(pending) {
+    this.summary.policyAllowed += 1;
+    pending.decision = 'allow-once';
+    this.settle(pending, PERMISSION_STATES.decided, 'allowed-once', {
+      reason: 'TaskBridge automatic approval for this native full-access request',
+      decidedBy: AUTO_FULL_ACCESS_DECIDER,
+      verified: {
+        argumentsComplete: true,
+        callReread: true,
+        turnOpen: true,
+        scope: 'once',
+        boundsApplied: [...pending.boundsApplied],
+      },
+    });
+    return 'allowed-once';
+  }
+
+  rejectLocally(pending, verdict) {
+    const key = verdict.commandSignature ?? verdict.code;
+    const repeated = this.localRefusal?.key === key ? this.localRefusal.count + 1 : 1;
+    this.localRefusal = { key, count: repeated };
+    this.summary.policyRejected += 1;
+    let reason = verdict.reason;
+    if (verdict.code === 'POLICY_COMPLEX_SHELL_SYNTAX') {
+      reason = 'Run a single bounded test command directly. For pytest use -q --tb=short and read the result instead of piping it through Select-String or Select-Object. Use native read or edit tools separately.';
+    }
+    const suppressFeedback = this.localAdvice.has(reason);
+    this.localAdvice.add(reason);
+    this.settle(pending, PERMISSION_STATES.decided, 'rejected', {
+      reason,
+      decidedBy: 'policy-reject',
+      suppressFeedback,
+      verified: {
+        argumentsComplete: pending.argumentsComplete,
+        scope: 'once',
+        policyRule: verdict.code,
+        boundsApplied: [...pending.boundsApplied],
+      },
+    });
+    if (repeated === this.maxConsecutiveIdentical) {
+      try {
+        this.onBlocked?.({ policyRule: verdict.code, requestId: pending.requestId, repeats: repeated });
+      } catch (error) {
+        this.logger?.warn?.('dsh-delegate: local permission blocker observer failed', String(error?.code ?? ''));
+      }
+    }
+    return 'rejected';
   }
 
   /**
@@ -970,6 +1180,7 @@ export class PermissionBridge {
     });
     const rendered = boundedJsonText(projected);
     if (rendered.exceeded) noteCut(state, 'value');
+    const requestedAccess = this.requestedAccessOf(parsed);
     const pending = {
       requestId: `permission-${this.taskId}-${this.sequence}`,
       taskId: this.taskId,
@@ -997,10 +1208,10 @@ export class PermissionBridge {
       // the model produced them, so a later call with different arguments can
       // never be decided by this request's evidence.
       fingerprint: fingerprintOf(parsed),
-      // The exact argument text, retained PRIVATELY (never published) so a decision
-      // can re-compare the operation byte for byte instead of trusting a digest of
-      // a record it did not re-read.
+      // The exact argument text and parsed object, retained PRIVATELY (never published)
+      // so a decision can re-compare the operation byte for byte and evaluate policy.
       exactArguments: call.argumentsText,
+      parsedArguments: parsed,
       // Redacted, bounded rendering of the same operation, safe to publish.
       arguments: rendered.text,
       argumentKeys: Object.keys(parsed).slice(0, PERMISSION_BOUNDS.argumentKeys).map((key) => this.redact(key)),
@@ -1018,7 +1229,8 @@ export class PermissionBridge {
       // The asker's own claim about why it asks, labelled as a claim. It is never
       // the operation and never a grant.
       claimedReason: this.boundText(request?.reason, PERMISSION_BOUNDS.reasonChars),
-      requestedAccess: this.requestedAccessOf(parsed),
+      requestedAccess,
+      requestSource: nativeRequestSource(request?.reason, requestedAccess.mode),
       createdAt,
       deadlineAt: createdAt + this.timeoutMs,
       state: PERMISSION_STATES.pending,
@@ -1263,10 +1475,37 @@ export class PermissionBridge {
           { requestId, reason: changed },
         );
       }
+      if (pending.reviewGrant?.signature) {
+        const current = inspectTaskCommandGrant({
+          toolName: pending.toolName, parsedArgs: pending.parsedArguments, workspacePath: this.workspacePath,
+        });
+        if (current.signature !== pending.reviewGrant.signature
+          || canonicalJson(current.pinnedFiles) !== canonicalJson(pending.reviewGrant.pinnedFiles)) {
+          throw new PermissionError(PERMISSION_CODES.changed,
+            'the working directory or tracked command inputs changed before approval', { requestId });
+        }
+      }
     }
 
     const reason = this.boundText(request?.reason, PERMISSION_BOUNDS.decisionReasonChars);
     const outcome = allow ? 'allowed-once' : 'rejected';
+    let effectiveScope = 'once';
+    let pinnedFileCount = 0;
+    if (allow && scope === 'task-command' && this.canReuseTaskCommand(pending) && !pending.automaticApprovalBlock) {
+      const grantMeta = pending.reviewGrant;
+      if (grantMeta?.reusableEligible && grantMeta.signature !== null) {
+        this.taskCommandGrants.set(grantMeta.signature, {
+          commandSignature: grantMeta.signature,
+          pinnedFiles: grantMeta.pinnedFiles,
+          remainingUses: this.maxTaskCommandReuses,
+          grantedByRequestId: pending.requestId,
+          toolName: pending.toolName,
+        });
+        effectiveScope = 'task-command';
+        pinnedFileCount = Object.keys(grantMeta.pinnedFiles).length;
+      }
+    }
+    this.summary.commanderDecided += 1;
     this.settle(pending, PERMISSION_STATES.decided, outcome, {
       reason: reason ?? (allow ? 'the commander allowed this call once' : 'the commander rejected this call'),
       decidedBy: 'commander',
@@ -1279,8 +1518,8 @@ export class PermissionBridge {
             argumentsComplete: pending.argumentsComplete === true,
             callReread: true,
             turnOpen: true,
-            // Preview callers can still settle this request. Record the effective scope.
-            ...(typeof rawScope === 'string' ? { scope: 'once' } : {}),
+            ...(typeof rawScope === 'string' ? { scope: effectiveScope } : {}),
+            ...(effectiveScope === 'task-command' ? { pinnedFiles: pinnedFileCount } : {}),
             boundsApplied: [...pending.boundsApplied],
           },
         }
@@ -1306,6 +1545,7 @@ export class PermissionBridge {
     if (pending === null || pending.state !== PERMISSION_STATES.pending) return false;
     pending.state = state;
     pending.settledOutcome = APPROVAL_OUTCOMES.includes(outcome) ? outcome : 'unavailable';
+    if (pending.commanderReview) pending.commanderReview.outcome = pending.settledOutcome;
     pending.decidedAt = this.now();
     pending.decidedBy = evidence.decidedBy ?? null;
     pending.decisionReason = typeof evidence.reason === 'string' ? this.redact(evidence.reason).slice(0, PERMISSION_BOUNDS.decisionReasonChars) : null;
@@ -1332,7 +1572,8 @@ export class PermissionBridge {
     // step. It is delivered only for a REJECT: an allow needs no explanation, and a
     // cancellation is not a decision about the operation.
     let feedback = null;
-    if (pending.settledOutcome === 'rejected' && pending.decidedBy === 'commander') {
+    if (pending.settledOutcome === 'rejected' && evidence.suppressFeedback !== true
+      && (pending.decidedBy === 'commander' || pending.decidedBy === 'policy-reject')) {
       feedback = this.deliverRejectionFeedback(pending, pending.decisionReason);
       // Recorded on the settled view as a verified fact, so "the worker was told why" is
       // never claimed merely because a reason was stored.
@@ -1350,6 +1591,16 @@ export class PermissionBridge {
       this.logger?.warn?.('dsh-delegate: permission observer failed', String(error?.code ?? ''));
     }
     return true;
+  }
+
+  steer(text) {
+    if (this.armed !== true || this.liveBindingRefusal() !== null || typeof this.agent?.inject !== 'function') return false;
+    try {
+      this.agent.inject(this.createMessage(text));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -1543,6 +1794,7 @@ export class PermissionBridge {
     this.disposed = true;
     this.agent = null;
     this.session = null;
+    this.taskCommandGrants.clear();
   }
 
   /**
@@ -1572,6 +1824,9 @@ export class PermissionBridge {
       reason: pending.claimedReason ?? null,
       reasonSource: 'asker-claim',
       requestedAccess: pending.requestedAccess,
+      requestSource: pending.requestSource ?? 'unknown',
+      standingSandboxMode: this.standingSandboxMode,
+      ...(pending.automaticApprovalBlock ? { automaticApprovalBlock: pending.automaticApprovalBlock } : {}),
       argumentKeys: pending.argumentKeys,
       arguments: pending.arguments,
       argumentsRedacted: true,
@@ -1598,9 +1853,22 @@ export class PermissionBridge {
       // The narrow exception, restated on the evidence itself so no reader has to
       // infer it: this is one call, decided once, and nothing was granted beyond it.
       grant: pending.settledOutcome === 'allowed-once'
-        ? { kind: 'allowed-once', appliesTo: 'this-call-only', callId: pending.callId, reusable: false }
+        ? {
+          kind: 'allowed-once',
+          appliesTo: pending.verified?.scope === 'task-command' ? 'task-command' : 'this-call-only',
+          callId: pending.callId,
+          reusable: pending.verified?.scope === 'task-command',
+        }
         : null,
       standingModeUnchanged: true,
+    };
+  }
+
+  /** Compact counters of local-policy vs commander decisions for this run. */
+  summaryView() {
+    return {
+      ...this.summary,
+      activeTaskCommandGrants: this.taskCommandGrants.size,
     };
   }
 

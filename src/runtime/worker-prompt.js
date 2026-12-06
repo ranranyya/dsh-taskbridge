@@ -1,73 +1,83 @@
+import { FULL_WORKER_SANDBOX_MODE, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
+
 /**
  * Build the delegation prompt for one task.
- * @param {object} input - `taskId`, `prompt`, `workspacePath`, `isolation`, `diff`, `baseline`.
+ * @param {object} input - `taskId`, `prompt`, `workspacePath`, `isolation`, `diff`, `baseline`,
+ *   `sandboxMode`, optional frozen `stageAcceptanceCriteria` for managed stages,
+ *   optional `continuation` (true ONLY when continuing an existing DSH session via `continueFromTaskId`)
+ *   and `continueFromTaskId`.
  * @returns {string} assembled prompt.
  */
 export function buildWorkerPrompt(input) {
+  const isContinuation = input.continuation === true;
+  const sandboxMode = input.sandboxMode ?? WORKSPACE_WRITE_SANDBOX_MODE;
+  const continueFromTaskId = typeof input.continueFromTaskId === 'string' && input.continueFromTaskId.trim() !== ''
+    ? input.continueFromTaskId.trim()
+    : null;
+  const title = typeof input.title === 'string'
+    ? input.title.replace(/[\r\n]+/gu, ' ').trim()
+    : '';
   const lines = [];
-  lines.push('You are a delegated worker.');
+  if (isContinuation) {
+    lines.push('Continue as the delegated worker in this session.');
+  } else {
+    if (title !== '') {
+      lines.push(`[TaskBridge] ${title}`);
+    }
+    lines.push('You are a delegated worker.');
+  }
   lines.push('');
   lines.push(`Task id: ${input.taskId}`);
+  if (isContinuation && title !== '') {
+    lines.push(`Task: ${title}`);
+  }
+  if (isContinuation && continueFromTaskId !== null) {
+    lines.push(`Continuing from: ${continueFromTaskId}`);
+  }
   if (typeof input.workspacePath === 'string' && input.workspacePath !== '') {
     lines.push(`Workspace: ${input.workspacePath}`);
   }
   lines.push(`Isolation: ${input.isolation ?? 'shared'}`);
   lines.push('');
-  lines.push('## Task');
+  lines.push(isContinuation ? '## Follow-up task' : '## Task');
   lines.push(String(input.prompt ?? '').trim());
   lines.push('');
+  if (Array.isArray(input.stageAcceptanceCriteria) && input.stageAcceptanceCriteria.length > 0) {
+    lines.push('## Frozen stage acceptance criteria');
+    lines.push(JSON.stringify(input.stageAcceptanceCriteria));
+    lines.push('');
+  }
   lines.push('## Working rules');
-  lines.push('- Follow the assigned plan. Make routine choices within the packet. '
-    + 'If a premise conflicts with the project, report what you verified and the affected step to the host before changing course.');
-  lines.push('- You may modify files only inside the workspace above.');
-  if (input.isolation === 'shared' || input.baseline?.dirtyBaseline === true) {
+  lines.push('Worker sandbox for this task: ' + sandboxMode + '.');
+  lines.push('- Follow the plan and make routine choices within scope; report premise conflicts to the host before changing course.');
+  lines.push('- Prefer native file/search/edit tools and workspace-relative paths. Keep deliverable edits inside the workspace above. Use only a runtime-permitted OS temporary directory for scratch scripts, probes, caches and logs.');
+  lines.push('- Keep code reading and search inside the assigned workspace: do not inspect, search, or copy external repos, sibling checkouts, or parent/cache dirs unless explicitly instructed (only use explicitly provided paths or tool binaries).');
+  if (process.platform === 'win32' && sandboxMode === WORKSPACE_WRITE_SANDBOX_MODE) {
+    lines.push('- Windows workspace-write can deny deleting files you created in the checkout; keep scratch files in `$env:TEMP` or report the blocker.');
+  }
+  if (input.isolation === 'shared' || (!isContinuation && input.baseline?.dirtyBaseline === true)) {
     lines.push('- Preserve existing uncommitted changes and unrelated files in this checkout.');
   }
   lines.push('- Do not commit, push, tag, or rewrite git history.');
   lines.push('- Do not read or print credentials, tokens, or .env contents.');
-  lines.push('- Do not install packages or make external network requests (`Invoke-WebRequest`, `curl`, `wget`, etc.) unless the task explicitly requires it.');
+  lines.push('- Do not install packages or make external network requests unless the task explicitly requires it.');
   lines.push('');
-  lines.push('## Checks and extra permissions');
-  lines.push('- Always prefer native file/search/edit tools for files, search, and logs. '
-    + 'Use shell commands only for tests, builds, typechecks, and Git inspection.');
-  lines.push('- Read ordinary files and logs with the normal file tools and the ordinary workspace permission. '
-    + 'Do not ask for elevated access merely to read a log, and do not use a sandbox escape as a substitute for '
-    + 'a file tool.');
-  lines.push('- Run tests under the ordinary permission first. If a test fails for a CONCRETE environment reason '
-    + '(a missing module, a denied pipe, an absent binary), keep that error text and report it rather than retrying '
-    + 'the same command with more access.');
-  lines.push('- Ask for extra permission only for the one complete, bounded command that genuinely needs it, and say '
-    + 'which error it resolves. A permission granted for one call never covers a later call, and it never widens '
-    + 'the sandbox permanently.');
-  lines.push('- If the workspace sandbox blocks shell commands from starting (e.g. a directory ACL error), complete all '
-    + 'code inspection, search, and edits using native file tools. Never request elevated shell access for ad-hoc '
-    + 'probes, inline one-liners, `git status`/`git diff` checks, or incremental per-file test loops; request extra '
-    + 'permission at most once after all edits are complete for one combined build/test command.');
-  lines.push('- Run one combined test command (on Windows prefer `node --test` or `npm.cmd test` over `npm.ps1`; if a '
-    + 'multi-process test runner hits a sandbox pipe/IPC error, prefer its built-in single-process/in-process mode such '
-    + 'as `--runInBand` or `--test-isolation=none`) and '
-    + 'read its stdout/stderr and real exit code directly. Do NOT create `.cache/` or temporary log files inside the '
-    + 'workspace; if any temporary probe file is ever created, remove those untracked temporary files before finishing '
-    + 'so the delivery diff contains only intended task changes. Do not re-run a test merely to change a filter, a '
-    + '`Select-String` pattern or a `Select-Object -First N`.');
-  lines.push('- A missing dependency is a fact to verify, not a reason to re-run the suite: check whether the module '
-    + 'exists before concluding the test failed, and never use extra permission to paper over a module-not-found '
-    + 'error.');
-  lines.push('- Fix a failing test before running the suite again. Never mark required tests as skipped/ignored or '
-    + 'weaken assertions to hide a sandbox or environment failure; if a check cannot run under the ordinary sandbox, '
-    + 'request one bounded permission for the combined suite or report the unexecuted check plainly in your summary. '
-    + 'Report the tests you actually ran, their exit '
-    + 'codes and their counts; if the worktree cannot provide a dependency, say so plainly instead of retrying.');
+  lines.push('## Checks');
+  lines.push('- Run the complete project-native tests, builds, or type checks required. Use targeted checks or scratch probes for failures. Never skip required tests or weaken assertions.');
+  lines.push('- Preserve the original test command, output and process exit code. Run final verification as one standalone shell call (no `|`, `;`, `&&`, `Select-Object`, `Write-Output`, or trailing `git status`). Report actual checks, exit codes, counts, errors, and any leftover scratch files.');
+  lines.push('- Fix failures within the task scope. Report verified baseline or dependency problems, environment blocks, and native refusals. Avoid unproductive retries.');
+  if (sandboxMode === FULL_WORKER_SANDBOX_MODE) {
+    lines.push('- Run project checks directly with the standing mode shown above. Report the exact native refusal if a tool asks for review.');
+  } else {
+    lines.push('- Use the standing sandbox first. For sandbox pipe or IPC failures, try the test runner’s single-process mode where available. For a confirmed restriction, request at most one single-call escalation for the original bounded project command and cite the error. Use native tools for file and log reads.');
+  }
   lines.push('');
   lines.push('## Completion');
-  lines.push('- Before delivery, do one self-review. For implementation tasks, review your diff, new files, and test results '
-    + 'for missed requirements, out-of-scope edits, and gaps in required checks. '
-    + 'Fix concrete in-scope issues and rerun affected checks. On a follow-up continuation, confirm your fixes did not '
-    + 'break previously passing interfaces, input validation, or tests.');
-  lines.push('- For verification-only tasks, check findings against the evidence and keep the work read-only.');
-  lines.push('- Summarize work, changed files, checks and results, and gaps. Do not claim checks you did not run.');
+  lines.push('- Self-review your diff, new files, and test results before delivery for missed requirements, out-of-scope edits, or check gaps; fix in-scope issues and rerun checks. On a follow-up continuation, confirm your fixes did not break previously passing interfaces or tests. Keep verification-only tasks read-only.');
+  lines.push('- Before ending, call `submit_delivery_report({ summary, problems, needsHostDecision })` '
+    + '(else `## Summary`, `## Problems`, `## Needs Host Decision`): `summary` <= 350 chars starting with actual check commands and pass/fail counts then completed work; `[]` for empty arrays. Do not claim checks you did not run.');
   lines.push('You cannot approve your own work; the host decides acceptance.');
-  if (input.baseline !== undefined && input.baseline !== null) {
+  if (!isContinuation && input.baseline !== undefined && input.baseline !== null) {
     lines.push('');
     lines.push(`## Starting state: ${input.baseline.dirtyBaseline === true ? 'the workspace already had uncommitted changes' : 'the workspace was clean'}`);
   }

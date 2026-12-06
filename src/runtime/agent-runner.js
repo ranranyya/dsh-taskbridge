@@ -40,10 +40,12 @@ import { randomUUID } from 'node:crypto';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { diagnostic, redactText } from '../config/redact.js';
-import { LIMITS } from '../config/defaults.js';
+import { FULL_WORKER_SANDBOX_MODE, LIMITS, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 import { placeSession, SessionPlacementError as SessionPlacementRefusal } from './session-placement.js';
 import { configureDelegatedSession, policyServicesOf, SandboxPolicyError, SANDBOX_CODES } from './sandbox.js';
 import { PermissionError, PERMISSION_REASONS, isApprovalOutcome } from './permissions.js';
+import { buildDeliveryReportTool, parseWorkerHandoff } from '../jobs/delivery-report.js';
+import { providerFailureOf } from './provider-failure.js';
 
 // Re-exported for the callers that already reach it through this module. The
 // implementation lives in `config/redact.js` so a harness-independent consumer
@@ -541,7 +543,6 @@ async function resolvePlacement(deps, request) {
   if (request?.sessionId !== undefined && request?.sessionId !== null) return null;
   const placement = await placeSession(deps, {
     path: request?.cwd,
-    title: request?.title,
     // The only thing that can continue an existing conversation, and it is the
     // caller's explicit statement that this submission is a follow-up to THAT task.
     // Omitted means a new conversation, always.
@@ -670,13 +671,19 @@ export async function driveAgent(deps, request) {
     // then emits the finished assistant message carrying the same text, so a
     // naive append would report every answer twice and hold an unbounded string.
     text: createTextCollector(OUTPUT_TEXT_CHARS),
+    deliveryReport: null,
+    deliveryReportStale: false,
     reasoningSeen: false,
     // The model request this run will actually make, known before creation so a
     // refusal happens before an agent exists.
     maxTokens: maxTokensFor(request.maxTokens),
     usage: null,
+    usageMessageIds: new Set(),
+    fallbackUsage: null,
+    usageIncomplete: false,
     turnEnd: null,
     error: null,
+    providerFailure: null,
     agentId: null,
     // The model selection this run actually installed on the Agent it drove, and
     // the request budget it asked for. Reported so a placed run — which never goes
@@ -748,9 +755,17 @@ export async function driveAgent(deps, request) {
     collectEvent(event, state);
     request.onEvent?.(event);
   };
+  const onAgentError = (payload) => {
+    state.providerFailure = providerFailureOf(payload?.error, selection);
+    state.error = errorText(payload?.error);
+  };
 
   let selectionContext = null;
   let releaseEffort = null;
+  let releaseDeliveryTool = null;
+  let resetWorkerPolicy = null;
+  let policySession = null;
+  let deliveryToolMounted = false;
   try {
     // A cancellation that arrived before the factory was ever called must not
     // create an agent at all — creating one only to dispose it would still run
@@ -804,9 +819,7 @@ export async function driveAgent(deps, request) {
           state.selection = applySelection(agentCtx, agent, selection);
           selectionContext = agentCtx;
           agentCtx.on('session/event', onEvent);
-          agentCtx.on('agent/error', (payload) => {
-            state.error = errorText(payload?.error);
-          });
+          agentCtx.on('agent/error', onAgentError);
         },
       })
       // A resolved Agent already carries its session, its preset composition and
@@ -902,24 +915,110 @@ export async function driveAgent(deps, request) {
       && selected.reasoningEffort !== null && selected.reasoningEffort !== 'auto') {
       releaseEffort = preserveWorkerEffort(selectionContext, handle.agent, selected);
     }
+    // Mount the per-agent structured delivery report tool when the runtime exposes
+    // agent-scoped `agent.ctx.tools.register`. Unregistered in `finally` so ordinary
+    // operator conversations are never affected and continuations start cleanly.
+    const scopedTools = handle.agent?.ctx?.tools;
+    if (request.delegated === true && scopedTools !== null && scopedTools !== undefined
+      && typeof scopedTools.register === 'function') {
+      try {
+        const unregister = scopedTools.register(buildDeliveryReportTool({
+          onReport(report) {
+            state.deliveryReport = report;
+            state.deliveryReportStale = false;
+          },
+        }));
+        releaseDeliveryTool = typeof unregister === 'function' ? unregister : null;
+        deliveryToolMounted = true;
+      } catch (error) {
+        deps?.logger?.warn?.('dsh-delegate: submit_delivery_report mount skipped', diagnostic(error?.message ?? error, 200));
+      }
+    }
+    if (placement && typeof request.onBeforePrompt === 'function') {
+      await request.onBeforePrompt(placement);
+      if (state.abortRequested) {
+        await releaseHandle(state, handle);
+        return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
+      }
+    }
     handle.agent.followup(userMessage(prompt));
     await Promise.race([handle.agent.whenIdle(), aborted]);
+
+    const deliveryInstruction = 'Call submit_delivery_report with { summary, problems, needsHostDecision }. '
+      + 'Keep summary <= 350 chars covering the full task outcome, including actual checks/counts; '
+      + 'include unresolved problems and host decisions (pass [] for empty arrays).';
+    const ensureDeliveryReport = async () => {
+      if (!deliveryToolMounted || (state.deliveryReport !== null && !state.deliveryReportStale)
+        || state.abortRequested || deriveOutcome(state) !== RUN_OUTCOMES.completed) return;
+      state.turnEnd = null;
+      handle.agent.followup(userMessage('Delivery gate: before finishing, ' + deliveryInstruction));
+      await Promise.race([handle.agent.whenIdle(), aborted]);
+    };
+
+    // Optional L3 pre-delivery verification gate: when workspace edits were observed
+    // without a passing test run, keep the worker in the same session for a bounded
+    // number of automatic follow-ups before waking the host.
+    while (
+      !state.abortRequested
+      && deriveOutcome(state) === RUN_OUTCOMES.completed
+      && typeof request.verificationGate === 'function'
+    ) {
+      const verdict = await request.verificationGate();
+      if (state.abortRequested) break;
+      if (!verdict || verdict.allow !== false || typeof verdict.followupPrompt !== 'string' || verdict.followupPrompt.trim() === '') {
+        break;
+      }
+      state.turnEnd = null;
+      state.deliveryReportStale = state.deliveryReport !== null;
+      const gatePrompt = deliveryToolMounted ? `${verdict.followupPrompt}\n${deliveryInstruction}` : verdict.followupPrompt;
+      handle.agent.followup(userMessage(gatePrompt));
+      await Promise.race([handle.agent.whenIdle(), aborted]);
+    }
+
+    // Mandatory structured delivery gate (max 1 follow-up): when `submit_delivery_report`
+    // is available on this agent and the worker finished without calling it, require one
+    // concise structured submission before waking the host.
+    await ensureDeliveryReport();
 
     const outcome = state.abortRequested
       ? (state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled)
       : deriveOutcome(state);
 
-    // Flush the session so the transcript is durable before the caller reads it.
-    if (deps?.sessions !== undefined && typeof deps.sessions.flush === 'function' && handle?.agent?.session !== undefined) {
+    let finalOutcome = outcome;
+    if (outcome === RUN_OUTCOMES.completed && typeof request.verifyDelivery === 'function') {
+      state.verification = await request.verifyDelivery({ sessionId: state.sessionId, attempt: 0 });
+      if (state.verification.repairable && !state.abortRequested) {
+        state.turnEnd = null;
+        state.deliveryReportStale = state.deliveryReport !== null;
+        const failures = state.verification.checks.filter((check) =>
+          check.status === 'failed' && check.failureReason !== 'test-count-mismatch');
+        handle.agent.followup(userMessage('TaskBridge verification failed. Fix the in-scope failures below once, '
+          + 'preserve the assigned test scope. ' + deliveryInstruction + ' TaskBridge will rerun the registered checks.\n'
+          + failures.map((check) => `${check.command}: ${check.diagnostic ?? check.status}`).join('\n')));
+        await Promise.race([handle.agent.whenIdle(), aborted]);
+        await ensureDeliveryReport();
+        if (!state.abortRequested && deriveOutcome(state) === RUN_OUTCOMES.completed) {
+          state.verification = await request.verifyDelivery({ sessionId: state.sessionId, attempt: 1 });
+        }
+      }
+      finalOutcome = state.abortRequested
+        ? (state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled)
+        : state.verification.status === 'passed' || state.verification.hostVerification
+          ? deriveOutcome(state) : RUN_OUTCOMES.failed;
+    }
+
+    if (state.abortRequested && request.confirmNativeStop === true && !state.createdOwnAgent) {
       try {
-        await deps.sessions.flush(handle.agent.session);
+        await handle.agent.whenIdle();
       } catch (error) {
-        deps?.logger?.warn?.('dsh-delegate: session flush failed', diagnostic(error?.message ?? error, 200));
+        throw new RunError('RUN_NATIVE_STOP_UNCONFIRMED', 'native agent idle state could not be confirmed', {
+          nativeStopped: false, cause: diagnostic(error?.message ?? error, 180),
+        });
       }
     }
 
     await releaseHandle(state, handle);
-    return finish(state, outcome);
+    return finish(state, finalOutcome);
   } catch (error) {
     if (state.handle !== null) await releaseHandle(state, state.handle);
     if (error instanceof RunError) throw error;
@@ -927,6 +1026,19 @@ export async function driveAgent(deps, request) {
       cause: diagnostic(error?.message ?? error),
     });
   } finally {
+    if (resetWorkerPolicy !== null) {
+      resetWorkerPolicyOnExit();
+      await flushSession(policySession);
+    }
+    if (releaseDeliveryTool !== null) {
+      const removeTool = releaseDeliveryTool;
+      releaseDeliveryTool = null;
+      try {
+        removeTool();
+      } catch {
+        // Best effort; the agent scope cleans up on disposal.
+      }
+    }
     releaseEffort?.();
     // The deadline is disarmed on every exit path, which also clears a paused span
     // so a run that ends during a wait leaves no armed timer behind.
@@ -1001,9 +1113,7 @@ export async function driveAgent(deps, request) {
     state.selection = applySelection(agentCtx, agent, runSelection);
     selectionContext = agentCtx;
     agentCtx.on('session/event', onEvent);
-    agentCtx.on('agent/error', (payload) => {
-      state.error = errorText(payload?.error);
-    });
+    agentCtx.on('agent/error', onAgentError);
     return {
       agent,
       // Stated, not inferred: this handle owns nothing a dispose could legally end.
@@ -1033,7 +1143,6 @@ export async function driveAgent(deps, request) {
    */
   function applyDelegatedPolicy(agent, deps, runRequest) {
     try {
-      const bridge = bindPermissionBridge(agent, runRequest);
       const services = typeof deps?.policyServices === 'function'
         ? deps.policyServices()
         : policyServicesOf(null);
@@ -1044,7 +1153,22 @@ export async function driveAgent(deps, request) {
       // capability: an ARMED bridge bound to THIS Agent means `ask`, anything else
       // means `never`. The answerer is registered after the stance, so a request
       // can never arrive under `ask` with nothing listening.
-      const bridged = configure(agent, services, { bridge });
+      policySession = agent?.session;
+      resetWorkerPolicy = () => {
+        configure(agent, services, { sandboxMode: WORKSPACE_WRITE_SANDBOX_MODE });
+        resetWorkerPolicy = null;
+      };
+      const bridge = bindPermissionBridge(agent, runRequest);
+      const bridged = configure(agent, services, {
+        bridge,
+        ...(runRequest.sandboxMode === undefined ? {} : { sandboxMode: runRequest.sandboxMode }),
+      });
+      if (runRequest.sandboxMode === FULL_WORKER_SANDBOX_MODE
+        && (bridge === null || bridged?.bridged !== true
+          || bridged.mode !== FULL_WORKER_SANDBOX_MODE || bridged.approvalPolicy !== 'ask')) {
+        throw new RunError(RUN_CODES.permissionBridgeUnavailable,
+          'full access requires verified native ask policy and a bound approval bridge');
+      }
       if (bridged?.bridged === true) {
         installPermissionAnswerer(agent?.ctx ?? null, bridge);
       }
@@ -1348,8 +1472,27 @@ export async function driveAgent(deps, request) {
       if (target.handleDisposed) return;
       target.handleDisposed = true;
     }
+    resetWorkerPolicyOnExit();
+    await flushSession(handle?.agent?.session);
     if (target.createdOwnAgent !== true || target.disposeOwned !== true) return;
     await disposeQuietly(handle);
+  }
+
+  async function flushSession(session) {
+    if (!session || typeof deps?.sessions?.flush !== 'function') return;
+    try {
+      await deps.sessions.flush(session);
+    } catch (error) {
+      deps?.logger?.warn?.('dsh-delegate: session flush failed', diagnostic(error?.message ?? error, 200));
+    }
+  }
+
+  function resetWorkerPolicyOnExit() {
+    try {
+      resetWorkerPolicy?.();
+    } catch (error) {
+      deps?.logger?.warn?.('dsh-delegate: could not restore the delegated session policy', diagnostic(error?.message ?? error));
+    }
   }
 
   // Native session events carry their payload under `data`, e.g.
@@ -1382,12 +1525,29 @@ export async function driveAgent(deps, request) {
         }
       }
       if (finalText !== '') target.text.mergeFinal(finalText);
-      if (usage !== null && typeof usage === 'object') target.usage = normalizeUsage(usage);
+      const counters = normalizeUsage(usage);
+      if (counters === null) return;
+      const messageId = message?.id ?? event.data?.messageId;
+      const key = typeof messageId === 'string' && messageId !== '' ? 'message:' + messageId
+        : Number.isSafeInteger(event.seq) ? 'seq:' + event.seq : null;
+      if (key === null) {
+        target.fallbackUsage = counters;
+        target.usageIncomplete = true;
+      } else if (!target.usageMessageIds.has(key)) {
+        target.usageMessageIds.add(key);
+        target.usage ??= {};
+        for (const [counter, value] of Object.entries(counters)) {
+          target.usage[counter] = (target.usage[counter] ?? 0) + value;
+        }
+        target.usageIncomplete ||= counters.inputTokens === undefined
+          || counters.outputTokens === undefined || counters.totalTokens === undefined;
+      }
       return;
     }
     if (type === 'usage') {
       const usage = event.data?.usage ?? event.usage ?? event.data ?? null;
-      if (usage !== null && typeof usage === 'object') target.usage = normalizeUsage(usage);
+      // Legacy usage snapshots may describe a response already counted above.
+      target.fallbackUsage = normalizeUsage(usage) ?? target.fallbackUsage;
       return;
     }
     if (type === 'text-delta') {
@@ -1419,14 +1579,22 @@ export async function driveAgent(deps, request) {
     // (cancel/timeout during creation) instead of emitting `agentId: null`
     // beside a real session id that names nothing.
     const agentId = target.agentId ?? target.sessionId ?? null;
+    const redactedText = redactText(text).trim();
+    const redactedFinal = redactText(target.text.finalValue()).trim();
+    const handoff = target.deliveryReportStale
+      ? parseWorkerHandoff(redactedFinal) ?? { ...target.deliveryReport, stale: true }
+      : target.deliveryReport ?? parseWorkerHandoff(redactedFinal || redactedText);
+    const usage = target.usage ?? target.fallbackUsage;
     return {
       outcome,
-      text: redactText(text).trim(),
+      text: redactedText,
+      finalText: redactedFinal,
+      ...(handoff !== null ? { handoff } : {}),
       // "Reasoning only" is about what the *agent* produced, decided before
       // redaction: a redacted-out answer is still an answer.
-      reasoningOnly: target.reasoningSeen && text.trim() === '',
+      reasoningOnly: target.reasoningSeen && text.trim() === '' && target.deliveryReport === null,
       textTruncated: target.text.truncated(),
-      usage: target.usage,
+      usage: usage === null ? null : { ...usage, complete: target.usage !== null && !target.usageIncomplete },
       turnEnd: target.turnEnd,
       agentId,
       sessionId: target.sessionId,
@@ -1455,6 +1623,8 @@ export async function driveAgent(deps, request) {
       },
       cancelCause: target.abortCause,
       error: target.error,
+      ...(target.verification === undefined ? {} : { verification: target.verification }),
+      ...(target.providerFailure === null ? {} : { providerFailure: target.providerFailure }),
       aborted: target.abortRequested,
       // The approval stance this run installed and read back, plus whether an
       // armed bridge is the answerer behind it. `null` for a run that never had a
@@ -1657,7 +1827,7 @@ export async function driveAgent(deps, request) {
     const reason = target.turnEnd?.reason;
     if (reason === 'aborted') return RUN_OUTCOMES.cancelled;
     if (target.error !== null) return RUN_OUTCOMES.failed;
-    if (target.text.length() > 0 || target.reasoningSeen) return RUN_OUTCOMES.completed;
+    if (target.text.length() > 0 || target.reasoningSeen || target.deliveryReport !== null) return RUN_OUTCOMES.completed;
     // No content and no error. The reason decides which kind of nothing this was;
     // both are failures with distinguishable text, and neither is a reasoning-only
     // run (those returned as completed above).
@@ -1944,10 +2114,6 @@ function preserveWorkerEffort(agentCtx, agent, { provider, model, reasoningEffor
   return release;
 }
 
-function numeric(value) {
-  return typeof value === 'number' && Number.isFinite(value) ? value : null;
-}
-
 /**
  * Resolve the output-token budget one model request is made with.
  *
@@ -2098,18 +2264,16 @@ function errorText(value) {
 function createTextCollector(limit) {
   let completed = '';
   let pending = '';
+  let lastMessage = '';
   let truncated = false;
 
   const clampAppend = (current, addition) => {
     if (addition === '') return current;
-    if (current.length >= limit) {
-      truncated = true;
-      return current;
-    }
     const joined = current + addition;
     if (joined.length <= limit) return joined;
     truncated = true;
-    return joined.slice(0, limit);
+    // Keep the tail so the worker's final delivery summary and reported blockers survive.
+    return joined.slice(-limit);
   };
 
   return {
@@ -2123,11 +2287,17 @@ function createTextCollector(limit) {
       // streamed deltas were its prefix, the message replaces them rather than
       // repeating them. Deltas that the message does not cover are kept.
       const merged = pending !== '' && !text.startsWith(pending) ? `${pending}${text}` : text;
+      if (merged.trim() !== '') {
+        lastMessage = merged.length > limit ? merged.slice(-limit) : merged;
+      }
       completed = clampAppend(completed, merged);
       pending = '';
     },
     value() {
       return completed + pending;
+    },
+    finalValue() {
+      return pending.trim() !== '' ? pending : lastMessage;
     },
     length() {
       return (completed + pending).length;
@@ -2139,12 +2309,13 @@ function createTextCollector(limit) {
 }
 
 function normalizeUsage(usage) {
-  return {
-    inputTokens: numeric(usage.inputTokens),
-    outputTokens: numeric(usage.outputTokens),
-    totalTokens: numeric(usage.totalTokens),
-    reasoningTokens: numeric(usage.reasoningTokens),
-  };
+  if (usage === null || typeof usage !== 'object') return null;
+  const counters = {};
+  for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'reasoningTokens',
+    'cacheTokens', 'cacheReadTokens', 'cacheWriteTokens']) {
+    if (Number.isSafeInteger(usage[key]) && usage[key] >= 0) counters[key] = usage[key];
+  }
+  return Object.keys(counters).length ? counters : null;
 }
 
 async function disposeQuietly(handle) {

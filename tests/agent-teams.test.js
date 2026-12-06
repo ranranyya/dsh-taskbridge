@@ -212,7 +212,6 @@ function submitFixture(options = {}) {
     ...(options.sessionStore === undefined ? {} : { sessionStore: options.sessionStore }),
     logger: { info() {}, warn() {} },
   });
-  engine.authorizationMode = 'switch';
   engine.posture = () => ({ authorized: true, reason: null, mode: 'switch' });
   const started = [];
   engine.admit = async (task, request) => {
@@ -516,7 +515,6 @@ async function freezeFixture(agentTeamsDefault, parent = null) {
     sessionStore,
     logger: { info() {}, warn() {} },
   });
-  engine.authorizationMode = 'switch';
   engine.posture = () => ({ authorized: true, reason: null, mode: 'switch' });
   engine.ensureRoutes = async () => ({
     routes: [{ id: 'relay', providerRoute: 'relay', model: 'deepseek-chat', reasoningEffort: 'high', models: [] }],

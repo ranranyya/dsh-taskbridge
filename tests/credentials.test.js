@@ -21,7 +21,6 @@ import {
   createCredentialGateway,
 } from '../src/credentials/seam.js';
 import { USER_PLANE_PREFIX, wrapUserPlaneRoutes } from '../src/http/user-plane.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { SettingsService } from '../src/config/settings.js';
 import { cleanup, makeTempDir, validSettings } from './helpers/fakes.js';
 
@@ -69,10 +68,8 @@ async function harness(options = {}) {
   const dir = await makeTempDir();
   const settings = new SettingsService(join(dir, 'data'));
   await settings.replace(options.settings ?? validSettings());
-  const auth = new AuthorizationRegistry();
   const deps = {
     settings,
-    auth,
     engine: { posture: () => ({ authorized: false, reason: 'off' }) },
     logger: { warn() {} },
     describeRuntime: () => ({ plugin: 'dsh-delegate' }),

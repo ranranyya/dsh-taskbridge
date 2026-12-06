@@ -14,12 +14,9 @@
 // This binary is that second channel, and nothing more:
 //
 //   * it uses the SAME execution client and the SAME endpoint discovery the MCP
-//     server uses, against the loopback plane the plugin already serves — no new
-//     port, no new route, no new permission, no token, no configuration surface, no
-//     long-lived background process;
-//   * it supports exactly two verbs, `status <taskId>` and `cancel <taskId>`. There
-//     is no submit, no settings write, no switch toggle, no batch form and no way to
-//     widen a grant: those actions stay where they were;
+//     server uses, against the loopback plane the plugin already serves;
+//   * it supports `status <taskId>`, `cancel <taskId>` and `pause-run <runId>`.
+//     Pausing is scoped to the authenticated caller's run and its active tasks;
 //   * `status` uses the bounded `observe` read with the SMALLEST POSITIVE wait
 //     (`waitMs: 1`) — a compact task status answered at once, never a diff and never a
 //     conversation transcript. It is deliberately not `waitMs: 0`: the engine and the
@@ -37,15 +34,25 @@
 // Importing this module for tests must not run the CLI: `main` is only invoked when
 // the file is executed directly.
 
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createExecutionClient, readConfig } from './dsh-delegate-mcp.js';
+import { REVIEWER_AUTH_FILE, readReviewerAuth } from '../src/runtime/run-reviewer-capabilities.js';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
-/** The only two verbs this CLI has. */
-export const CONTROL_ACTIONS = Object.freeze(['status', 'cancel']);
+/** Observation and scoped cancellation verbs. */
+export const CONTROL_ACTIONS = Object.freeze(['status', 'cancel', 'pause-run', 'resume-run', 'review-material', 'prereview',
+  'host-prereview', 'reviewer-ready', 'reviewer-heartbeat', 'reviewer-revoke', 'reverify', 'reconcile', 'retire-unconfirmed']);
+const REVERIFY_BUDGET_MS = 26 * 60_000;
+/** Dedicated bounded budget for prereview material reads and prereview / host-prereview submissions. */
+export const PREREVIEW_CONTROL_TIMEOUT_MS = 45_000;
+/** Stdin byte budget for structured prereview / host-prereview JSON payloads (32 KiB). */
+export const PREREVIEW_INPUT_MAX_BYTES = 32 * 1024;
+/** Stdin byte budget for other JSON-reading control actions (8 KiB). */
+export const DEFAULT_INPUT_MAX_BYTES = 8 * 1024;
+const PREREVIEW_BUDGET_ACTIONS = new Set(['review-material', 'prereview', 'host-prereview']);
 
 /**
  * How long one control command may take END TO END, in ms.
@@ -105,6 +112,8 @@ const TASK_FIELDS = Object.freeze([
   'idleForMs',
   'route',
   'cancelledBy',
+  'stopRequested',
+  'nativeStopped',
   'error',
 ]);
 
@@ -127,32 +136,40 @@ const TASK_FIELDS = Object.freeze([
  * @returns {{ baseUrl: string | null, discoveryFile: string, timeoutMs: number }} configuration.
  * @throws {Error} `MCP_CONFIG_INVALID` when the explicit endpoint override is unusable.
  */
-export function readControlConfig(env = process.env) {
+function actionCeilingMs(action) {
+  if (action === 'reverify') return REVERIFY_BUDGET_MS;
+  if (PREREVIEW_BUDGET_ACTIONS.has(action)) return PREREVIEW_CONTROL_TIMEOUT_MS;
+  return CONTROL_TIMEOUT_MS;
+}
+
+export function readControlConfig(env = process.env, action = null) {
   const base = readConfig(env);
+  const ceiling = actionCeilingMs(action);
   const raw = Number(env.DSH_DELEGATE_CONTROL_TIMEOUT_MS);
   const requested = Number.isInteger(raw) && raw > 0 ? raw : null;
   return {
     baseUrl: base.baseUrl,
     discoveryFile: base.discoveryFile,
-    timeoutMs: requested === null ? CONTROL_TIMEOUT_MS : Math.min(requested, CONTROL_TIMEOUT_MS),
+    timeoutMs: requested === null ? ceiling : Math.min(requested, ceiling),
   };
 }
 
 /**
  * The whole-command budget one run may use, in ms.
  *
- * Read from the configuration the run actually uses, and never above
- * {@link CONTROL_TIMEOUT_MS}: a config whose `timeoutMs` is missing, non-finite or not
- * positive gets the documented default instead of an unbounded run, and a larger one
- * is clamped back to the documented maximum. A caller may only ever SHORTEN the
- * command, which is the same rule the environment override already follows.
+ * Read from the configuration the run actually uses, and never above the action's
+ * documented ceiling (`CONTROL_TIMEOUT_MS` for status/cancel/pause/resume,
+ * `PREREVIEW_CONTROL_TIMEOUT_MS` for review-material/prereview/host-prereview,
+ * `REVERIFY_BUDGET_MS` for reverify). A caller may only ever SHORTEN the command.
  * @param {object | undefined} config - the run's configuration.
+ * @param {string | null} [action] - control action name.
  * @returns {number} budget in milliseconds.
  */
-function controlBudgetMs(config) {
+function controlBudgetMs(config, action = null) {
+  const ceiling = actionCeilingMs(action);
   const configured = config?.timeoutMs;
-  if (typeof configured !== 'number' || !Number.isFinite(configured) || configured <= 0) return CONTROL_TIMEOUT_MS;
-  return Math.min(CONTROL_TIMEOUT_MS, Math.max(1, Math.trunc(configured)));
+  if (typeof configured !== 'number' || !Number.isFinite(configured) || configured <= 0) return ceiling;
+  return Math.min(ceiling, Math.max(1, Math.trunc(configured)));
 }
 
 /** Longest string one published field may carry. */
@@ -240,14 +257,14 @@ export function compactControlTask(task) {
  * @returns {{ ok: true, action: string, taskId: string } | { ok: false, code: string, message: string }} parsed command.
  */
 export function parseControlArgs(argv) {
-  if (argv.length !== 2) {
+  const [action, taskId, pauseId] = argv;
+  if (argv.length !== (action === 'resume-run' || action === 'review-material' ? 3 : 2)) {
     return {
       ok: false,
       code: 'CONTROL_ARGS_INVALID',
-      message: 'usage: dsh-delegate-control <status|cancel> <taskId>',
+      message: 'usage: dsh-delegate-control <status|cancel> <taskId>, pause-run <runId>, or resume-run <runId> <pauseId>',
     };
   }
-  const [action, taskId] = argv;
   if (!CONTROL_ACTIONS.includes(action)) {
     return {
       ok: false,
@@ -262,6 +279,12 @@ export function parseControlArgs(argv) {
   // and whitespace keeps the answer and the request body honest.
   if (!/^[A-Za-z0-9_.:-]{1,200}$/u.test(taskId)) {
     return { ok: false, code: 'CONTROL_TASK_ID_INVALID', message: 'the task id is not a task identifier this CLI accepts' };
+  }
+  if (action === 'resume-run' || action === 'review-material') {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(pauseId)) {
+      return { ok: false, code: 'CONTROL_PAUSE_ID_INVALID', message: 'a valid pause id is required' };
+    }
+    return { ok: true, action, taskId, pauseId };
   }
   return { ok: true, action, taskId };
 }
@@ -299,9 +322,12 @@ export async function runControl(argv, deps = {}) {
   // that would reach `main` as a stack trace with non-JSON stdout.
   let callExecution;
   let config;
+  let budgetMs;
   try {
-    config = deps.config ?? readControlConfig();
-    callExecution = deps.callExecution ?? createExecutionClient(config);
+    config = deps.config ?? readControlConfig(deps.env ?? process.env, parsed.action);
+    budgetMs = parsed.action === 'reverify' ? REVERIFY_BUDGET_MS : controlBudgetMs(config, parsed.action);
+    const clientConfig = { ...config, timeoutMs: budgetMs };
+    callExecution = deps.callExecution ?? createExecutionClient(clientConfig);
   } catch (error) {
     const code = typeof error?.code === 'string' ? error.code : 'CONTROL_CONFIG_INVALID';
     const message = typeof error?.message === 'string'
@@ -315,7 +341,6 @@ export async function runControl(argv, deps = {}) {
   // The single bound of this command. It starts here — after the command line and the
   // configuration, which are local and synchronous — and is cleared in `finally`, so a
   // command that answered early leaves no armed timer behind.
-  const budgetMs = controlBudgetMs(config);
   const budget = new AbortController();
   const timer = setTimeout(() => {
     try {
@@ -344,6 +369,55 @@ export async function runControl(argv, deps = {}) {
           task: compactControlTask(observation?.task),
         },
       };
+    } else if (parsed.action === 'pause-run') {
+      const result = await callExecution('pauseRun', { runId: parsed.taskId }, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: 'pause-run' } };
+    } else if (parsed.action === 'resume-run') {
+      const result = await callExecution('resumeRun', { runId: parsed.taskId, pauseId: parsed.pauseId }, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: 'resume-run' } };
+    } else if (parsed.action === 'review-material' || parsed.action === 'prereview' || parsed.action === 'host-prereview') {
+      const payload = parsed.action === 'review-material'
+        ? { eventId: parsed.pauseId }
+        : await readReviewInput(deps.stdin ?? process.stdin, PREREVIEW_INPUT_MAX_BYTES);
+      const route = parsed.action === 'review-material'
+        ? 'runMaterial'
+        : parsed.action === 'host-prereview'
+          ? 'runHostPrereview'
+          : 'runPrereview';
+      const result = await callExecution(route, { ...payload, runId: parsed.taskId }, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: parsed.action } };
+    } else if (parsed.action === 'reviewer-ready' || parsed.action === 'reviewer-heartbeat' || parsed.action === 'reviewer-revoke') {
+      const payload = await readReviewInput(deps.stdin ?? process.stdin, DEFAULT_INPUT_MAX_BYTES, {
+        allowEmpty: parsed.action === 'reviewer-ready',
+      });
+      let body = { ...payload, runId: parsed.taskId };
+      if (parsed.action === 'reviewer-ready'
+        && (body.instanceId === undefined || body.registrationSecret === undefined)
+        && typeof config.discoveryFile === 'string' && config.discoveryFile.trim() !== '') {
+        const authPath = join(dirname(config.discoveryFile), REVIEWER_AUTH_FILE);
+        const auth = await readReviewerAuth(authPath);
+        if (auth) {
+          body = {
+            ...body,
+            instanceId: body.instanceId ?? auth.instanceId,
+            registrationSecret: body.registrationSecret ?? auth.registrationSecret,
+          };
+        }
+      }
+      const route = parsed.action === 'reviewer-ready'
+        ? 'runReviewerReady'
+        : parsed.action === 'reviewer-heartbeat'
+          ? 'runReviewerHeartbeat'
+          : 'runReviewerRevoke';
+      const result = await callExecution(route, body, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: parsed.action } };
+    } else if (parsed.action === 'reverify' || parsed.action === 'reconcile' || parsed.action === 'retire-unconfirmed') {
+      const input = parsed.action === 'reconcile' ? {} : await readReviewInput(deps.stdin ?? process.stdin, DEFAULT_INPUT_MAX_BYTES);
+      const { candidate, verificationPlan } = input;
+      const payload = { taskId: parsed.taskId, ...(parsed.action === 'reverify' ? { verificationPlan, candidate }
+        : parsed.action === 'retire-unconfirmed' ? { confirmation: input } : {}) };
+      const result = await callExecution(parsed.action === 'reverify' ? 'reverify' : 'reconcile', payload, context);
+      outcome = { exitCode: EXIT.ok, output: { ...result, action: parsed.action } };
     } else {
       const result = await callExecution('cancel', { taskId: parsed.taskId }, context);
       outcome = {
@@ -372,13 +446,66 @@ export async function runControl(argv, deps = {}) {
     const message = expired
       ? `the control command did not answer within ${budgetMs} ms`
       : (typeof error?.message === 'string' ? error.message.slice(0, MAX_FIELD_CHARS) : 'the control request failed');
+    const details = !expired && error?.details !== null && typeof error?.details === 'object' && !Array.isArray(error.details)
+      && Object.keys(error.details).length > 0
+      ? error.details
+      : undefined;
     return {
       exitCode: EXIT.refused,
-      output: { ok: false, action: parsed.action, taskId: parsed.taskId, error: { code, message } },
+      output: {
+        ok: false,
+        action: parsed.action,
+        taskId: parsed.taskId,
+        error: { code, message, ...(details === undefined ? {} : { details }) },
+      },
     };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function readReviewInput(input, maxBytes = DEFAULT_INPUT_MAX_BYTES, { allowEmpty = false } = {}) {
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of input) {
+    const buffer = Buffer.isBuffer(chunk)
+      ? chunk
+      : chunk instanceof Uint8Array
+        ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        : Buffer.from(String(chunk), 'utf8');
+    totalBytes += buffer.byteLength;
+    if (totalBytes > maxBytes) {
+      throw Object.assign(new Error(`control input exceeds its ${maxBytes}-byte limit`), {
+        code: 'CONTROL_INPUT_TOO_LARGE',
+        details: { limitBytes: maxBytes, receivedBytes: totalBytes },
+      });
+    }
+    chunks.push(buffer);
+  }
+  const combined = Buffer.concat(chunks, totalBytes);
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(combined);
+  } catch {
+    throw Object.assign(new Error('control input is not valid UTF-8'), {
+      code: 'CONTROL_INPUT_INVALID_UTF8',
+    });
+  }
+  if (allowEmpty && text.trim() === '') return {};
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw Object.assign(new Error('control input must be valid JSON'), {
+      code: 'CONTROL_INPUT_INVALID',
+    });
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw Object.assign(new Error('control input must be a JSON object'), {
+      code: 'CONTROL_INPUT_INVALID',
+    });
+  }
+  return value;
 }
 
 /**
@@ -398,14 +525,24 @@ export const USAGE = [
   '',
   '  status <taskId>   print the task\'s current compact state as JSON',
   '  cancel <taskId>   ask the harness to stop exactly that task, then print its state',
+  '  pause-run <runId> stop new submissions and cancel active tasks owned by that run',
+  '  resume-run <runId> <pauseId> reopen the run after its native stop is confirmed',
+  '  review-material <runId> <eventId> read one candidate-bound prereview packet',
+  '  prereview <runId> submit one scoped prereview receipt as JSON on stdin',
+  '  host-prereview <runId> submit one host takeover prereview decision as JSON on stdin',
+  '  reviewer-ready <runId> register one short-lived host reviewer readiness handshake (JSON on stdin)',
+  '  reviewer-heartbeat <runId> renew one bound reviewer liveness lease (JSON on stdin)',
+  '  reviewer-revoke <runId> revoke one bound reviewer liveness lease (JSON on stdin)',
+  '  reverify <taskId> retry registered checks by candidate or supply a verificationPlan (JSON on stdin)',
+  '  reconcile <taskId> read a reserved submission and its known native identity',
+  '  retire-unconfirmed <taskId> record a verified native stop with nativeStopped and note on stdin',
   '',
   'Uses the same loopback endpoint and discovery file as the dsh-delegate MCP server',
   '(DSH_DELEGATE_BASE_URL / DSH_DELEGATE_DISCOVERY_FILE are honoured identically).',
   'One command answers within a single bound: 10 s by default, and',
   'DSH_DELEGATE_CONTROL_TIMEOUT_MS may only lower it. It never retries, and it does not',
   'poll: a normal wait stays silent.',
-  'It cannot submit a task, change a setting, move the delegation switch, or cancel',
-  'any task other than the one named. Exit code 0 = answered, 1 = refused or timed out,',
+  'It can stop one named task or one named run. Exit code 0 = answered, 1 = refused or timed out,',
   '2 = usage.',
 ].join('\n');
 

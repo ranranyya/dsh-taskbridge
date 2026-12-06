@@ -1,6 +1,10 @@
 # Codex integration contract
 
-Status: implemented in 1.9.5 (retaining the 1.9.0 native skill migration from legacy subagent `agents/dsh-taskbridge.toml` to `skills/dsh-taskbridge/SKILL.md`, with safe automatic retirement of untouched 0.1.6–1.8.x legacy subagents and automatic refresh of untouched 1.9.0–1.9.4 skills; Antigravity integration is documented in `docs/antigravity-integration.md`, and Claude Code / Claude Desktop integration is planned for 2.0).
+Permission events report the standing Worker sandbox and native request source. Native Auto Review denials and unknown sources use one-call review. See [Worker permissions](worker-permissions.md).
+
+In 1.9.6, execution uses the authorized Git checkout directly. `delegate_preflight` reports `shared` for a usable root and `block` for an unusable path. Combined submission returns `submitted: false` for a dirty checkout. Review its changed paths before submitting without `autoPreflight`. See the [1.9.6 release notes](releases/1.9.6.zh.md).
+
+Status: implemented in 1.9.6 (retaining the 1.9.0 native skill migration from legacy subagent `agents/dsh-taskbridge.toml` to `skills/dsh-taskbridge/SKILL.md`, with safe automatic retirement of untouched 0.1.6–1.8.x legacy subagents and automatic refresh of untouched 1.9.0–1.9.5 skills; Antigravity integration is documented in `docs/antigravity-integration.md`, and Claude Code / Claude Desktop integration is planned for 2.0).
 
 The 1.7.0 release also makes future managed upgrades self-recognising: the two exact
 companions this machine really held (`1.6.1` in both terminator spellings and the local
@@ -591,7 +595,7 @@ successful diagnosis.
 ```jsonc
 {
   "codexHome": "…",
-  "packageVersion": "1.9.5",
+  "packageVersion": "1.9.6",
   "boundary": {
     "blocked": false, "link": null, "unknown": false,
     "home": "directory", "skills": "directory", "skillDir": "directory", "agents": "directory"
@@ -648,44 +652,35 @@ when the entry carries the plugin marker (i.e. when a `remove` may delete it).
 
 ## 4.1 The preflight tool the skill depends on
 
-`delegate_preflight` is a strictly read-only MCP tool that is not an
-authorization at all: it is a read-only measurement of one workspace, added so a
-dispatcher learns *before* submitting that a checkout is dirty, is not a
-repository, or needs an isolation decision — instead of learning it from a job that
-failed after admission.
+`delegate_preflight` checks whether the named directory is a usable Git repository
+root and reports changes already present in the checkout. It is read-only and
+does not authorize execution.
 
 | property | value |
 |---|---|
 | tool | `delegate_preflight` |
-| arguments | `workspacePath` (string, required, absolute), `allowShared` (boolean, optional) |
-| schema | closed: `additionalProperties: false`; `allowShared` must be a real boolean (`MCP_ARGUMENT_TYPE` otherwise, and the plane is never reached) |
+| arguments | `workspacePath` (string, required, absolute) |
+| schema | closed (`additionalProperties: false`) |
 | execution-plane route | `POST /dsh-delegate/x/workspace/preflight` |
-| writes | nothing: no commit, stash, branch, worktree, lock, task, grant or setting |
-| gate | transport fence + connection identity only — **not** the switch, because it authorizes nothing |
+| writes | none |
+| access | loopback transport fence. Preflight is available with the local delegation switch off |
 
-The answer is `{ ok, readOnly, workspacePath, isolation, reason, sharedExplicit,
-decisionRequired, facts, guidance, checkedAt }` with `isolation` one of
-`worktree` / `shared` / `block` and `reason` a stable `PREFLIGHT_*` code. The full
-shape, the decision table and the four git reads it is allowed to issue are stated
-in `docs/workspace-contract.md` §3.5; this document only records the contract the
-agent file depends on.
+The answer is `{ ok, readOnly, workspacePath, isolation, reason, facts, guidance,
+checkedAt }` with `isolation` set to `shared` or `block` and `reason` a stable
+`PREFLIGHT_*` code. See the [workspace contract](workspace-contract.md#35-preflightworkspacedeps-request--the-pre-admission-check)
+for the decision table and Git reads.
 
-The one rule a reviewer should check: **a dirty repository is never downgraded
-automatically.** Without `allowShared` the answer is `block` with
-`decisionRequired: true`; with `allowShared: true` — a per-call decision record,
-never a stored preference — it is `shared` with `sharedExplicit: true`. The Codex
-coordinator evaluates the requested task and changed paths and may decide to use
-shared isolation without asking on every dispatch; it pauses when ownership or risk
-is unclear. To make the actual job match that decision, `delegate_submit` passes
-only `{ isolation: "shared" }` as an override. Provider, model, effort and timeout
-remain those selected in the plugin settings.
+With a dirty repository, the combined `delegate_submit({ autoPreflight: true, … })`
+returns `submitted: false`. Review `facts.changedPaths` and `facts.sensitivePaths`.
+If in-place execution can preserve unrelated edits, submit without `autoPreflight`.
+If the combined receipt limits those details, call `delegate_preflight` directly.
 
 ---
 
 ## 5. Skill ownership & historical legacy TOML identities
 
 From `1.9.0`, the active shipped file is the Markdown skill `$CODEX_HOME/skills/dsh-taskbridge/SKILL.md`
-(with `<!-- dsh-taskbridge-version: 1.9.5 -->` and its content-addressed `rules-reference-<sha256>.md`).
+(with `<!-- dsh-taskbridge-version: 1.9.6 -->` and its content-addressed `rules-reference-<sha256>.md`).
 Earlier `0.1.6`–`1.8.x` releases shipped a custom-agent TOML file:
 
 ```toml
@@ -868,35 +863,15 @@ one fails the build:
    the tool is missing, the switch is off, or the answer is ambiguous, stop and
    report the bounded refusal. Leave the switch as set and use only the authorized
    TaskBridge execution path.
-6. **The isolation is decided from the measured facts, and never downgraded.**
-   `delegate_preflight` returns `isolation` (`worktree` / `shared` / `block`) and a
-   stable `reason` code:
-   * `worktree` (`PREFLIGHT_CLEAN_REPOSITORY`) — a clean repository; dispatch with
-     the worktree isolation selected in the plugin settings, unchanged.
-   * `block` + `decisionRequired: true` (`PREFLIGHT_DIRTY_NEEDS_DECISION`) — the
-     checkout is dirty, so a worktree cannot be prepared from a commit. The agent
-     must **not** silently downgrade and must **not** probe by submitting. As
-     coordinator, it inspects the changed-file count and bounded path list and
-     decides whether this authorized task can safely run in place while preserving
-     the existing changes. It need not ask the operator to choose on every dispatch:
-     it states a safe shared decision and its reason before dispatch, re-runs the
-     preflight with `allowShared: true`, and proceeds only if the answer is `shared`
-     (`PREFLIGHT_DIRTY_SHARED_EXPLICIT`). If ownership, overlap or risk is unclear,
-     it pauses for one focused question.
-   * `block` for any other reason (`PREFLIGHT_GIT_UNAVAILABLE`,
-     `PREFLIGHT_NOT_A_REPOSITORY`, `PREFLIGHT_NO_COMMITS`, `PREFLIGHT_GIT_FAILED`,
-     `PREFLIGHT_WORKSPACE_INVALID`, `PREFLIGHT_NOT_A_DIRECTORY`) — stop and report
-     the code; no fallback exists.
-7. **The dispatch text carries the workspace facts and the isolation reason.** A
-   shared run is named as such, because the worker writes into a checkout that
-   already has uncommitted work.
-8. **Route settings stay in the plugin.** For `worktree`, call `delegate_submit`
-   without `overrides` so the configured isolation applies. For an explicitly chosen
-   `shared` run, pass only `{ isolation: "shared" }` as the per-task override because
-   the plugin may still be configured for `worktree`. Never override provider,
-   model, effort or timeout, and never encode a route in the prompt. `allowShared`
-   on preflight records the decision but does not change the submitted job's
-   isolation by itself.
+6. **Use the preflight result.** `PREFLIGHT_CLEAN_REPOSITORY` permits submission
+   directly. For `PREFLIGHT_DIRTY_REPOSITORY`, inspect existing edits and submit
+   without `autoPreflight` only if in-place work can preserve them. Pause if
+   ownership, overlap or risk is unclear. If `isolation` is `block`, report the
+   `PREFLIGHT_*` reason and stop.
+7. **Describe the authorized checkout.** Include relevant existing edits the
+   worker must preserve.
+8. **Route settings stay in the plugin.** Omit provider, model and effort overrides.
+   Supply `overrides.timeoutSeconds` only if the operator asked for a cap.
 9. **One task, WAITED — not polled (1.1.0).** Keep the returned `taskId` and call
    `delegate_wait({ taskId })` — with no `waitSeconds` argument — repeating it until it
    returns a reason that needs the host. `delegate_result` is **not** a polling loop: one
@@ -985,9 +960,8 @@ one fails the build:
     Codex remains responsible for review. Do not claim a check passed without
     evidence, and never commit or push.
 12. **The workspace is not tidied up to pass a check.** No commit, stash, branch,
-    worktree creation, `clean`, `reset` or revert on the operator's behalf. A dirty
-    workspace is an isolation decision for the coordinator; pause only when the
-    existing edits' ownership or risk is unclear.
+    worktree creation, `clean`, `reset` or revert on the operator's behalf. In a dirty
+    checkout, preserve existing edits outside the task scope.
 13. **A task awaiting a permission decision is still running, and the coordinating
     Codex decides it.** A wait reporting `permission` (with the full redacted request
     at the top level) is the worker paused on one native tool call, not a
@@ -1007,36 +981,32 @@ one fails the build:
     `requestId`, `decision` (`allow-once`/`reject`) and a bounded `reason`. An invalid or
     stale allow grants nothing: re-read the current request and decide safely, and never
     retry under broader settings. Resume waiting on the same task after the decision.
-    Each approval covers one call (`scope: "once"`). The release treats the preview
-    value `scope: "task-command"` on an `allow-once` request as a single-call approval.
-    Make a fresh decision for each subsequent approval request. When dispatching on
-    behalf of a parent commander, preserve the complete request evidence for that commander.
+    The default scope is `once`. For an eligible non-destructive command expected
+    to recur in the same task, `scope: "task-command"` can reuse the decision while
+    the referenced scripts and configuration match their pinned digests. Follow
+    the [worker permission contract](worker-permissions.md) for current runtime
+    handling of command decisions and local blockers.
 14. **No local implementation while a delegated worker runs (1.1.0).** Neither the
     dispatch companion nor the parent commander writes, patches or "just fixes" the
     implementation while a delegated task is running, waiting, or awaiting review: that
     would make the reviewer a second implementer of the same change, produce conflicting
-    edits in one workspace, and break the single-writer property the isolation mode
-    provides. The only exception is an explicit, user-authorized takeover — the operator
+    edits in one workspace, and break the single-writer rule. The only exception is
+    an explicit, user-authorized takeover — the operator
     saying to take over and implement it here. A long silence, a permission refusal, a
     failed run, a wait-limit or the commander's own opinion of the plan is **not** that
     authorization. Permitted local actions while a task runs are: reading status and
     diagnostics, waiting, reading evidence, deciding a pending permission, cancelling,
     and writing the follow-up prompt. A believed-wrong result is reported and proposed
     as a follow-up in the same chain, never applied locally.
-15. **No secrets.** Never read, request, store or relay provider credentials or
-    connection tokens.
+15. **No secrets.** Never read, request, store or relay provider credentials.
 16. **Task threads are explicit.** A submission starts a NEW DSH task conversation
     by default; a directory-level reuse setting no longer exists. `continueFromTaskId`
     is passed **only** for a follow-up change, correction or retry that belongs to one
     earlier delegated task, and its value is the latest prior task id of that chain.
-    An unrelated task, a new topic or a different workspace omits `continueFromTaskId` entirely:
-    an id is never reused "to keep context" and never guessed. For a new dependent multi-stage subtask that starts a fresh DSH Session directly on an earlier accepted isolated worktree under the same source repository, pass `reuseWorktreeFromTaskId` instead (never combined with `continueFromTaskId`). A follow-up to a
-    `worktree` task keeps its original source `workspacePath` for preflight and
-    submit; the plugin resolves the same internal tree and continues its earlier
-    uncommitted changes there. Never send the tree's internal execution path as the
-    authorization path or choose a new isolation override. A refusal naming an
-    unavailable or mismatched tree is reported and escalated, never worked around
-    by re-submitting as a new task. The run's report states which of the two happened.
+    Use the original authorized `workspacePath`. An unrelated task or a new
+    downstream stage omits `continueFromTaskId` and starts a fresh session in the
+    shared checkout. If a continuation is refused, report the reason before
+    taking further action.
     Corrections are consolidated into one follow-up submission rather than a scatter of
     new tasks.
 
@@ -1088,15 +1058,15 @@ plugin never claimed `@dsh-taskbridge` picker support across all Codex builds. A
 | no candidate can be proved | status: `mcp.node = null`, `nodeResolved: false`, `ready: false`; install/repair refuse `MCP_EXECUTABLE_UNRESOLVED`; `config.toml` byte-identical; agent file still installed |
 | no candidate can be proved, an owned entry already points at a stale command | left as written (nothing is guessed); the note names the environment variable to set |
 | DSH has no execution plane (public bind) | unchanged by this feature; delegation still refuses |
-| the agent is asked to dispatch into a dirty repository | `delegate_preflight` answers `block` / `PREFLIGHT_DIRTY_NEEDS_DECISION`; the coordinator evaluates the listed paths and task, then either reports and dispatches with an isolation-only `shared` override or pauses when risk/ownership is unclear |
+| the agent is asked to dispatch into a dirty repository | `delegate_preflight` answers `shared` / `PREFLIGHT_DIRTY_REPOSITORY`. The coordinator reviews the listed paths before submitting without `autoPreflight` |
 | the agent is asked to dispatch into a non-repository or commit-less directory | `block` with the matching `PREFLIGHT_*` code; the agent stops and reports it rather than submitting |
 | the workspace path is relative, missing or a file | `block` / `PREFLIGHT_WORKSPACE_INVALID` or `PREFLIGHT_NOT_A_DIRECTORY`; nothing is resolved against the process cwd |
 | `delegate_preflight` is called while the switch is off | answered normally: it authorizes nothing, and that is when a coordinator needs it most |
-| `delegate_preflight` is sent `allowShared: "true"` | `MCP_ARGUMENT_TYPE`; the plane is not called |
-| `delegate_submit` is called twice for one directory | two Sessions in one Workspace: a new submission never continues a previous one |
-| `delegate_submit` sends `continueFromTaskId` for an unknown, pruned or live parent | the run fails with `JOB_CONTINUATION_REFUSED` and `error.details.session` = `SESSION_CONTINUATION_UNKNOWN` / `SESSION_CONTINUATION_STATE`; no conversation is started |
-| a follow-up names a parent that ran elsewhere (another directory, another worktree, another repository) | `JOB_CONTINUATION_REFUSED` with `SESSION_CONTINUATION_PATH_MISMATCH` / `SESSION_CONTINUATION_WORKSPACE_MISMATCH`; nothing runs |
-| a follow-up to a `worktree` task is submitted with the source checkout | accepted: the source path remains the authorization/preflight path, and the engine restores the parent's exact managed tree internally |
-| a follow-up's recorded tree was removed or belongs to another run | `SESSION_CONTINUATION_UNAVAILABLE` with the stated reason; no fresh tree is prepared |
+| `delegate_preflight` is sent a field other than `workspacePath` | `MCP_ARGUMENT_UNKNOWN` before the execution plane is called |
+| two separate submissions run in succession in one directory | one Workspace and two Sessions unless the second explicitly continues the first |
+| `delegate_submit` names an unknown or pruned parent | `JOB_TASK_NOT_FOUND` |
+| `delegate_submit` names a parent that is still running | `JOB_CONTINUATION_REFUSED` with `SESSION_CONTINUATION_STATE` |
+| a follow-up names a parent that ran in a different directory or repository | `JOB_CONTINUATION_REFUSED` with `SESSION_CONTINUATION_PATH_MISMATCH` or `SESSION_CONTINUATION_WORKSPACE_MISMATCH` |
+| a follow-up names a parent from a legacy isolated worktree | `JOB_CONTINUATION_REFUSED` with `SESSION_CONTINUATION_UNAVAILABLE` |
 | `continueFromTaskId` is not a string | refused at the MCP schema (`MCP_ARGUMENT_TYPE`) and again by the engine (`JOB_CONTINUATION_REFUSED`) |
 | the settings page is asked to save a conversation mode | `setConversation` refuses with `CONVERSATION_MODE_REMOVED`; the stored legacy value is untouched and still inert |

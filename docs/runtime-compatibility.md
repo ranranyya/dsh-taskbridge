@@ -1,6 +1,6 @@
 # Runtime compatibility
 
-Build 1.9.5 retains the loading policy introduced in 1.4.2: **no DSH version whitelist**: it omits `engines.dsh`, declares
+Build 1.9.6 retains the loading policy introduced in 1.4.2: **no DSH version whitelist**: it omits `engines.dsh`, declares
 host-provided `@deepseek-ai/dsh-*` peers as `*`, and publishes no DSH engine range
 in the custom plugin index. The plugin uses runtime capability checks rather than
 rejecting a host solely by its version number. Node.js `>=24` is still required.
@@ -40,6 +40,10 @@ upgrades the installed MCP entry and retires untouched legacy `.toml` subagents)
 managed `tool_timeout_sec` take effect. No unit-test count and no mock constitutes an
 acceptance run.
 
+## Worker policy readback
+
+The default full-access Worker requires native `sandboxPolicy.resolve`, native approval policy `ask` and a registered answerer bound to the same Agent. The restricted compatibility mode uses `workspace-write`. Native approval events are the approval bridge’s interception surface. TaskBridge restores `workspace-write` and `never` at session exit. The older compatibility observations below describe the versions tested at the time.
+
 ## 1. Default loading policy
 
 - No DSH version whitelist is declared. Both stable and prerelease DSH builds may
@@ -53,7 +57,7 @@ acceptance run.
 - Development dependencies remain pinned for reproducible tests; they do not
   restrict the host-provided peer versions used by an installed plugin.
 - Older plugin packages keep their own metadata and can still be refused by a
-  newer host. Upgrade to `dsh-taskbridge@1.9.5` (or `1.4.2+`) to use this loading policy.
+  newer host. Upgrade to `dsh-taskbridge@1.9.6` (or `1.4.2+`) to use this loading policy.
 
 ## 2. What DSH 0.2.2 changes
 
@@ -181,12 +185,18 @@ What remains genuinely unverified:
   `EPERM` there. That is a boundary of that confinement, not a failure of the
   compatibility work, and a skipped harness check is reported as skipped.
 
+### Windows shared-workspace verification
+
+Shared workspaces on Windows accept a successful `partial` native sandbox response for policy-approved registered checks. The receipt records the enforcement level. An ACL preparation failure occurs before the command runs. Eligible checks can then be verified with Desktop authorization. A policy rejection or a test failure blocks acceptance.
+
+Register a compatible test command before submission. For the single-file E drive fixture, use `node --test --test-isolation=none value.test.cjs` to keep the test inside the runner process.
+
 ## 5. Upgrading from an older plugin build
 
-1. Download `dsh-taskbridge-1.9.5.tgz` from the GitHub Release (or install `dsh-taskbridge` from npm), or build the package locally (`npm pack`).
+1. Download `dsh-taskbridge-1.9.6.tgz` from the GitHub Release (or install `dsh-taskbridge` from npm), or build the package locally (`npm pack`).
 2. Install it the way your surface requires: the Desktop **Plugins manager** for a
    Desktop profile (npm/CLI operations on that profile are refused), or
-   `dsh plugin --profile <name> add ./dsh-taskbridge-1.9.5.tgz` for a CLI profile you
+   `dsh plugin --profile <name> add ./dsh-taskbridge-1.9.6.tgz` for a CLI profile you
    start yourself.
 3. The settings, the switch value and the task history are preserved
    (`$DSH_HOME/data/dsh-delegate`); nothing is migrated destructively.

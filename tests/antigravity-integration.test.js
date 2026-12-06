@@ -361,13 +361,25 @@ test('client store and built bundle expose Antigravity integration tab and actio
   assert.match(describeAntigravityOutcome({ action: 'install', changed: ['plugin', 'mcp'], refused: [] }), /插件与规则文件、MCP 配置/u);
 });
 
-test('worker-prompt automatically protects uncommitted changes for shared or dirty checkouts, prefers native file tools, and cleans temp logs', () => {
-  const shared = buildWorkerPrompt({ taskId: 't1', prompt: 'Fix bug', workspacePath: '/repo', isolation: 'shared' });
+test('worker-prompt automatically protects uncommitted changes for shared or dirty checkouts, prefers native file tools, and keeps scratch files in OS temp', () => {
+  const shared = buildWorkerPrompt({ taskId: 't1', prompt: 'Fix bug', workspacePath: '/repo', isolation: 'shared', sandboxMode: 'workspace-write' });
   assert.match(shared, /Preserve existing uncommitted changes and unrelated files/u);
-  assert.match(shared, /Do NOT create `\.cache\/` or temporary log files inside the workspace/u);
-  assert.match(shared, /remove those untracked temporary files before finishing/u);
-  assert.match(shared, /Always prefer native file\/search\/edit tools/u);
+  assert.match(shared, /Keep deliverable edits inside the workspace above\. Use only a runtime-permitted OS temporary directory for scratch scripts, probes, caches and logs\./u);
+  assert.match(shared, /any leftover scratch files/u);
+  assert.match(shared, /Prefer native file\/search\/edit tools/u);
   assert.match(shared, /Do not install packages or make external network requests/u);
+  if (process.platform === 'win32') {
+    assert.match(shared, /Windows workspace-write can deny deleting files you created in the checkout/u);
+    const contWin = buildWorkerPrompt({
+      taskId: 't1-cont', prompt: 'Fix follow-up', workspacePath: '/repo', isolation: 'shared',
+      sandboxMode: 'workspace-write', continuation: true, continueFromTaskId: 't1',
+    });
+    assert.match(contWin, /Windows workspace-write can deny deleting files you created in the checkout/u);
+    const fullWin = buildWorkerPrompt({
+      taskId: 't1-full', prompt: 'Fix bug', workspacePath: '/repo', isolation: 'shared', sandboxMode: 'danger-full-access',
+    });
+    assert.doesNotMatch(fullWin, /Windows workspace-write can deny deleting files you created in the checkout/u);
+  }
   const dirty = buildWorkerPrompt({ taskId: 't2', prompt: 'Fix bug', workspacePath: '/repo', isolation: 'worktree', baseline: { dirtyBaseline: true } });
   assert.match(dirty, /Preserve existing uncommitted changes and unrelated files/u);
   const clean = buildWorkerPrompt({ taskId: 't3', prompt: 'Fix bug', workspacePath: '/repo', isolation: 'worktree', baseline: { dirtyBaseline: false } });

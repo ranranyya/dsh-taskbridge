@@ -2,16 +2,10 @@
 //
 // Three property classes are proven here:
 //
-//   1. **The decision table is exhaustive and stable.** Every reachable state of a
-//      workspace maps to exactly one of `worktree` / `shared` / `block` with one
-//      stable reason code, and the flags (`decisionRequired`, `sharedExplicit`)
-//      say *how* that answer was reached. A caller must never have to parse prose
-//      to know whether a dispatch may proceed.
+//   1. Every inspected workspace maps to `shared` or `block` with a stable reason.
 //
-//   2. **It is read-only, and it never decides for the operator.** No mutating git
-//      subcommand is ever issued (asserted against the exact argv list), nothing
-//      is created on disk, and a dirty workspace is never silently downgraded to
-//      shared isolation: it blocks until `allowShared` is passed explicitly.
+//   2. Inspection uses read-only Git commands and reports whether the workspace
+//      is dirty.
 //
 //   3. **The published MCP/HTTP surface carries the same answer.** The tool is
 //      routed to its own plane route, is refused for undeclared/mistyped
@@ -120,7 +114,7 @@ async function tempWorkspace() {
 // 1. The decision table
 // ---------------------------------------------------------------------------
 
-test('a clean repository root recommends worktree isolation and names the exact read-only reads it used', async () => {
+test('a clean repository root recommends shared workspace execution and names the exact read-only reads it used', async () => {
   const { directory, dispose } = await tempWorkspace();
   try {
     const realRoot = await realpathOf(directory);
@@ -128,10 +122,8 @@ test('a clean repository root recommends worktree isolation and names the exact 
     const result = await preflightWorkspace({ runGit }, { workspacePath: directory });
     assert.equal(result.ok, true);
     assert.equal(result.readOnly, true);
-    assert.equal(result.isolation, 'worktree');
+    assert.equal(result.isolation, 'shared');
     assert.equal(result.reason, PREFLIGHT_REASONS.cleanRepository);
-    assert.equal(result.sharedExplicit, false);
-    assert.equal(result.decisionRequired, false);
     assert.equal(result.facts.gitAvailable, true);
     assert.equal(result.facts.repository, true);
     assert.equal(result.facts.hasCommits, true);
@@ -142,9 +134,7 @@ test('a clean repository root recommends worktree isolation and names the exact 
     assert.equal(result.facts.changedPathsTruncated, false);
     assert.equal(typeof result.checkedAt, 'number');
     assert.equal(typeof result.guidance, 'string');
-    // The recommendation says worktree and nothing about naming another path: a
-    // root workspace is usable as named.
-    assert.match(result.guidance, /worktree isolation/u);
+    assert.match(result.guidance, /directly in this workspace/u);
     assertReadOnly(runGit.calls);
     // Exactly the five reads, in this order, in the resolved workspace.
     assert.deepEqual(runGit.calls.map((call) => call.joined), [
@@ -161,7 +151,7 @@ test('a clean repository root recommends worktree isolation and names the exact 
   }
 });
 
-test('a dirty repository root blocks until shared isolation is explicitly allowed', async () => {
+test('a dirty repository root allows shared workspace execution directly and reports changed files', async () => {
   const { directory, dispose } = await tempWorkspace();
   try {
     const realRoot = await realpathOf(directory);
@@ -171,24 +161,13 @@ test('a dirty repository root blocks until shared isolation is explicitly allowe
       table: { 'status --porcelain=v1 -z --untracked-files=all': { stdout: status, code: 0 } },
     });
 
-    const blocked = await preflightWorkspace({ runGit }, { workspacePath: directory });
-    assert.equal(blocked.isolation, 'block', 'a dirty workspace must never be downgraded automatically');
-    assert.equal(blocked.reason, PREFLIGHT_REASONS.dirtyNeedsDecision);
-    assert.equal(blocked.decisionRequired, true, 'the caller must be told a decision is the next step');
-    assert.equal(blocked.sharedExplicit, false);
-    assert.equal(blocked.facts.clean, false);
-    assert.equal(blocked.facts.changedFiles, 3);
-    assert.deepEqual(blocked.facts.changedPaths, ['src/a.js', 'notes.txt', 'src/new.js']);
-    assert.match(blocked.guidance, /allowShared/u);
-    assertReadOnly(runGit.calls);
-
-    runGit.calls.length = 0;
-    const shared = await preflightWorkspace({ runGit }, { workspacePath: directory, allowShared: true });
+    const shared = await preflightWorkspace({ runGit }, { workspacePath: directory });
     assert.equal(shared.isolation, 'shared');
-    assert.equal(shared.reason, PREFLIGHT_REASONS.dirtySharedExplicit);
-    assert.equal(shared.sharedExplicit, true);
-    assert.equal(shared.decisionRequired, false);
+    assert.equal(shared.reason, PREFLIGHT_REASONS.dirtyRepository);
+    assert.equal(shared.facts.clean, false);
     assert.equal(shared.facts.changedFiles, 3);
+    assert.deepEqual(shared.facts.changedPaths, ['src/a.js', 'notes.txt', 'src/new.js']);
+    assert.match(shared.guidance, /preserve unrelated changes/u);
     assertReadOnly(runGit.calls);
   } finally {
     await dispose();
@@ -358,7 +337,7 @@ test('the answer shape is stable across every branch, so a caller can always rea
     ];
     for (const result of await Promise.all(cases)) {
       assert.deepEqual(Object.keys(result).sort(), [
-        'checkedAt', 'decisionRequired', 'facts', 'guidance', 'isolation', 'ok', 'readOnly', 'reason', 'sharedExplicit', 'workspacePath',
+        'checkedAt', 'facts', 'guidance', 'isolation', 'ok', 'readOnly', 'reason', 'workspacePath',
       ].sort());
       assert.equal(PREFLIGHT_ISOLATIONS.includes(result.isolation), true);
       assert.equal(Object.values(PREFLIGHT_REASONS).includes(result.reason), true);
@@ -399,11 +378,10 @@ test('delegate_preflight is advertised with a closed schema and reaches only the
   const tool = listed.result.tools.find((entry) => entry.name === 'delegate_preflight');
   assert.ok(tool, 'delegate_preflight must be advertised');
   assert.deepEqual(tool.inputSchema.required, ['workspacePath']);
-  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['allowShared', 'workspacePath']);
-  assert.equal(tool.inputSchema.properties.allowShared.type, 'boolean');
+  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['workspacePath']);
   assert.equal(tool.inputSchema.additionalProperties, false);
   // It must not offer a way to pick a route, an isolation or an authorization.
-  for (const forbidden of ['isolation', 'overrides', 'providerId', 'model', 'reasoningEffort', 'grantId', 'token']) {
+  for (const forbidden of ['allowShared', 'isolation', 'overrides', 'providerId', 'model', 'reasoningEffort', 'grantId', 'token']) {
     assert.equal(forbidden in tool.inputSchema.properties, false, `delegate_preflight must not accept ${forbidden}`);
   }
 
@@ -448,7 +426,6 @@ test('the plane answers the preflight while the switch is off and while every sl
   const deps = {
     runGit: runner({ topLevel: tmpdir() }),
     engine: {
-      authorizationMode: 'switch',
       posture() { return { enabled: false, authorized: false, mode: 'switch' }; },
       start() { throw new Error('the preflight must never start a task'); },
       list() { throw new Error('the preflight must never list tasks'); },
@@ -612,8 +589,6 @@ test('a subdirectory is refused even when it is dirty and allowShared is passed'
     const result = await preflightWorkspace({ runGit }, { workspacePath: nested, allowShared: true });
     assert.equal(result.isolation, 'block');
     assert.equal(result.reason, PREFLIGHT_REASONS.notRepositoryRoot);
-    assert.equal(result.sharedExplicit, false);
-    assert.equal(result.decisionRequired, false);
     assert.equal(runGit.calls.some((call) => call.joined.startsWith('status ')), false);
   } finally {
     await dispose();
@@ -649,7 +624,7 @@ test('a root workspace whose supplied path differs only by case or trailing sepa
       : realRoot;
     const runGit = runner({ topLevel: realRoot });
     const result = await preflightWorkspace({ runGit }, { workspacePath: supplied });
-    assert.equal(result.isolation, 'worktree');
+    assert.equal(result.isolation, 'shared');
     assert.equal(result.reason, PREFLIGHT_REASONS.cleanRepository);
   } finally {
     await dispose();
@@ -664,9 +639,9 @@ test('a Windows root matches Git forward slashes against realpath backslashes', 
     const realRoot = await realpathOf(directory);
     const gitRoot = realRoot.replace(/\\/gu, '/');
     const runGit = runner({ topLevel: gitRoot });
-    const result = await preflightWorkspace({ runGit }, { workspacePath: directory, allowShared: true });
+    const result = await preflightWorkspace({ runGit }, { workspacePath: directory });
 
-    assert.equal(result.isolation, 'worktree');
+    assert.equal(result.isolation, 'shared');
     assert.equal(result.reason, PREFLIGHT_REASONS.cleanRepository);
   } finally {
     await dispose();

@@ -10,11 +10,15 @@ import { posix, win32 } from 'node:path';
 
 import {
   DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS,
+  DEFAULT_AUTO_APPROVE_FULL_ACCESS,
   DEFAULT_ISOLATION,
+  DEFAULT_WORKER_SANDBOX_MODE,
+  WORKER_SANDBOX_MODES,
   EFFORT_ORDER,
   ISOLATION_MODES,
   KNOWN_EFFORTS,
   LEGACY_CONVERSATION_MODES,
+  LEGACY_ISOLATION_MODES,
   LIMITS,
   MONITORING_DEFAULTS,
   SCHEMA_VERSION,
@@ -351,10 +355,10 @@ export function validateSelection(selection, providers, field = 'selection') {
 
 function validateIsolation(value, code, field) {
   const isolation = requireString(value ?? DEFAULT_ISOLATION, code, field, { max: 16 });
-  if (!ISOLATION_MODES.includes(isolation)) {
+  if (!LEGACY_ISOLATION_MODES.includes(isolation)) {
     throw new ConfigError(code, `isolation ${isolation} is not supported`, { field, isolation, supported: [...ISOLATION_MODES] });
   }
-  return isolation;
+  return DEFAULT_ISOLATION;
 }
 
 /**
@@ -403,8 +407,7 @@ export function validateWorkerSettings(value, providers) {
     LIMITS.maxParallelismMin,
     LIMITS.maxParallelismMax,
   );
-  // Isolation is a decision, not a fallback: an absent value is the documented
-  // default (worktree) and `shared` must be stated by the operator.
+  // Normalize legacy worker settings to the shared execution mode.
   const isolation = validateIsolation(source.isolation, 'WORKER_ISOLATION_INVALID', 'worker.isolation');
   return {
     providerId: selection.providerId,
@@ -509,59 +512,45 @@ export function validateMonitoringSettings(value) {
 }
 
 /**
- * Validate the operator's execution-choice block.
- *
- * Today it holds exactly one decision: whether a new delegated task should have
- * DSH Agent Teams on when its dispatcher states no per-task choice. The rules:
- *
- *  * the block is optional — a document written before it existed, and a host
- *    that never served one, both load at the documented OFF default, so an
- *    upgrade can never turn collaboration on by itself;
- *  * the value must be a real boolean. `"false"`, `0` and `null` are REFUSED
- *    rather than coerced: a value that reads as "off" to a reader but is not a
- *    boolean would be stored as an intention nobody can honour;
- *  * an unknown key is refused, not ignored (a typo such as
- *    `agentTeamDefault` would otherwise silently keep the default).
- *
- * The block is a TASK default only. It is not DSH's global switch and nothing
- * here writes a global setting.
+ * Validate TaskBridge's execution settings, using the defaults for omitted keys.
  * @param {unknown} value - candidate `execution` block.
- * @returns {{ agentTeamsDefault: boolean }} normalized block.
+ * @returns {{ agentTeamsDefault: boolean, autoApproveFullAccess: boolean, sandboxMode: string }} normalized block.
  */
 export function validateExecutionSettings(value) {
-  if (value === undefined || value === null) {
-    return { agentTeamsDefault: DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS };
-  }
-  if (typeof value !== 'object' || Array.isArray(value)) {
+  const block = value ?? {};
+  if (typeof block !== 'object' || Array.isArray(block)) {
     throw new ConfigError('EXECUTION_SETTINGS_INVALID', 'execution settings must be an object', {
       field: 'execution',
     });
   }
-  for (const key of Object.keys(value)) {
-    if (key !== 'agentTeamsDefault') {
+  const supported = ['agentTeamsDefault', 'autoApproveFullAccess', 'sandboxMode'];
+  for (const key of Object.keys(block)) {
+    if (!supported.includes(key)) {
       throw new ConfigError('EXECUTION_SETTINGS_INVALID', `execution setting ${key} is not supported`, {
         field: `execution.${key}`,
-        supported: ['agentTeamsDefault'],
+        supported,
       });
     }
   }
+  const sandboxMode = block.sandboxMode === undefined ? DEFAULT_WORKER_SANDBOX_MODE : block.sandboxMode;
+  if (!WORKER_SANDBOX_MODES.includes(sandboxMode)) {
+    throw new ConfigError('EXECUTION_SETTINGS_INVALID', 'unsupported Worker sandbox mode', {
+      field: 'execution.sandboxMode',
+      supported: WORKER_SANDBOX_MODES,
+    });
+  }
   return {
     agentTeamsDefault: requireBool(
-      value.agentTeamsDefault === undefined ? DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS : value.agentTeamsDefault,
+      block.agentTeamsDefault === undefined ? DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS : block.agentTeamsDefault,
       'EXECUTION_SETTINGS_INVALID',
       'execution.agentTeamsDefault',
     ),
-  };
-}
-
-/** Validate legacy grant TTLs kept for backwards-compatible imports. */export function validateAuthorizationSettings(value) {
-  const source = value ?? {};
-  if (typeof source !== 'object' || Array.isArray(source)) {
-    throw new ConfigError('AUTHORIZATION_INVALID', 'authorization settings must be an object', {});
-  }
-  return {
-    taskGrantTtlSeconds: requireInt(source.taskGrantTtlSeconds ?? 900, 'AUTHORIZATION_INVALID', 'authorization.taskGrantTtlSeconds', LIMITS.taskGrantTtlSecondsMin, LIMITS.taskGrantTtlSecondsMax),
-    sessionGrantTtlSeconds: requireInt(source.sessionGrantTtlSeconds ?? 4 * 60 * 60, 'AUTHORIZATION_INVALID', 'authorization.sessionGrantTtlSeconds', LIMITS.sessionGrantTtlSecondsMin, LIMITS.sessionGrantTtlSecondsMax),
+    autoApproveFullAccess: requireBool(
+      block.autoApproveFullAccess === undefined ? DEFAULT_AUTO_APPROVE_FULL_ACCESS : block.autoApproveFullAccess,
+      'EXECUTION_SETTINGS_INVALID',
+      'execution.autoApproveFullAccess',
+    ),
+    sandboxMode,
   };
 }
 
@@ -582,7 +571,7 @@ export function validateJobOverrides(value, providers) {
   if (typeof value !== 'object' || Array.isArray(value)) {
     throw new ConfigError('OVERRIDE_INVALID', 'job overrides must be an object', {});
   }
-  const allowed = new Set(['providerId', 'model', 'reasoningEffort', 'timeoutSeconds', 'isolation']);
+  const allowed = new Set(['providerId', 'model', 'reasoningEffort', 'timeoutSeconds']);
   for (const key of Object.keys(value)) {
     if (!allowed.has(key)) {
       throw new ConfigError('OVERRIDE_INVALID', `job override ${key} is not allowed`, { field: key });
@@ -629,9 +618,6 @@ export function validateJobOverrides(value, providers) {
       LIMITS.timeoutSecondsMax,
     );
   }
-  if (value.isolation !== undefined) {
-    out.isolation = validateIsolation(value.isolation, 'WORKER_ISOLATION_INVALID', 'override.isolation');
-  }
   return out;
 }
 
@@ -647,6 +633,12 @@ export function validateProjectOverride(value, providers) {
   }
   const out = {};
   if (value.worker !== undefined) out.worker = validateWorkerSettings(value.worker, providers);
+  if (value.sandboxMode !== undefined) {
+    if (!WORKER_SANDBOX_MODES.includes(value.sandboxMode)) {
+      throw new ConfigError('PROJECT_OVERRIDE_INVALID', 'unsupported workspace sandbox mode', { field: 'sandboxMode' });
+    }
+    out.sandboxMode = value.sandboxMode;
+  }
   return out;
 }
 
@@ -713,7 +705,7 @@ export function validateProjectOverrides(value, providers) {
   for (const [projectPath, block] of Object.entries(raw)) {
     const { key, display } = canonicalProjectKey(projectPath, 'projectOverrides key');
     const override = validateProjectOverride(block, providers);
-    if (block.review !== undefined && override.worker === undefined) continue;
+    if (block.review !== undefined && Object.keys(override).length === 0) continue;
     const existing = seen.get(key);
     if (existing !== undefined) {
       throw new ConfigError('PROJECT_OVERRIDE_DUPLICATE', 'two project overrides name the same project', {
@@ -816,12 +808,13 @@ export function validateSettings(value, options = {}) {
     throw new ConfigError('SETTINGS_NO_PROVIDERS', 'no provider profile is configured', {});
   }
 
+  // Older documents can contain inert authorization TTLs. Only the local switch
+  // is projected into current settings.
   return {
     schemaVersion: SCHEMA_VERSION,
     delegationEnabled: requireBool(value.delegationEnabled ?? false, 'SETTINGS_INVALID', 'delegationEnabled'),
     providers,
     worker,
-    authorization: validateAuthorizationSettings(value.authorization),
     // The operator's default for NEW tasks. An absent block is the documented
     // OFF default, which is also what an upgraded document loads as.
     execution: validateExecutionSettings(value.execution),

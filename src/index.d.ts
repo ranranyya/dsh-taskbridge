@@ -109,14 +109,20 @@ export interface DelegateRouteOptions {
 export interface DelegateSubmitRequest {
   workspacePath: string;
   prompt: string;
+  requestId?: string;
+  verificationPlan?: {
+    argv: string[];
+    cwd?: string;
+    timeoutSeconds?: number;
+    minPassed?: number;
+    maxSkipped?: number;
+  }[];
   title?: string;
   goalDescription?: string;
   continueFromTaskId?: string;
-  reuseWorktreeFromTaskId?: string;
   planNodeId?: string;
   parentNodeId?: string;
   autoPreflight?: boolean;
-  allowShared?: boolean;
   wait?: boolean;
   waitSeconds?: number;
   overrides?: {
@@ -206,6 +212,9 @@ export interface DelegatePendingPermission {
   /** The worker's own one-line justification. Evidence, not the operation. */
   reason: string | null;
   reasonSource: 'asker-claim';
+  standingSandboxMode?: 'workspace-write' | 'danger-full-access';
+  requestSource?: 'native-sandbox-escalation' | 'native-auto-review-denial' | 'unknown';
+  automaticApprovalBlock?: 'task-budget' | 'repeated-without-progress' | 'inputs-unconfirmed';
   /** The access the REAL arguments ask for. */
   requestedAccess: { kind: string; mode: string | null };
   argumentKeys: string[];
@@ -242,7 +251,7 @@ export interface DelegatePendingPermission {
     argumentsComplete: boolean;
     callReread: boolean;
     turnOpen: boolean;
-    /** Effective scope. `task-command` can appear in historical preview receipts. */
+    /** Effective scope of the commander's decision. */
     scope?: 'once' | 'task-command';
     reusedFromRequestId?: string;
     boundsApplied: string[];
@@ -267,7 +276,7 @@ export interface DelegateTaskPermission {
   /** Time the run spent waiting, which was NOT charged to the execution budget. */
   pausedExecutionMs: number;
   /** The standing sandbox mode, which no decision changes. */
-  standingSandboxMode: 'workspace-write';
+  standingSandboxMode: 'workspace-write' | 'danger-full-access';
   /** Stated so no reader can mistake a decision for a standing grant. */
   grantScope: 'single-call';
   /**
@@ -513,7 +522,7 @@ export type DelegateObserveReason =
 /** Compact task summary one observation returns (carries summary length/omission flag, no prose). */
 export interface DelegateObservationSummary {
   taskId: string;
-  state: 'pending' | 'running' | 'awaiting-host-review' | 'failed' | 'cancelled' | 'interrupted';
+  state: 'pending' | 'running' | 'awaiting-host-verification' | 'awaiting-host-review' | 'failed' | 'cancelled' | 'interrupted';
   phase: string;
   createdAt: number | null;
   startedAt: number | null;
@@ -590,22 +599,8 @@ export interface DelegateReviewRequest {
   note: string;
   /** Optional completion summary (<= 2000 code points, redacted, part of review identity). */
   completionSummary?: string;
-  /** Optional (only valid with `accepted`): safely sync an isolated worktree back to `sourcePath` without committing. */
-  applyToSource?: boolean;
-  /** Optional: return only `taskId`, `reviewPersistence`, and optional `sourceSync`. */
+  /** Optional: return only `taskId` and `reviewPersistence`. */
   receiptOnly?: boolean;
-}
-
-/** Bounded receipt describing optional post-acceptance worktree-to-source synchronization. */
-export interface DelegateSourceSyncResult {
-  applied: boolean;
-  reason: string;
-  changedFiles: string[];
-  changedFilesTotal?: number;
-  changedFilesTruncated?: boolean;
-  conflictingPaths: string[];
-  conflictingPathsTotal?: number;
-  error?: string;
 }
 
 /** Answer of one recorded delivery review. */
@@ -624,8 +619,6 @@ export interface DelegateReviewResult {
   /** Null until persistence is confirmed; a timed-out write may still finish. */
   hostAcceptance: DelegateHostAcceptance | null;
   reviewPersistence: DelegateReviewPersistence;
-  /** Present only when `applyToSource: true` was requested on an `accepted` review. */
-  sourceSync?: DelegateSourceSyncResult;
 }
 
 /** Persistence state is separate from execution and from a proposed conclusion. */

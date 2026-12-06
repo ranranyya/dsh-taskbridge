@@ -14,7 +14,6 @@ import assert from 'node:assert/strict';
 import {
   AUDIT_CODES,
   AUDIT_LIMITS,
-  assertWorktreeCapable,
   captureBaseline,
   captureDiff,
   createGitRunner,
@@ -48,6 +47,7 @@ function auditGit(table = {}) {
   const base = {
     '--version': { stdout: 'git version 2.54.0\n', stderr: '', code: 0 },
     'rev-parse --is-inside-work-tree': { stdout: 'true\n', stderr: '', code: 0 },
+    'rev-parse --show-toplevel': { stdout: `${ROOT}\n`, stderr: '', code: 0 },
     'rev-parse --verify HEAD': { stdout: `${HEAD}\n`, stderr: '', code: 0 },
   };
   const runner = async (cwd, args) => {
@@ -449,31 +449,6 @@ test('the patch invocation never renders a sensitive path', async () => {
   assert.equal(patches[0].args.includes(':(exclude,literal).env'), true);
 });
 
-// ---------------------------------------------------------------------------
-// Worktree capability (the manager's own tests live in worktrees.test.js)
-// ---------------------------------------------------------------------------
-
-test('worktree isolation refuses a non-repository', async () => {
-  const runGit = auditGit({ 'rev-parse --is-inside-work-tree': { stdout: 'false\n', code: 128 } });
-  await assert.rejects(
-    () => assertWorktreeCapable({ runGit }, ROOT),
-    (error) => error.code === AUDIT_CODES.notRepository,
-  );
-});
-
-test('worktree isolation refuses a repository with no commit', async () => {
-  const runGit = auditGit({ 'rev-parse --verify HEAD': { stdout: '', code: 128 } });
-  await assert.rejects(
-    () => assertWorktreeCapable({ runGit }, ROOT),
-    (error) => error.code === AUDIT_CODES.noCommits,
-  );
-});
-
-test('worktree isolation accepts a committed repository', async () => {
-  const facts = await assertWorktreeCapable({ runGit: auditGit() }, ROOT);
-  assert.equal(facts.hasCommits, true);
-});
-
 test('the shipped git runner refuses an environment that cannot spawn git', async () => {
   // This sandbox denies process creation; the runner must refuse, not report an
   // empty diff. Where git does run, the version probe must succeed.
@@ -485,4 +460,24 @@ test('the shipped git runner refuses an environment that cannot spawn git', asyn
   } catch (error) {
     assert.equal(error.code, AUDIT_CODES.gitUnavailable, error.message);
   }
+});
+
+test('an 84,000-byte untracked text file or symlink marks patchTruncated and records incomplete reasons', async () => {
+  const runGit = auditGit({
+    [STATUS_ARGS]: { stdout: z('?? huge.txt', '?? link.txt') },
+    [LSFILES_ARGS]: { stdout: z('huge.txt', 'link.txt') },
+    [`diff --numstat -z --no-ext-diff --no-textconv ${HEAD}`]: { stdout: '' },
+    [diffKey(HEAD)]: { stdout: '' },
+  });
+  const statPath = async (absPath) => {
+    if (absPath.endsWith('huge.txt')) return { kind: 'file', size: 84_000 };
+    if (absPath.endsWith('link.txt')) return { kind: 'symlink', size: 0 };
+    return { kind: 'missing', size: 0 };
+  };
+  const diff = await captureDiff({ runGit, statPath }, ROOT, { head: HEAD });
+  assert.equal(diff.patchTruncated, true);
+  assert.equal(diff.omittedUntrackedCount, 2);
+  assert.ok(diff.patchIncompleteReasons.includes('untracked-exceeds-patch-budget'));
+  assert.ok(diff.patchIncompleteReasons.includes('untracked-symlink'));
+  assert.match(diff.patchText, /omitted huge\.txt: 84000 bytes exceeds the patch budget/u);
 });

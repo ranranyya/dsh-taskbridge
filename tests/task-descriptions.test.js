@@ -43,7 +43,6 @@ import {
 } from '../src/jobs/task-descriptions.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-plane.js';
 import { mockRequest, mockResponse } from './helpers/node-http-mocks.js';
 import {
@@ -83,6 +82,7 @@ function reviewGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -154,7 +154,6 @@ async function harness(options = {}) {
     policyServices: () => services,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth: new AuthorizationRegistry(),
     locks: new WorkspaceLocks(),
     runGit: reviewGit(),
     providerRegistry: {
@@ -164,7 +163,6 @@ async function harness(options = {}) {
     },
     history: store,
     delegationEnabled: true,
-    authorizationMode: 'switch',
     logger: { info() {}, warn() {} },
   });
   return {
@@ -296,7 +294,6 @@ async function bootOver(dir) {
     policyServices: () => services,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth: new AuthorizationRegistry(),
     locks: new WorkspaceLocks(),
     runGit: reviewGit(),
     providerRegistry: {
@@ -306,7 +303,6 @@ async function bootOver(dir) {
     },
     history: store,
     delegationEnabled: true,
-    authorizationMode: 'switch',
     logger: { info() {}, warn() {} },
   });
   const handler = createExecutionHandler({

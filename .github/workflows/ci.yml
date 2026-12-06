@@ -37,8 +37,6 @@ jobs:
       - name: Check host integration outputs
         run: npm run check:integrations
       - name: Check client bundle sync
-        env:
-          DSH_TASKBRIDGE_CLIENT_PLATFORM: win32
         run: npm run check:client
       - name: Run test suite
         run: npm test

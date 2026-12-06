@@ -17,17 +17,29 @@ export const HISTORY_FILE = 'jobs.json';
 export const SUPPORTED_PROTOCOLS = Object.freeze(['openai-chat']);
 
 /**
- * Workspace isolation modes, strongest first.
+ * Workspace isolation modes.
  *
- * `worktree` is the default: a mutation runs in a disposable git worktree so the
- * operator's checkout is untouched. It requires a committed repository, and this
- * stage refuses it rather than downgrading (see `src/jobs/engine.js`). `shared`
- * therefore has to be *chosen* by the operator — it is never a silent fallback.
+ * TaskBridge 1.9.6 executes directly in the authorized source workspace (`shared`)
+ * protected by an exclusive per-workspace write lock. Legacy persisted documents
+ * carrying `worktree` are tolerated on read via {@link LEGACY_ISOLATION_MODES}
+ * and normalized to `shared`.
  */
-export const ISOLATION_MODES = Object.freeze(['worktree', 'shared']);
+export const ISOLATION_MODES = Object.freeze(['shared']);
+
+/** Isolation values accepted when reading persisted legacy documents. */
+export const LEGACY_ISOLATION_MODES = Object.freeze(['worktree', 'shared']);
 
 /** Isolation mode stored when a document does not name one. */
-export const DEFAULT_ISOLATION = 'worktree';
+export const DEFAULT_ISOLATION = 'shared';
+
+export const WORKSPACE_WRITE_SANDBOX_MODE = 'workspace-write';
+export const FULL_WORKER_SANDBOX_MODE = 'danger-full-access';
+export const DEFAULT_WORKER_SANDBOX_MODE = FULL_WORKER_SANDBOX_MODE;
+export const WORKER_SANDBOX_MODES = Object.freeze([
+  WORKSPACE_WRITE_SANDBOX_MODE,
+  FULL_WORKER_SANDBOX_MODE,
+]);
+export const DEFAULT_AUTO_APPROVE_FULL_ACCESS = true;
 
 /**
  * The retired directory-level conversation mode, kept only as accepted input.
@@ -77,10 +89,6 @@ export const LIMITS = Object.freeze({
   timeoutSecondsMax: 2 * 60 * 60,
   maxParallelismMin: 1,
   maxParallelismMax: 8,
-  taskGrantTtlSecondsMin: 30,
-  taskGrantTtlSecondsMax: 60 * 60,
-  sessionGrantTtlSecondsMin: 60,
-  sessionGrantTtlSecondsMax: 12 * 60 * 60,
   // Monitoring. The two thresholds are bounded, and the second one must stay
   // strictly greater than the first: two identical thresholds would deliver a
   // self-check and an attention alert for the same instant, which is exactly the
@@ -183,16 +191,11 @@ export function defaultSettings() {
     },
     // Kept separate from the legacy in-memory connection/grant compatibility
     // layer. New installations use this one switch for MCP dispatch.
-    authorization: {
-      taskGrantTtlSeconds: 900,
-      sessionGrantTtlSeconds: 4 * 60 * 60,
-    },
-    // The operator's default for NEW tasks only. Absent in documents written
-    // before this block existed; validation fills in the OFF default, so schema
-    // version 1 stays readable both ways and an upgrade needs no migration and
-    // never turns collaboration on by itself.
+    // Operator preferences for TaskBridge worker execution and approvals.
     execution: {
       agentTeamsDefault: DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS,
+      autoApproveFullAccess: DEFAULT_AUTO_APPROVE_FULL_ACCESS,
+      sandboxMode: DEFAULT_WORKER_SANDBOX_MODE,
     },
     // Silence thresholds for a running task. Absent in documents written before
     // this block existed; validation fills in the defaults, so schema version 1

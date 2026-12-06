@@ -20,8 +20,7 @@
 // Two questions, answered by two explicit native APIs and never by a guess:
 //
 //   * **Workspace.** A run must be accounted to a real DSH Workspace keyed by the
-//     directory it actually executes in (`task.executionPath`) — the worktree when
-//     isolation prepared one, the source checkout when it did not.
+//     directory it executes in (`task.executionPath`).
 //     `ctx.workspaceController.create({ path })` creates or reuses that Workspace
 //     and returns `{ workspace, created }`.
 //
@@ -48,12 +47,9 @@
 import { readFile, rename, rm, writeFile, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { ISOLATION_MODES, SESSIONS_FILE } from '../config/defaults.js';
+import { LEGACY_ISOLATION_MODES, SESSIONS_FILE } from '../config/defaults.js';
 import { diagnostic } from '../config/redact.js';
 import { continuationIdentityOf, pathDigest, isPathDigest, sameRecordedDirectory } from '../jobs/continuation-identity.js';
-
-/** Stable ids of a managed worktree life cycle, mirrored as a plain string set here. */
-const WORKTREE_STATE_DISPOSED = 'disposed';
 
 /** Fields one stored row may carry. Anything else is dropped on the way in. */
 const RECORD_FIELDS = Object.freeze([
@@ -109,8 +105,6 @@ export const SESSION_CODES = Object.freeze({
   resumeFailed: 'SESSION_RESUME_FAILED',
   // A resolved session's own header names another directory.
   resumePathMismatch: 'SESSION_RESUME_PATH_MISMATCH',
-  // The session recorded for the named task no longer exists.
-  sessionNotFound: 'SESSION_NOT_FOUND',
 });
 
 /**
@@ -218,20 +212,16 @@ export function recordedSessionPathIs(recordedPath, recordedDigest, currentPath)
  * `ctx.sessions` persistence service (the one the runner calls `flush` on), and it
  * has no `create`/`resolveAgent` at all.
  * @param {object} deps - dependency object with optional `workspaces` and `sessionController`.
- * @returns {{ workspaces: object | null, sessions: object | null, worktrees: object | null }} the available services.
+ * @returns {{ workspaces: object | null, sessions: object | null }} the available services.
  */
 function controllersOf(deps) {
   const workspaces = controllerOf(deps?.workspaces);
   const sessions = controllerOf(deps?.sessionController);
-  const worktrees = controllerOf(deps?.worktrees);
   return {
     // `create` is the capability `ensureWorkspace`/`createWorkspaceSession` need;
     // nothing is placed through a service that cannot create.
     workspaces: typeof workspaces?.create === 'function' ? workspaces : null,
     sessions: typeof sessions?.create === 'function' ? sessions : null,
-    // The worktree registry is optional: it exists only to prove that a
-    // continuation runs in the tree its parent actually used.
-    worktrees: typeof worktrees?.get === 'function' ? worktrees : null,
   };
 }
 
@@ -310,17 +300,37 @@ export function continuationOf(value) {
   return trimmed === '' ? null : trimmed;
 }
 
+const WORKSPACE_TITLE_PREFIX = 'TaskBridge · ';
+
+/**
+ * Derive a TaskBridge-prefixed display name for a newly created DSH Workspace.
+ * @param {string} targetPath - canonical workspace path.
+ * @returns {string | null} prefixed title such as `TaskBridge · croner-s1`, or null.
+ */
+export function prefixedWorkspaceTitle(targetPath) {
+  if (typeof targetPath !== 'string') return null;
+  const trimmed = targetPath.trim().replace(/[\\/]+$/u, '');
+  if (trimmed === '') return null;
+  const base = trimmed.split(/[\\/]/u).pop()?.trim() ?? '';
+  if (base === '' || /^[A-Za-z]:$/u.test(base)) return null;
+  return base.startsWith(WORKSPACE_TITLE_PREFIX) ? base : `${WORKSPACE_TITLE_PREFIX}${base}`;
+}
+
 /**
  * Resolve the native Workspace a delegated run belongs to.
  *
  * `workspaceController.create({ path })` creates the Workspace for an existing
  * directory or returns the one that already owns it (`created: false`).
+ * Only a freshly created Workspace (`created: true`) is renamed with the
+ * `TaskBridge · <repo>` prefix so pre-existing operator Workspaces keep their
+ * original names untouched.
  * @param {object} workspaces - the native Workspace controller.
  * @param {string} path - the directory the run executes in.
- * @returns {Promise<{ workspaceId: string, path: string, created: boolean }>} the Workspace fact.
+ * @param {object} [options] - optional `{ renameOnCreate?: boolean, taskId?: string }`.
+ * @returns {Promise<{ workspaceId: string, workspaceTitle: string | null, namingError?: string | null, path: string, created: boolean }>} the Workspace fact.
  * @throws {SessionPlacementError} when the controller refuses or reports nothing usable.
  */
-export async function ensureWorkspace(workspaces, path, title = null, taskId = '') {
+export async function ensureWorkspace(workspaces, path, options = {}) {
   let value;
   try {
     value = await workspaces.create({ path });
@@ -342,24 +352,34 @@ export async function ensureWorkspace(workspaces, path, title = null, taskId = '
       { returned: value === null || typeof value !== 'object' ? typeof value : 'object without workspace.workspaceId' },
     );
   }
+  const resolvedPath = typeof workspace.path === 'string' && workspace.path !== '' ? workspace.path : path;
   let workspaceTitle = workspace.title ?? null;
   let namingError = null;
-  if (value.created === true && typeof title === 'string' && title.trim() !== '' && typeof workspaces.rename === 'function') {
-    try {
-      let renamed;
-      try { renamed = await workspaces.rename({ workspaceId, title }); }
-      catch (error) {
-        if (error?.code !== 'workspace/name-conflict') throw error;
-        renamed = await workspaces.rename({ workspaceId, title: `${title} · ${taskId.slice(-6) || workspaceId.slice(-6)}` });
+  const shouldRename = value?.created === true && options?.renameOnCreate !== false;
+  if (shouldRename && typeof workspaces.rename === 'function') {
+    const preferredTitle = prefixedWorkspaceTitle(resolvedPath);
+    if (preferredTitle !== null && workspaceTitle !== preferredTitle) {
+      const taskId = typeof options?.taskId === 'string' ? options.taskId : '';
+      const suffix = (taskId || workspaceId).slice(-6);
+      try {
+        let renamed;
+        try {
+          renamed = await workspaces.rename({ workspaceId, title: preferredTitle });
+        } catch (error) {
+          if (error?.code !== 'workspace/name-conflict') throw error;
+          renamed = await workspaces.rename({ workspaceId, title: `${preferredTitle} · ${suffix}` });
+        }
+        workspaceTitle = renamed?.workspace?.title ?? preferredTitle;
+      } catch (error) {
+        namingError = diagnostic(error?.message ?? error, 200);
       }
-      workspaceTitle = renamed?.workspace?.title ?? title;
-    } catch (error) { namingError = diagnostic(error?.message ?? error, 200); }
+    }
   }
   return {
     workspaceId,
     workspaceTitle,
     namingError,
-    path: typeof workspace.path === 'string' && workspace.path !== '' ? workspace.path : path,
+    path: resolvedPath,
     created: value?.created === true,
   };
 }
@@ -386,7 +406,7 @@ export async function ensureWorkspace(workspaces, path, title = null, taskId = '
  * Both paths return a live `agent`, and neither creates a Session or an Agent
  * twice.
  * @param {object} deps - dependency object with `workspaces`, `sessionController`,
- *   `sessionStore`, optional `worktrees`, and the task/connection facts a
+ *   `sessionStore`, and the task/connection facts a
  *   continuation must match (`taskId`, `connectionId`, `sourcePath`).
  * @param {object} request - `path` (the actual execution directory), `presetId`,
  *   and optional `continueFromTaskId`.
@@ -417,13 +437,10 @@ export async function placeSession(deps, request) {
   const execPath = request.path;
   const continueFromTaskId = continuationOf(request?.continueFromTaskId);
 
-  // Only a newly created dedicated worktree Workspace is named after a single task's title.
-  // A shared-mode run executes directly inside the project's native source Workspace, which is
-  // shared across runs and manual conversations and must keep the project's own Workspace name.
-  const workspaceTitleForCreate = continueFromTaskId === null && request?.isolation !== 'shared'
-    ? request?.title
-    : null;
-  const workspace = await ensureWorkspace(workspaces, execPath, workspaceTitleForCreate, request?.taskId ?? deps.taskId ?? '');
+  const workspace = await ensureWorkspace(workspaces, execPath, {
+    renameOnCreate: continueFromTaskId === null,
+    taskId: request?.taskId ?? deps.taskId ?? '',
+  });
   if (workspace.namingError) deps.logger?.warn?.(`TaskBridge workspace title: ${workspace.namingError}`);
 
   if (continueFromTaskId !== null) {
@@ -567,14 +584,10 @@ async function loadContinuation(deps, taskId) {
  * case in which continuing would silently join the wrong conversation:
  *
  *  1. the recorded identity must name a session at all;
- *  2. the parent must have run in exactly this run's execution directory — a chain
- *     never crosses directories, and a plugin-managed worktree is a different
- *     directory from its source on purpose;
+ *  2. the parent must have run in the same execution directory;
  *  3. the parent must have run for the same source repository: the recorded
  *     Workspace path must be that repository;
- *  4. a worktree parent must still be a live managed tree whose recorded
- *     `worktreeId` matches, because that tree is where the earlier uncommitted
- *     worker changes are;
+ *  4. a legacy isolated parent cannot be continued in a shared workspace;
  *  5. the native controller must be able to resolve the session, and the resolved
  *     Agent's own header must name the same directory.
  *
@@ -611,7 +624,11 @@ async function continueTaskThread({ deps, sessions, workspace, parent, execPath,
 
   const isolation = parent.isolation ?? null;
   if (isolation === 'worktree') {
-    assertWorktreeContinuable(deps, parent, execPath);
+    throw new SessionPlacementError(
+      SESSION_CODES.continuationUnavailable,
+      'the named task ran in a legacy isolated worktree and cannot be continued in shared-only mode',
+      { continueFromTaskId: parentTaskId, reason: 'legacy worktree retired' },
+    );
   }
 
   const recordedSource = parent.sourcePath ?? null;
@@ -643,94 +660,6 @@ async function continueTaskThread({ deps, sessions, workspace, parent, execPath,
 
   const resolved = await resumeExistingSession({ sessions, workspace, sessionId, execPath, presetId, parentTaskId });
   return resolved;
-}
-
-/**
- * Prove that a worktree parent is still the tree this continuation must reuse.
- *
- * The follow-up has to run in the tree the parent executed in, because that is
- * where the parent's uncommitted changes are. Creating a fresh tree would start
- * from a clean commit and silently hide them, so a tree that is gone, disposed, or
- * no longer the one the record names is a refusal.
- * @param {object} deps - dependency object with the optional `worktrees` registry.
- * @param {object} parent - recorded identity of the parent task.
- * @param {string} execPath - the execution directory this continuation resolved.
- * @returns {void}
- * @throws {SessionPlacementError} when the tree cannot be reused.
- */
-function assertWorktreeContinuable(deps, parent, execPath) {
-  const taskId = parent.taskId ?? null;
-  const worktreeId = typeof parent.worktreeId === 'string' ? parent.worktreeId.trim() : '';
-  if (worktreeId === '') {
-    throw new SessionPlacementError(
-      SESSION_CODES.continuationUnavailable,
-      'the named task ran in an isolated tree whose identity was not recorded, so it cannot be reused safely',
-      { continueFromTaskId: taskId, reason: 'no recorded worktree identity' },
-    );
-  }
-  if (parent.worktreeState === WORKTREE_STATE_DISPOSED) {
-    throw new SessionPlacementError(
-      SESSION_CODES.continuationUnavailable,
-      'the isolated tree the named task ran in has been removed, so the thread cannot be continued',
-      { continueFromTaskId: taskId, reason: 'worktree disposed' },
-    );
-  }
-  const registry = deps?.worktrees ?? null;
-  if (registry === null || registry === undefined || typeof registry.get !== 'function') {
-    throw new SessionPlacementError(
-      SESSION_CODES.continuationUnavailable,
-      'this harness cannot report its managed trees, so the named task\'s tree cannot be proven reusable',
-      { continueFromTaskId: taskId, reason: 'no worktree registry' },
-    );
-  }
-  let tree;
-  try {
-    tree = registry.get(execPath);
-  } catch (error) {
-    throw new SessionPlacementError(
-      SESSION_CODES.continuationUnavailable,
-      'this harness refused to report the named task\'s tree, so the thread cannot be continued',
-      { continueFromTaskId: taskId, detail: diagnostic(error?.message ?? error, 200) },
-    );
-  }
-  if (tree === null || tree === undefined || typeof tree !== 'object') {
-    throw new SessionPlacementError(
-      SESSION_CODES.continuationUnavailable,
-      'no managed tree exists at the named task\'s execution path, so the thread cannot be continued',
-      { continueFromTaskId: taskId, reason: 'tree not managed here' },
-    );
-  }
-  if (tree.state === WORKTREE_STATE_DISPOSED) {
-    throw new SessionPlacementError(
-      SESSION_CODES.continuationUnavailable,
-      'the isolated tree the named task ran in has been removed, so the thread cannot be continued',
-      { continueFromTaskId: taskId, reason: 'worktree disposed' },
-    );
-  }
-  const foundId = typeof tree.worktreeId === 'string' && tree.worktreeId !== '' ? tree.worktreeId : (tree.taskId ?? null);
-  if (typeof foundId === 'string' && foundId !== '' && !sameWorktreeId(foundId, worktreeId)) {
-    throw new SessionPlacementError(
-      SESSION_CODES.continuationUnavailable,
-      'the tree at the named task\'s execution path belongs to another run, so it was not reused',
-      { continueFromTaskId: taskId, reason: 'worktree identity mismatch' },
-    );
-  }
-}
-
-/**
- * Whether two worktree identities name one tree.
- *
- * The registry historically exposes the tree's own `taskId` (the id of the task
- * that prepared it) and a `worktreeId` in newer views, so both spellings are
- * compared the way a path is compared: exactly, then case-folded on Windows.
- * @param {string} a - first identity.
- * @param {string} b - second identity.
- * @returns {boolean} true when both name one tree.
- */
-export function sameWorktreeId(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  if (a === b) return true;
-  return process.platform === 'win32' && a.toLowerCase() === b.toLowerCase();
 }
 
 /**
@@ -1119,7 +1048,7 @@ function projectSessionRecord(value) {
   if (sessionId === '') throw new TypeError('a session map row needs a sessionId');
   const executionPath = firstPath(value.executionPath, value.path);
   const sourcePath = firstPath(value.sourcePath, value.executionPath, value.path);
-  const isolation = typeof value.isolation === 'string' && ISOLATION_MODES.includes(value.isolation)
+  const isolation = typeof value.isolation === 'string' && LEGACY_ISOLATION_MODES.includes(value.isolation)
     ? value.isolation
     : null;
   return {

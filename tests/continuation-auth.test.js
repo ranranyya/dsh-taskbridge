@@ -31,7 +31,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { redactText } from '../src/config/redact.js';
 import { SettingsService } from '../src/config/settings.js';
 import { HistoryStore } from '../src/jobs/history.js';
@@ -40,7 +39,6 @@ import { SessionStore } from '../src/runtime/session-placement.js';
 import { isPathDigest, pathDigest, recordedPathIsMasked } from '../src/jobs/continuation-identity.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import { createGitRunner } from '../src/workspace/audit.js';
-import { WorktreeManager } from '../src/workspace/worktrees.js';
 import {
   cleanup,
   fakeAgents,
@@ -81,6 +79,7 @@ function auditGit() {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
     if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
@@ -162,22 +161,17 @@ async function bootProcess(options) {
     policyServices: () => options.policyServices,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth: options.auth,
     locks: new WorkspaceLocks(),
     runGit: options.runGit ?? auditGit(),
-    ...(options.worktreeRoot === undefined ? {} : {
-      worktrees: new WorktreeManager({ runGit: options.runGit }, { rootDir: options.worktreeRoot }),
-    }),
     providerRegistry: providerRegistry(),
     history,
     sessionStore,
-    authorizationMode: 'grants',
+    delegationEnabled: true,
     logger: { info() {}, warn() {} },
   });
   return {
     dir: options.dir,
     workspace: options.workspace,
-    auth: options.auth,
     settings,
     history,
     sessionStore,
@@ -188,39 +182,12 @@ async function bootProcess(options) {
   };
 }
 
-/**
- * Issue a connection plus one grant covering `workspace`.
- * @param {object} auth - authorization registry.
- * @param {string} workspace - source workspace the grant covers.
- * @param {string} [label] - operator-facing label.
- * @param {'task'|'session'} [kind] - grant kind.
- * @returns {{ connectionId: string, token: string, grant: object }} credentials.
- */
-function authorize(auth, workspace, label = 'codex', kind = 'task') {
-  const connection = auth.issueConnection({ label });
-  const grant = auth.issueGrant(connection.connectionId, {
-    kind,
-    workspacePath: workspace,
-    ttlSeconds: 600,
-  });
-  return { connectionId: connection.connectionId, token: connection.token, grant };
+function authorize(_unused, _workspace, label = 'local-mcp') {
+  return { connectionId: label === 'B' || label === 'conn-foreign' ? 'conn-foreign' : 'local-mcp' };
 }
 
-/**
- * Boot one plugin process with the delegation oracle satisfied.
- *
- * The registry's delegation oracle answers "is delegation on" only while some unspent
- * grant exists. The holder grant below exists so the fixture can drive SEVERAL
- * submissions in one process while still presenting a genuine, unspent `task` grant
- * for the submission under test: nothing is handed out that the registry would refuse,
- * and nothing in the continuation gate is bypassed.
- * @param {object} options - see {@link bootProcess}.
- * @returns {Promise<object>} the plugin process, with a fresh `holder`.
- */
 async function bootWithHolder(options) {
-  const holder = authorize(options.auth, options.workspace, 'delegation-holder', 'session');
-  const process = await bootProcess(options);
-  return { ...process, holder };
+  return await bootProcess(options);
 }
 
 /**
@@ -257,20 +224,10 @@ async function settle(engine, taskId) {
  * @returns {Promise<object>} the start request.
  */
 async function startOf(process, credentials, prompt, extra = {}) {
-  // `workspace` may be overridden so an acceptance case can drive a repository that is
-  // NOT the fixture's own tree (for example a path outside every temporary root, or a
-  // managed tree). It defaults to the fixture workspace, so every existing case is
-  // unchanged.
   const workspace = typeof extra.workspace === 'string' ? extra.workspace : process.workspace;
   const { workspace: _ignored, expectState: _expect, ...rest } = extra;
-  const grant = process.auth.issueGrant(credentials.connectionId, {
-    kind: 'task',
-    workspacePath: workspace,
-    ttlSeconds: 600,
-  });
   return {
-    connectionId: credentials.connectionId,
-    grantId: grant.grantId,
+    connectionId: credentials?.connectionId ?? 'local-mcp',
     workspacePath: workspace,
     prompt,
     ...rest,
@@ -304,7 +261,6 @@ async function fixture(options = {}) {
     await mkdir(join(root, 'workspace'), { recursive: true }).then(() => join(root, 'workspace')),
   );
   const dir = join(root, 'data');
-  const auth = new AuthorizationRegistry();
   // A RECORDING Agent Teams service: `options.agentTeams` (a boolean) is what it reports
   // for every Session, and every `setEnabled` call is kept so a test can assert the value
   // the run actually asked DSH for. Omitted => the harness has no team service at all,
@@ -356,12 +312,11 @@ async function fixture(options = {}) {
     await git(['-c', 'user.name=TaskBridge test', '-c', 'user.email=test@example.invalid',
       '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture']);
   }
-  const before = await bootWithHolder({ dir, workspace, auth, policyServices, ...host });
+  const before = await bootWithHolder({ dir, workspace, policyServices, ...host });
   return {
     root,
     workspace,
     dir,
-    auth,
     policyServices,
     teamCalls,
     /** @returns {boolean|null} the mode the fake team service currently reports. */
@@ -376,7 +331,7 @@ async function fixture(options = {}) {
      */
     async restart() {
       await before.engine.dispose();
-      return await bootWithHolder({ dir, workspace, auth, policyServices, ...host });
+      return await bootWithHolder({ dir, workspace, policyServices, ...host });
     },
     /** @returns {Promise<void>} remove the temporary tree. */
     async close() {
@@ -503,23 +458,24 @@ async function rewriteIdentity(dir, taskId, rewrite) {
 
 // --- Same process ------------------------------------------------------------
 
-test('same process: connection B cannot continue connection A\'s finished task', async () => {
+test('same process: a foreign-owned finished task cannot be continued by local-mcp', async () => {
   const h = await fixture();
   try {
     const a = authorize(h.auth, h.workspace, 'A');
     const parentId = await runOne(h.before, a, 'do work');
 
-    const b = authorize(h.auth, h.workspace, 'B');
-    // B presents its OWN valid grant: a valid authorization is not an authorization
-    // to join somebody else's chain.
+    // Simulate a task owned by another connection identity: local-mcp must be refused.
+    const parentTask = h.before.engine.tasks.get(parentId);
+    parentTask.connectionId = 'conn-foreign';
     await assertRefusedUntouched(
       h.before,
-      h.before.engine.start(await startOf(h.before, b, 'continue that', { continueFromTaskId: parentId })),
+      h.before.engine.start(await startOf(h.before, a, 'continue that', { continueFromTaskId: parentId })),
       JOB_CODES.taskNotFound,
     );
 
-    // A still may, which proves the refusal above was about ownership and not about
+    // Restoring ownership proves the refusal above was about ownership and not about
     // continuations being broken in this deployment.
+    parentTask.connectionId = 'local-mcp';
     const ownId = await runOne(h.before, a, 'continue my own', { continueFromTaskId: parentId });
     const own = h.before.engine.get(ownId);
     assert.equal(own.continueFromTaskId, parentId);
@@ -532,23 +488,21 @@ test('same process: connection B cannot continue connection A\'s finished task',
 
 // --- After a restart ---------------------------------------------------------
 
-test('restart: an isolated continuation recovers the original Git tree and its uncommitted work', async () => {
+test('restart: a shared continuation recovers the original workspace and session with uncommitted work intact', async () => {
   const h = await fixture({ realGit: true });
   let after;
   try {
-    const owner = authorize(h.auth, h.workspace, 'tree-owner');
+    const owner = authorize(h.auth, h.workspace, 'shared-owner');
     const parentId = await runOne(h.before, owner, 'make a change');
     const original = await h.before.sessionStore.get(parentId);
     await writeFile(join(original.executionPath, 'candidate.txt'), 'uncommitted candidate\n');
     await writeFile(join(h.workspace, 'source-note.txt'), 'source edits stay intact\n');
     after = await h.restart();
-    assert.equal(after.engine.deps.worktrees.get(original.executionPath), null);
     const childId = await runOne(after, owner, 'improve the same change', { continueFromTaskId: parentId });
     const child = await after.sessionStore.get(childId);
     assert.equal(child.executionPath, original.executionPath);
     assert.equal(child.sessionId, original.sessionId);
     assert.equal(child.workspaceId, original.workspaceId);
-    assert.equal(child.worktreeId, original.worktreeId);
     assert.equal(after.engine.get(childId).conversation.kind, 'continuation');
     assert.equal(await readFile(join(child.executionPath, 'candidate.txt'), 'utf8'), 'uncommitted candidate\n');
     assert.equal(await readFile(join(h.workspace, 'source-note.txt'), 'utf8'), 'source edits stay intact\n');
@@ -558,7 +512,7 @@ test('restart: an isolated continuation recovers the original Git tree and its u
   }
 });
 
-test('restart: connection B cannot continue connection A\'s task, and A\'s Session is never resolved', async () => {
+test('restart: a foreign-owned task cannot be continued, and its Session is never resolved', async () => {
   const h = await fixture();
   try {
     const a = authorize(h.auth, h.workspace, 'A');
@@ -570,16 +524,14 @@ test('restart: connection B cannot continue connection A\'s task, and A\'s Sessi
     try {
       assert.equal(after.engine.tasks.size, 0, 'the restarted process holds no task records');
       assert.ok((await after.sessionStore.get(parentId)) !== null, 'the durable identity map still names the thread');
-      const b = authorize(h.auth, h.workspace, 'B');
+      await rewriteHistory(after, h.dir, (row) => (row.taskId === parentId ? { ...row, connectionId: 'conn-legacy-foreign' } : row));
 
       await assertRefusedUntouched(
         after,
-        after.engine.start(await startOf(after, b, 'continue A\'s thread', { continueFromTaskId: parentId })),
+        after.engine.start(await startOf(after, a, 'continue foreign thread', { continueFromTaskId: parentId })),
         JOB_CODES.taskNotFound,
       );
-      // The refusal was recorded on the submitting task as an admission failure, so
-      // nothing reached the run path — and the recorded error is the same "absent".
-      const [task] = after.engine.list({ connectionId: b.connectionId });
+      const [task] = after.engine.list({ connectionId: 'local-mcp' });
       assert.ok(task !== undefined, 'the refused submission is still recorded for its own connection');
       assert.equal(task.state, TASK_STATES.failed);
       assert.equal(task.error.code, JOB_CODES.taskNotFound);
@@ -675,14 +627,12 @@ test('restart: the local switch continues its own task under its fixed identity'
         policyServices: () => policyServices,
         llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
         settings,
-        auth: new AuthorizationRegistry(),
         locks: new WorkspaceLocks(),
         runGit: auditGit(),
         providerRegistry: providerRegistry(),
         // Fresh stores, exactly as a reloaded plugin reads them again.
         history: new HistoryStore(h.dir),
         sessionStore: new SessionStore(h.dir),
-        authorizationMode: 'switch',
         delegationEnabled: true,
         logger: { info() {}, warn() {} },
       });
@@ -723,32 +673,6 @@ test('restart: the local switch continues its own task under its fixed identity'
   }
 });
 
-test('restart: a re-issued connection id is a new identity even under the same label', async () => {
-  const h = await fixture();
-  try {
-    const a = authorize(h.auth, h.workspace, 'codex');
-    const parentId = await runOne(h.before, a, 'do work');
-    const after = await h.restart();
-    try {
-      // DSH re-issuing a connection mints a NEW id; a matching operator label is not
-      // an identity, so the follow-up is refused as an absent task.
-      const reissued = authorize(h.auth, h.workspace, 'codex');
-      assert.notEqual(reissued.connectionId, a.connectionId);
-      const failure = await assertRefusedUntouched(
-        after,
-        after.engine.start(await startOf(after, reissued, 'continue', { continueFromTaskId: parentId })),
-        JOB_CODES.taskNotFound,
-      );
-      assert.equal(failure.message, 'no such task for this connection');
-      assert.deepEqual(Object.keys(failure.details ?? {}), ['continueFromTaskId']);
-    } finally {
-      await after.engine.dispose();
-    }
-  } finally {
-    await h.close();
-  }
-});
-
 // --- Indistinguishability ----------------------------------------------------
 
 /**
@@ -771,17 +695,15 @@ test('an unknown task id, an ownerless record and another connection\'s task are
     const parentId = await runOne(h.before, a, 'do work');
     const after = await h.restart();
     try {
-      const b = authorize(h.auth, h.workspace, 'B');
-      const ownerless = 'task-11111111-1111-4111-8111-111111111111';
-      // A record that exists but states no owner cannot prove ownership, so it must
-      // answer exactly like an id that does not exist.
-      await rewriteHistory(after, h.dir, (row) => (row.taskId === parentId ? { ...row, connectionId: null } : row));
-      const bRefusal = await assertRefusedUntouched(
+      const unknownId = 'task-11111111-1111-4111-8111-111111111111';
+      await rewriteHistory(after, h.dir, (row) => (row.taskId === parentId ? { ...row, connectionId: 'conn-legacy-other' } : row));
+      const foreignRefusal = await assertRefusedUntouched(
         after,
-        after.engine.start(await startOf(after, b, 'x', { continueFromTaskId: parentId })),
+        after.engine.start(await startOf(after, a, 'x', { continueFromTaskId: parentId })),
         JOB_CODES.taskNotFound,
       );
-      const aRefusal = await assertRefusedUntouched(
+      await rewriteHistory(after, h.dir, (row) => (row.taskId === parentId ? { ...row, connectionId: null } : row));
+      const ownerlessRefusal = await assertRefusedUntouched(
         after,
         after.engine.start(await startOf(after, a, 'x', { continueFromTaskId: parentId })),
         JOB_CODES.taskNotFound,
@@ -789,21 +711,19 @@ test('an unknown task id, an ownerless record and another connection\'s task are
       );
       const unknownRefusal = await assertRefusedUntouched(
         after,
-        after.engine.start(await startOf(after, b, 'x', { continueFromTaskId: ownerless })),
+        after.engine.start(await startOf(after, a, 'x', { continueFromTaskId: unknownId })),
         JOB_CODES.taskNotFound,
       );
-      // What matters for indistinguishability: no cause, no state and no thread
-      // hint — only the id the caller itself named.
-      for (const refusal of [bRefusal, aRefusal, unknownRefusal]) {
+      for (const refusal of [foreignRefusal, ownerlessRefusal, unknownRefusal]) {
         assert.equal(refusal.message, 'no such task for this connection');
         assert.deepEqual(Object.keys(refusal.details ?? {}), ['continueFromTaskId']);
         assert.equal(refusal.details?.session, undefined);
         assert.equal(refusal.details?.state, undefined);
       }
-      assertSameRefusal(bRefusal, unknownRefusal);
-      assertSameRefusal(aRefusal, unknownRefusal);
-      assert.equal(bRefusal.details.continueFromTaskId, parentId);
-      assert.equal(unknownRefusal.details.continueFromTaskId, ownerless);
+      assertSameRefusal(foreignRefusal, unknownRefusal);
+      assertSameRefusal(ownerlessRefusal, unknownRefusal);
+      assert.equal(foreignRefusal.details.continueFromTaskId, parentId);
+      assert.equal(unknownRefusal.details.continueFromTaskId, unknownId);
     } finally {
       await after.engine.dispose();
     }
@@ -831,13 +751,11 @@ test('a null connection id on the parent record is never a wildcard', async () =
         h.before,
         h.before.engine.start({
           connectionId: null,
-          grantId: null,
-          authorization: 'session',
           workspacePath: h.workspace,
           prompt: 'continue',
           continueFromTaskId: parentId,
         }),
-        'CONNECTION_UNKNOWN',
+        JOB_CODES.taskNotFound,
       );
     } finally {
       parent.connectionId = remembered;
@@ -1497,29 +1415,22 @@ test('restart: a history document that is really not JSON refuses rather than as
 
 // --- The authorization is not the ownership ----------------------------------
 
-test('an unverified connection cannot continue a persisted task, even with a live grant', async () => {
+test('when the delegation switch is off, a continuation is refused before touching any session', async () => {
   const h = await fixture();
   try {
     const a = authorize(h.auth, h.workspace, 'A');
     const parentId = await runOne(h.before, a, 'do work');
     const after = await h.restart();
     try {
-      // The `session` grant kind is checked by grant id alone; the CONNECTION is
-      // still the caller's verified identity. A caller that presents none is
-      // refused by the registry before admission, so the empty side of the
-      // comparison can never be read as "any owner".
-      const floating = authorize(h.auth, h.workspace, 'anonymous', 'session');
+      after.engine.setDelegationEnabled(false);
       await assertRefusedUntouched(
         after,
         after.engine.start({
-          connectionId: undefined,
-          grantId: floating.grant.grantId,
-          authorization: 'session',
           workspacePath: h.workspace,
           prompt: 'continue',
           continueFromTaskId: parentId,
         }),
-        'CONNECTION_UNKNOWN',
+        JOB_CODES.notAuthorized,
       );
     } finally {
       await after.engine.dispose();
@@ -1901,7 +1812,7 @@ test('team: a follow-up with no stated choice INHERITS the parent true, keeps it
     assert.deepEqual(parentRoute, { provider: 'relay-native', model: 'deepseek-chat', reasoningEffort: 'medium' },
       `the parent route must be the configured one, saw ${JSON.stringify(parent.execution.selection)}`);
     const parentSession = parent.execution.conversation.sessionId;
-    assert.equal(parent.effective.worker.isolation, 'worktree', 'the parent really ran in a managed worktree');
+    assert.equal(parent.effective.worker.isolation, 'shared', 'the parent ran in shared workspace mode');
 
     // The durable identity row is what a restart reads, and it must carry the decision.
     const row = await h.before.sessionStore.get(parentId);
@@ -1916,8 +1827,8 @@ test('team: a follow-up with no stated choice INHERITS the parent true, keeps it
       assert.equal(child.agentTeams, true, 'the follow-up inherited the parent\u2019s team decision');
       assert.equal(child.execution.team.applied, true, 'and it was applied for the follow-up run too');
       assert.equal(child.execution.conversation.sessionId, parentSession, 'same DSH Session');
-      assert.equal(child.executionWorkspacePath, parent.executionWorkspacePath, 'same isolated checkout');
-      assert.equal(child.effective.worker.isolation, 'worktree', 'and it stayed in a managed worktree');
+      assert.equal(child.executionWorkspacePath, parent.executionWorkspacePath, 'same shared checkout');
+      assert.equal(child.effective.worker.isolation, 'shared', 'and it stayed in shared workspace mode');
       // Compared only now that the parent triple is proven non-null: the equality is an
       // observation, not two nulls agreeing.
       assert.deepEqual(routeOf(child), parentRoute, 'provider/model/effort unchanged');

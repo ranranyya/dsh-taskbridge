@@ -30,7 +30,6 @@ import {
 } from '../src/runtime/sandbox.js';
 import { RUN_CODES, RunError, runAgent } from '../src/runtime/agent-runner.js';
 import { JobEngine } from '../src/jobs/engine.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import {
   cleanup,
   fakeAgentPresets,
@@ -366,7 +365,7 @@ test('a delegated unplaced run writes the policy and verifies it before promptin
   const agent = agents.created[0].agent;
 
   // The policy is in the Session log and reads back through the native services.
-  assert.deepEqual(policyEventsOf(agent.session).map((event) => event.type), ['sandbox/mode', 'approval/policy']);
+  assert.deepEqual(policyEventsOf(agent.session).map((event) => event.type), ['sandbox/mode', 'approval/policy', 'sandbox/mode', 'approval/policy']);
   assert.equal(services.sandboxPolicy.resolve({ session: agent.session }).mode, 'workspace-write');
   assert.equal(services.approval.effectivePolicy(agent.session), 'never');
   assert.equal(agents.created[0].followups.length, 1, 'exactly one prompt was delivered');
@@ -493,8 +492,8 @@ test('a placed delegated run verifies the policy on the resolved session before 
   assert.equal(agent.followups.length, 1);
   assert.deepEqual(
     policyEventsOf(agent.session).map((event) => event.type),
-    ['sandbox/mode', 'approval/policy'],
-    'both policy events were written to the placed session',
+    ['sandbox/mode', 'approval/policy', 'sandbox/mode', 'approval/policy'],
+    'the placed session receives installation and exit events',
   );
 });
 
@@ -567,7 +566,6 @@ test('the real engine re-applies the policy on a continuation, before each promp
     // against. Without it the engine refuses the continuation before placing it,
     // which is a different test.
     const sessionStore = new SessionStore(join(dir, 'data'));
-    const auth = new AuthorizationRegistry();
     const services = await policyServicesFor();
     const agents = fakeAgents({ respond: { text: 'turn' } });
     const workspaces = fakeWorkspaceController();
@@ -585,12 +583,12 @@ test('the real engine re-applies the policy on a continuation, before each promp
       policyServices: () => services,
       llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
       settings,
-      auth,
       locks: new WorkspaceLocks(),
       runGit: async (cwd, args) => {
         const key = Array.isArray(args) ? args.join(' ') : '';
         if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
         if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+        if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
         if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
         return { stdout: '', code: 0 };
       },
@@ -600,22 +598,10 @@ test('the real engine re-applies the policy on a continuation, before each promp
         },
       },
       delegationEnabled: true,
-      authorizationMode: 'switch',
       logger: { info() {}, warn() {} },
     });
 
     try {
-      const connection = auth.issueConnection({ label: 'test' });
-      // The local-call switch needs a grant covering the directory, exactly as a
-      // real dispatch does; issuing one here keeps the engine's own admission
-      // checks in the path instead of bypassing them.
-      const grant = auth.issueGrant(connection.connectionId, {
-        kind: 'session',
-        workspacePath: workspace,
-        ttlSeconds: 600,
-      });
-      void grant;
-
       /**
        * Start one task and wait for it to settle.
        * @param {string} prompt - prompt text.
@@ -624,8 +610,7 @@ test('the real engine re-applies the policy on a continuation, before each promp
        */
       const runTask = async (prompt, extra = {}) => {
         const started = await engine.start({
-          connectionId: connection.connectionId,
-          token: connection.token,
+          connectionId: 'local-mcp',
           workspacePath: workspace,
           prompt,
           ...extra,
@@ -653,7 +638,7 @@ test('the real engine re-applies the policy on a continuation, before each promp
       assert.equal(services.sandboxPolicy.resolve({ session: agent.session }).mode, 'workspace-write');
       assert.equal(
         policyEventsOf(agent.session).filter((event) => event.type === 'sandbox/mode').length,
-        2,
+        4,
         'the continuation re-applied the mode instead of inheriting it',
       );
     } finally {

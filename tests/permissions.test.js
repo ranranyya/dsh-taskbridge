@@ -46,7 +46,6 @@ import {
 } from '../src/runtime/sandbox.js';
 import { RUN_CODES, runAgent } from '../src/runtime/agent-runner.js';
 import { JobEngine } from '../src/jobs/engine.js';
-import { AuthorizationRegistry } from '../src/auth/grants.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import { SessionStore } from '../src/runtime/session-placement.js';
@@ -651,7 +650,6 @@ async function engineFixture(options, dir) {
   const settings = new SettingsService(join(dir, 'data'));
   await settings.replace(validSettings());
   const sessionStore = new SessionStore(join(dir, 'data'));
-  const auth = new AuthorizationRegistry();
   const services = await nativePolicyServices();
   const workspaces = fakeWorkspaceController();
   const sessionController = fakeSessionController({ workspaces, respond: { text: 'turn' } });
@@ -665,12 +663,12 @@ async function engineFixture(options, dir) {
     policyServices: () => services,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
-    auth,
     locks: new WorkspaceLocks(),
     runGit: async (_cwd, args) => {
       const key = Array.isArray(args) ? args.join(' ') : '';
       if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
       if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+      if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
       if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
       return { stdout: '', code: 0 };
     },
@@ -680,13 +678,12 @@ async function engineFixture(options, dir) {
       },
     },
     delegationEnabled: true,
-    authorizationMode: 'switch',
     ...(options.permissionBridge === undefined ? {} : { permissionBridge: options.permissionBridge }),
     // Optional durable history, so a test can prove an ENGINE checkpoint reaches disk.
     ...(options.history === undefined ? {} : { history: options.history }),
     logger: { info() {}, warn() {} },
   });
-  return { engine, workspace, auth, services, workspaces, sessionController, dir };
+  return { engine, workspace, services, workspaces, sessionController, dir };
 }
 
 test('a run waiting for a decision stays `running` with phase `awaiting-permission` and keeps its slot', async () => {
@@ -832,11 +829,9 @@ test('a terminal task refuses a late decision and keeps its request as history o
       agents: fakeAgents({ respond: { text: 'x' } }),
       agentPresets: fakeAgentPresets(),
       settings: fixture.engine.settings,
-      auth: fixture.auth,
       locks: new WorkspaceLocks(),
       llm: fakeLlm(),
       delegationEnabled: true,
-      authorizationMode: 'switch',
       logger: { info() {}, warn() {} },
     });
     try {
@@ -2053,18 +2048,17 @@ test('the workspace lock and concurrency slot are NOT released while the native 
       policyServices: () => services,
       llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
       settings,
-      auth: new AuthorizationRegistry(),
       locks,
       runGit: async (_cwd, args) => {
         const key = args.join(' ');
         if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
         if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+        if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
         if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
         return { stdout: '', code: 0 };
       },
       providerRegistry: { async ensure(providers) { return { routes: new Map(providers.map((p) => [p.id, `${p.id}-native`])) }; } },
       delegationEnabled: true,
-      authorizationMode: 'switch',
       logger: { info() {}, warn() {} },
     });
     try {

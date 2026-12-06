@@ -2,8 +2,7 @@
 //
 // Two properties matter here and nowhere else: a reader never observes a
 // half-written document, and a document from an unknown schema version is
-// refused instead of being reinterpreted. Delegation authorization is
-// deliberately NOT stored here — see src/auth/grants.js.
+// refused instead of being reinterpreted.
 //
 // A third property is added because callers hand these documents to UI and
 // HTTP layers: every document this module returns is deep-frozen, so a caller

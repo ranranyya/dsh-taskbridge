@@ -20,6 +20,8 @@ import assert from 'node:assert/strict';
 
 import { useDirectoryClassifier } from '../src/codex/installer.js';
 import * as entry from '../src/index.js';
+import { ensureWindowsWorkspaceWriteOwner } from '../src/workspace/windows-acl.js';
+import { isolatePluginHomes } from './helpers/fakes.js';
 
 // Plugin startup refreshes a byte-exact shipped Codex agent, and that read inspects
 // `$CODEX_HOME` through {@link useDirectoryClassifier} territory: on Windows the
@@ -175,6 +177,7 @@ async function applyWithRealRuntime(options = {}) {
         };
       }
       if (name === 'agentPresets') return options.agentPresets ?? null;
+      if (name === 'approval') return options.approval ?? null;
       return null;
     },
     provide() {},
@@ -194,10 +197,7 @@ async function applyWithRealRuntime(options = {}) {
   };
   ctx.llm = new LlmRuntime(ctx);
 
-  const previousHome = process.env.DSH_HOME;
-  const previousCodexHome = process.env.CODEX_HOME;
-  process.env.DSH_HOME = directory;
-  process.env.CODEX_HOME = options.codexHome ?? join(directory, 'codex-home');
+  const restoreHomes = isolatePluginHomes(directory, options);
   let published = null;
   ctx.provide = (serviceName, value) => { published = value; };
   try {
@@ -205,9 +205,7 @@ async function applyWithRealRuntime(options = {}) {
       dataDir: directory,
     });
   } finally {
-    process.env.DSH_HOME = previousHome;
-    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = previousCodexHome;
+    restoreHomes();
   }
 
   return { published, llm: ctx.llm, routes, directory, ctx, effects };
@@ -259,88 +257,75 @@ async function registerRoot(options = {}) {
   return { handle, created, renamed, record, result };
 }
 
-test('the managed TaskBridge root is registered under the plugin data directory, created if missing', async () => {
-  const { existsSync, statSync } = await import('node:fs');
-  const { join } = await import('node:path');
-  const { cleanup } = await import('./helpers/fakes.js');
-  const { handle, created, result } = await registerRoot();
-  try {
-    const root = join(handle.directory, 'dsh-delegate', 'worktrees');
-    assert.equal(result.registered, true, `the root registration reports success (${JSON.stringify(result)})`);
-    assert.equal(created.length, 1, 'exactly one Workspace create');
-    // The real directory the managed worktrees live in: nothing is moved or invented.
-    assert.equal(created[0].path, root);
-    assert.ok(existsSync(root), 'a fresh install creates the root inside the managed data directory');
-    assert.ok(statSync(root).isDirectory());
-    // A second activation is a no-op: one create, no duplicate Workspace.
-    await handle.published.deps.registerWorktreeWorkspace();
-    assert.equal(created.length, 1, 'registration is idempotent');
-  } finally {
-    await cleanup(handle.directory);
-  }
-});
-
-test('a created root Workspace is titled once, and a host without the controller stays loadable', async () => {
-  const { cleanup } = await import('./helpers/fakes.js');
-  const titled = await registerRoot();
-  try {
-    assert.equal(titled.result.registered, true);
-    assert.equal(titled.result.workspaceId, 'ws-root', 'the created Workspace identity is reported back');
-    assert.deepEqual(titled.renamed, [{ workspaceId: 'ws-root', title: 'TaskBridge' }],
-      'the created root is named TaskBridge, so the native tree labels the group');
-  } finally {
-    await cleanup(titled.handle.directory);
-  }
-
-  // No `workspaceController` at all: the plugin must still be loaded and usable.
-  const bare = await registerRoot({ workspaces: null });
-  try {
-    assert.equal(bare.result.registered, false);
-    assert.equal(bare.result.reason, 'WORKSPACES_UNAVAILABLE', 'the refusal is stated, not thrown');
-    assert.ok(bare.handle.published?.deps, 'the plugin published its face regardless');
-    assert.ok([...bare.handle.routes.keys()].length > 0, 'and its HTTP plane is still registered');
-  } finally {
-    await cleanup(bare.handle.directory);
-  }
-});
-
 test('the sidebar integration uses only the host\'s published child slot, never the region itself', async () => {
   const { readFileSync } = await import('node:fs');
-  const taskEntry = readFileSync(new URL('../src/client/sidebar.jsx', import.meta.url), 'utf8');
-  // The task entry's registration calls are its own: `main` and `sidebar.panellist` only.
-  assert.doesNotMatch(taskEntry, /inject\(\s*['"]sidebar\.workspaces['"]/u,
-    'the task entry must not inject the workspace region');
-  assert.doesNotMatch(taskEntry, /dshdg-ws-/u, 'the task entry must not carry the workspace grouping');
-  // The module that talks to the workspace region does so through the PUBLISHED CHILD slot and
-  // never registers on the parent, so the native rows/names/order/search/menus stay the host's.
+  const entry = readFileSync(new URL('../src/client/index.jsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(entry, /inject\(\s*['"]sidebar\.workspaces['"]/u,
+    'the client entry must not inject the workspace region');
   const view = readFileSync(new URL('../src/client/workspaces-browser.jsx', import.meta.url), 'utf8');
   assert.match(view, /slots\.inject\(SESSION_ROW_ACTION_SLOT/u, 'it injects the published child slot');
-  assert.doesNotMatch(view, /slots\.inject\(\s*(?:'|")?WORKSPACES_SLOT/u,
+  assert.doesNotMatch(view, /slots\.inject\(\s*['"]sidebar\.workspaces['"]/u,
     'and never injects the region itself');
-  assert.doesNotMatch(view, /name:\s*(?:'|")?WORKSPACES_SLOT/u,
-    'nor registers a replacing entry there');
-  // No DOM patching, no host package, no React private field.
   assert.doesNotMatch(view, /dangerouslySetInnerHTML|innerHTML|__reactFiber|__reactInternalInstance|\._owner/u);
   assert.doesNotMatch(view, /from\s+'@deepseek-ai\//u, 'no host package is imported');
-  // The applied bundle names the child slot, and does not register the parent.
   const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8');
   assert.match(bundle, /sidebar\.workspaces\.session\.row\.action/u, 'the shipped bundle uses the child slot');
 });
 
-test('apply wires only the record entry: no workspace-region view, and the managed root stays registrable', async () => {
+test('apply wires only the record entry: no workspace-region view and no managed worktree root', async () => {
   const { readFileSync } = await import('node:fs');
   const { cleanup } = await import('./helpers/fakes.js');
   const handle = await applyWithRealRuntime();
   try {
-    // The published face still exposes the managed-root registration the tree depends on.
-    assert.equal(typeof handle.published.deps.registerWorktreeWorkspace, 'function');
-    // And nothing in the entry composes a view for the shell's workspace region.
+    assert.equal(handle.published.deps.registerWorktreeWorkspace, undefined);
+    assert.equal(handle.published.deps.ensureWorkspaceAcl, ensureWindowsWorkspaceWriteOwner);
     const source = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8');
     assert.doesNotMatch(source, /sidebar\.workspaces/u);
-    assert.match(source, /registerWorktreeWorkspace\(\)/u, 'the root is registered at activation');
+    assert.doesNotMatch(source, /registerWorktreeWorkspace/u);
   } finally {
     await cleanup(handle.directory);
   }
+});
+
+test('production permission bridge reads the saved approval setting for requests on an active task', async (t) => {
+  const { Session, SessionId } = await import('@deepseek-ai/dsh-session');
+  const { cleanup } = await import('./helpers/fakes.js');
+  const handle = await applyWithRealRuntime({ approval: { request() {} } });
+  t.after(() => cleanup(handle.directory));
+  const { deps } = handle.published;
+  const pending = [];
+  const bridge = deps.permissionBridge({
+    taskId: 'entry-approval',
+    workspacePath: handle.directory,
+    connectionId: 'local-mcp',
+    onPending: (view) => pending.push(view),
+  });
+  t.after(() => bridge.dispose());
+  const id = SessionId('session-entry-approval');
+  const session = Session.create(id, [], {
+    version: 4, id, createdAt: Date.now(), cwd: handle.directory, isSeeded: false,
+  });
+  const agent = { session };
+  bridge.arm(agent);
+  const request = (turn) => {
+    const callId = `call-${turn}`;
+    session.append('turn/start', { turn });
+    session.append('tool/call', { turn, step: 1, callId, name: 'pwsh', arguments: JSON.stringify({
+      command: 'npm.cmd test', sandbox_permissions: 'danger-full-access',
+    }) });
+    return bridge.answer({ agent, callId, toolName: 'pwsh', reason: 'escalate sandbox to danger-full-access: test runner' });
+  };
+
+  assert.equal(await request(1), 'allowed-once');
+  session.append('turn/end', { turn: 1, reason: 'stop' });
+  assert.equal(pending.length, 0);
+  await deps.settings.setExecution({ autoApproveFullAccess: false });
+
+  const manual = request(2);
+  assert.equal(pending.length, 1);
+  bridge.decide({ requestId: pending[0].requestId, decision: 'reject', reason: 'manual review' });
+  assert.equal(await manual, 'rejected');
+  session.append('turn/end', { turn: 2, reason: 'stop' });
 });
 
 test('plugin startup migrates exact shipped Codex agents to native skill and leaves unknown files alone', async () => {
@@ -416,15 +401,53 @@ test('the plugin restores the persisted local MCP switch at startup', async () =
 
 test('the plugin publishes its active loopback port for the standalone MCP client', async () => {
   const { cleanup } = await import('./helpers/fakes.js');
-  const { readRuntimeEndpoint, resolveEndpointDiscoveryPath } = await import('../src/runtime/endpoint-discovery.js');
+  const { ENDPOINT_DISCOVERY_FILE, readRuntimeEndpoint } = await import('../src/runtime/endpoint-discovery.js');
+  const { join } = await import('node:path');
   const { directory } = await applyWithRealRuntime();
   try {
-    const endpoint = await readRuntimeEndpoint(resolveEndpointDiscoveryPath({ DSH_HOME: directory }));
+    const endpoint = await readRuntimeEndpoint(join(directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE));
     assert.equal(endpoint.host, '127.0.0.1');
     assert.equal(endpoint.port, 3210);
     assert.equal(endpoint.processId, process.pid);
   } finally {
     await cleanup(directory);
+  }
+});
+
+test('a second activation cannot refresh another Antigravity installation', async () => {
+  const { cleanup } = await import('./helpers/fakes.js');
+  const { readRuntimeEndpoint, ENDPOINT_DISCOVERY_FILE } = await import('../src/runtime/endpoint-discovery.js');
+  const { readFile, readdir } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const first = await applyWithRealRuntime();
+  let second;
+  try {
+    const restoreHomes = isolatePluginHomes(first.directory);
+    let installed;
+    try {
+      installed = await first.published.deps.antigravity.run('install');
+    } finally {
+      restoreHomes();
+    }
+    assert.deepEqual(installed.refused, []);
+    assert.equal(installed.status.ready, true);
+    const { antigravityHome, pluginDir } = installed.status;
+    const files = (await readdir(pluginDir, { recursive: true, withFileTypes: true }))
+      .filter((entry) => entry.isFile()).map((entry) => join(entry.parentPath, entry.name)).sort();
+    const bytes = (paths) => Promise.all(paths.map((path) => readFile(path)));
+    const before = await bytes(files);
+    second = await applyWithRealRuntime({ antigravityHome });
+    assert.deepEqual(await bytes(files), before);
+    const again = await second.published.deps.antigravity.refreshManagedIntegration({ startupTarget: { home: antigravityHome } });
+    assert.deepEqual(again.changed, []);
+    assert.equal(again.refused[0]?.code, 'ANTIGRAVITY_RUNTIME_TARGET_CONFLICT');
+    assert.deepEqual(await bytes(files), before);
+    const firstEndpoint = await readRuntimeEndpoint(join(first.directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE));
+    const secondEndpoint = await readRuntimeEndpoint(join(second.directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE));
+    assert.notEqual(firstEndpoint.instanceId, secondEndpoint.instanceId);
+  } finally {
+    await cleanup(first.directory);
+    if (second !== undefined) await cleanup(second.directory);
   }
 });
 
@@ -647,12 +670,7 @@ test('user-plane routes serve 200 immediately while Codex startup refresh is sti
   };
   ctx.llm = new LlmRuntime(ctx);
 
-  const previousHome = process.env.DSH_HOME;
-  const previousCodexHome = process.env.CODEX_HOME;
-  const previousAgyHome = process.env.ANTIGRAVITY_CONFIG_DIR;
-  process.env.DSH_HOME = directory;
-  process.env.CODEX_HOME = codexHome;
-  process.env.ANTIGRAVITY_CONFIG_DIR = join(directory, 'agy-home');
+  const restoreHomes = isolatePluginHomes(directory, { codexHome });
 
   try {
     const applyPromise = entry.apply(ctx, { dataDir: directory });
@@ -682,11 +700,7 @@ test('user-plane routes serve 200 immediately while Codex startup refresh is sti
   } finally {
     releaseClassifier();
     useDirectoryClassifier(defaultClassify);
-    process.env.DSH_HOME = previousHome;
-    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
-    else process.env.CODEX_HOME = previousCodexHome;
-    if (previousAgyHome === undefined) delete process.env.ANTIGRAVITY_CONFIG_DIR;
-    else process.env.ANTIGRAVITY_CONFIG_DIR = previousAgyHome;
+    restoreHomes();
     await cleanup(directory);
     rmSync(directory, { recursive: true, force: true });
   }

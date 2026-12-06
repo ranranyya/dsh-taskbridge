@@ -120,6 +120,21 @@ export function jsonResponse(status, payload, headers = {}) {
   });
 }
 
+function sanitizeFailureAck(ack) {
+  if (ack === null || typeof ack !== 'object' || Array.isArray(ack)) return null;
+  if (typeof ack.acknowledged !== 'boolean' || typeof ack.eventId !== 'string') return null;
+  const eventId = ack.eventId.trim();
+  if (!eventId || eventId.length > 64) return null;
+  const out = { acknowledged: ack.acknowledged, eventId };
+  if (typeof ack.reason === 'string' && ack.reason.trim() !== '') {
+    out.reason = ack.reason.trim().slice(0, 64);
+  }
+  if (typeof ack.taskId === 'string' && ack.taskId.trim() !== '') {
+    out.taskId = ack.taskId.trim().slice(0, 128);
+  }
+  return out;
+}
+
 /**
  * Map a thrown value onto a status/code pair without leaking internals.
  *
@@ -129,15 +144,28 @@ export function jsonResponse(status, payload, headers = {}) {
  * @returns {{ status: number, code: string, message: string, details: object }} mapping.
  */
 export function classifyError(error) {
+  const failureAck = sanitizeFailureAck(error?.failureAck ?? error?.details?.failureAck);
   if (error instanceof HttpError) {
-    return { status: error.status, code: error.code, message: error.message, details: error.details ?? {} };
+    const baseDetails = error.details !== null && typeof error.details === 'object' && !Array.isArray(error.details)
+      ? error.details
+      : {};
+    const details = failureAck !== null ? { ...baseDetails, failureAck } : baseDetails;
+    return { status: error.status, code: error.code, message: error.message, details };
   }
   const code = typeof error?.code === 'string' ? error.code : null;
-  const details = error?.details !== null && typeof error?.details === 'object' ? error.details : {};
+  const baseDetails = error?.details !== null && typeof error?.details === 'object' && !Array.isArray(error.details)
+    ? error.details
+    : {};
   const message = typeof error?.message === 'string' ? error.message : 'the request could not be completed';
   if (code === null) {
-    return { status: 500, code: 'INTERNAL_ERROR', message: 'the request could not be completed', details: {} };
+    return {
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: 'the request could not be completed',
+      details: failureAck !== null ? { failureAck } : {},
+    };
   }
+  const details = failureAck !== null ? { ...baseDetails, failureAck } : baseDetails;
   return { status: statusForCode(code), code, message, details };
 }
 
@@ -157,7 +185,9 @@ function statusForCode(code) {
   // A malformed review request is the caller's mistake; an unpersisted one is an
   // upstream failure; "this task cannot be reviewed (now)" conflicts with its state.
   if (code === 'JOB_REVIEW_INVALID' || code === 'JOB_DESCRIPTION_INVALID'
-    || code === 'JOB_PLAN_REF_INVALID' || code === 'JOB_PLAN_REF_CONFLICT') {
+    || code === 'JOB_PLAN_REF_INVALID' || code === 'JOB_PLAN_REF_CONFLICT'
+    || code === 'JOB_RUN_INVALID' || code === 'JOB_RUN_PLAN_INVALID'
+    || code === 'JOB_RUN_PREREVIEW_INVALID' || code === 'JOB_RUN_VERIFICATION_POLICY_REJECTED') {
     return 400;
   }
   if (code === 'JOB_REVIEW_NOT_PERSISTED' || code === 'PLAN_WRITE_FAILED') return 502;

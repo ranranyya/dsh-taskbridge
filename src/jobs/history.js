@@ -32,7 +32,9 @@ import { randomBytes } from 'node:crypto';
 import * as nodeFs from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
-import { redactDeep, redactText } from '../config/redact.js';
+import { diagnostic, redactDeep, redactText } from '../config/redact.js';
+import { normalizeVerificationPlan } from '../runtime/verification.js';
+import { normalizeHandoffRecord, normalizeObservedFailures } from './delivery-report.js';
 import { REVIEW_NOTE_MAX_CHARS, truncateCodePoints } from './review-note.js';
 import {
   TASK_DESCRIPTION_FIELDS,
@@ -79,7 +81,7 @@ const MIN_DOCUMENT_BYTES = 64 * 1024;
 const MAX_SAFE_TIMESTAMP = 8.64e15;
 
 /** States this module understands. `interrupted` is produced only by history. */
-const KNOWN_STATES = new Set(['pending', 'running', 'awaiting-host-review', 'failed', 'cancelled', 'interrupted']);
+const KNOWN_STATES = new Set(['pending', 'running', 'awaiting-host-verification', 'awaiting-host-review', 'failed', 'cancelled', 'interrupted']);
 
 /** States that occupy a slot in the running engine and must never be evicted. */
 const LIVE_STATES = new Set(['pending', 'running']);
@@ -282,7 +284,9 @@ export class HistoryStore {
               taskId: entry.taskId,
             });
           }
-          merged = { ...entry, hostAcceptance: recorded };
+          merged = { ...entry, hostAcceptance: recorded,
+            ...(draft[index].sourceSync ? { sourceSync: draft[index].sourceSync } : {}),
+          };
         }
         // A saved goal description is never replaced by a snapshot that lacks one, and a
         // DIFFERENT one is a conflict refused rather than trusted.
@@ -313,6 +317,10 @@ export class HistoryStore {
               merged = { ...(merged ?? entry), [hierarchyField]: savedRef };
             }
           }
+        }
+        // Once a task is marked as belonging to a managed run, a later snapshot cannot strip it.
+        if (draft[index].managedRun === true && entry.managedRun !== true) {
+          merged = { ...(merged ?? entry), managedRun: true };
         }
         if (merged !== null) {
           entry = projectView(merged, this.maxEntryBytes, { rejectOversizeNote: true });
@@ -758,6 +766,10 @@ function projectView(view, maxEntryBytes, options = {}) {
   const entry = {
     taskId,
     state: view.state,
+    ...(typeof view.runId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(view.runId)
+      ? { runId: view.runId } : {}),
+    ...(view.managedRun === true ? { managedRun: true } : {}),
+    ...(view.intermediateStage === true ? { intermediateStage: true } : {}),
     ...(title === '' ? {} : { title }),
     ...(continueFrom === null ? {} : { continueFromTaskId: continueFrom }),
     ...(reuseWorktreeFrom === null ? {} : { reuseWorktreeFromTaskId: reuseWorktreeFrom }),
@@ -766,6 +778,7 @@ function projectView(view, maxEntryBytes, options = {}) {
     // Only present when the commander stated a goal: nothing is derived from the prompt.
     ...(goalDescription === null ? {} : { goalDescription }),
     phase: label(view.phase),
+    ...(typeof view.nativeStopped === 'boolean' ? { nativeStopped: view.nativeStopped } : {}),
     createdAt: time(view.createdAt),
     startedAt: time(view.startedAt),
     endedAt: time(view.endedAt),
@@ -812,6 +825,16 @@ function projectView(view, maxEntryBytes, options = {}) {
     error: errorView(view.error, ctx),
     cancelledBy: label(view.cancelledBy),
     hostAcceptance: acceptance,
+    ...(acceptance?.accepted === true && view.sourceSync?.applied === true
+      && ['synced', 'already-synced', 'no-changes'].includes(view.sourceSync.reason)
+      ? { sourceSync: {
+        applied: true,
+        reason: view.sourceSync.reason,
+        changedFiles: pathList(view.sourceSync.changedFiles, ctx, 'sourceSync.changedFiles'),
+        conflictingPaths: [],
+        ...(view.sourceSync.changedFilesTruncated === true
+          ? { changedFilesTotal: count(view.sourceSync.changedFilesTotal), changedFilesTruncated: true } : {}),
+      } } : {}),
     // The per-task Agent Teams decision (frozen at admission) and what DSH's own service
     // confirmed for the run. Booleans and a bounded reason string only: `null` means the
     // dispatcher made no choice, so a restored record can tell "not asked" from "asked",
@@ -981,6 +1004,7 @@ function worktreeView(value) {
 /** @returns {object | null} bounded audit baseline. */
 function baselineView(value, ctx) {
   if (!isPlainObject(value)) return null;
+  const contentDigest = digest(value.contentDigest);
   return {
     head: label(value.head),
     dirtyBaseline: value.dirtyBaseline === true,
@@ -988,6 +1012,7 @@ function baselineView(value, ctx) {
     preexistingPaths: pathList(value.preexistingPaths, ctx, 'baseline.preexistingPaths'),
     statusTruncated: value.statusTruncated === true,
     statusFormat: label(value.statusFormat),
+    ...(contentDigest === null ? {} : { contentDigest }),
     capturedAt: time(value.capturedAt),
   };
 }
@@ -1037,6 +1062,19 @@ function diffView(value, ctx) {
     patchBytes: count(value.patchBytes),
     capturedAt: time(value.capturedAt),
     error: errorView(value.error, ctx),
+    ...(isPlainObject(value.candidate) && hexDigest(value.candidate.digest) ? {
+      candidate: { digest: hexDigest(value.candidate.digest), syncDigest: hexDigest(value.candidate.syncDigest) },
+    } : {}),
+    ...Object.fromEntries(['incremental', 'cumulative'].flatMap((kind) => {
+      const evidence = value[kind];
+      if (evidence?.status === 'unavailable') return [[kind, { status: 'unavailable',
+        ...(evidence.reason === 'initial-snapshot-not-retained' ? { reason: evidence.reason } : {}),
+      }]];
+      if (evidence?.status !== 'captured') return [];
+      return [[kind, { status: 'captured', before: hexDigest(evidence.before), after: hexDigest(evidence.after),
+        headChanged: evidence.headChanged === true, fileCount: count(evidence.fileCount),
+        files: pathList(evidence.files, ctx, `diff.${kind}.files`), truncated: evidence.truncated === true }]];
+    })),
   };
 }
 
@@ -1048,17 +1086,81 @@ function diffView(value, ctx) {
  *   and the Workspace id the run was grouped in. It never carries the session id,
  *   so a restart cannot resume a conversation from this file.
  */
+function verificationView(value) {
+  if (!isPlainObject(value)) return undefined;
+  const status = knownValue(value.status, ['passed', 'not-applicable', 'untested', 'stale', 'failed', 'blocked']);
+  if (status === null) return undefined;
+  const hostVerification = hostVerificationView(value.hostVerification);
+  return {
+    status,
+    editsObserved: count(value.editsObserved) ?? 0,
+    testRuns: count(value.testRuns) ?? 0,
+    lastTestExitCode: Number.isSafeInteger(value.lastTestExitCode) ? value.lastTestExitCode : null,
+    gateRetries: count(value.gateRetries) ?? 0,
+    ...(hexDigest(value.snapshot) ? { snapshot: hexDigest(value.snapshot) } : {}),
+    ...(hexDigest(value.reverifyPlan) ? { reverifyPlan: hexDigest(value.reverifyPlan) } : {}),
+    ...(hexDigest(value.registeredPlanDigest) ? { registeredPlanDigest: hexDigest(value.registeredPlanDigest) } : {}),
+    ...(value.source === 'host' || value.source === 'native' ? { source: value.source } : {}),
+    ...(hostVerification ? { hostVerification } : {}),
+    ...(Array.isArray(value.checks) ? { checks: verificationChecksView(value.checks) } : {}),
+    ...(Array.isArray(value.nativeChecks) ? { nativeChecks: verificationChecksView(value.nativeChecks) } : {}),
+  };
+}
+
+function hostVerificationView(value) {
+  if (!hexDigest(value?.planDigest) || !hexDigest(value?.configurationDigest)) return null;
+  try {
+    const plan = normalizeVerificationPlan(value.plan);
+    return plan ? { plan, planDigest: value.planDigest, configurationDigest: value.configurationDigest } : null;
+  } catch {
+    return null;
+  }
+}
+
+function verificationChecksView(checks) {
+  return checks.slice(0, 5).map((check) => ({
+    command: diagnostic(check?.command ?? '', 300), cwd: path(check?.cwd),
+    ...(['host', 'native'].includes(check?.source) ? { source: check.source } : {}),
+    status: knownValue(check?.status, ['passed', 'failed', 'blocked', 'timed-out']),
+    exitCode: Number.isSafeInteger(check?.exitCode) ? check.exitCode : null,
+    passed: count(check?.passed), skipped: count(check?.skipped),
+    ...(count(check?.failed) !== null ? { failed: count(check.failed) } : {}),
+    total: count(check?.total), countSource: knownValue(check?.countSource, ['node-test', 'pytest']),
+    ...(hexDigest(check?.environmentDigest) ? { environmentDigest: hexDigest(check.environmentDigest) } : {}),
+    ...(hexDigest(check?.inputsDigest) ? { inputsDigest: hexDigest(check.inputsDigest),
+      inputs: Array.isArray(check.inputs) ? check.inputs.slice(0, 16).map((value) => diagnostic(value, 180)) : [],
+      unrelatedPaths: Array.isArray(check.unrelatedPaths) ? check.unrelatedPaths.slice(0, 16).map((value) => diagnostic(value, 180)) : [],
+    } : {}),
+    ...(Array.isArray(check?.argv) ? { argv: check.argv.slice(0, 24).map((value) => diagnostic(value, 200)) } : {}),
+    ...(typeof check?.blockReason === 'string' && /^[a-z-]{1,40}$/u.test(check.blockReason) ? { blockReason: check.blockReason } : {}),
+    ...(count(check?.minPassed) === null ? {} : { minPassed: count(check.minPassed) }),
+    ...(count(check?.maxSkipped) === null ? {} : { maxSkipped: count(check.maxSkipped) }),
+    ...(check?.failureReason === 'test-count-mismatch' ? { failureReason: check.failureReason } : {}),
+    ...(['full', 'partial', 'unconfirmed'].includes(check?.sandboxEnforcement) ? { sandboxEnforcement: check.sandboxEnforcement } : {}),
+    ...(check?.diagnostic ? { diagnostic: diagnostic(check.diagnostic, 300) } : {}),
+  }));
+}
+
 function executionView(value, ctx) {
   if (!isPlainObject(value)) return null;
+  const verification = verificationView(value.verification);
+  const handoff = normalizeHandoffRecord(value.handoff);
+  const observedFailures = normalizeObservedFailures(value.observedFailures);
   return {
     workspacePath: path(value.workspacePath),
     outcome: label(value.outcome),
     text: text(value.text, ctx, 'execution.text'),
+    ...(typeof value.finalText === 'string' && value.finalText !== ''
+      ? { finalText: text(value.finalText, ctx, 'execution.finalText') }
+      : {}),
+    ...(handoff === undefined ? {} : { handoff }),
+    ...(observedFailures === undefined ? {} : { observedFailures }),
     reasoningOnly: value.reasoningOnly === true,
     textTruncated: value.textTruncated === true,
     usage: usageView(value.usage),
     turnEnd: isPlainObject(value.turnEnd) ? { reason: label(value.turnEnd.reason) } : null,
     conversation: conversationView(value.conversation),
+    ...(verification === undefined ? {} : { verification }),
     cancelCause: label(value.cancelCause),
     error: typeof value.error === 'string'
       ? text(value.error, ctx, 'execution.error', MAX_MESSAGE_CHARS)
@@ -1110,6 +1212,7 @@ function usageView(value) {
   if (delta !== null) setOwn(out, 'delta', delta);
   const cumulative = usageCounters(value.cumulative);
   if (cumulative !== null) setOwn(out, 'cumulative', cumulative);
+  if (typeof value.cumulativeComplete === 'boolean') setOwn(out, 'cumulativeComplete', value.cumulativeComplete);
   return out;
 }
 
@@ -1160,6 +1263,12 @@ function permissionEntryView(value, ctx, field) {
     // The asker's own claim, still labelled as one.
     reason: label(value.reason),
     reasonSource: label(value.reasonSource),
+    ...(knownValue(value.standingSandboxMode, ['workspace-write', 'danger-full-access']) !== null
+      ? { standingSandboxMode: value.standingSandboxMode } : {}),
+    ...(knownValue(value.requestSource, ['native-sandbox-escalation', 'native-auto-review-denial', 'unknown']) !== null
+      ? { requestSource: value.requestSource } : {}),
+    ...(knownValue(value.automaticApprovalBlock, ['task-budget', 'repeated-without-progress', 'inputs-unconfirmed']) !== null
+      ? { automaticApprovalBlock: value.automaticApprovalBlock } : {}),
     requestedAccess: { kind: label(access.kind), mode: label(access.mode) },
     argumentKeys: stringList(value.argumentKeys, ctx, `${field}.argumentKeys`),
     // The redacted, bounded rendering of the real arguments. Already redacted by the
@@ -1261,6 +1370,15 @@ function permissionView(value, ctx) {
       .slice(-MAX_PERMISSION_EVIDENCE)
       .map((entry, index) => permissionEntryView(entry, ctx, `permission.evidence[${index}]`))
       .filter((entry) => entry !== null),
+    ...(isPlainObject(value.summary) ? {
+      summary: {
+        policyAllowed: count(value.summary.policyAllowed),
+        policyRejected: count(value.summary.policyRejected),
+        taskCommandReused: count(value.summary.taskCommandReused),
+        commanderDecided: count(value.summary.commanderDecided),
+        activeTaskCommandGrants: count(value.summary.activeTaskCommandGrants),
+      },
+    } : {}),
     pausedExecutionMs: count(value.pausedExecutionMs),
     standingSandboxMode: label(value.standingSandboxMode),
     grantScope: label(value.grantScope),
@@ -1904,6 +2022,11 @@ function path(value, ctx = null, field = '') {
  */
 function digest(value) {
   return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/u.test(value) ? value : null;
+}
+
+/** Delivery and check hashes are emitted as bare SHA-256 hex strings. */
+function hexDigest(value) {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value) ? value : null;
 }
 
 /**

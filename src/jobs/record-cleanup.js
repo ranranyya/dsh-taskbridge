@@ -1,11 +1,10 @@
 import { buildTaskTree } from './task-tree.js';
 import { HISTORY_CODES, HISTORY_DELETE_MAX_TASKS } from './history.js';
-import { sessionPathKey } from '../runtime/session-placement.js';
 
 export const MAX_CLEANUP_CHAINS = 100;
 const FINISHED = new Set(['awaiting-host-review', 'failed', 'cancelled', 'interrupted']);
-const ALLOWED_CLEANUP_KEYS = new Set(['chains', 'confirm', 'archiveSessions', 'removeWorktrees', 'cleanPlans']);
-const ALLOWED_ORPHAN_KEYS = new Set(['confirm', 'archiveSessions', 'removeWorktrees']);
+const ALLOWED_CLEANUP_KEYS = new Set(['chains', 'confirm', 'archiveSessions', 'cleanPlans']);
+const ALLOWED_ORPHAN_KEYS = new Set(['confirm', 'archiveSessions']);
 
 export const CLEANUP_CODES = Object.freeze({
   invalid: 'CLEANUP_INVALID',
@@ -47,7 +46,7 @@ export function validateCleanupRequest(body) {
     invalid('expected only chains and explicit confirmation');
   }
   if (body.confirm !== true) invalid('cleanup requires explicit confirmation', { field: 'confirm' });
-  for (const flag of ['archiveSessions', 'removeWorktrees', 'cleanPlans']) {
+  for (const flag of ['archiveSessions', 'cleanPlans']) {
     if (body[flag] !== undefined && typeof body[flag] !== 'boolean') {
       invalid(`${flag} must be a boolean`, { field: flag });
     }
@@ -75,7 +74,6 @@ export function validateCleanupRequest(body) {
     chains,
     options: {
       archiveSessions: body.archiveSessions === true,
-      removeWorktrees: body.removeWorktrees === true,
       cleanPlans: body.cleanPlans === true,
     },
   };
@@ -97,7 +95,6 @@ function cleanupContext(engine, archived, plans) {
   const tasks = new Map([...archivedById, ...liveById]);
   const continuations = new Map();
   const taskChildren = new Map();
-  const liveReuseChildren = new Map();
   const planParents = new Set(plans.map((node) => node.parentNodeId));
   const remember = (map, parent, child) => {
     if (typeof parent !== 'string' || parent === '' || parent === child) return;
@@ -109,15 +106,10 @@ function cleanupContext(engine, archived, plans) {
     remember(taskChildren, row.parentNodeId, row.taskId);
     remember(taskChildren, row.planNodeId, row.taskId);
   }
-  for (const row of tasks.values()) {
-    if (!FINISHED.has(row.state)) {
-      remember(liveReuseChildren, row.reuseWorktreeFromTaskId, row.taskId);
-    }
-  }
   const tree = buildTaskTree({ planNodes: plans, tasks: [...tasks.values()] });
   const byChain = new Map();
   for (const root of tree.roots) collectChains(root, byChain);
-  return { byChain, liveById, archivedById, continuations, taskChildren, liveReuseChildren, planParents, engine };
+  return { byChain, liveById, archivedById, continuations, taskChildren, planParents, engine };
 }
 
 function blockersFor(chain, context) {
@@ -136,9 +128,6 @@ function blockersFor(chain, context) {
       if (!members.has(child)) blockers.add(CLEANUP_CODES.nextRound);
     }
     for (const child of context.taskChildren.get(taskId) ?? []) {
-      if (!members.has(child)) blockers.add(CLEANUP_CODES.hierarchyChildren);
-    }
-    for (const child of context.liveReuseChildren.get(taskId) ?? []) {
       if (!members.has(child)) blockers.add(CLEANUP_CODES.hierarchyChildren);
     }
     if (context.planParents.has(taskId)) blockers.add(CLEANUP_CODES.planChildren);
@@ -219,13 +208,13 @@ export async function runCleanup(deps, body) {
     throw new CleanupError(code, 'the task records could not be removed', { deleted: 0 });
   }
 
-  const hasLinkedCleanup = options.archiveSessions || options.removeWorktrees || options.cleanPlans;
+  const hasLinkedCleanup = options.archiveSessions || options.cleanPlans;
   if (!hasLinkedCleanup) {
     return {
       chains: chains.length,
       tasks: result.deletedTaskIds.length,
       ...result,
-      retained: { sessions: true, workspaces: true, worktrees: true, sourceFiles: true, plans: true },
+      retained: { sessions: true, workspaces: true, sourceFiles: true, plans: true },
     };
   }
 
@@ -243,8 +232,7 @@ export async function runCleanup(deps, body) {
     ...result,
     retained: {
       sessions: !options.archiveSessions,
-      workspaces: !options.removeWorktrees,
-      worktrees: !options.removeWorktrees,
+      workspaces: true,
       sourceFiles: true,
       plans: !options.cleanPlans,
     },
@@ -260,31 +248,6 @@ function firstNonEmpty(...values) {
 }
 
 function extractTaskFacts(row, sessionRow = null) {
-  const isolation = firstNonEmpty(
-    row?.isolation,
-    row?.effective?.worker?.isolation,
-    sessionRow?.isolation,
-  );
-  const sourcePath = firstNonEmpty(
-    sessionRow?.sourcePath,
-    row?.sourcePath,
-    row?.execution?.sourcePath,
-    row?.conversation?.sourcePath,
-  );
-  const executionPath = firstNonEmpty(
-    sessionRow?.executionPath,
-    row?.executionWorkspacePath,
-    row?.worktree?.workspacePath,
-    row?.execution?.workspacePath,
-    row?.workspacePath,
-  );
-  const workspaceId = firstNonEmpty(
-    sessionRow?.workspaceId,
-    row?.workspaceId,
-    row?.execution?.workspaceId,
-    row?.execution?.conversation?.workspaceId,
-    row?.conversation?.workspaceId,
-  );
   const sessionId = firstNonEmpty(
     sessionRow?.sessionId,
     row?.sessionId,
@@ -293,11 +256,6 @@ function extractTaskFacts(row, sessionRow = null) {
     row?.conversation?.sessionId,
   );
   return {
-    taskId: firstNonEmpty(row?.taskId, sessionRow?.taskId),
-    isolation,
-    sourcePath,
-    executionPath,
-    workspaceId,
     sessionId,
     planNodeId: firstNonEmpty(row?.planNodeId),
     parentNodeId: firstNonEmpty(row?.parentNodeId),
@@ -312,7 +270,7 @@ function resolveController(serviceOrAccessor) {
   return serviceOrAccessor;
 }
 
-async function tryArchiveHostSession(deps, sessionId) {
+export async function tryArchiveHostSession(deps, sessionId) {
   const ws = resolveController(deps?.workspaces);
   if (typeof ws?.archiveSession === 'function') {
     try {
@@ -339,60 +297,24 @@ async function tryArchiveHostSession(deps, sessionId) {
   return false;
 }
 
-async function tryDeleteHostWorkspace(deps, workspaceId) {
-  const ws = resolveController(deps?.workspaces);
-  if (typeof ws?.delete === 'function') {
-    try {
-      await ws.delete(workspaceId);
-      return true;
-    } catch {
-      try {
-        await ws.delete({ workspaceId });
-        return true;
-      } catch {
-        // Ignore
-      }
-    }
-  }
-  return false;
-}
-
-function collectReservedReuseRefs(rows, knownRowsById, sessionByTask, engine) {
-  const paths = [];
+function collectReservedContinuationRefs(rows, knownRowsById, sessionByTask, engine) {
   const sessionIds = [];
-  const workspaceIds = [];
   const upstreamTaskIds = new Set();
-  if (typeof engine?.reservedWorktreePathsForCleanup === 'function') {
-    for (const candidate of engine.reservedWorktreePathsForCleanup()) {
-      if (typeof candidate === 'string' && candidate.trim() !== '') paths.push(candidate.trim());
-    }
-  }
   if (typeof engine?.reservedContinuationRefsForCleanup === 'function') {
     const refs = engine.reservedContinuationRefsForCleanup();
     for (const id of Array.isArray(refs?.sessionIds) ? refs.sessionIds : []) {
       if (typeof id === 'string' && id.trim() !== '') sessionIds.push(id.trim());
     }
-    for (const id of Array.isArray(refs?.workspaceIds) ? refs.workspaceIds : []) {
-      if (typeof id === 'string' && id.trim() !== '') workspaceIds.push(id.trim());
-    }
   }
   for (const row of rows) {
     if (FINISHED.has(row?.state)) continue;
-    const reuseId = firstNonEmpty(row?.reuseWorktreeFromTaskId);
     const contId = firstNonEmpty(row?.continueFromTaskId);
-    const upstreamId = firstNonEmpty(reuseId, contId);
-    if (upstreamId === null) continue;
-    upstreamTaskIds.add(upstreamId);
-    const upstreamFacts = extractTaskFacts(knownRowsById.get(upstreamId) ?? null, sessionByTask.get(upstreamId) ?? null);
-    if (upstreamFacts.executionPath !== null) {
-      const execKey = sessionPathKey(upstreamFacts.executionPath);
-      const sourceKey = sessionPathKey(upstreamFacts.sourcePath);
-      if (execKey !== null && execKey !== sourceKey) paths.push(upstreamFacts.executionPath);
-    }
-    if (upstreamFacts.workspaceId !== null) workspaceIds.push(upstreamFacts.workspaceId);
-    if (contId !== null && upstreamFacts.sessionId !== null) sessionIds.push(upstreamFacts.sessionId);
+    if (contId === null) continue;
+    upstreamTaskIds.add(contId);
+    const upstreamFacts = extractTaskFacts(knownRowsById.get(contId) ?? null, sessionByTask.get(contId) ?? null);
+    if (upstreamFacts.sessionId !== null) sessionIds.push(upstreamFacts.sessionId);
   }
-  return { paths, sessionIds, workspaceIds, upstreamTaskIds };
+  return { sessionIds, upstreamTaskIds };
 }
 
 async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows, remainingRows, plans }) {
@@ -413,22 +335,12 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
   );
 
   const activeSessionIds = new Set();
-  const activeWorkspaceIds = new Set();
-  const activeExecKeys = new Set();
   for (const row of remainingRows) {
     const facts = extractTaskFacts(row, sessionByTask.get(row.taskId));
     if (facts.sessionId !== null) activeSessionIds.add(facts.sessionId);
-    if (facts.workspaceId !== null) activeWorkspaceIds.add(facts.workspaceId);
-    const execKey = sessionPathKey(facts.executionPath);
-    if (execKey !== null) activeExecKeys.add(execKey);
   }
-  const reservedLinked = collectReservedReuseRefs(remainingRows, knownRowsById, sessionByTask, deps?.engine);
+  const reservedLinked = collectReservedContinuationRefs(remainingRows, knownRowsById, sessionByTask, deps?.engine);
   for (const sid of reservedLinked.sessionIds) activeSessionIds.add(sid);
-  for (const wid of reservedLinked.workspaceIds) activeWorkspaceIds.add(wid);
-  for (const reservedPath of reservedLinked.paths) {
-    const reservedKey = sessionPathKey(reservedPath);
-    if (reservedKey !== null) activeExecKeys.add(reservedKey);
-  }
 
   const deletedFacts = deletedTaskIds.map((taskId) => {
     const row = deletedRows.find((item) => item?.taskId === taskId) ?? { taskId };
@@ -454,53 +366,6 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
     }
   }
 
-  const removedWorktreePaths = [];
-  const removedWorktreeSet = new Set();
-  const removedWorkspaceIds = [];
-  const removedWorkspaceSet = new Set();
-
-  if (options.removeWorktrees) {
-    for (const facts of deletedFacts) {
-      // Strictly operate ONLY on worktree-isolated tasks; never touch shared directories or shared workspaces.
-      if (facts.isolation !== 'worktree') continue;
-      const execKey = sessionPathKey(facts.executionPath);
-      const sourceKey = sessionPathKey(facts.sourcePath);
-      if (execKey === null || execKey === sourceKey || activeExecKeys.has(execKey)) continue;
-
-      let worktreeEligibleForWorkspaceRemoval = false;
-      if (typeof deps?.worktrees?.removeManagedTree === 'function') {
-        if (!removedWorktreeSet.has(execKey)) {
-          const outcome = await deps.worktrees.removeManagedTree({
-            taskId: facts.taskId,
-            sourcePath: facts.sourcePath,
-            workspacePath: facts.executionPath,
-          });
-          if (outcome.removed && outcome.workspacePath) {
-            removedWorktreeSet.add(execKey);
-            removedWorktreePaths.push(outcome.workspacePath);
-            worktreeEligibleForWorkspaceRemoval = true;
-          } else if (outcome.reason === 'already-absent') {
-            removedWorktreeSet.add(execKey);
-            worktreeEligibleForWorkspaceRemoval = true;
-          }
-        } else {
-          worktreeEligibleForWorkspaceRemoval = true;
-        }
-      }
-
-      if (
-        worktreeEligibleForWorkspaceRemoval
-        && facts.workspaceId !== null
-        && !activeWorkspaceIds.has(facts.workspaceId)
-        && !removedWorkspaceSet.has(facts.workspaceId)
-      ) {
-        removedWorkspaceSet.add(facts.workspaceId);
-        removedWorkspaceIds.push(facts.workspaceId);
-        await tryDeleteHostWorkspace(deps, facts.workspaceId);
-      }
-    }
-  }
-
   let removedPlanNodeIds = [];
   if (options.cleanPlans && typeof plans?.deleteEmptyAncestors === 'function') {
     const seedPlanIds = new Set();
@@ -521,8 +386,6 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
 
   return {
     archivedSessionIds,
-    removedWorktreePaths,
-    removedWorkspaceIds,
     removedPlanNodeIds,
   };
 }
@@ -532,26 +395,22 @@ export function validateOrphanCleanupRequest(body) {
     invalid('expected explicit confirmation for orphan cleanup');
   }
   if (body.confirm !== true) invalid('orphan cleanup requires explicit confirmation', { field: 'confirm' });
-  for (const flag of ['archiveSessions', 'removeWorktrees']) {
-    if (body[flag] !== undefined && typeof body[flag] !== 'boolean') {
-      invalid(`${flag} must be a boolean`, { field: flag });
-    }
+  if (body.archiveSessions !== undefined && typeof body.archiveSessions !== 'boolean') {
+    invalid('archiveSessions must be a boolean', { field: 'archiveSessions' });
   }
   return {
     archiveSessions: body.archiveSessions !== false,
-    removeWorktrees: body.removeWorktrees !== false,
   };
 }
 
 /**
- * Sweep residual worktrees and dispatched session identities whose task records
+ * Sweep residual dispatched session identities whose task records
  * were already deleted or rotated out of `history.json`.
  *
- * Strictly preserves any session, workspace or directory still referenced by a live
- * or retained historical task, and never touches a shared checkout or shared project
- * Workspace.
+ * Strictly preserves any session still referenced by a live or retained historical
+ * task, and never touches any workspace directory or source file.
  * @param {object} deps - runtime dependencies.
- * @param {object} body - `{ confirm: true, archiveSessions?: boolean, removeWorktrees?: boolean }`.
+ * @param {object} body - `{ confirm: true, archiveSessions?: boolean }`.
  * @returns {Promise<object>} sweep outcome.
  */
 export async function runOrphanCleanup(deps, body) {
@@ -581,11 +440,6 @@ export async function runOrphanCleanup(deps, body) {
   const sessionByTask = new Map(sessionRows.map((row) => [row.taskId, row]));
 
   const activeSessionIds = new Set();
-  const activeWorkspaceIds = new Set();
-  const activeExecKeys = new Set();
-  const activeExecPaths = [];
-  const knownSourcePaths = new Set();
-
   const knownRowsById = new Map(
     allExisting
       .filter((row) => typeof row?.taskId === 'string' && row.taskId !== '')
@@ -594,22 +448,9 @@ export async function runOrphanCleanup(deps, body) {
   for (const row of allExisting) {
     const facts = extractTaskFacts(row, sessionByTask.get(row.taskId));
     if (facts.sessionId !== null) activeSessionIds.add(facts.sessionId);
-    if (facts.workspaceId !== null) activeWorkspaceIds.add(facts.workspaceId);
-    if (facts.sourcePath !== null) knownSourcePaths.add(facts.sourcePath);
-    if (facts.executionPath !== null) {
-      activeExecPaths.push(facts.executionPath);
-      const key = sessionPathKey(facts.executionPath);
-      if (key !== null) activeExecKeys.add(key);
-    }
   }
-  const reservedOrphan = collectReservedReuseRefs(allExisting, knownRowsById, sessionByTask, deps?.engine);
+  const reservedOrphan = collectReservedContinuationRefs(allExisting, knownRowsById, sessionByTask, deps?.engine);
   for (const sid of reservedOrphan.sessionIds) activeSessionIds.add(sid);
-  for (const wid of reservedOrphan.workspaceIds) activeWorkspaceIds.add(wid);
-  for (const reservedPath of reservedOrphan.paths) {
-    activeExecPaths.push(reservedPath);
-    const key = sessionPathKey(reservedPath);
-    if (key !== null) activeExecKeys.add(key);
-  }
 
   const orphanRows = sessionRows.filter(
     (row) => typeof row?.taskId === 'string' && !existingTaskIds.has(row.taskId) && !reservedOrphan.upstreamTaskIds.has(row.taskId),
@@ -618,57 +459,14 @@ export async function runOrphanCleanup(deps, body) {
 
   const archivedSessionIds = [];
   const archivedSet = new Set();
-  const removedWorktreePaths = [];
-  const removedWorktreeSet = new Set();
-  const removedWorkspaceIds = [];
-  const removedWorkspaceSet = new Set();
 
   for (const row of orphanRows) {
     const facts = extractTaskFacts(null, row);
-    if (facts.sourcePath !== null) knownSourcePaths.add(facts.sourcePath);
-
     if (options.archiveSessions && facts.sessionId !== null) {
       if (!activeSessionIds.has(facts.sessionId) && !archivedSet.has(facts.sessionId)) {
         archivedSet.add(facts.sessionId);
         archivedSessionIds.push(facts.sessionId);
         await tryArchiveHostSession(deps, facts.sessionId);
-      }
-    }
-
-    if (options.removeWorktrees && facts.isolation === 'worktree') {
-      const execKey = sessionPathKey(facts.executionPath);
-      const sourceKey = sessionPathKey(facts.sourcePath);
-      if (execKey !== null && execKey !== sourceKey && !activeExecKeys.has(execKey)) {
-        let canRemoveWs = false;
-        if (typeof deps?.worktrees?.removeManagedTree === 'function') {
-          if (!removedWorktreeSet.has(execKey)) {
-            const wt = await deps.worktrees.removeManagedTree({
-              taskId: facts.taskId,
-              sourcePath: facts.sourcePath,
-              workspacePath: facts.executionPath,
-            });
-            if (wt.removed && wt.workspacePath) {
-              removedWorktreeSet.add(execKey);
-              removedWorktreePaths.push(wt.workspacePath);
-              canRemoveWs = true;
-            } else if (wt.reason === 'already-absent') {
-              removedWorktreeSet.add(execKey);
-              canRemoveWs = true;
-            }
-          } else {
-            canRemoveWs = true;
-          }
-        }
-        if (
-          canRemoveWs
-          && facts.workspaceId !== null
-          && !activeWorkspaceIds.has(facts.workspaceId)
-          && !removedWorkspaceSet.has(facts.workspaceId)
-        ) {
-          removedWorkspaceSet.add(facts.workspaceId);
-          removedWorkspaceIds.push(facts.workspaceId);
-          await tryDeleteHostWorkspace(deps, facts.workspaceId);
-        }
       }
     }
   }
@@ -683,30 +481,10 @@ export async function runOrphanCleanup(deps, body) {
     }
   }
 
-  if (options.removeWorktrees && typeof deps?.worktrees?.sweepOrphanTrees === 'function') {
-    try {
-      const swept = await deps.worktrees.sweepOrphanTrees({
-        activePaths: activeExecPaths,
-        sourcePaths: [...knownSourcePaths],
-      });
-      for (const wtPath of Array.isArray(swept?.removedWorktreePaths) ? swept.removedWorktreePaths : []) {
-        const key = sessionPathKey(wtPath);
-        if (key !== null && !removedWorktreeSet.has(key)) {
-          removedWorktreeSet.add(key);
-          removedWorktreePaths.push(wtPath);
-        }
-      }
-    } catch {
-      // Best-effort disk sweep.
-    }
-  }
-
   return {
     orphanSessionsForgotten: options.archiveSessions ? orphanTaskIds.length : 0,
     cleaned: {
       archivedSessionIds,
-      removedWorktreePaths,
-      removedWorkspaceIds,
     },
     retained: {
       sourceFiles: true,

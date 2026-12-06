@@ -40,7 +40,6 @@ import {
   placeSession,
   rememberSession,
   sameSessionPath,
-  sameWorktreeId,
   sessionPathKey,
 } from '../src/runtime/session-placement.js';
 import { ISOLATION_MODES } from '../src/config/defaults.js';
@@ -572,21 +571,7 @@ test('a continuation needs resolveAgent and says so when the build cannot resume
  * @param {Map<string, object>} trees - keyed by canonical tree path.
  * @returns {object} registry with `get`.
  */
-function fakeWorktreeRegistry(trees) {
-  const key = (path) => (typeof path === 'string' ? sessionPathKey(path) : null);
-  const byKey = new Map([...trees].map(([path, record]) => [key(path), record]));
-  return {
-    get(path) {
-      const record = byKey.get(key(path));
-      return record === undefined ? null : { ...record };
-    },
-  };
-}
-
-test('a worktree continuation runs in the parent tree and keeps its earlier changes there', async () => {
-  // The tree path is the execution path. Continuing there is what preserves the
-  // parent's uncommitted worker changes: preparing a fresh tree would start from a
-  // clean commit and hide them.
+test('a legacy worktree continuation is cleanly refused in shared-only mode', async () => {
   const fixture = await continuationFixture({
     row: {
       executionPath: TREE_A,
@@ -597,128 +582,16 @@ test('a worktree continuation runs in the parent tree and keeps its earlier chan
     },
   });
   try {
-    fixture.deps.worktrees = fakeWorktreeRegistry(new Map([[
-      TREE_A,
-      { taskId: 'task-parent', workspacePath: TREE_A, state: 'awaiting-host-review', worktreeId: 'task-parent' },
-    ]]));
-    const placement = await placeSession(fixture.deps, {
-      path: TREE_A,
-      continueFromTaskId: fixture.row.taskId,
-    });
-    assert.equal(placement.kind, PLACEMENT_KINDS.continuation);
-    assert.equal(placement.workspacePath, TREE_A, 'the follow-up runs in the parent tree');
-    assert.equal(placement.workspaceId, fixture.parentWorkspace, 'and in the Workspace the parent used');
-    // The tree is its own Workspace group (that is what an isolated run is filed
-    // under), so the follow-up neither resolves the source checkout nor creates a
-    // second tree: exactly one Workspace, keyed by the tree the parent used.
-    assert.deepEqual(
-      fixture.deps.workspaces.creates.map((request) => request.path),
-      [TREE_A, TREE_A],
-      'the parent Workspace plus the same tree path, and nothing else',
-    );
-    assert.equal(fixture.deps.workspaces.workspaces.size, 1, 'one Workspace, no second tree group');
-  } finally {
-    await fixture.store.dispose();
-    await cleanup(fixture.dir);
-  }
-});
-
-test('a worktree continuation whose tree was disposed is refused', async () => {
-  const fixture = await continuationFixture({
-    row: { executionPath: TREE_A, sourcePath: DIR_A, isolation: 'worktree', worktreeId: 'task-parent', worktreeState: 'disposed' },
-  });
-  try {
-    fixture.deps.worktrees = fakeWorktreeRegistry(new Map());
     await assert.rejects(
       () => placeSession(fixture.deps, { path: TREE_A, continueFromTaskId: fixture.row.taskId }),
       (error) => error instanceof SessionPlacementError
         && error.code === SESSION_CODES.continuationUnavailable
-        && error.details.reason === 'worktree disposed',
+        && error.details.reason === 'legacy worktree retired',
     );
   } finally {
     await fixture.store.dispose();
     await cleanup(fixture.dir);
   }
-});
-
-test('a worktree continuation whose tree is gone from the registry is refused', async () => {
-  const fixture = await continuationFixture({
-    row: { executionPath: TREE_A, sourcePath: DIR_A, isolation: 'worktree', worktreeId: 'task-parent' },
-  });
-  try {
-    fixture.deps.worktrees = fakeWorktreeRegistry(new Map());
-    await assert.rejects(
-      () => placeSession(fixture.deps, { path: TREE_A, continueFromTaskId: fixture.row.taskId }),
-      (error) => error instanceof SessionPlacementError
-        && error.code === SESSION_CODES.continuationUnavailable
-        && error.details.reason === 'tree not managed here',
-    );
-  } finally {
-    await fixture.store.dispose();
-    await cleanup(fixture.dir);
-  }
-});
-
-test('a worktree continuation that would land in another tree is refused', async () => {
-  const fixture = await continuationFixture({
-    row: { executionPath: TREE_A, sourcePath: DIR_A, isolation: 'worktree', worktreeId: 'task-parent' },
-  });
-  try {
-    fixture.deps.worktrees = fakeWorktreeRegistry(new Map([[
-      TREE_A,
-      { taskId: 'task-somebody-else', workspacePath: TREE_A, state: 'awaiting-host-review', worktreeId: 'task-somebody-else' },
-    ]]));
-    await assert.rejects(
-      () => placeSession(fixture.deps, { path: TREE_A, continueFromTaskId: fixture.row.taskId }),
-      (error) => error instanceof SessionPlacementError
-        && error.code === SESSION_CODES.continuationUnavailable
-        && error.details.reason === 'worktree identity mismatch',
-    );
-  } finally {
-    await fixture.store.dispose();
-    await cleanup(fixture.dir);
-  }
-});
-
-test('a worktree continuation without a recorded tree identity is refused', async () => {
-  const fixture = await continuationFixture({
-    row: { executionPath: TREE_A, sourcePath: DIR_A, isolation: 'worktree' },
-  });
-  try {
-    await assert.rejects(
-      () => placeSession(fixture.deps, { path: TREE_A, continueFromTaskId: fixture.row.taskId }),
-      (error) => error instanceof SessionPlacementError
-        && error.code === SESSION_CODES.continuationUnavailable
-        && error.details.reason === 'no recorded worktree identity',
-    );
-  } finally {
-    await fixture.store.dispose();
-    await cleanup(fixture.dir);
-  }
-});
-
-test('a worktree continuation on a harness with no tree registry is refused', async () => {
-  const fixture = await continuationFixture({
-    row: { executionPath: TREE_A, sourcePath: DIR_A, isolation: 'worktree', worktreeId: 'task-parent' },
-  });
-  try {
-    await assert.rejects(
-      () => placeSession(fixture.deps, { path: TREE_A, continueFromTaskId: fixture.row.taskId }),
-      (error) => error instanceof SessionPlacementError
-        && error.code === SESSION_CODES.continuationUnavailable
-        && error.details.reason === 'no worktree registry',
-    );
-  } finally {
-    await fixture.store.dispose();
-    await cleanup(fixture.dir);
-  }
-});
-
-test('two worktree ids name one tree only when they match', () => {
-  assert.equal(sameWorktreeId('task-a', 'task-a'), true);
-  assert.equal(sameWorktreeId('task-a', 'task-b'), false);
-  assert.equal(sameWorktreeId(null, 'task-a'), false);
-  if (process.platform === 'win32') assert.equal(sameWorktreeId('TASK-A', 'task-a'), true);
 });
 
 // --- Ownership and disposal --------------------------------------------------

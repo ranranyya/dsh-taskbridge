@@ -219,7 +219,7 @@ function taskRecord(overrides = {}) {
  * host does (it validates and stores exactly that document); an answer that disagreed
  * with the sent value would make "saved" a lie.
  * @param {object} [options] - `settings`, `tasks`, `getTask`, `putSettings`.
- * @returns {object} `{ store, puts }`.
+ * @returns {object} `{ store, puts, executionPuts }`.
  */
 async function makeStore(options = {}) {
   const { client } = await loadClient();
@@ -228,6 +228,7 @@ async function makeStore(options = {}) {
   // built page renders, not a re-implementation.
   const apiModule = await import('../src/client/api.js');
   const puts = [];
+  const executionPuts = [];
   const api = {
     async getStatus() { return { ok: true }; },
     async getSettings() { return { ok: true, settings: options.settings ?? hostSettings() }; },
@@ -238,14 +239,21 @@ async function makeStore(options = {}) {
     async getTask(taskId) {
       return await (options.getTask ?? (async () => ({ ok: true, task: taskRecord() })))(taskId);
     },
+    verifyOnHost: options.verifyOnHost,
     async putSettings(document) {
       puts.push(document);
       if (typeof options.putSettings === 'function') return await options.putSettings(document);
       return { ok: true, settings: document };
     },
+    async putExecution(update) {
+      executionPuts.push(update);
+      const settings = puts.at(-1) ?? options.settings ?? hostSettings();
+      const execution = { ...apiModule.executionOf(settings), ...update };
+      return { ok: true, execution, settings: { ...settings, execution } };
+    },
   };
   const store = apiModule.createStore({ api, saveDebounceMs: 5 });
-  return { store, puts, client };
+  return { store, puts, executionPuts, client };
 }
 
 /** Render the real page into the jsdom root and return a query helper. */
@@ -352,6 +360,60 @@ test('DOM: clicking 详情 shows the detail ABOVE the list, focuses and scrolls 
     await page.unmount();
     store.dispose();
   } finally {
+    dom.restore();
+  }
+});
+
+test('DOM: the operator confirms the shown host-verification candidate and sees the resulting receipt', async () => {
+  const dom = installDom();
+  const candidate = 'a'.repeat(64);
+  const check = { command: 'node --test value.test.cjs', cwd: '.', status: 'blocked', exitCode: null };
+  const pending = taskRecord({
+    state: 'awaiting-host-verification',
+    phase: 'awaiting-host-verification',
+    executionWorkspacePath: 'E:\\fixtures\\repo',
+    diff: { candidate: { digest: candidate } },
+    execution: { verification: { status: 'blocked', checks: [check],
+      hostVerification: { plan: [{ argv: ['node', '--test', 'value.test.cjs'], cwd: '.' }] } } },
+  });
+  const passed = { ...check, status: 'passed', exitCode: 0, passed: 1 };
+  let current = pending;
+  const calls = [];
+  const { store } = await makeStore({
+    listTasks: async () => ({ ok: true, tasks: [current] }),
+    getTask: async () => ({ ok: true, task: current }),
+    async verifyOnHost(taskId, requestedCandidate) {
+      calls.push([taskId, requestedCandidate]);
+      current = { ...pending, state: 'awaiting-host-review', phase: 'awaiting-host-review',
+        execution: { verification: { status: 'passed', source: 'host', checks: [passed] } } };
+      return { ok: true, status: 'passed' };
+    },
+  });
+  let page;
+  try {
+    page = await renderPage(store);
+    await page.openTab('任务记录');
+    await page.act(async () => {
+      page.clickText('详情');
+      await page.settle();
+    });
+    const selector = '[data-dshdg-host-verification]';
+    const before = page.root.querySelector(selector);
+    assert.ok(before);
+    assert.match(before.textContent, /\["node","--test","value\.test\.cjs"\]/u);
+    assert.ok(before.textContent.includes(candidate));
+    assert.deepEqual(calls, []);
+    await page.act(async () => {
+      page.clickText('确认运行宿主复验', before);
+      await page.settle();
+    });
+    assert.deepEqual(calls, [['task-1', candidate]]);
+    const after = page.root.querySelector(selector);
+    assert.match(after.textContent, /通过 1 项/u);
+    assert.equal(after.querySelector('button'), null);
+  } finally {
+    await page?.unmount();
+    store.dispose();
     dom.restore();
   }
 });
@@ -580,7 +642,7 @@ test('DOM: a refused detail read is visible instead of a silent no-op', async ()
 test('DOM: an execution select saves immediately and a text field debounces without a manual save button', async () => {
   const dom = installDom();
   try {
-    const { store, puts } = await makeStore();
+    const { store, puts, executionPuts } = await makeStore();
     const page = await renderPage(store);
 
     // The old manual save controls are gone.
@@ -597,14 +659,16 @@ test('DOM: an execution select saves immediately and a text field debounces with
     await page.openTab('执行设置');
     const isolation = page.root.querySelector('#dshdg-worker-isolation');
     assert.ok(isolation);
+    assert.match(isolation.textContent, /共享工作区/u, 'workspace mode is fixed to shared');
+    const teamsToggle = page.root.querySelector('#dshdg-agent-teams-default');
+    assert.ok(teamsToggle);
     await page.act(async () => {
-      isolation.value = isolation.value === 'shared' ? 'worktree' : 'shared';
-      isolation.dispatchEvent(new globalThis.Event('change', { bubbles: true }));
+      teamsToggle.click();
       await page.settle();
     });
     await page.settle();
-    assert.equal(puts.length, 1, 'the select triggered exactly one whole-document PUT');
-    assert.equal(puts[0].worker.isolation, isolation.value);
+    assert.equal(puts.length, 1, 'the discrete control triggered exactly one whole-document PUT');
+    assert.equal(puts[0].execution.agentTeamsDefault, true);
     assert.equal(Object.hasOwn(puts[0], 'review'), false);
     assert.match(page.root.querySelector('[data-dshdg-autosave]').textContent, /已保存/u);
 
@@ -630,6 +694,18 @@ test('DOM: an execution select saves immediately and a text field debounces with
     assert.equal(puts.length, 2, 'the debounced pair produced one additional PUT');
     assert.equal(puts[1].worker.maxParallelism, 3, 'the PUT body is the latest value');
 
+    const autoApprovalToggle = page.root.querySelector('#dshdg-auto-approve-full-access');
+    assert.equal(autoApprovalToggle?.checked, true);
+    await page.act(async () => {
+      autoApprovalToggle.click();
+      await page.settle();
+    });
+    await page.settle();
+    assert.equal(puts.length, 2);
+    assert.deepEqual(executionPuts, [{ autoApproveFullAccess: false }]);
+    assert.deepEqual(store.getSnapshot().settings.execution, { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'danger-full-access' });
+    assert.equal(autoApprovalToggle.checked, false);
+
     await page.unmount();
     store.dispose();
   } finally {
@@ -640,7 +716,7 @@ test('DOM: an execution select saves immediately and a text field debounces with
 test('DOM: an invalid edit is reported in the status line and never sent', async () => {
   const dom = installDom();
   try {
-    const { store, puts } = await makeStore();
+    const { store, puts, executionPuts } = await makeStore();
     const page = await renderPage(store);
     await page.openTab('执行设置');
     // The parallelism field refuses an out-of-range value locally, so nothing is sent
@@ -657,6 +733,13 @@ test('DOM: an invalid edit is reported in the status line and never sent', async
     const status = page.root.querySelector('[data-dshdg-autosave]').textContent;
     assert.match(status, /未保存/u, 'the status line says it was not saved');
     assert.match(page.root.textContent, /上次有效配置仍然生效|最大并发/u, 'and it names the reason / last valid config');
+
+    await page.act(async () => {
+      page.root.querySelector('#dshdg-auto-approve-full-access').click();
+      await page.settle();
+    });
+    assert.deepEqual(executionPuts, [{ autoApproveFullAccess: false }]);
+    assert.equal(puts.length, 0, 'saving the approval preference leaves the invalid draft unsaved');
 
     await page.unmount();
     store.dispose();

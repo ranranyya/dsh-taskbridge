@@ -1,7 +1,7 @@
 {
   "name": "dsh-taskbridge",
-  "version": "1.9.5",
-  "description": "Let Codex and Antigravity focus on planning and review while DeepSeek Harness runs heavy coding and test loops in isolated Git worktrees — save 26%–52% flagship effective tokens with silent long waits, per-call approvals, and safe auto-sync back (Claude Code planned for 2.0).",
+  "version": "1.9.6",
+  "description": "Let Codex and Antigravity focus on planning and code review while DeepSeek Harness handles heavy coding and test loops directly in your Git repository — saves 65%–75% in host model costs with zero-polling waits, per-project permission controls, delivery verification, and multi-stage runs (Claude Code planned for 2.0).",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -36,9 +36,11 @@
     "dsh-delegate-mcp": "bin/dsh-delegate-mcp.js",
     "dsh-delegate-codex-agent": "bin/dsh-delegate-codex-agent.js",
     "dsh-delegate-control": "bin/dsh-delegate-control.js",
+    "dsh-delegate-wait": "bin/dsh-delegate-wait.js",
     "dsh-taskbridge-mcp": "bin/dsh-delegate-mcp.js",
     "dsh-taskbridge-codex-agent": "bin/dsh-delegate-codex-agent.js",
-    "dsh-taskbridge-control": "bin/dsh-delegate-control.js"
+    "dsh-taskbridge-control": "bin/dsh-delegate-control.js",
+    "dsh-taskbridge-wait": "bin/dsh-delegate-wait.js"
   },
   "files": [
     "src/**/*.js",
@@ -51,11 +53,14 @@
     "bin/dsh-delegate-codex-agent.js",
     "bin/dsh-delegate-control.js",
     "bin/dsh-delegate-control.d.ts",
+    "bin/dsh-delegate-wait.js",
+    "bin/dsh-delegate-wait.d.ts",
     "integrations/README.md",
     "integrations/targets/codex/skills/dsh-taskbridge/SKILL.md",
     "integrations/targets/codex/skills/dsh-taskbridge/rules-reference-*.md",
     "integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md",
     "integrations/targets/antigravity/agents/dsh-taskbridge.md",
+    "integrations/targets/antigravity/workflows/taskbridge-review.py",
     "cordis.patch.yml",
     "README.md",
     "README.zh-CN.md",
@@ -66,20 +71,17 @@
     "docs/codex-integration.md",
     "docs/antigravity-integration.md",
     "docs/conversation-placement.md",
-    "docs/contracts-stage-b.md",
     "docs/redaction-contract.md",
     "docs/runtime-compatibility.md",
     "docs/silent-wait.md",
     "docs/worker-permissions.md",
     "docs/workspace-contract.md",
-    "docs/workspace-grouping.md",
     "icon.svg",
     "locale/*.json",
     "docs/INTRODUCTION.zh.md",
     "docs/INTRODUCTION.md",
     "docs/assets/taskbridge-workflow.zh.png",
     "docs/assets/taskbridge-workflow.en.svg",
-    "docs/taskdispatch-upgrade.md",
     "docs/claude-code.md",
     "docs/plugin-market.md",
     "docs/taskbridge-upgrade.md",
@@ -92,7 +94,8 @@
     "docs/releases/1.9.2.zh.md",
     "docs/releases/1.9.3.zh.md",
     "docs/releases/1.9.4.zh.md",
-    "docs/releases/1.9.5.zh.md"
+    "docs/releases/1.9.5.zh.md",
+    "docs/releases/1.9.6.zh.md"
   ],
   "dsh": {
     "manifestVersion": 1,
@@ -157,7 +160,6 @@
     "claude-code",
     "mcp",
     "mcp-server",
-    "git-worktree",
     "ai-coding",
     "delegation"
   ],

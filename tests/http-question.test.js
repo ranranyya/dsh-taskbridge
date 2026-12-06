@@ -19,7 +19,6 @@ import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-
 function planeWithQuestions(options = {}) {
   const seen = [];
   const engine = {
-    authorizationMode: options.mode ?? 'switch',
     posture() { return { authorized: options.authorized !== false }; },
     async decideQuestion(request) {
       seen.push(request);
@@ -73,6 +72,14 @@ async function post(handler, path, body, options = {}) {
 }
 
 const ANSWER = { taskId: 'task-1', requestId: 'question-task-1-1', answers: [{ id: 'q1', selected: ['yes'] }] };
+
+test('the loopback execution plane cannot invoke the operator host verifier', async () => {
+  const { handler, seen } = planeWithQuestions();
+  const result = await post(handler, '/tasks/verify-on-host', { taskId: 'task-1', candidate: 'a'.repeat(64) });
+  assert.equal(result.status, 404);
+  assert.equal(result.body.error.code, 'EXECUTION_ROUTE_UNKNOWN');
+  assert.deepEqual(seen, []);
+});
 
 test('the question route forwards the authenticated connection identity, not the body\'s', async () => {
   const { handler, seen } = planeWithQuestions();

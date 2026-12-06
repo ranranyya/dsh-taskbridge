@@ -282,7 +282,6 @@ export function cleanupRequest(selection, candidates, options = {}) {
   }
   const body = { chains };
   if (options?.archiveSessions === true) body.archiveSessions = true;
-  if (options?.removeWorktrees === true) body.removeWorktrees = true;
   if (options?.cleanPlans === true) body.cleanPlans = true;
   return { body, problems: [] };
 }
@@ -330,8 +329,6 @@ export function describeCleanupOutcome(outcome) {
   const hasLinkedOption = cleaned !== null
     || (retained !== null && (
       retained.sessions === false
-      || retained.worktrees === false
-      || retained.workspaces === false
       || retained.plans === false
     ));
   if (!hasLinkedOption) {
@@ -339,23 +336,19 @@ export function describeCleanupOutcome(outcome) {
       + 'DSH 会话、工作区与源文件均未删除。';
   }
   const archivedCount = Array.isArray(cleaned?.archivedSessionIds) ? cleaned.archivedSessionIds.length : 0;
-  const worktreeCount = Array.isArray(cleaned?.removedWorktreePaths) ? cleaned.removedWorktreePaths.length : 0;
-  const workspaceCount = Array.isArray(cleaned?.removedWorkspaceIds) ? cleaned.removedWorkspaceIds.length : 0;
   const planCount = Array.isArray(cleaned?.removedPlanNodeIds) ? cleaned.removedPlanNodeIds.length : 0;
   const extras = [];
   if (archivedCount > 0) extras.push(`归档 ${archivedCount} 个派工对话`);
-  if (worktreeCount > 0) extras.push(`清理 ${worktreeCount} 个隔离工作树`);
-  if (workspaceCount > 0) extras.push(`移除 ${workspaceCount} 个临时工作区`);
   if (planCount > 0) extras.push(`清理 ${planCount} 个空规划节点`);
   const linkedClause = extras.length > 0
     ? `同步${extras.join('、')}；`
-    : '无额外需归档的派工对话或隔离工作树；';
+    : '无额外需归档的派工对话或空规划节点；';
   return `已永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录与审查意见；`
     + `${linkedClause}主项目源文件与共享工作区均未删除。`;
 }
 
 /**
- * Plain-Chinese description of one completed orphan worktree/session sweep.
+ * Plain-Chinese description of one completed orphan session sweep.
  * @param {object | null} outcome - the host's orphan cleanup body.
  * @returns {string} summary sentence.
  */
@@ -363,36 +356,30 @@ export function describeOrphanCleanupOutcome(outcome) {
   if (outcome === null || typeof outcome !== 'object') return '';
   const cleaned = outcome.cleaned ?? {};
   const archivedCount = Array.isArray(cleaned.archivedSessionIds) ? cleaned.archivedSessionIds.length : 0;
-  const worktreeCount = Array.isArray(cleaned.removedWorktreePaths) ? cleaned.removedWorktreePaths.length : 0;
-  const workspaceCount = Array.isArray(cleaned.removedWorkspaceIds) ? cleaned.removedWorkspaceIds.length : 0;
   const forgottenCount = Number.isFinite(outcome.orphanSessionsForgotten) ? outcome.orphanSessionsForgotten : 0;
-  if (archivedCount === 0 && worktreeCount === 0 && workspaceCount === 0 && forgottenCount === 0) {
-    return '未发现残留的隔离工作树或已删记录的派工对话；主项目源文件与共享工作区均未改动。';
+  if (archivedCount === 0 && forgottenCount === 0) {
+    return '未发现已删记录的残留派工对话；主项目源文件与共享工作区均未改动。';
   }
   const parts = [];
   if (archivedCount > 0) parts.push(`归档 ${archivedCount} 个已删记录的派工对话`);
   else if (forgottenCount > 0) parts.push(`清理 ${forgottenCount} 条残留会话映射`);
-  if (worktreeCount > 0) parts.push(`清理 ${worktreeCount} 个残留隔离工作树`);
-  if (workspaceCount > 0) parts.push(`移除 ${workspaceCount} 个临时工作区`);
   return `已完成残留清理：${parts.join('、')}；主项目源文件与共享工作区均未删除。`;
 }
 
 /**
  * Build the confirmation dialog text before deletion is executed.
  * @param {{ chains: number, rounds: number }} summary - selection counts.
- * @param {{ archiveSessions?: boolean, removeWorktrees?: boolean, cleanPlans?: boolean }} [options] - linked cleanup choices.
+ * @param {{ archiveSessions?: boolean, cleanPlans?: boolean }} [options] - linked cleanup choices.
  * @returns {string} confirmation sentence.
  */
 export function cleanupConfirmText(summary, options = {}) {
   const archiveSessions = options?.archiveSessions === true;
-  const removeWorktrees = options?.removeWorktrees === true;
   const cleanPlans = options?.cleanPlans === true;
-  if (!archiveSessions && !removeWorktrees && !cleanPlans) {
+  if (!archiveSessions && !cleanPlans) {
     return `确认永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录及审查意见？删除后无法按任务编号查询或续接。DSH 会话、工作区与源文件不会被删除。`;
   }
   const linked = [];
   if (archiveSessions) linked.push('归档对应的 DSH 派工对话（不影响你自己的普通对话）');
-  if (removeWorktrees) linked.push('删除隔离任务的工作树目录与临时工作区（共享工作区绝不删除）');
   if (cleanPlans) linked.push('清理已无关联任务的空规划节点');
   return `确认永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录及审查意见，并同时${linked.join('、')}？删除后无法按任务编号查询或续接；主项目源文件与共享工作区不会被删除。`;
 }

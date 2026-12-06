@@ -57,7 +57,7 @@ credentials, registry, startup entries or live host registrations.
    - is **not** an automatic allow-all rule, an LLM/API reviewer, or a
      human-click workflow. The current commander decides; there is no second
      model in the loop and no required click;
-   - leaves the worker's standing sandbox mode at `workspace-write` for the whole
+   - preserves the Worker sandbox mode frozen at admission for the whole
      run and never writes `danger-full-access` into a Session;
    - is **not part of the native worker's preset tool surface**, so the worker's model is
      never handed it. That is a *tool-surface restriction*, **not** a hard boundary
