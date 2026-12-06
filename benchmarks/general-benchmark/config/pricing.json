@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 3,
+  "description": "Host-side USD API billing & baseline comparison config (commander + auxiliary host subagents only; excludes DSH worker).",
+  "pricingUpdatedAt": "2026-12-06",
+  "pricingUnit": "USD per 1M tokens (standard paid tier)",
+  "pricingSources": {
+    "google": "https://ai.google.dev/ (Gemini API standard paid tier)",
+    "openai": "https://developers.openai.com/api/docs/pricing?latest-pricing=standard (OpenAI API Standard Tier)"
+  },
+  "modelRates": {
+    "gemini-4-argon": { "label": "Gemini 4 Argon", "uncachedInput": 4.00, "cacheRead": 0.20, "output": 20.00 },
+    "gemini-4-carbon": { "label": "Gemini 4 Carbon", "uncachedInput": 4.00, "cacheRead": 0.20, "output": 20.00 },
+    "gemini-4-neon": { "label": "Gemini 4 Neon", "uncachedInput": 3.00, "cacheRead": 0.15, "output": 15.00 },
+    "gemini-4-hydrogen": { "label": "Gemini 4 Hydrogen", "uncachedInput": 1.50, "cacheRead": 0.075, "output": 7.50 },
+    "gemini-3.8-flash": { "label": "Gemini 3.8 Flash", "uncachedInput": 0.75, "cacheRead": 0.075, "output": 3.75 },
+    "gemini-3.5-flash-lite": { "label": "Gemini 3.5 Flash-Lite", "uncachedInput": 0.30, "cacheRead": 0.03, "output": 2.50 },
+    "gemini-3.1-flash-lite": { "label": "Gemini 3.1 Flash-Lite", "uncachedInput": 0.25, "cacheRead": 0.025, "output": 1.50 },
+    "gemini-3.1-pro": { "label": "Gemini 3.1 Pro", "uncachedInput": 2.00, "cacheRead": 0.20, "output": 12.00 },
+    "gpt-6-astra": { "label": "GPT-6 Astra", "uncachedInput": 10.00, "cacheRead": 1.00, "output": 50.00 },
+    "gpt-6.2-astra": { "label": "GPT-6.2 Astra", "uncachedInput": 8.00, "cacheRead": 0.40, "output": 40.00 },
+    "gpt-6.2-sol": { "label": "GPT-6.2 Sol", "uncachedInput": 2.00, "cacheRead": 0.10, "output": 10.00 },
+    "gpt-6.1-sol": { "label": "GPT-6.1 Sol", "uncachedInput": 2.00, "cacheRead": 0.10, "output": 10.00 },
+    "gpt-6.1-terra": { "label": "GPT-6.1 Terra", "uncachedInput": 1.00, "cacheRead": 0.025, "output": 5.00 },
+    "gpt-6-luna": { "label": "GPT-6 Luna", "uncachedInput": 0.10, "cacheRead": 0.005, "output": 0.50 }
+  },
+  "regressionThresholds": {
+    "capabilityScoreDropWarningPts": 5,
+    "capabilityScoreDropBlockerPts": 10,
+    "hostBillIncreaseWarningPct": 15,
+    "hostBillIncreaseBlockerPct": 30,
+    "hostBillSavingsDropWarningPp": 8,
+    "hostBillSavingsDropBlockerPp": 15,
+    "commanderTurnsIncreaseWarning": 2,
+    "commanderTurnsIncreaseBlocker": 4,
+    "durationIncreaseWarningPct": 25,
+    "durationIncreaseBlockerPct": 50
+  }
+}

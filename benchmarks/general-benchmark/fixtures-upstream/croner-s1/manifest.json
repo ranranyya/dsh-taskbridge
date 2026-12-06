@@ -1,0 +1,18 @@
+{
+  "id": "S1",
+  "upstreamRepo": "https://github.com/Hexagon/croner",
+  "license": "MIT",
+  "prNumber": 474,
+  "issueNumber": 472,
+  "mergedAt": "2026-11-26",
+  "title": "Wrap day-of-week ranges around the week with alternativeWeekdays",
+  "baseCommit": "38f3d9fc68e22425d22d4cc0756ac2d120d02ca1",
+  "oracleCommit": "51274ab1ad2339c7792ab3d3eec82aeb8a33a1d8",
+  "holdoutFiles": [
+    {
+      "repoRelativePath": "test/alternative-weekdays.test.ts",
+      "holdoutAsset": "holdout/alternative-weekdays.test.ts",
+      "sha256": "13f15ba3b0c86dce594a888f722558d79380f7ef4f8d0191d004d1bd459d5b20"
+    }
+  ]
+}

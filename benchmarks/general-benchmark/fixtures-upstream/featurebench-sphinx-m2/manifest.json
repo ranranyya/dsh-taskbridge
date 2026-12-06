@@ -1,0 +1,68 @@
+{
+  "id": "M2",
+  "name": "FeatureBench Sphinx Napoleon Docstring Parser (15-File Brownfield Feature)",
+  "benchmarkSource": "https://github.com/LiberCoders/FeatureBench",
+  "instanceId": "sphinx-doc__sphinx.e347e59c.test_ext_napoleon_docstring.50dabe1f.lv1",
+  "upstreamRepo": "https://github.com/sphinx-doc/sphinx",
+  "upstreamLicense": "BSD-2-Clause",
+  "baseCommit": "e347e59ccc27a646c974526252e39a63870f6ea3",
+  "maskedSourceFiles": [
+    "sphinx/builders/text.py",
+    "sphinx/config.py",
+    "sphinx/domains/python/__init__.py",
+    "sphinx/domains/python/_annotations.py",
+    "sphinx/environment/adapters/toctree.py",
+    "sphinx/ext/autodoc/typehints.py",
+    "sphinx/ext/intersphinx/__init__.py",
+    "sphinx/ext/intersphinx/_load.py",
+    "sphinx/ext/intersphinx/_resolve.py",
+    "sphinx/ext/intersphinx/_shared.py",
+    "sphinx/ext/napoleon/docstring.py",
+    "sphinx/transforms/post_transforms/__init__.py",
+    "sphinx/util/inventory.py",
+    "sphinx/util/nodes.py",
+    "sphinx/writers/text.py"
+  ],
+  "failToPass": [
+    "tests/test_ext_napoleon/test_ext_napoleon_docstring.py"
+  ],
+  "passToPass": [
+    "tests/test_extensions/test_ext_coverage.py",
+    "tests/test_ext_autodoc/test_ext_autodoc_automodule.py",
+    "tests/test_markup/test_parser.py",
+    "tests/test_domains/test_domain_rst.py",
+    "tests/test_extensions/test_ext_duration.py"
+  ],
+  "expectedF2pCount": 52,
+  "expectedP2pCount": 20,
+  "holdoutAssets": [
+    {
+      "repoRelativePath": "tests/test_ext_napoleon/test_ext_napoleon_docstring.py",
+      "holdoutAsset": "holdout/test_ext_napoleon_docstring.py",
+      "sha256": "954cda4dbb8c07422245c8379905f06e0dd0d67c3a58fd1d6864ebe5f76356b0"
+    }
+  ],
+  "pipPackages": [
+    "pytest>=8.0,<9.0",
+    "defusedxml"
+  ],
+  "specSha256": "446f1521c0fa64762fedfbf367737442d914a76e03bb3492252d86ab5eda2b70",
+  "maskPatchSha256": "64e7eaa1a0bf0ff1c00317c13a9c2ba163b31ebde897fc8b4bbee56955bbf32d",
+  "maskedSourceSha256": {
+    "sphinx/builders/text.py": "0e91958624f0ec1a01fb7de1c694e4dccaec215609c23e2a2dc26373e3fe99ea",
+    "sphinx/config.py": "648a9cc0b300189c2e24f51894c8d308e123adef0465109d513a443948a88d03",
+    "sphinx/domains/python/__init__.py": "2ecb53e654b971ece621b4080b99675c91c53dd17ff01254c02ffce2aabe56e0",
+    "sphinx/domains/python/_annotations.py": "7572518c3ae606c87494c6c21cc99a815573a5a6cbb17f14190104d7701c9ccd",
+    "sphinx/environment/adapters/toctree.py": "94d29515e644b35b995c3705981de52f3649430d821f9830514500c7eadd69be",
+    "sphinx/ext/autodoc/typehints.py": "0d48a7e6d5424fda3d9f9a704d17c2bbf2f078181ca515d2822ea9e5f7adece2",
+    "sphinx/ext/intersphinx/__init__.py": "c529efaa112c23d16347351b182702889c2b0cb7e36b87660feed8023458ae24",
+    "sphinx/ext/intersphinx/_load.py": "2616832f984a296f02cbdc027719c7e3a10c7ff91f0857cfc5060b5bd6669458",
+    "sphinx/ext/intersphinx/_resolve.py": "4e4a364d439fa289a1fa7d9d2ae14050e97e54b881685724df66992a936ea30b",
+    "sphinx/ext/intersphinx/_shared.py": "714e1a5241b1acbdb01de1f2f30f08e664cc61e06ba91d1b2675628c7145eb84",
+    "sphinx/ext/napoleon/docstring.py": "422af657a951e6abd6cdedafd6fd45f587ecfa4942d0a273a978ce7c493d5af3",
+    "sphinx/transforms/post_transforms/__init__.py": "f0ad99c739ac4f59461e48b8cda284f658d113c5df14addc9623a4fc92372e70",
+    "sphinx/util/inventory.py": "4995c8eb64746adf49a6b321db39142d2012317f85c416be6a048fb90bab5577",
+    "sphinx/util/nodes.py": "6de91c984cddb2e749cfded9691bed63b12e6bf7f2df4557ca4b18cff275cebb",
+    "sphinx/writers/text.py": "31cee179b93120f0ac3c6e5df63ba4f112956c2f99f6b8a21a12266b9b44c1a8"
+  }
+}

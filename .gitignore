@@ -18,3 +18,8 @@ scratch-*.mjs
 .env
 .env.*
 !.env.example
+# Local benchmark run outputs, frozen baselines, and Python bytecode (kept local to avoid dirtying git status).
+benchmarks/general-benchmark/runs/
+benchmarks/general-benchmark/baselines/
+benchmarks/**/__pycache__/
+*.pyc

@@ -1,0 +1,26 @@
+{
+  "id": "M1",
+  "name": "Tsumiki 3-Phase Zero-Dependency Fullstack Kanban",
+  "upstreamSpecsRepo": "https://github.com/JialaoLiu/dsh-baton",
+  "upstreamSpecsLicense": "MIT",
+  "upstreamSpecsCommit": "318b6cd4fdd1f184284c8397511b4d1c4048ecc0",
+  "acceptanceTestsAuthor": "DSH TaskBridge Open Benchmark Suite (MIT)",
+  "phases": [
+    1,
+    2,
+    3
+  ],
+  "docsSha256": {
+    "docs/phase1.md": "770545bff40645391b5957076382ed514abdc44de8c7ad5c2569e78c559538ac",
+    "docs/phase2.md": "2054b33e9a8c8f8d0be63d23d8d14b9f476113f71b74185389afd2d89f9ff3ab",
+    "docs/phase3.md": "31ea458eff0c6777919f38e9e389d708a677783f518af602b6a25b441a4078f0"
+  },
+  "acceptanceTestsSha256": {
+    "tests/acceptance/helpers.mjs": "8e9bf5ff7df496d7cb6a26d2d2095e61e45db5f15d0368fc6e30f087d25be86e",
+    "tests/acceptance/phase1.test.mjs": "4c5bd3ea32e691ce484ebd3cb56bc3c280fca06d040004de6c9e5d46bc2d76f6",
+    "tests/acceptance/phase2.test.mjs": "403239352e90c6f3dddf3c013f658bc79aaa877fd8308fd14e861018df8cbbb0",
+    "tests/acceptance/phase3.test.mjs": "3fa362c31865e69277bbde14a62e2136a74cfe377c603dca57e2c7ff4f6f5ebc"
+  },
+  "legacyAcceptanceHelperSha256": "9d14adbc4c9d7248a2076361734c7c1433cea74efc8ef34a95187e0531421d1b",
+  "formerV2Id": "L1"
+}

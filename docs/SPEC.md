@@ -45,6 +45,6 @@
    - Long-running tasks wait silently without polling loops, running one local read-only self-check at 10 minutes and surfacing compact progress check-ins at 40 minutes without new delivery ([`docs/silent-wait.md`](./silent-wait.md)).
 
 8. **Ownership-safe host installers (Codex & Antigravity):**
-   - Codex (`src/codex/installer.js`) installs the native skill (`skills/dsh-taskbridge/SKILL.md` + co-located reference appendix), updates `[mcp_servers.dsh-delegate]` structurally without clobbering unrelated `config.toml` content, resolves a real Node.js runtime (never writing `DeepSeek Harness.exe`), and retires untouched legacy `.toml` subagents ([`docs/codex-integration.md`](./docs/codex-integration.md)).
-   - Antigravity (`src/antigravity/installer.js`) installs a self-contained plugin under `~/.gemini/config/plugins/dsh-taskbridge/` without mutating global host configs ([`docs/antigravity-integration.md`](./docs/antigravity-integration.md)).
+   - Codex (`src/codex/installer.js`) installs the native skill (`skills/dsh-taskbridge/SKILL.md` + co-located reference appendix), updates `[mcp_servers.dsh-delegate]` structurally without clobbering unrelated `config.toml` content, resolves a real Node.js runtime (never writing `DeepSeek Harness.exe`), and retires untouched legacy `.toml` subagents ([`docs/codex-integration.md`](./codex-integration.md)).
+   - Antigravity (`src/antigravity/installer.js`) installs a self-contained plugin under `~/.gemini/config/plugins/dsh-taskbridge/` without mutating global host configs ([`docs/antigravity-integration.md`](./antigravity-integration.md)).
    - Both installers verify SHA-256 content digests and local ownership ledgers before refreshing or removing any file, preserving user-modified files untouched.

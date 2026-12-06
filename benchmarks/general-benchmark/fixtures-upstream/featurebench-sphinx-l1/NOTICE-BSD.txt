@@ -1,0 +1,4 @@
+Upstream Repository: https://github.com/sphinx-doc/sphinx (BSD-2-Clause License)
+Pinned Base Commit:  e347e59ccc27a646c974526252e39a63870f6ea3
+Benchmark Dataset:   https://github.com/LiberCoders/FeatureBench (Apache-2.0 / MIT)
+Instance ID:         sphinx-doc__sphinx.e347e59c.test_build_html.d253ea54.lv1

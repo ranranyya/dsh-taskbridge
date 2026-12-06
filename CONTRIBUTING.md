@@ -46,12 +46,14 @@ npm test
 │   └── client/                 # DSH 插件设置页前端源码（React + JSX，构建输出至 lib/client.js）
 ├── lib/                        # 前端打包产物（lib/client.js 及类型声明）
 ├── scripts/                    # 构建与校验脚本（build-client、build-integrations、build-plugin-market 等）
+├── benchmarks/                 # 7 题跨宿主端到端基准测试与黑盒阅卷套件（G1..L1，本地 runs/baselines 已 .gitignore）
 ├── docs/                       # 架构规范、各子系统契约与版本更新说明
 └── tests/                      # 100 个基于 node:test 的自动化单测、集成测试与打包白名单门禁
 ```
 
 核心契约建议优先阅读：
 - [分层集成规范](integrations/README.md)
+- [跨宿主 7 题端到端基准测试使用说明](benchmarks/README.md) · [基准执行规程](benchmarks/general-benchmark/RUNBOOK.md)
 - [为什么 1.9.6 弃用 Git Worktree 隔离及 DSH 沙箱限制说明](docs/worktree-and-sandbox.md)
 - [共享工作区契约](docs/workspace-contract.md) · [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md)
 - [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 2.0 接入规划](docs/claude-code.md)
@@ -126,4 +128,8 @@ npm pack
 - **隐私与本机路径脱敏**：任何源码、文档与测试夹具中严禁出现真实 API 密钥、Token 或个人机器绝对用户路径（如 `C:\Users\<name>\...`），`tests/package.test.js` 会对发布清单做强制正则扫描。
 - **版本发布与基准跑分说明**：
   - 日常功能迭代、UI 优化、Bug 修复与新宿主适配（如 `2.0` Claude Code 支持）只需在 PR 中确保 `check:integrations`、`check:client`、`npm test` 与 `pack:dry` 全绿，不要在功能 PR 中自行修改 `package.json` 发布版本号。
-  - 若 PR 涉及对 `integrations/core/` 核心提示词、拆包策略或等待机制的重大调整，维护者在合并前会额外运行 7 题真实开源仓端到端基准套件，复核双端得分与宿主 Token 费用变化。
+  - 若改动涉及 `integrations/core/` 核心提示词、拆包策略或等待机制，可直接使用仓库自带的 [`benchmarks/`](benchmarks/README.md) 跑单题或全套 7 题黑盒端到端基准自测（支持 `TB_BENCH_ROOT` / `TB_BENCH_ARCHIVE_ROOT` / `CODEX_HOME` 自定义路径；本地生成的 `runs/` 与 `baselines/` 已被 `.gitignore` 忽略，不会污染 `git status`）：
+    ```bash
+    node benchmarks/bench.mjs list
+    node benchmarks/bench.mjs init --tasks S1
+    ```

@@ -232,7 +232,7 @@ dsh-taskbridge
 
 ## 更多文档
 
-- [参与贡献与本地开发指南](CONTRIBUTING.md) · [为什么 1.9.6 弃用 Worktree 隔离及沙箱说明](docs/worktree-and-sandbox.md)
+- [参与贡献与本地开发指南](CONTRIBUTING.md) · [跨宿主 7 题基准测试使用说明](benchmarks/README.md) · [为什么 1.9.6 弃用 Worktree 隔离及沙箱说明](docs/worktree-and-sandbox.md)
 - [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
 - [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md) · [共享工作区契约](docs/workspace-contract.md) · [会话放置与续接](docs/conversation-placement.md)
 - [运行时兼容性](docs/runtime-compatibility.md) · [插件发现与更新](docs/plugin-market.md) · [旧名称迁移](docs/taskbridge-upgrade.md)
