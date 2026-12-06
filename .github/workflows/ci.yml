@@ -28,7 +28,7 @@ jobs:
         with:
           node-version: '24'
           cache: 'npm'
-      - name: Configure Git identity for worktree tests
+      - name: Configure Git identity for workspace tests
         run: |
           git config --global user.name "TaskBridge CI"
           git config --global user.email "ci@taskbridge.invalid"

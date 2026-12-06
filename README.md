@@ -185,7 +185,7 @@ New tasks default to `danger-full-access` (requiring an armed native `ask` bridg
 
 ### Shared Workspace
 
-Submit the root of an initialized Git checkout with at least one commit. Combined preflight (`autoPreflight: true`) returns `submitted: false` for a dirty checkout so the host can inspect changed paths and submit explicitly once safe to run in place. An `accepted` review records the decision without creating a commit. See [Shared workspace contract](docs/workspace-contract.md).
+Submit the root of an initialized Git checkout with at least one commit. Combined preflight (`autoPreflight: true`) returns `submitted: false` for a dirty checkout so the host can inspect changed paths and submit explicitly once safe to run in place. An `accepted` review records the decision without creating a commit. See [Shared workspace contract](docs/workspace-contract.md) and [Why 1.9.6 retired Git worktrees & DSH sandbox notes (ZH)](docs/worktree-and-sandbox.md).
 
 ### Quiet Waiting & Tiered Monitoring
 
@@ -219,6 +219,7 @@ Edit tiny single-file tweaks directly in the host. Delegate multi-file features,
 
 ## Documentation & Feedback
 
+- [Contributing & Developer Guide (ZH)](CONTRIBUTING.md) · [Why 1.9.6 Retired Worktree Isolation & Sandbox Notes (ZH)](docs/worktree-and-sandbox.md)
 - [简体中文完整文档](README.zh-CN.md) · [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](docs/releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](docs/releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](docs/releases/1.9.0.zh.md)
 - [Worker permissions](docs/worker-permissions.md) · [Codex integration](docs/codex-integration.md) · [Antigravity integration](docs/antigravity-integration.md) · [Claude roadmap](docs/claude-code.md) · [Silent waiting](docs/silent-wait.md)
 - [Shared workspace contract](docs/workspace-contract.md) · [Conversation placement](docs/conversation-placement.md) · [Runtime compatibility](docs/runtime-compatibility.md) · [Plugin market](docs/plugin-market.md) · [Legacy migration](docs/taskbridge-upgrade.md)
