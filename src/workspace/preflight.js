@@ -20,13 +20,17 @@
 
 import { AUDIT_CODES, AUDIT_LIMITS, createGitRunner, probeRepository, readStatus } from './audit.js';
 import { LOCK_CODES, WorkspaceError, resolveWorkspacePath } from './locks.js';
+import { probeSourceRepoSupport } from './placement/store.js';
+import { resolveWorkerIsolation } from '../config/settings.js';
 
-/** The two preflight decisions this module can recommend. */
-export const PREFLIGHT_ISOLATIONS = Object.freeze(['shared', 'block']);
+/** The preflight decisions this module can recommend (Spec §4.3 K3). */
+export const PREFLIGHT_ISOLATIONS = Object.freeze(['isolated', 'shared', 'block']);
 
-/** Combined preflight can dispatch only a clean checkout. */
+/** Combined preflight can dispatch clean `shared` or any ready `isolated` checkout (including dirty). */
 export function canAutoSubmit(preflight) {
-  return preflight?.ok === true && preflight.isolation === 'shared'
+  if (preflight?.ok !== true) return false;
+  if (preflight.isolation === 'isolated') return true;
+  return preflight.isolation === 'shared'
     && preflight.reason === PREFLIGHT_REASONS.cleanRepository;
 }
 
@@ -56,6 +60,8 @@ export const PREFLIGHT_REASONS = Object.freeze({
   workspaceInvalid: 'PREFLIGHT_WORKSPACE_INVALID',
   /** The path is a file rather than a directory. */
   notDirectory: 'PREFLIGHT_NOT_A_DIRECTORY',
+  /** The repository configuration (LFS, shallow clone, partial clone) is unsupported in isolated mode. */
+  unsupportedRepository: 'PREFLIGHT_UNSUPPORTED_REPOSITORY',
 });
 
 /** Bounds on the facts this module reports. Paths are names, never content. */
@@ -245,6 +251,42 @@ export async function preflightWorkspace(deps = {}, request = {}) {
     });
   }
 
+  let targetIsolation = request?.isolation === 'isolated' || request?.isolation === 'shared'
+    ? request.isolation
+    : 'shared';
+  if (request?.isolation === undefined && deps?.settings !== undefined && deps?.settings !== null) {
+    try {
+      const snapshot = typeof deps.settings.read === 'function'
+        ? await deps.settings.read()
+        : deps.settings;
+      targetIsolation = resolveWorkerIsolation(snapshot, workspacePath);
+    } catch {
+      targetIsolation = 'shared';
+    }
+  }
+
+  // Pure-filesystem check BEFORE `git status` when targeting `isolated` so a Git LFS
+  // repository is refused without ever invoking clean/smudge filters (Spec §5.2, E31).
+  if (targetIsolation === 'isolated') {
+    const support = await probeSourceRepoSupport(workspacePath);
+    if (!support.supported) {
+      return blockFor(
+        workspacePath,
+        {
+          reason: PREFLIGHT_REASONS.unsupportedRepository,
+          message: support.message ?? 'this repository configuration is not supported in isolated mode',
+        },
+        now,
+        {
+          gitAvailable: true,
+          repository: true,
+          hasCommits: true,
+          head: facts.head,
+        },
+      );
+    }
+  }
+
   let status;
   try {
     status = await readStatus({ runGit }, workspacePath, { limit: PREFLIGHT_LIMITS.changedPaths });
@@ -258,11 +300,12 @@ export async function preflightWorkspace(deps = {}, request = {}) {
     });
   }
 
-  return checkoutPreflight(workspacePath, facts.head, status, now);
+  return checkoutPreflight(workspacePath, facts.head, status, now, targetIsolation);
 }
 
 /** Project the status of a resolved, committed checkout. */
-export function checkoutPreflight(workspacePath, head, status, now = Date.now()) {
+export function checkoutPreflight(workspacePath, head, status, now = Date.now(), isolation = 'shared') {
+  const mode = isolation === 'isolated' ? 'isolated' : 'shared';
   const entries = status.entries.slice(0, PREFLIGHT_LIMITS.changedPaths);
   const changedPaths = entries.map((entry) => boundPath(entry.path));
   const sensitivePaths = uniqSorted(entries.filter((entry) => entry.sensitive).map((entry) => entry.path)).map(boundPath);
@@ -283,12 +326,16 @@ export function checkoutPreflight(workspacePath, head, status, now = Date.now())
 
   return decision({
     workspacePath,
-    isolation: 'shared',
+    isolation: mode,
     reason: clean ? PREFLIGHT_REASONS.cleanRepository : PREFLIGHT_REASONS.dirtyRepository,
     facts,
-    guidance: clean
-      ? 'the repository is clean; delegated work will run directly in this workspace'
-      : 'the repository has uncommitted changes; delegated work will run directly in this workspace and must preserve unrelated changes',
+    guidance: mode === 'isolated'
+      ? (clean
+        ? 'the repository is clean; delegated work will run in an isolated workspace and merge after review'
+        : 'the repository has uncommitted changes; delegated work will snapshot them into an isolated workspace and merge after review')
+      : (clean
+        ? 'the repository is clean; delegated work will run directly in this workspace'
+        : 'the repository has uncommitted changes; delegated work will run directly in this workspace and must preserve unrelated changes'),
     now,
   });
 }

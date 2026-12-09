@@ -247,7 +247,7 @@ async function submitTask({ req, res, connection, deps }) {
   if (body.autoPreflight === true && !continueFromTaskId) {
     executionFields.autoPreflight = true;
     executionFields.prepareSubmission = async (request) => {
-      preflightResult = await preflightWorkspace({ runGit: deps.runGit }, request);
+      preflightResult = await preflightWorkspace({ runGit: deps.runGit, settings: deps.settings }, request);
       if (!canAutoSubmit(preflightResult)) {
         throw new HttpError(409, 'JOB_AUTO_PREFLIGHT_BLOCKED', 'workspace preflight blocked submission', { preflight: preflightResult });
       }
@@ -871,7 +871,7 @@ async function preflight({ req, res, deps }) {
   if (typeof body.workspacePath !== 'string' || body.workspacePath.trim() === '') {
     throw new HttpError(400, 'WORKSPACE_PATH_REQUIRED', 'workspacePath is required');
   }
-  const result = await preflightWorkspace({ runGit: deps.runGit }, {
+  const result = await preflightWorkspace({ runGit: deps.runGit, settings: deps.settings }, {
     workspacePath: body.workspacePath,
   });
   sendJson(res, 200, result);

@@ -322,6 +322,14 @@ export class HistoryStore {
         if (draft[index].managedRun === true && entry.managedRun !== true) {
           merged = { ...(merged ?? entry), managedRun: true };
         }
+        // Preserve persisted isolated placement promotion state if an earlier snapshot races behind it.
+        if (draft[index].placement?.promotion && !entry.placement?.promotion) {
+          const basePlacement = entry.placement ?? draft[index].placement;
+          merged = {
+            ...(merged ?? entry),
+            placement: { ...basePlacement, promotion: draft[index].placement.promotion },
+          };
+        }
         if (merged !== null) {
           entry = projectView(merged, this.maxEntryBytes, { rejectOversizeNote: true });
         }
@@ -793,7 +801,7 @@ function projectView(view, maxEntryBytes, options = {}) {
     executionPathDigest: digest(view.executionPathDigest),
     workspaceId: label(view.workspaceId),
     sessionId: label(view.sessionId),
-    isolation: knownValue(view.isolation, ['worktree', 'shared']),
+    isolation: knownValue(view.isolation, ['worktree', 'isolated', 'shared']),
     interruptedFrom: knownValue(view.interruptedFrom, ['pending', 'running']),
     // The connection identity is provenance: which external connection asked for
     // the work. Grant id and grant kind are authorization state and are not
@@ -804,6 +812,7 @@ function projectView(view, maxEntryBytes, options = {}) {
     reviewRoute: selectionView(view.reviewRoute),
     reviewRouteError: errorView(view.reviewRouteError, ctx),
     worktree: worktreeView(view.worktree),
+    ...(placementView(view.placement, ctx) === null ? {} : { placement: placementView(view.placement, ctx) }),
     baseline: baselineView(view.baseline, ctx),
     diff: diffView(view.diff, ctx),
     execution: executionView(view.execution, ctx),
@@ -931,7 +940,7 @@ function effectiveView(value) {
         ? count(worker.executionTimeoutSeconds)
         : null,
       maxParallelism: count(worker.maxParallelism),
-      isolation: knownValue(worker.isolation, ['worktree', 'shared']),
+      isolation: knownValue(worker.isolation, ['worktree', 'isolated', 'shared']),
     },
     ...(review === null ? {} : {
       review: {
@@ -998,6 +1007,95 @@ function worktreeView(value) {
     ...(typeof value.reusedFromTaskId === 'string' && value.reusedFromTaskId.trim() !== ''
       ? { reusedFromTaskId: label(value.reusedFromTaskId) }
       : {}),
+  };
+}
+
+/** @returns {object | null} bounded isolated-placement metadata (never dropped on fit). */
+function placementView(value, ctx) {
+  if (!isPlainObject(value)) return null;
+  const mode = knownValue(value.mode, ['isolated', 'shared']);
+  if (mode === null) return null;
+  const carriedDigests = isPlainObject(value.carriedDigests)
+    ? Object.fromEntries(
+      Object.entries(value.carriedDigests)
+        .filter(([k, v]) => typeof k === 'string' && k !== '' && typeof v === 'string' && v !== '')
+        .slice(0, 100)
+        .map(([k, v]) => [k.slice(0, MAX_PATH_CHARS), v.slice(0, 128)]),
+    )
+    : undefined;
+  return {
+    mode,
+    ...(typeof value.repoKey === 'string' && value.repoKey.trim() !== '' ? { repoKey: label(value.repoKey) } : {}),
+    storePath: path(value.storePath),
+    slotId: label(value.slotId),
+    slotPath: path(value.slotPath),
+    slotGeneration: count(value.slotGeneration),
+    base: label(value.base),
+    sourceHead: label(value.sourceHead),
+    sourceBaselineDigest: label(value.sourceBaselineDigest),
+    candidateCommit: label(value.candidateCommit),
+    sensitiveTouched: pathList(value.sensitiveTouched, ctx, 'placement.sensitiveTouched'),
+    unsupportedPaths: pathList(value.unsupportedPaths, ctx, 'placement.unsupportedPaths'),
+    snapshotSkipped: pathList(value.snapshotSkipped, ctx, 'placement.snapshotSkipped'),
+    carriedTouched: pathList(value.carriedTouched, ctx, 'placement.carriedTouched'),
+    ...(carriedDigests ? { carriedDigests } : {}),
+    promotion: promotionView(value.promotion, ctx),
+  };
+}
+
+function diskDigestMapView(value) {
+  if (!isPlainObject(value)) return undefined;
+  const out = {};
+  for (const [relPath, entry] of Object.entries(value).slice(0, MAX_LIST_ITEMS)) {
+    if (typeof relPath !== 'string' || relPath === '' || !isPlainObject(entry)) continue;
+    const type = knownValue(entry.type, ['absent', 'file', 'symlink', 'directory', 'other']);
+    if (type === null) continue;
+    setOwn(out, relPath.slice(0, MAX_PATH_CHARS), {
+      type,
+      ...(typeof entry.mode === 'string' && /^[0-7]{6}$/u.test(entry.mode) ? { mode: entry.mode } : {}),
+      ...(typeof entry.sha256 === 'string' && /^[0-9a-f]{64}$/u.test(entry.sha256) ? { sha256: entry.sha256 } : {}),
+    });
+  }
+  return out;
+}
+
+function promotionView(value, ctx) {
+  if (!isPlainObject(value)) return null;
+  const state = knownValue(value.state, ['pending', 'applying', 'applied', 'conflict', 'needs-attention', 'failed']);
+  const intent = knownValue(value.intent, ['accepted']);
+  const preDiskDigests = diskDigestMapView(value.preDiskDigests);
+  const expectedPostDiskDigests = diskDigestMapView(value.expectedPostDiskDigests);
+  return {
+    ...(state === null ? {} : { state }),
+    ...(intent === null ? {} : { intent }),
+    ...(typeof value.applied === 'boolean' ? { applied: value.applied } : {}),
+    ...(knownValue(value.mode, ['isolated', 'shared']) ? { mode: value.mode } : {}),
+    ...(label(value.reason) === null ? {} : { reason: label(value.reason) }),
+    ...(label(value.base) === null ? {} : { base: label(value.base) }),
+    ...(label(value.O) === null ? {} : { O: label(value.O) }),
+    ...(label(value.M) === null ? {} : { M: label(value.M) }),
+    ...(label(value.T) === null ? {} : { T: label(value.T) }),
+    ...(label(value.conflictO) === null ? {} : { conflictO: label(value.conflictO) }),
+    ...(Array.isArray(value.paths) ? { paths: pathList(value.paths, ctx, 'placement.promotion.paths') } : {}),
+    ...(Array.isArray(value.changedFiles)
+      ? { changedFiles: pathList(value.changedFiles, ctx, 'placement.promotion.changedFiles').slice(0, 100) }
+      : {}),
+    ...(Array.isArray(value.conflictingPaths)
+      ? { conflictingPaths: pathList(value.conflictingPaths, ctx, 'placement.promotion.conflictingPaths').slice(0, 100) }
+      : {}),
+    ...(Array.isArray(value.preservedUserPaths)
+      ? { preservedUserPaths: pathList(value.preservedUserPaths, ctx, 'placement.promotion.preservedUserPaths').slice(0, 100) }
+      : {}),
+    ...(typeof value.sourceChangedSinceSnapshot === 'boolean'
+      ? { sourceChangedSinceSnapshot: value.sourceChangedSinceSnapshot } : {}),
+    ...(typeof value.sourceHeadMoved === 'boolean' ? { sourceHeadMoved: value.sourceHeadMoved } : {}),
+    ...(typeof value.alreadyPresent === 'boolean' ? { alreadyPresent: value.alreadyPresent } : {}),
+    ...(typeof value.rolledBack === 'boolean' ? { rolledBack: value.rolledBack } : {}),
+    ...(typeof value.rollbackIncomplete === 'boolean' ? { rollbackIncomplete: value.rollbackIncomplete } : {}),
+    ...(preDiskDigests !== undefined ? { preDiskDigests } : {}),
+    ...(expectedPostDiskDigests !== undefined ? { expectedPostDiskDigests } : {}),
+    ...(time(value.at) === null ? {} : { at: time(value.at) }),
+    ...(time(value.appliedAt) === null ? {} : { appliedAt: time(value.appliedAt) }),
   };
 }
 

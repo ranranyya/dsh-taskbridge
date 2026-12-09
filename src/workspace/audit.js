@@ -98,11 +98,21 @@ export function createGitRunner(options = {}) {
     return new Promise((resolvePromise, rejectPromise) => {
       let launched;
       try {
+        const prefix = [
+          ...(process.platform === 'win32' ? ['-c', 'core.longpaths=true'] : []),
+          '-c', 'core.quotepath=false',
+          // Disable LFS clean/smudge filters on read-only `git status` as defense in depth
+          // so probing a repo never writes to `.git/lfs/objects` (Spec §5.2, E31).
+          ...(args[0] === 'status'
+            ? ['-c', 'filter.lfs.clean=cat', '-c', 'filter.lfs.smudge=cat', '-c', 'filter.lfs.process=']
+            : []),
+        ];
         launched = execFile(
           'git',
-          ['-c', 'core.quotepath=false', ...args],
+          [...prefix, ...args],
           {
             cwd,
+            env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
             encoding: 'utf8',
             timeout,
             maxBuffer: AUDIT_LIMITS.gitMaxBytes,

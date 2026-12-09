@@ -186,6 +186,7 @@ export async function apply(ctx, config = {}) {
   };
 
   const deps = {
+    dataDir,
     agents: ctx.agents,
     agentPresets,
     sessions: ctx.sessions,

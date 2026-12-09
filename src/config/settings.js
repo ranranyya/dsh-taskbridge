@@ -23,7 +23,7 @@
 //   * Every snapshot handed out (read, resolution of a mutator, hook argument)
 //     is deep-frozen, so an external caller cannot mutate service state.
 
-import { DEFAULT_WORKER_SANDBOX_MODE, SETTINGS_FILE, SCHEMA_VERSION, defaultSettings } from './defaults.js';
+import { DEFAULT_ISOLATION, DEFAULT_WORKER_SANDBOX_MODE, SETTINGS_FILE, SCHEMA_VERSION, defaultSettings } from './defaults.js';
 import { JsonDocument, deepFreeze } from './store.js';
 import {
   ConfigError,
@@ -100,6 +100,23 @@ export function resolveWorkerSandboxMode(settings, projectPath) {
 }
 
 /**
+ * Resolve the effective workspace isolation mode for a source repository root.
+ * Precedence: per-project `isolation` → per-project `worker.isolation` → global `worker.isolation` → default (`shared`).
+ * @param {object | null | undefined} settings - validated settings snapshot.
+ * @param {string | null | undefined} projectPath - source repository root.
+ * @returns {'isolated' | 'shared'} effective isolation mode.
+ */
+export function resolveWorkerIsolation(settings, projectPath) {
+  if (settings === null || settings === undefined || typeof settings !== 'object') {
+    return DEFAULT_ISOLATION;
+  }
+  const project = projectPath == null ? null
+    : projectOverrideIndex(settings.projectOverrides).get(projectKey(projectPath).key);
+  const mode = project?.isolation ?? project?.worker?.isolation ?? settings.worker?.isolation ?? DEFAULT_ISOLATION;
+  return mode === 'isolated' ? 'isolated' : 'shared';
+}
+
+/**
  * Compose the effective execution snapshot for one job.
  *
  * Precedence, highest first: per-job override, project override, global
@@ -120,6 +137,10 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
   if (projectBlock?.worker !== undefined) {
     worker = mergeWorker(worker, projectBlock.worker);
     applied.push('project:worker');
+  }
+  if (projectBlock?.isolation !== undefined) {
+    worker = mergeWorker(worker, { isolation: projectBlock.isolation });
+    applied.push('project:isolation');
   }
   if (projectBlock?.sandboxMode !== undefined) applied.push('project:sandboxMode');
 
@@ -251,6 +272,7 @@ export function publicSettings(settings) {
     // is inert. A restored configuration therefore cannot reintroduce implicit
     // conversation reuse.
     conversation: { ...validateConversationSettings(settings.conversation) },
+    ...(settings.isolation ? { isolation: { ...settings.isolation } } : {}),
   });
 }
 

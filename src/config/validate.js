@@ -12,6 +12,7 @@ import {
   DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS,
   DEFAULT_AUTO_APPROVE_FULL_ACCESS,
   DEFAULT_ISOLATION,
+  DEFAULT_ISOLATION_LIMITS,
   DEFAULT_WORKER_SANDBOX_MODE,
   WORKER_SANDBOX_MODES,
   EFFORT_ORDER,
@@ -358,7 +359,70 @@ function validateIsolation(value, code, field) {
   if (!LEGACY_ISOLATION_MODES.includes(isolation)) {
     throw new ConfigError(code, `isolation ${isolation} is not supported`, { field, isolation, supported: [...ISOLATION_MODES] });
   }
-  return DEFAULT_ISOLATION;
+  return isolation === 'worktree' ? DEFAULT_ISOLATION : isolation;
+}
+
+/**
+ * Validate optional hidden M1 isolation configuration block (`settings.isolation`).
+ * Absent block returns `undefined` so default settings documents stay byte-identical.
+ * @param {unknown} value - optional isolation config block.
+ * @returns {object | undefined}
+ */
+export function validateIsolationSettings(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', 'isolation settings must be an object', { field: 'isolation' });
+  }
+  const supported = ['slotRoot', 'maxSlotsPerRepo', 'maxUntrackedFileBytes', 'maxUntrackedTotalBytes'];
+  for (const key of Object.keys(value)) {
+    if (!supported.includes(key)) {
+      throw new ConfigError('ISOLATION_SETTINGS_INVALID', `isolation setting ${key} is not supported`, {
+        field: `isolation.${key}`,
+        supported,
+      });
+    }
+  }
+  const out = {};
+  if (value.slotRoot !== undefined && value.slotRoot !== null) {
+    const raw = requireString(value.slotRoot, 'ISOLATION_SETTINGS_INVALID', 'isolation.slotRoot', { max: 1024 });
+    const windowsStyle = WINDOWS_STYLE.test(raw);
+    const pathImpl = windowsStyle ? win32 : posix;
+    if (!pathImpl.isAbsolute(raw)) {
+      throw new ConfigError('ISOLATION_SETTINGS_INVALID', 'isolation.slotRoot must be an absolute path', {
+        field: 'isolation.slotRoot',
+      });
+    }
+    out.slotRoot = stripTrailingSeparators(pathImpl.normalize(raw), pathImpl);
+  }
+  if (value.maxSlotsPerRepo !== undefined) {
+    out.maxSlotsPerRepo = requireInt(value.maxSlotsPerRepo, 'ISOLATION_SETTINGS_INVALID', 'isolation.maxSlotsPerRepo', 1, 4);
+  }
+  if (value.maxUntrackedFileBytes !== undefined) {
+    out.maxUntrackedFileBytes = requireInt(
+      value.maxUntrackedFileBytes,
+      'ISOLATION_SETTINGS_INVALID',
+      'isolation.maxUntrackedFileBytes',
+      1,
+      1024 * 1024 * 1024,
+    );
+  }
+  if (value.maxUntrackedTotalBytes !== undefined) {
+    out.maxUntrackedTotalBytes = requireInt(
+      value.maxUntrackedTotalBytes,
+      'ISOLATION_SETTINGS_INVALID',
+      'isolation.maxUntrackedTotalBytes',
+      1,
+      2 * 1024 * 1024 * 1024,
+    );
+  }
+  if (Object.keys(out).length === 0) {
+    return {
+      maxSlotsPerRepo: DEFAULT_ISOLATION_LIMITS.maxSlotsPerRepo,
+      maxUntrackedFileBytes: DEFAULT_ISOLATION_LIMITS.maxUntrackedFileBytes,
+      maxUntrackedTotalBytes: DEFAULT_ISOLATION_LIMITS.maxUntrackedTotalBytes,
+    };
+  }
+  return out;
 }
 
 /**
@@ -633,6 +697,9 @@ export function validateProjectOverride(value, providers) {
   }
   const out = {};
   if (value.worker !== undefined) out.worker = validateWorkerSettings(value.worker, providers);
+  if (value.isolation !== undefined) {
+    out.isolation = validateIsolation(value.isolation, 'PROJECT_OVERRIDE_INVALID', 'isolation');
+  }
   if (value.sandboxMode !== undefined) {
     if (!WORKER_SANDBOX_MODES.includes(value.sandboxMode)) {
       throw new ConfigError('PROJECT_OVERRIDE_INVALID', 'unsupported workspace sandbox mode', { field: 'sandboxMode' });
@@ -808,6 +875,8 @@ export function validateSettings(value, options = {}) {
     throw new ConfigError('SETTINGS_NO_PROVIDERS', 'no provider profile is configured', {});
   }
 
+  const isolationSettings = validateIsolationSettings(value.isolation);
+
   // Older documents can contain inert authorization TTLs. Only the local switch
   // is projected into current settings.
   return {
@@ -822,5 +891,6 @@ export function validateSettings(value, options = {}) {
     projectOverrides: validateProjectOverrides(value.projectOverrides, providers),
     presets: validatePresets(value.presets, providers),
     conversation: validateConversationSettings(value.conversation),
+    ...(isolationSettings === undefined ? {} : { isolation: isolationSettings }),
   };
 }

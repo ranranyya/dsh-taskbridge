@@ -1,0 +1,254 @@
+// Store-backed unified review diff generator & verification exclusion guard
+// (Spec §7.2, K5, E23, T-DIFF-UNIFIED, T-VERIFY-EXCLUDED).
+//
+// Always computes review material strictly from the immutable Store range
+// `base..candidateCommit` (never from the mutable slot working tree) and
+// enforces `AUDIT_LIMITS` bounds, redaction, and sensitive-path withholding.
+
+import { isSensitivePath, redactText } from '../../config/redact.js';
+import { AUDIT_LIMITS, parseNumstatZ } from '../audit.js';
+import { PLACEMENT_CODES, PlacementError, runGitRaw } from './store.js';
+
+function statusVerb(code) {
+  const letter = String(code ?? '').charAt(0);
+  if (letter === 'A') return 'added';
+  if (letter === 'D') return 'deleted';
+  if (letter === 'M') return 'modified';
+  if (letter === 'R') return 'renamed';
+  if (letter === 'C') return 'copied';
+  return 'changed';
+}
+
+function parseNameStatusZ(stdout) {
+  const raw = String(stdout ?? '');
+  if (raw === '') return [];
+  const tokens = raw.split('\0');
+  const entries = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const code = tokens[i];
+    if (code === '') continue;
+    if (code.startsWith('R') || code.startsWith('C')) {
+      const from = tokens[i + 1] ?? '';
+      const to = tokens[i + 2] ?? '';
+      i += 2;
+      if (to !== '') {
+        entries.push({
+          code: code.slice(0, 2),
+          path: to,
+          from: from || null,
+          status: statusVerb(code),
+          sensitive: isSensitivePath(to) || (from !== '' && isSensitivePath(from)),
+        });
+      }
+      continue;
+    }
+    const relPath = tokens[i + 1] ?? '';
+    i += 1;
+    if (relPath === '') continue;
+    entries.push({
+      code: code.slice(0, 2),
+      path: relPath,
+      from: null,
+      status: statusVerb(code),
+      sensitive: isSensitivePath(relPath),
+    });
+  }
+  return entries;
+}
+
+function literalExclusions(paths) {
+  return paths.map((relPath) => `:(exclude,literal)${relPath}`);
+}
+
+/**
+ * Generate a bounded, redacted review diff from immutable Store commits `baseCommit..candidateCommit`.
+ * Matches the `captureDiff` output contract while guaranteeing sensitive files excluded by `seal()`
+ * (including files committed by the Worker into the slot) never leak into `patchText`.
+ * @param {string} storePath - bare Store `.git` directory.
+ * @param {string} baseCommit - base snapshot commit `B` (or `B₀` / `conflictO`).
+ * @param {string} candidateCommit - immutable sealed candidate commit `T`.
+ * @param {object} [meta] - `{ baseline, sensitiveTouched, unsupportedPaths, snapshotSkipped, carriedTouched, signal }`.
+ * @returns {Promise<object>} bounded review diff.
+ */
+export async function buildStoreReviewDiff(storePath, baseCommit, candidateCommit, meta = {}) {
+  const signal = meta.signal;
+  const sealedSensitive = Array.isArray(meta.sensitiveTouched) ? meta.sensitiveTouched : [];
+  const unsupportedPaths = Array.isArray(meta.unsupportedPaths) ? meta.unsupportedPaths : [];
+  const snapshotSkipped = Array.isArray(meta.snapshotSkipped) ? meta.snapshotSkipped : [];
+  const carriedTouched = Array.isArray(meta.carriedTouched) ? meta.carriedTouched : [];
+
+  const nameStatusRes = await runGitRaw(
+    [
+      '--git-dir', storePath,
+      '-c', 'core.quotepath=false',
+      'diff', '--name-status', '-z', '--no-renames', '--no-ext-diff', '--no-textconv',
+      baseCommit, candidateCommit,
+    ],
+    { signal },
+  );
+  if (nameStatusRes.code !== 0) {
+    throw new PlacementError(PLACEMENT_CODES.promotionBaseLost, 'failed to compute review diff file list from store', {
+      exitCode: nameStatusRes.code,
+      stderr: nameStatusRes.stderr.trim().slice(0, 300),
+    });
+  }
+
+  const diffEntries = parseNameStatusZ(nameStatusRes.stdout);
+  const entryPathSet = new Set(diffEntries.map((entry) => entry.path));
+
+  // Merge sensitive paths touched during seal (excluded from T) with any sensitive paths in base..T.
+  const sensitiveSet = new Set();
+  for (const p of sealedSensitive) {
+    if (typeof p === 'string' && p !== '') sensitiveSet.add(p);
+  }
+  for (const entry of diffEntries) {
+    if (isSensitivePath(entry.path)) sensitiveSet.add(entry.path);
+    if (typeof entry.from === 'string' && isSensitivePath(entry.from)) sensitiveSet.add(entry.from);
+  }
+  const allSensitivePaths = [...sensitiveSet].sort();
+  const sensitiveCount = allSensitivePaths.length;
+
+  // Report excluded sensitive touches by path name only (never content) alongside changed files.
+  const combinedEntries = [...diffEntries];
+  for (const relPath of allSensitivePaths) {
+    if (!entryPathSet.has(relPath)) {
+      combinedEntries.push({
+        code: '!!',
+        path: relPath,
+        from: null,
+        status: 'sensitive-excluded',
+        sensitive: true,
+      });
+    }
+  }
+  combinedEntries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  const totalFiles = combinedEntries.length;
+  const files = combinedEntries.slice(0, AUDIT_LIMITS.files);
+  const sensitivePaths = allSensitivePaths.slice(0, AUDIT_LIMITS.sensitivePaths);
+  const withheldAll = sensitiveCount > AUDIT_LIMITS.sensitivePaths;
+
+  let changes = [];
+  if (!withheldAll) {
+    const numstatArgs = [
+      '--git-dir', storePath,
+      '-c', 'core.quotepath=false',
+      'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv',
+      baseCommit, candidateCommit,
+    ];
+    if (sensitivePaths.length > 0) {
+      numstatArgs.push('--', ...literalExclusions(sensitivePaths));
+    }
+    const numstatRes = await runGitRaw(numstatArgs, { signal });
+    if (numstatRes.code !== 0) {
+      throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'failed to compute review diff numstat from store', {
+        exitCode: numstatRes.code,
+        stderr: numstatRes.stderr.trim().slice(0, 300),
+      });
+    }
+    changes = parseNumstatZ(numstatRes.stdout);
+  }
+
+  let patchText = '';
+  let patchTruncated = false;
+  const incompleteReasons = new Set();
+
+  if (withheldAll) {
+    patchText = `diff withheld: ${sensitiveCount} sensitive paths were touched, above the ${AUDIT_LIMITS.sensitivePaths} exclusion bound`;
+    patchTruncated = true;
+    incompleteReasons.add('sensitive-limit-exceeded');
+  } else {
+    const patchArgs = [
+      '--git-dir', storePath,
+      '-c', 'core.quotepath=false',
+      'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=3',
+      baseCommit, candidateCommit,
+    ];
+    if (sensitivePaths.length > 0) {
+      patchArgs.push('--', ...literalExclusions(sensitivePaths));
+    }
+    const patchRes = await runGitRaw(patchArgs, { signal });
+    if (patchRes.code !== 0) {
+      throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'failed to render review patch from store', {
+        exitCode: patchRes.code,
+        stderr: patchRes.stderr.trim().slice(0, 300),
+      });
+    }
+    const redacted = redactText(String(patchRes.stdout ?? '').trim());
+    const payload = Buffer.from(redacted, 'utf8');
+    if (payload.byteLength <= AUDIT_LIMITS.patchBytes) {
+      patchText = redacted;
+    } else {
+      const slice = payload.subarray(0, AUDIT_LIMITS.patchBytes).toString('utf8').replace(/\uFFFD$/u, '');
+      patchText = `${slice}\n… patch truncated at ${AUDIT_LIMITS.patchBytes} bytes`;
+      patchTruncated = true;
+      incompleteReasons.add('patch-byte-budget');
+    }
+  }
+
+  if (totalFiles > files.length) incompleteReasons.add('file-list-truncated');
+  if (sensitiveCount > 0) incompleteReasons.add('sensitive-content-withheld');
+  if (snapshotSkipped.length > 0) incompleteReasons.add('snapshot-skipped');
+  if (unsupportedPaths.length > 0) incompleteReasons.add('unsupported-paths-excluded');
+  if (carriedTouched.length > 0) incompleteReasons.add('carried-paths-modified');
+
+  const patchIncompleteReasons = [...incompleteReasons];
+  return {
+    head: baseCommit,
+    baseHead: baseCommit,
+    candidateCommit,
+    dirtyBaseline: meta.baseline?.dirtyBaseline === true,
+    preexistingChanges: meta.baseline?.preexistingChanges ?? 0,
+    files,
+    fileCount: totalFiles,
+    truncatedFiles: totalFiles > files.length,
+    changes,
+    sensitivePaths,
+    sensitiveTouchedCount: sensitiveCount,
+    sensitiveContentWithheld: true,
+    patchWithheld: withheldAll,
+    patchText,
+    patchTruncated,
+    patchBytes: Buffer.byteLength(patchText, 'utf8'),
+    ...(snapshotSkipped.length > 0 ? { snapshotSkipped: snapshotSkipped.slice(0, AUDIT_LIMITS.files) } : {}),
+    ...(unsupportedPaths.length > 0 ? { unsupportedPaths: unsupportedPaths.slice(0, AUDIT_LIMITS.files) } : {}),
+    ...(carriedTouched.length > 0 ? { carriedTouched: carriedTouched.slice(0, AUDIT_LIMITS.files) } : {}),
+    ...(patchIncompleteReasons.length > 0 ? { patchIncompleteReasons } : {}),
+    capturedAt: Date.now(),
+  };
+}
+
+/**
+ * Validate whether slot verification evidence can legally be bound to the sealed candidate `T`
+ * (Spec §7.2, `T-VERIFY-EXCLUDED`).
+ *
+ * When a `verificationPlan` is active and `seal()` excluded any working-tree files
+ * (`snapshotSkipped`, `unsupportedPaths`, or `carriedTouched`), a passing check in the slot
+ * cannot be treated as proof for `T` because `T` lacks files present when checks ran.
+ * @param {object} sealResult - output of `placement.seal()`.
+ * @param {Array<object> | null | undefined} verificationPlan - registered verification plan.
+ * @returns {{ ok: boolean, excludedPaths: string[], snapshotSkipped: string[], unsupportedPaths: string[], carriedTouched: string[] }}
+ */
+export function validateSealedVerificationBinding(sealResult, verificationPlan) {
+  const snapshotSkipped = Array.isArray(sealResult?.snapshotSkipped) ? [...sealResult.snapshotSkipped] : [];
+  const unsupportedPaths = Array.isArray(sealResult?.unsupportedPaths) ? [...sealResult.unsupportedPaths] : [];
+  const carriedTouched = Array.isArray(sealResult?.carriedTouched) ? [...sealResult.carriedTouched] : [];
+  const hasPlan = Array.isArray(verificationPlan) && verificationPlan.length > 0;
+  const excludedPaths = [...new Set([...snapshotSkipped, ...unsupportedPaths, ...carriedTouched])].sort();
+  if (!hasPlan || excludedPaths.length === 0) {
+    return {
+      ok: true,
+      excludedPaths: [],
+      snapshotSkipped,
+      unsupportedPaths,
+      carriedTouched,
+    };
+  }
+  return {
+    ok: false,
+    excludedPaths,
+    snapshotSkipped,
+    unsupportedPaths,
+    carriedTouched,
+  };
+}

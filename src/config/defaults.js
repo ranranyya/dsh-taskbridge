@@ -19,18 +19,25 @@ export const SUPPORTED_PROTOCOLS = Object.freeze(['openai-chat']);
 /**
  * Workspace isolation modes.
  *
- * TaskBridge 1.9.6 executes directly in the authorized source workspace (`shared`)
- * protected by an exclusive per-workspace write lock. Legacy persisted documents
- * carrying `worktree` are tolerated on read via {@link LEGACY_ISOLATION_MODES}
- * and normalized to `shared`.
+ * M1 keeps `shared` as {@link DEFAULT_ISOLATION} (isolated placement is an
+ * explicit hidden opt-in until M3). Legacy persisted documents carrying
+ * `worktree` are tolerated on read via {@link LEGACY_ISOLATION_MODES} and
+ * normalized to `shared`.
  */
-export const ISOLATION_MODES = Object.freeze(['shared']);
+export const ISOLATION_MODES = Object.freeze(['isolated', 'shared']);
 
-/** Isolation values accepted when reading persisted legacy documents. */
-export const LEGACY_ISOLATION_MODES = Object.freeze(['worktree', 'shared']);
+/** Isolation values accepted when reading persisted documents (including legacy `worktree`). */
+export const LEGACY_ISOLATION_MODES = Object.freeze(['worktree', 'isolated', 'shared']);
 
-/** Isolation mode stored when a document does not name one. */
+/** Isolation mode stored when a document does not name one (M1 keeps `shared` default). */
 export const DEFAULT_ISOLATION = 'shared';
+
+/** Default bounds for isolated placement snapshots and slot pools (Spec §6, §10.4). */
+export const DEFAULT_ISOLATION_LIMITS = Object.freeze({
+  maxSlotsPerRepo: 1,
+  maxUntrackedFileBytes: 20 * 1024 * 1024,
+  maxUntrackedTotalBytes: 200 * 1024 * 1024,
+});
 
 export const WORKSPACE_WRITE_SANDBOX_MODE = 'workspace-write';
 export const FULL_WORKER_SANDBOX_MODE = 'danger-full-access';

@@ -2787,6 +2787,7 @@ export function createMcpServer(options) {
             ok: true,
             taskId: result.task?.taskId ?? review.taskId,
             reviewPersistence: result.reviewPersistence ?? result.task?.reviewPersistence ?? null,
+            ...(result.promotion ? { promotion: result.promotion } : {}),
           };
         }
       } else {
@@ -3832,7 +3833,7 @@ function compactResultTask(task, omitPatch = false) {
   const out = {};
   for (const key of [
     'taskId', 'state', 'title', 'phase', 'createdAt', 'startedAt', 'endedAt', 'runId',
-    'sourcePath', 'workspacePath', 'executionWorkspacePath', 'isolation',
+    'sourcePath', 'workspacePath', 'executionWorkspacePath', 'isolation', 'placement',
     'route', 'diff', 'conversation', 'continueFromTaskId', 'planNodeId',
     'error', 'cancelledBy', 'question', 'agentTeams', 'agentTeamsOrigin', 'team',
     'hostAcceptance', 'reviewPersistence', 'selfApproved', 'goalDescription',
