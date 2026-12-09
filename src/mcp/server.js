@@ -2916,6 +2916,9 @@ export function createMcpServer(options) {
     }
     const t = submitted?.task ?? {};
     const taskId = typeof t.taskId === 'string' && t.taskId !== '' ? t.taskId : null;
+    const notices = Array.isArray(submitted?.notices) && submitted.notices.length > 0
+      ? submitted.notices
+      : (Array.isArray(t?.notices) && t.notices.length > 0 ? t.notices : null);
     const submitReceipt = boundSubmitFields({
       taskId,
       sourcePath: t.sourcePath ?? null,
@@ -2926,6 +2929,7 @@ export function createMcpServer(options) {
         : {}),
       agentTeams: t.agentTeams ?? null,
       ...(t.agentTeamsOrigin !== undefined ? { agentTeamsOrigin: t.agentTeamsOrigin } : {}),
+      ...(notices ? { notices } : {}),
     });
     preflightResult = compactPreflight(preflightResult);
     if (taskId === null) {
@@ -2933,6 +2937,7 @@ export function createMcpServer(options) {
         ...compactSubmitReply(submitted),
         submitted: true,
         submitReceipt,
+        ...(notices ? { notices } : {}),
         ...(preflightResult === null ? {} : { preflight: preflightResult }),
       };
     }
@@ -2945,6 +2950,7 @@ export function createMcpServer(options) {
         ...waited,
         submitted: true,
         submitReceipt,
+        ...(notices ? { notices } : {}),
         ...(preflightResult === null ? {} : { preflight: preflightResult }),
       };
     } catch (error) {
@@ -2955,6 +2961,7 @@ export function createMcpServer(options) {
         submitted: true,
         taskId,
         submitReceipt,
+        ...(notices ? { notices } : {}),
         ...(preflightResult === null ? {} : { preflight: preflightResult }),
         reason: null,
         waitError: { code, message },
@@ -3783,9 +3790,13 @@ function completionSummaryPage(payload, result) {
  */
 function compactSubmitReply(result) {
   const { ok, task, submitted, preflight } = result;
+  const notices = Array.isArray(result?.notices) && result.notices.length > 0
+    ? result.notices
+    : (Array.isArray(task?.notices) && task.notices.length > 0 ? task.notices : null);
   const out = {
     ok,
     ...(submitted === undefined ? {} : { submitted }),
+    ...(notices ? { notices } : {}),
     ...(task ? { task: boundSubmitFields(Object.fromEntries([
       'taskId', 'state', 'phase', 'runId', 'sourcePath', 'workspacePath', 'executionWorkspacePath',
       'isolation', 'continueFromTaskId', 'planNodeId',
@@ -3795,6 +3806,7 @@ function compactSubmitReply(result) {
   };
   if (Buffer.byteLength(JSON.stringify(out)) > 2400) {
     return { ok, ...(submitted === undefined ? {} : { submitted }),
+      ...(notices ? { notices } : {}),
       ...(task ? { task: { taskId: task.taskId, state: task.state, detailsOmitted: true } } : {}),
       ...(preflight ? { preflight: { reason: preflight.reason, isolation: preflight.isolation, detailsOmitted: true } } : {}) };
   }

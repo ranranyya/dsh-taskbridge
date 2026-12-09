@@ -514,6 +514,16 @@ export function fallbackSlotRoot(dataDir) {
 }
 
 /**
+ * Default Windows drive-root slot directory for `sourcePath`, or `null` if not a drive path.
+ * @param {string} sourcePath
+ * @returns {string | null}
+ */
+export function windowsDriveSlotRoot(sourcePath) {
+  const driveMatch = /^([A-Za-z]):[\\/]/u.exec(resolve(sourcePath));
+  return driveMatch ? `${driveMatch[1].toUpperCase()}:\\.dsh-taskbridge\\slots` : null;
+}
+
+/**
  * Resolve the effective slot root directory for a source repository (Spec §5.1, D6).
  * - Explicit `configuredSlotRoot` wins (no fallback on failure).
  * - On Windows, defaults to `<SourceDrive>:\.dsh-taskbridge\slots`, falling back
@@ -697,10 +707,24 @@ export async function writeFileAtomic(targetPath, content) {
  *   storePath: string,
  * }>}
  */
+const STORE_INIT_QUEUES = new Map();
+
+function serializeStoreInit(key, fn) {
+  const normalized = process.platform === 'win32' ? key.toLowerCase() : key;
+  const tail = STORE_INIT_QUEUES.get(normalized) ?? Promise.resolve();
+  const run = tail.then(fn, fn);
+  STORE_INIT_QUEUES.set(normalized, run.then(() => undefined, () => undefined));
+  return run;
+}
+
 export async function ensureStore(sourcePath, options = {}) {
   const sourceReal = await realpath(resolve(sourcePath)).catch(() => {
     throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'source repository directory is unavailable', {});
   });
+  return await serializeStoreInit(sourceReal, async () => await ensureStoreSerialized(sourceReal, options));
+}
+
+async function ensureStoreSerialized(sourceReal, options = {}) {
 
   // 1. Pure-filesystem repository support probe (before any git status / filter execution).
   const support = await probeSourceRepoSupport(sourceReal);

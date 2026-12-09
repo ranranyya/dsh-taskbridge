@@ -25,8 +25,8 @@ tools:
 1. **核对入参**：确认主智能体提供的授权 `workspacePath`、短标题 `title`、派工方向与边界 `prompt`，以及可选的 `verificationPlan`（仅在主控明确提供时透传）和其他可选派工参数。
 2. **检查与预检（仅新任务链）**：
    - 未传 `continueFromTaskId` 时，先调用 `delegate_status` 确认开关已开启，再调用 `delegate_preflight({ workspacePath })`（或在 `delegate_submit` 中直接启用 `autoPreflight: true`）。
-   - 共享工作区模式要求 `workspacePath` 是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**。
-   - `PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`）；`PREFLIGHT_DIRTY_REPOSITORY` 的组合调用返回 `submitted: false`，主智能体检查 `changedPaths`/`sensitivePaths` 并确认安全后省略 `autoPreflight` 再提交。
+   - 隔离与共享工作区模式均要求 `workspacePath` 是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**。
+   - `isolation: "isolated"`（默认隔离模式）下干净仓与脏仓均直接放行；`isolation: "shared"` 模式下 `PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`），而 `PREFLIGHT_DIRTY_REPOSITORY` 脏仓确认仅在 `shared` 模式出现（组合调用返回 `submitted: false`，主智能体检查 `changedPaths`/`sensitivePaths` 并确认安全后省略 `autoPreflight` 再提交）。
    - 若开关关闭、仓库被其他 `block` 原因（如 `PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS`）拦截或风险不明确，立即回报原因码并停止，严禁擅自在本地改代码。
 3. **提交、核对回执与静默等待**：
    - 调用 `delegate_submit` 获取 `taskId`（**切勿传 `wait: true`**，确保立刻拿到 `taskId` 与回执，避免撞上宿主 180 秒 MCP 超时丢 `taskId`；切勿覆盖插件配置的提供方、模型或思考强度；未明确要求时不传 `agentTeams` 与 `overrides.timeoutSeconds`；若显式传 `agentTeams: true/false` 且宿主不支持并被拒，直接回报拒派原因，切勿改传另一值重试）。

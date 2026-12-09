@@ -52,6 +52,18 @@ formats, dependencies or test configuration change, or when the diff is missing 
 - Freeze the contract and its accepted limits in the first review. Recheck the original invariant after
   a fix, including any remaining mismatch between producer and consumer limits. Treat a larger case
   beyond an agreed limit as a follow-up observation unless it meets the existing critical-risk exception.
+- **Isolated promotion & boundary refusals (`JOB_PROMOTION_*` / `JOB_BOUNDARY_VIOLATION`)**: on
+  `delegate_review(accepted)` for an `isolated` delivery, TaskBridge promotes the sealed candidate
+  to the source working tree via three-way merge. Handle refusals by code without editing locally:
+  `JOB_PROMOTION_CONFLICT` (zero writes; `conflictO` pinned) → follow up via `continueFromTaskId`
+  using `conflictingPaths` or hand to user; `JOB_PROMOTION_RETRY` (source concurrently edited after
+  1 auto-retry, zero writes) → retry review later; `JOB_PROMOTION_SENSITIVE` → reject or ask user;
+  `JOB_PROMOTION_UNSUPPORTED` (submodule/symlink/LFS) → report for manual handling or `shared` mode;
+  `JOB_PROMOTION_BASE_LOST` → re-dispatch; `JOB_PROMOTION_REVERIFY_FAILED` → follow up to fix;
+  `JOB_PROMOTION_FAILED` (including `needs-attention` / `rollbackIncomplete` with `preservedUserPaths`)
+  → retry or report listed paths for manual inspection; `JOB_BOUNDARY_VIOLATION` (worker touched
+  source/store) → reject by default, or pass `acknowledgeBoundaryViolation: true` only after explicit
+  human confirmation.
 <!-- @endblock -->
 
 <!-- @block: antigravity -->
@@ -64,6 +76,7 @@ formats, dependencies or test configuration change, or when the diff is missing 
    - **临时文件与复审边界**：普通共享任务已停止且只剩清理时，宿主可按精确路径可逆移出已证实由本任务新建、基线不存在的未跟踪普通文件。核实解析后的路径仍在授权仓库内，保留其他改动。先核对增量，用插件 `control reverify <taskId>` 从标准输入传原验收 `verificationPlan`、省略 `candidate`，通过后使用返回的摘要签收。复验阻断时保留可逆备份并报告，托管任务沿用其冻结候选流程。首审记录不变量与已约定的上限，复审验证同一契约。生产和消费的上限仍不一致时继续核对原契约，超过已约定上限的新样例记为后续发现。
    - **轻量落盘（默认传 `receiptOnly: true`）**：**必须**调用 `delegate_review({ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true })` 写回审查结论（`completionSummary` 为可选字符串，不填时直接省略该字段、切勿传 `null`；传 `receiptOnly: true` 仅返回精简持久化回执，避免全量任务快照触发大文件落盘重读；完整参数签名已在此给出可直接调用，仅在需核对 schema 细则或调用报错时再读 `delegate_review.json`），确认返回 `reviewPersistence.state === "saved"` 且 `reviewPersistence.durable === true`（若为 `saving` / `timed-out` 须如实报告落盘未确认；若为 `failed` 可重试）；绝不跳过审查直接宣告完成。
    - **通过快车道 vs 返工阻断处理**：
-     - **若当前包通过（`accepted`）**：改动已直接留在共享工作区（不自动 `git commit`）。确认当前包审查已落盘后再提交下游或直接结案汇报；有下游包时取得新 `taskId` 后挂后台等待。
+     - **若当前包通过（`accepted`）**：改动已直接留在共享工作区（不自动 `git commit`）；若为隔离工作区模式，签收时会自动三方合并写回源仓工作树（同样不自动 `git commit`），并在回执返回 `promotion`。确认当前包审查已落盘后再提交下游或直接结案汇报；有下游包时取得新 `taskId` 后挂后台等待。
+     - **隔离写回与越界拒签处理（`JOB_PROMOTION_*` / `JOB_BOUNDARY_VIOLATION`）**：遇 `JOB_PROMOTION_CONFLICT`（三方合并冲突、源仓零写入且已保活 `conflictO`）按 `conflictingPaths` 用 `continueFromTaskId` 续接解决或交用户；遇 `JOB_PROMOTION_RETRY` 稍后重试签收；遇 `JOB_PROMOTION_SENSITIVE` 驳回或人工确认；遇 `JOB_PROMOTION_UNSUPPORTED`（子模块/符号链接/LFS）告知用户手动处理或对该项目改用 `shared`；遇 `JOB_PROMOTION_BASE_LOST` 重新派工；遇 `JOB_PROMOTION_REVERIFY_FAILED` 续接修复；遇 `JOB_PROMOTION_FAILED`（含 `needs-attention` / `rollbackIncomplete` 与 `preservedUserPaths`）稍后重试或按列出路径交人工检查；遇 `JOB_BOUNDARY_VIOLATION`（Worker 越界触碰源仓/Store）默认驳回，仅在人工确认安全后带 `acknowledgeBoundaryViolation: true` 签收。
      - **若当前包需返工（`changes-requested`）**：**立即冻结所有依赖该包的后续子包**（绝不推进尚未通过验收的下游任务）；基于单次验收测试输出与核心改动文件快速汇总失败用例名、报错栈要点、违约点与契约预期，在同回合发出 `delegate_review(..., decision: "changes-requested", note, receiptOnly: true)` 并以 **`continueFromTaskId: taskId` + 原授权 `workspacePath`（及同一 `planNodeId`）** 发起合并返工的 `delegate_submit`（若走纯 MCP 子智能体兜底，仅同阶段短返工可 `send_message` 复用，长等待后新建干净子智能体）；**严禁主智能体在自身高上下文会话中连续运行 `python -c` / `node -e` 交互探针替 Worker 单步调试内部逻辑**（把报错与预期交回 DSH 自主定位修复，并明确要求已通过的接口与测试不得退化）；待当前包返工复验拿到 `accepted` 后才可解锁推进下游子包（若同一难点经 1–2 轮返工仍原地打转，再拆细或向用户汇报）。
 <!-- @endblock -->

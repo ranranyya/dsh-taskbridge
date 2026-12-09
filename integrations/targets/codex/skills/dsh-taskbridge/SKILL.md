@@ -13,7 +13,7 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Read this entry in full. Open [the reference](rules-reference-713b2472dd205e83d1997ebaa4683b1907e095de7fe05f4a20f771dc75e07141.md) BEFORE acting on
+Read this entry in full. Open [the reference](rules-reference-4d839b9b5746cde38a365270c03be7893e86325658d85a420acf09f227ef500e.md) BEFORE acting on
 multi-stage or `start-run` planning, a dirty source, an explicit teams choice, task continuation,
 scratch-file cleanup, `permission`, `question`, `attention`, `failed`, `cancelled`, `interrupted`,
 client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
@@ -86,6 +86,10 @@ text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
      verified preflight facts for a same-chain `continueFromTaskId` continuation and never repeat
      `delegate_status` / `delegate_preflight` on the same source repo unless the source changed or
      the engine reports a mismatch.
+   - `isolation: "isolated"` (2.0 default): clean AND dirty repositories return `ok: true` and
+     auto-submit directly (`autoPreflight: true` passes without dirty-repo confirmation); TaskBridge
+     runs in an isolated slot and three-way promotes accepted edits back to the source working tree
+     on `delegate_review(accepted)` without touching `S/.git`.
    - `isolation: "shared"` (`PREFLIGHT_CLEAN_REPOSITORY`): submit directly without `overrides` —
      TaskBridge executes directly in the authorized shared workspace with exclusive per-workspace
      serialization.
@@ -142,7 +146,7 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
   (`compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
 - `permission` / `question` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
   receipt recovery (`waitError` / `confirmation: "unknown"`): **open and read the complete matching
-  section in [the reference](rules-reference-713b2472dd205e83d1997ebaa4683b1907e095de7fe05f4a20f771dc75e07141.md) BEFORE calling the tool** (the reference carries the exact
+  section in [the reference](rules-reference-4d839b9b5746cde38a365270c03be7893e86325658d85a420acf09f227ef500e.md) BEFORE calling the tool** (the reference carries the exact
   `delegate_permission_decide` / `delegate_question_answer` templates, `fingerprint` / `waitAfter*`
   rules, and recovery steps). Use its control section for an explicit stop/inspect request during a
   blocking wait.

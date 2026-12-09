@@ -132,8 +132,8 @@ export function dispatchProof(identities, tasks) {
 /**
  * The marker the host renders inside one native session row.
  *
- * It is additive and quiet: a small badge naming the dispatch ("派工", or "派工 · 隔离" for a
- * historical worktree record), with the TaskBridge title as its tooltip. A session this plugin did
+ * It is additive and quiet: a small badge naming the dispatch ("派工", or "派工 · 隔离" for an
+ * isolated or historical worktree record), with the TaskBridge title as its tooltip. A session this plugin did
  * not dispatch renders NOTHING, so the native row is unchanged.
  * @param {object} props - the slot's own props (`sessionId` among them) plus the injection.
  * @returns {object | null} the badge, or null.
@@ -182,7 +182,7 @@ function SessionMarker({ sessionId, store, loadIdentity, tasks }) {
   const identity = proof.bySession.get(sessionId) ?? null;
   if (identity === null) return null;
 
-  const isolated = identity.isolation === 'worktree';
+  const isolated = identity.isolation === 'isolated' || identity.isolation === 'worktree';
   const label = isolated ? '派工 · 隔离' : '派工';
   const title = identity.title ?? identity.taskId ?? '';
   return (

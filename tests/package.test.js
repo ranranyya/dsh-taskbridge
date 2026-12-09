@@ -851,6 +851,9 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
   // TaskBridge 2.0 M1 isolated placement (zero-touch store/snapshot, slot pool, unified review diff,
   // merge-after-review promoter, and K1-K8 engine/preflight/history gates) — zero runtime dependencies.
   const ISOLATED_PLACEMENT_M1_GROWTH_BYTES = 160_000;
+  // TaskBridge 2.0 M2 & M3 (managed multi-stage K10, conflict continuation, boundary detection,
+  // carryPaths/D3 env setup/setupCommand, D7 migration, user-plane isolation cleanup, and M3 UI/rules).
+  const ISOLATED_PLACEMENT_M2_M3_GROWTH_BYTES = 160_000;
   const growth = TASK_RECORDS_GROWTH_BYTES + MONITORING_GROWTH_BYTES
     + AGENT_TEAMS_DEFAULT_GROWTH_BYTES + AGENT_TEAMS_CHOICE_FIDELITY_BYTES
     + CONCURRENT_ISOLATION_GROWTH_BYTES + GROUPED_WORKSPACES_GROWTH_BYTES
@@ -863,7 +866,7 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
     + BILINGUAL_ROOT_README_GROWTH_BYTES + PERMISSION_POLICY_GATE_GROWTH_BYTES
     + AGY_CLI_WAIT_AND_DELIVERY_REPORT_BYTES + EXECUTION_CONTROL_AND_CHECKS_BYTES + MANAGED_RUN_AND_REVIEW_BYTES
     + HOST_VERIFICATION_GROWTH_BYTES + WINDOWS_WORKTREE_VERIFICATION_GROWTH_BYTES
-    + ISOLATED_PLACEMENT_M1_GROWTH_BYTES;
+    + ISOLATED_PLACEMENT_M1_GROWTH_BYTES + ISOLATED_PLACEMENT_M2_M3_GROWTH_BYTES;
   assert.ok(total < 3_120_000 + growth, `unpacked size grew unexpectedly: ${total} bytes`);
   const RELEASE_BUDGET_BYTES = 3_080_000;
   const budget = RELEASE_BUDGET_BYTES + growth;

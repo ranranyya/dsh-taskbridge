@@ -368,6 +368,7 @@ export const CSS_TEXT = `
   white-space: nowrap;
   user-select: none;
 }
+.dshdg-row-marker[data-dshdg-row-marker-isolation="isolated"],
 .dshdg-row-marker[data-dshdg-row-marker-isolation="worktree"] {
   border-color: var(--dsw-alias-state-business-primary, #12b76a);
   color: var(--dsw-alias-state-business-primary, #12b76a);

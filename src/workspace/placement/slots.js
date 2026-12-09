@@ -396,6 +396,24 @@ export class SlotPool {
   }
 
   /**
+   * Persist `lastCarriedPaths` on a slot so the next reset explicitly deletes
+   * previous carried copies (which `git clean -fd` without `-x` would otherwise keep).
+   * @param {string} repoDir - repository slot directory.
+   * @param {string} slotId - slot id.
+   * @param {string[]} carriedPaths - relative paths copied into the slot.
+   */
+  async recordCarriedPaths(repoDir, slotId, carriedPaths) {
+    return await this.serialize(repoDir, async () => {
+      const doc = await this.readDocument(repoDir);
+      const entry = doc.slots[slotId];
+      if (!entry) return;
+      entry.lastCarriedPaths = Array.isArray(carriedPaths) ? [...carriedPaths] : [];
+      entry.updatedAt = Date.now();
+      await this.writeDocument(repoDir, doc);
+    });
+  }
+
+  /**
    * Record `envReady` and `lockDigests` after successful delivery (Spec §5.6).
    * @param {string} repoDir - repository slot directory.
    * @param {string} slotId - slot id.

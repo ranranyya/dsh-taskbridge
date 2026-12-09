@@ -24,8 +24,10 @@ import {
   MONITORING_DEFAULTS,
   SCHEMA_VERSION,
   SUPPORTED_PROTOCOLS,
+  defaultIsolationSettings,
   defaultSettings,
 } from './defaults.js';
+import { isSensitivePath } from './redact.js';
 
 /** A validation refusal with a stable machine code. */
 export class ConfigError extends Error {
@@ -359,21 +361,167 @@ function validateIsolation(value, code, field) {
   if (!LEGACY_ISOLATION_MODES.includes(isolation)) {
     throw new ConfigError(code, `isolation ${isolation} is not supported`, { field, isolation, supported: [...ISOLATION_MODES] });
   }
-  return isolation === 'worktree' ? DEFAULT_ISOLATION : isolation;
+  return isolation === 'worktree' ? 'shared' : isolation;
+}
+
+const MAX_CARRY_PATHS = 64;
+const MAX_CARRY_PATH_CHARS = 512;
+const MAX_SETUP_COMMAND_CHARS = 2000;
+const ISOLATION_MIGRATION_OUTCOMES = Object.freeze([
+  'switched-to-isolated',
+  'kept-shared-restricted',
+  'already-isolated',
+]);
+
+/**
+ * Normalize and validate one relative carry path entry (Spec §5.6, §10.4).
+ * Sensitive paths require explicit `{ path, allowSensitive: true }` opt-in.
+ * @param {unknown} entry - relative path string or `{ path, allowSensitive }`.
+ * @param {string} field - field name for error reporting.
+ * @returns {string | { path: string, allowSensitive: true }}
+ */
+export function validateCarryPathEntry(entry, field = 'carryPaths') {
+  let rawPath;
+  let allowSensitive = false;
+  if (typeof entry === 'string') {
+    rawPath = entry;
+  } else if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+    for (const key of Object.keys(entry)) {
+      if (key !== 'path' && key !== 'allowSensitive') {
+        throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} entry key ${key} is not supported`, { field });
+      }
+    }
+    rawPath = entry.path;
+    if (entry.allowSensitive !== undefined) {
+      allowSensitive = requireBool(entry.allowSensitive, 'ISOLATION_SETTINGS_INVALID', `${field}.allowSensitive`);
+    }
+  } else {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} entries must be relative path strings or objects`, { field });
+  }
+  const trimmed = requireString(rawPath, 'ISOLATION_SETTINGS_INVALID', field, { max: MAX_CARRY_PATH_CHARS });
+  if (/[\0\r\n]/u.test(trimmed)) {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} must not contain control characters`, { field });
+  }
+  if (WINDOWS_STYLE.test(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/u.test(trimmed)) {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} must be a repository-relative path`, { field });
+  }
+  let normalized = trimmed.replaceAll('\\', '/').replace(/\/+$/u, '');
+  while (normalized.startsWith('./')) normalized = normalized.slice(2);
+  if (normalized === '' || normalized === '.') {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} must name a file path inside the repository`, { field });
+  }
+  const parts = normalized.split('/');
+  for (const part of parts) {
+    if (part === '' || part === '.' || part === '..') {
+      throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} must not escape the repository with ".." or empty segments`, {
+        field,
+        path: trimmed,
+      });
+    }
+  }
+  if (parts[0].toLowerCase() === '.git') {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} must not target .git internals`, { field, path: trimmed });
+  }
+  if (isSensitivePath(normalized)) {
+    if (!allowSensitive) {
+      throw new ConfigError(
+        'ISOLATION_CARRY_SENSITIVE_REQUIRED',
+        `${field} path "${normalized}" matches a sensitive file pattern and requires explicit opt-in`,
+        { field, path: normalized },
+      );
+    }
+    return { path: normalized, allowSensitive: true };
+  }
+  return normalized;
 }
 
 /**
- * Validate optional hidden M1 isolation configuration block (`settings.isolation`).
- * Absent block returns `undefined` so default settings documents stay byte-identical.
- * @param {unknown} value - optional isolation config block.
- * @returns {object | undefined}
+ * Validate a `carryPaths` array (Spec §5.6, §10.4).
+ * @param {unknown} value - candidate array.
+ * @param {string} [field] - field name for error reporting.
+ * @returns {Array<string | { path: string, allowSensitive: true }>}
+ */
+export function validateCarryPaths(value, field = 'isolation.carryPaths') {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} must be a list`, { field });
+  }
+  if (value.length > MAX_CARRY_PATHS) {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} exceeds ${MAX_CARRY_PATHS} entries`, {
+      field,
+      max: MAX_CARRY_PATHS,
+    });
+  }
+  const out = [];
+  const seen = new Set();
+  for (const entry of value) {
+    const normalized = validateCarryPathEntry(entry, field);
+    const key = typeof normalized === 'string' ? normalized : normalized.path;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+  }
+  return out;
+}
+
+/**
+ * Extract plain POSIX relative paths from validated `carryPaths` entries.
+ * @param {unknown} carryPaths
+ * @returns {string[]}
+ */
+export function extractCarryPathStrings(carryPaths) {
+  if (!Array.isArray(carryPaths)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of carryPaths) {
+    const raw = typeof entry === 'string'
+      ? entry
+      : (entry && typeof entry === 'object' && typeof entry.path === 'string' ? entry.path : '');
+    const normalized = raw.trim().replaceAll('\\', '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
+    if (normalized === '' || seen.has(normalized)) continue;
+    seen.add(normalized);
+    out.push(normalized);
+  }
+  return out;
+}
+
+function validateSetupCommand(value, field = 'isolation.setupCommand') {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} must be a string`, { field });
+  }
+  const trimmed = value.trim();
+  if (trimmed === '') return null;
+  if (trimmed.length > MAX_SETUP_COMMAND_CHARS) {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} exceeds ${MAX_SETUP_COMMAND_CHARS} characters`, { field });
+  }
+  if (/[\0]/u.test(trimmed)) {
+    throw new ConfigError('ISOLATION_SETTINGS_INVALID', `${field} must not contain NUL bytes`, { field });
+  }
+  return trimmed;
+}
+
+/**
+ * Validate the `settings.isolation` configuration block (Spec §10.4).
+ * Absent block returns {@link defaultIsolationSettings}.
+ * @param {unknown} value - candidate isolation config block.
+ * @returns {object}
  */
 export function validateIsolationSettings(value) {
-  if (value === undefined || value === null) return undefined;
+  const defaults = defaultIsolationSettings();
+  if (value === undefined || value === null) return defaults;
   if (typeof value !== 'object' || Array.isArray(value)) {
     throw new ConfigError('ISOLATION_SETTINGS_INVALID', 'isolation settings must be an object', { field: 'isolation' });
   }
-  const supported = ['slotRoot', 'maxSlotsPerRepo', 'maxUntrackedFileBytes', 'maxUntrackedTotalBytes'];
+  const supported = [
+    'slotRoot',
+    'maxSlotsPerRepo',
+    'carryPaths',
+    'setupCommand',
+    'maxUntrackedFileBytes',
+    'maxUntrackedTotalBytes',
+    'reverifyOnSourceDrift',
+  ];
   for (const key of Object.keys(value)) {
     if (!supported.includes(key)) {
       throw new ConfigError('ISOLATION_SETTINGS_INVALID', `isolation setting ${key} is not supported`, {
@@ -382,8 +530,8 @@ export function validateIsolationSettings(value) {
       });
     }
   }
-  const out = {};
-  if (value.slotRoot !== undefined && value.slotRoot !== null) {
+  let slotRoot = null;
+  if (value.slotRoot !== undefined && value.slotRoot !== null && value.slotRoot !== '') {
     const raw = requireString(value.slotRoot, 'ISOLATION_SETTINGS_INVALID', 'isolation.slotRoot', { max: 1024 });
     const windowsStyle = WINDOWS_STYLE.test(raw);
     const pathImpl = windowsStyle ? win32 : posix;
@@ -392,37 +540,104 @@ export function validateIsolationSettings(value) {
         field: 'isolation.slotRoot',
       });
     }
-    out.slotRoot = stripTrailingSeparators(pathImpl.normalize(raw), pathImpl);
+    slotRoot = stripTrailingSeparators(pathImpl.normalize(raw), pathImpl);
   }
-  if (value.maxSlotsPerRepo !== undefined) {
-    out.maxSlotsPerRepo = requireInt(value.maxSlotsPerRepo, 'ISOLATION_SETTINGS_INVALID', 'isolation.maxSlotsPerRepo', 1, 4);
-  }
-  if (value.maxUntrackedFileBytes !== undefined) {
-    out.maxUntrackedFileBytes = requireInt(
+  const maxSlotsPerRepo = value.maxSlotsPerRepo === undefined
+    ? defaults.maxSlotsPerRepo
+    : requireInt(value.maxSlotsPerRepo, 'ISOLATION_SETTINGS_INVALID', 'isolation.maxSlotsPerRepo', 1, 4);
+  const carryPaths = value.carryPaths === undefined
+    ? defaults.carryPaths
+    : validateCarryPaths(value.carryPaths, 'isolation.carryPaths');
+  const setupCommand = value.setupCommand === undefined
+    ? defaults.setupCommand
+    : validateSetupCommand(value.setupCommand, 'isolation.setupCommand');
+  const maxUntrackedFileBytes = value.maxUntrackedFileBytes === undefined
+    ? defaults.maxUntrackedFileBytes
+    : requireInt(
       value.maxUntrackedFileBytes,
       'ISOLATION_SETTINGS_INVALID',
       'isolation.maxUntrackedFileBytes',
       1,
       1024 * 1024 * 1024,
     );
-  }
-  if (value.maxUntrackedTotalBytes !== undefined) {
-    out.maxUntrackedTotalBytes = requireInt(
+  const maxUntrackedTotalBytes = value.maxUntrackedTotalBytes === undefined
+    ? defaults.maxUntrackedTotalBytes
+    : requireInt(
       value.maxUntrackedTotalBytes,
       'ISOLATION_SETTINGS_INVALID',
       'isolation.maxUntrackedTotalBytes',
       1,
       2 * 1024 * 1024 * 1024,
     );
+  const reverifyOnSourceDrift = value.reverifyOnSourceDrift === undefined
+    ? defaults.reverifyOnSourceDrift
+    : requireBool(value.reverifyOnSourceDrift, 'ISOLATION_SETTINGS_INVALID', 'isolation.reverifyOnSourceDrift');
+  return {
+    slotRoot,
+    maxSlotsPerRepo,
+    carryPaths,
+    setupCommand,
+    maxUntrackedFileBytes,
+    maxUntrackedTotalBytes,
+    reverifyOnSourceDrift,
+  };
+}
+
+function validateIsolationMigratedAt(value) {
+  if (value === undefined || value === null) return undefined;
+  return requireString(value, 'SETTINGS_INVALID', 'isolationMigratedAt', { max: 64 });
+}
+
+function validateIsolationMigration(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new ConfigError('SETTINGS_INVALID', 'isolationMigration must be an object', { field: 'isolationMigration' });
   }
-  if (Object.keys(out).length === 0) {
-    return {
-      maxSlotsPerRepo: DEFAULT_ISOLATION_LIMITS.maxSlotsPerRepo,
-      maxUntrackedFileBytes: DEFAULT_ISOLATION_LIMITS.maxUntrackedFileBytes,
-      maxUntrackedTotalBytes: DEFAULT_ISOLATION_LIMITS.maxUntrackedTotalBytes,
-    };
+  const supported = ['outcome', 'bannerDismissed', 'noticePending', 'restrictedProjects', 'migratedAt'];
+  for (const key of Object.keys(value)) {
+    if (!supported.includes(key)) {
+      throw new ConfigError('SETTINGS_INVALID', `isolationMigration.${key} is not supported`, {
+        field: `isolationMigration.${key}`,
+      });
+    }
   }
-  return out;
+  const outcome = requireString(value.outcome, 'SETTINGS_INVALID', 'isolationMigration.outcome', { max: 40 });
+  if (!ISOLATION_MIGRATION_OUTCOMES.includes(outcome)) {
+    throw new ConfigError('SETTINGS_INVALID', `isolationMigration.outcome ${outcome} is not supported`, {
+      field: 'isolationMigration.outcome',
+      supported: [...ISOLATION_MIGRATION_OUTCOMES],
+    });
+  }
+  const bannerDismissed = requireBool(
+    value.bannerDismissed ?? false,
+    'SETTINGS_INVALID',
+    'isolationMigration.bannerDismissed',
+  );
+  const noticePending = requireBool(
+    value.noticePending ?? false,
+    'SETTINGS_INVALID',
+    'isolationMigration.noticePending',
+  );
+  let restrictedProjects = [];
+  if (value.restrictedProjects !== undefined) {
+    if (!Array.isArray(value.restrictedProjects)) {
+      throw new ConfigError('SETTINGS_INVALID', 'isolationMigration.restrictedProjects must be a list', {
+        field: 'isolationMigration.restrictedProjects',
+      });
+    }
+    restrictedProjects = value.restrictedProjects
+      .filter((entry) => typeof entry === 'string' && entry.trim() !== '')
+      .slice(0, 64)
+      .map((entry) => entry.trim().slice(0, 1024));
+  }
+  const migratedAt = optionalString(value.migratedAt, 'SETTINGS_INVALID', 'isolationMigration.migratedAt', { max: 64 });
+  return {
+    outcome,
+    bannerDismissed,
+    noticePending,
+    restrictedProjects,
+    migratedAt,
+  };
 }
 
 /**
@@ -696,15 +911,31 @@ export function validateProjectOverride(value, providers) {
     throw new ConfigError('PROJECT_OVERRIDE_INVALID', 'project override must be an object', {});
   }
   const out = {};
-  if (value.worker !== undefined) out.worker = validateWorkerSettings(value.worker, providers);
-  if (value.isolation !== undefined) {
+  if (value.worker !== undefined && value.worker !== null) out.worker = validateWorkerSettings(value.worker, providers);
+  if (value.isolation !== undefined && value.isolation !== null && value.isolation !== '') {
     out.isolation = validateIsolation(value.isolation, 'PROJECT_OVERRIDE_INVALID', 'isolation');
   }
-  if (value.sandboxMode !== undefined) {
+  if (value.sandboxMode !== undefined && value.sandboxMode !== null && value.sandboxMode !== '') {
     if (!WORKER_SANDBOX_MODES.includes(value.sandboxMode)) {
       throw new ConfigError('PROJECT_OVERRIDE_INVALID', 'unsupported workspace sandbox mode', { field: 'sandboxMode' });
     }
     out.sandboxMode = value.sandboxMode;
+  }
+  if (value.carryPaths !== undefined && value.carryPaths !== null) {
+    out.carryPaths = validateCarryPaths(value.carryPaths, 'projectOverrides.carryPaths');
+  }
+  if (value.setupCommand !== undefined) {
+    const cmd = validateSetupCommand(value.setupCommand, 'projectOverrides.setupCommand');
+    if (cmd !== null) out.setupCommand = cmd;
+  }
+  if (value.maxSlotsPerRepo !== undefined && value.maxSlotsPerRepo !== null && value.maxSlotsPerRepo !== '') {
+    out.maxSlotsPerRepo = requireInt(
+      value.maxSlotsPerRepo,
+      'PROJECT_OVERRIDE_INVALID',
+      'projectOverrides.maxSlotsPerRepo',
+      1,
+      4,
+    );
   }
   return out;
 }
@@ -869,13 +1100,28 @@ export function validateSettings(value, options = {}) {
   // before a provider is chosen, or a settings save would silently rewrite a field
   // nobody touched.
   const worker = isUnconfiguredSelection(value.worker)
-    ? { ...defaultSettings().worker, timeoutSeconds: legacyTimeoutSeconds(value.worker?.timeoutSeconds) }
+    ? {
+      ...defaultSettings().worker,
+      timeoutSeconds: legacyTimeoutSeconds(value.worker?.timeoutSeconds),
+      maxParallelism: value.worker?.maxParallelism === undefined
+        ? defaultSettings().worker.maxParallelism
+        : requireInt(
+          value.worker.maxParallelism,
+          'WORKER_PARALLELISM_INVALID',
+          'worker.maxParallelism',
+          LIMITS.maxParallelismMin,
+          LIMITS.maxParallelismMax,
+        ),
+      isolation: validateIsolation(value.worker?.isolation, 'WORKER_ISOLATION_INVALID', 'worker.isolation'),
+    }
     : validateWorkerSettings(value.worker ?? {}, providers);
   if (options.requireProviders === true && providers.length === 0) {
     throw new ConfigError('SETTINGS_NO_PROVIDERS', 'no provider profile is configured', {});
   }
 
   const isolationSettings = validateIsolationSettings(value.isolation);
+  const isolationMigratedAt = validateIsolationMigratedAt(value.isolationMigratedAt);
+  const isolationMigration = validateIsolationMigration(value.isolationMigration);
 
   // Older documents can contain inert authorization TTLs. Only the local switch
   // is projected into current settings.
@@ -891,6 +1137,8 @@ export function validateSettings(value, options = {}) {
     projectOverrides: validateProjectOverrides(value.projectOverrides, providers),
     presets: validatePresets(value.presets, providers),
     conversation: validateConversationSettings(value.conversation),
-    ...(isolationSettings === undefined ? {} : { isolation: isolationSettings }),
+    isolation: isolationSettings,
+    ...(isolationMigratedAt === undefined ? {} : { isolationMigratedAt }),
+    ...(isolationMigration === undefined ? {} : { isolationMigration }),
   };
 }

@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
 import { recordedPathIsMasked } from '../../jobs/continuation-identity.js';
+import { resolveIsolationConfig } from '../../config/settings.js';
 import { LOCK_CODES, WorkspaceError } from '../locks.js';
 import {
   PLACEMENT_CODES,
@@ -24,6 +25,23 @@ import { parsePorcelainPathsZ, snapshotWorkingTree } from './tree-snapshot.js';
 import { SlotPool } from './slots.js';
 import { buildStoreReviewDiff } from './review-diff.js';
 import { parseMergeTreeZ, promoteCandidate, readPromotionTx, readPromotionTxSync } from './promote.js';
+import {
+  computeSlotLockDigests,
+  copyCarryPathsToSlot,
+  diffLockDigests,
+  normalizeCarryPathsStrict,
+  runSlotSetupCommand,
+} from './carry-and-env.js';
+
+const SOURCE_SNAPSHOT_QUEUES = new Map();
+
+function serializeSourceSnapshot(sourcePath, fn) {
+  const key = process.platform === 'win32' ? String(sourcePath).toLowerCase() : String(sourcePath);
+  const tail = SOURCE_SNAPSHOT_QUEUES.get(key) ?? Promise.resolve();
+  const run = tail.then(fn, fn);
+  SOURCE_SNAPSHOT_QUEUES.set(key, run.then(() => undefined, () => undefined));
+  return run;
+}
 
 export class IsolatedPlacement {
   /**
@@ -43,30 +61,43 @@ export class IsolatedPlacement {
    */
   async resolveOptions(task = null) {
     const injected = this.deps?.placementOptions ?? {};
-    let settingsIsolation = null;
+    let settingsSnapshot = null;
     if (this.deps?.settings) {
       try {
-        const snapshot = typeof this.deps.settings.read === 'function'
+        settingsSnapshot = typeof this.deps.settings.read === 'function'
           ? await this.deps.settings.read()
           : this.deps.settings;
-        settingsIsolation = snapshot?.isolation ?? null;
       } catch {
-        settingsIsolation = null;
+        settingsSnapshot = null;
       }
     }
+    const iso = resolveIsolationConfig(settingsSnapshot, task?.sourcePath ?? null);
+    const effectiveIso = task?.effective?.isolation ?? null;
     const maxParallelism = task?.effective?.worker?.maxParallelism ?? 1;
-    const configuredMaxSlots = injected.maxSlotsPerRepo ?? settingsIsolation?.maxSlotsPerRepo ?? 1;
+    const configuredMaxSlots = injected.maxSlotsPerRepo
+      ?? effectiveIso?.maxSlotsPerRepo
+      ?? iso.maxSlotsPerRepo
+      ?? 1;
+    const rawCarryPaths = injected.carryPaths ?? effectiveIso?.carryPaths ?? iso.carryPaths ?? [];
+    const carryPaths = normalizeCarryPathsStrict(rawCarryPaths);
+    const setupCommand = injected.setupCommand !== undefined
+      ? injected.setupCommand
+      : (effectiveIso?.setupCommand !== undefined ? effectiveIso.setupCommand : iso.setupCommand);
+    const reverifyOnSourceDrift = injected.reverifyOnSourceDrift !== undefined
+      ? injected.reverifyOnSourceDrift === true
+      : (effectiveIso?.reverifyOnSourceDrift !== undefined
+        ? effectiveIso.reverifyOnSourceDrift === true
+        : iso.reverifyOnSourceDrift === true);
     return {
       dataDir: injected.dataDir ?? this.deps?.dataDir ?? null,
-      configuredSlotRoot: injected.slotRoot ?? settingsIsolation?.slotRoot ?? null,
+      configuredSlotRoot: injected.slotRoot ?? effectiveIso?.slotRoot ?? iso.slotRoot ?? null,
       maxSlots: Math.max(1, Math.min(maxParallelism, configuredMaxSlots)),
+      carryPaths,
+      setupCommand: typeof setupCommand === 'string' && setupCommand.trim() !== '' ? setupCommand.trim() : null,
+      reverifyOnSourceDrift,
       limits: {
-        ...(settingsIsolation?.maxUntrackedFileBytes !== undefined
-          ? { maxUntrackedFileBytes: settingsIsolation.maxUntrackedFileBytes }
-          : {}),
-        ...(settingsIsolation?.maxUntrackedTotalBytes !== undefined
-          ? { maxUntrackedTotalBytes: settingsIsolation.maxUntrackedTotalBytes }
-          : {}),
+        maxUntrackedFileBytes: effectiveIso?.maxUntrackedFileBytes ?? iso.maxUntrackedFileBytes,
+        maxUntrackedTotalBytes: effectiveIso?.maxUntrackedTotalBytes ?? iso.maxUntrackedTotalBytes,
         ...(injected.limits ?? {}),
       },
       probeWritable: injected.probeWritable,
@@ -75,6 +106,73 @@ export class IsolatedPlacement {
       applyPatch: injected.applyPatch,
       afterOriginSnapshot: injected.afterOriginSnapshot,
       processReaper: injected.processReaper,
+      setupCommandRunner: injected.setupCommandRunner,
+    };
+  }
+
+  /**
+   * Prepare carried files and evaluate/run D3 environment setup on a leased slot.
+   * @param {object} storeInfo
+   * @param {string} slotId
+   * @param {string} slotPath
+   * @param {object} cfg
+   * @param {object} [options]
+   */
+  async prepareCarryAndEnvironment(storeInfo, slotId, slotPath, cfg, options = {}) {
+    const carryList = normalizeCarryPathsStrict(options.carryPaths ?? cfg.carryPaths ?? []);
+    const carried = await copyCarryPathsToSlot(storeInfo.sourcePath, slotPath, carryList);
+    await this.slotPool.recordCarriedPaths(storeInfo.repoDir, slotId, carried.copiedPaths);
+
+    const slotEntry = await this.slotPool.getSlot(storeInfo.repoDir, slotId);
+    const currentLockDigests = await computeSlotLockDigests(slotPath);
+    const lockDiff = diffLockDigests(slotEntry?.lockDigests ?? null, currentLockDigests);
+    const firstUse = slotEntry?.envReady !== true;
+    const envSetupNeeded = firstUse || lockDiff.changed;
+    const envSetupReason = firstUse ? 'first-use' : (lockDiff.changed ? 'lockfiles-changed' : null);
+
+    let envSetupRequired = false;
+    let envSetupStatus = 'ready';
+    let envSetupNote = null;
+    let pendingLockDigests = null;
+
+    if (envSetupNeeded) {
+      if (cfg.setupCommand) {
+        envSetupStatus = 'running-setup-command';
+        envSetupNote = '正在隔离区建立环境（仅首次）';
+        await options.onEnvSetupStart?.({
+          slotId,
+          slotPath,
+          reason: envSetupReason,
+          changedLockFiles: lockDiff.changedFiles,
+          mode: 'setup-command',
+          note: envSetupNote,
+        });
+        const runner = typeof cfg.setupCommandRunner === 'function' ? cfg.setupCommandRunner : runSlotSetupCommand;
+        await runner(slotPath, cfg.setupCommand, { signal: options.signal });
+        await this.slotPool.updateSlotEnvironment(storeInfo.repoDir, slotId, {
+          envReady: true,
+          lockDigests: currentLockDigests,
+        });
+        envSetupStatus = 'ready';
+        envSetupRequired = false;
+      } else {
+        envSetupRequired = true;
+        envSetupStatus = 'worker-managed';
+        envSetupNote = firstUse ? '正在隔离区建立环境（仅首次）' : '依赖锁文件已变化，正在隔离区更新环境';
+        pendingLockDigests = currentLockDigests;
+      }
+    }
+
+    return {
+      carryPaths: carryList,
+      carriedDigests: carried.carriedDigests,
+      carriedMissing: carried.missingPaths,
+      envSetupRequired,
+      envSetupReason,
+      envSetupStatus,
+      envSetupNote,
+      changedLockFiles: lockDiff.changedFiles,
+      pendingLockDigests,
     };
   }
 
@@ -107,32 +205,44 @@ export class IsolatedPlacement {
     });
 
     let baseSnap;
+    const carryList = normalizeCarryPathsStrict(options.carryPaths ?? cfg.carryPaths ?? []);
     try {
       // Briefly acquire path mutex on S ONLY for baseline snapshot (+ optional expectedBaselineDigest check).
-      const sourceLease = this.locks
-        ? this.locks.acquire(storeInfo.sourcePath, { taskId: task.taskId, explicitRelease: true })
-        : null;
+      // Serialize concurrent isolated snapshot entries on the same repo so dual-slot submissions never
+      // collide on the transient ~50ms snapshot mutex while still refusing when an external shared job holds S.
       let sourceBaselineDigest = null;
-      try {
-        if (typeof options.beforeSourceSnapshot === 'function') {
-          sourceBaselineDigest = await options.beforeSourceSnapshot(storeInfo.sourcePath);
+      await serializeSourceSnapshot(storeInfo.sourcePath, async () => {
+        const sourceLease = this.locks
+          ? this.locks.acquire(storeInfo.sourcePath, { taskId: task.taskId, explicitRelease: true })
+          : null;
+        try {
+          if (typeof options.beforeSourceSnapshot === 'function') {
+            sourceBaselineDigest = await options.beforeSourceSnapshot(storeInfo.sourcePath);
+          }
+          baseSnap = await snapshotWorkingTree(storeInfo.sourcePath, storeInfo.storePath, {
+            kind: 'base',
+            id: task.taskId,
+            carryPaths: carryList,
+            limits: cfg.limits,
+            signal,
+          });
+          await writeStoreRef(storeInfo.storePath, `refs/taskbridge/base/${task.taskId}`, baseSnap.commit, { signal });
+        } finally {
+          if (sourceLease) this.locks.release(storeInfo.sourcePath, sourceLease.nonce);
         }
-        baseSnap = await snapshotWorkingTree(storeInfo.sourcePath, storeInfo.storePath, {
-          kind: 'base',
-          id: task.taskId,
-          carryPaths: options.carryPaths ?? [],
-          limits: cfg.limits,
-          signal,
-        });
-        await writeStoreRef(storeInfo.storePath, `refs/taskbridge/base/${task.taskId}`, baseSnap.commit, { signal });
-      } finally {
-        if (sourceLease) this.locks.release(storeInfo.sourcePath, sourceLease.nonce);
-      }
+      });
 
       const reset = await this.slotPool.resetSlotToCommit(storeInfo, leased.slotId, baseSnap.commit, {
         processReaper: options.processReaper ?? cfg.processReaper,
         signal,
       });
+      const envAndCarry = await this.prepareCarryAndEnvironment(
+        storeInfo,
+        leased.slotId,
+        leased.slotPath,
+        cfg,
+        { ...options, carryPaths: carryList },
+      );
       const facts = {
         mode: 'isolated',
         repoKey: storeInfo.repoKey,
@@ -148,7 +258,14 @@ export class IsolatedPlacement {
         unsupportedPaths: [],
         snapshotSkipped: baseSnap.snapshotSkipped,
         carriedTouched: [],
-        carriedDigests: {},
+        carryPaths: envAndCarry.carryPaths,
+        carriedDigests: envAndCarry.carriedDigests,
+        envSetupRequired: envAndCarry.envSetupRequired,
+        envSetupReason: envAndCarry.envSetupReason,
+        envSetupStatus: envAndCarry.envSetupStatus,
+        envSetupNote: envAndCarry.envSetupNote,
+        changedLockFiles: envAndCarry.changedLockFiles,
+        pendingLockDigests: envAndCarry.pendingLockDigests,
         boundaryViolations: [],
         boundaryWarnings: [],
         promotion: null,
@@ -315,6 +432,7 @@ export class IsolatedPlacement {
         : null;
       let effectiveBase = options.baseOverride ?? parentFacts?.base ?? null;
       let conflictContext = null;
+      let needsResetForResume = false;
 
       if (conflictBase !== null) {
         // Conflict continuation (Spec §7.5, E27, E32):
@@ -429,12 +547,12 @@ export class IsolatedPlacement {
       } else {
         // Ordinary continuation (or managed rework stage): keep in-place if slot still matches parent seal,
         // otherwise restore slot working tree from immutable Store commit `parentFacts.candidateCommit`.
-        const needsRestore = Boolean(
+        needsResetForResume = Boolean(
           parentFacts?.candidateCommit
           && (leased.slotGeneration !== parentFacts.slotGeneration
             || leased.slot.lastSealedTaskId !== task.continueFromTaskId),
         );
-        if (needsRestore) {
+        if (needsResetForResume) {
           const reset = await this.slotPool.resetSlotToCommit(storeInfo, leased.slotId, parentFacts.candidateCommit, {
             processReaper: options.processReaper ?? cfg.processReaper,
             signal,
@@ -443,6 +561,53 @@ export class IsolatedPlacement {
         }
         if (effectiveBase) {
           await writeStoreRef(storeInfo.storePath, `refs/taskbridge/base/${task.taskId}`, effectiveBase, { signal });
+        }
+      }
+
+      const carryList = normalizeCarryPathsStrict(options.carryPaths ?? cfg.carryPaths ?? parentFacts?.carryPaths ?? []);
+      let carriedDigests = parentFacts?.carriedDigests ? { ...parentFacts.carriedDigests } : {};
+      let envAndCarry = {
+        carryPaths: carryList,
+        carriedDigests,
+        envSetupRequired: false,
+        envSetupReason: null,
+        envSetupStatus: 'ready',
+        envSetupNote: null,
+        changedLockFiles: [],
+        pendingLockDigests: null,
+      };
+      if (conflictBase !== null || needsResetForResume) {
+        envAndCarry = await this.prepareCarryAndEnvironment(
+          storeInfo,
+          leased.slotId,
+          leased.slotPath,
+          cfg,
+          { ...options, carryPaths: carryList },
+        );
+        carriedDigests = envAndCarry.carriedDigests;
+      } else {
+        // Slot kept in-place: still verify whether envReady became false (e.g. after rebuild) or lockfiles drifted.
+        const slotEntry = await this.slotPool.getSlot(storeInfo.repoDir, leased.slotId);
+        const currentLockDigests = await computeSlotLockDigests(leased.slotPath);
+        const lockDiff = diffLockDigests(slotEntry?.lockDigests ?? null, currentLockDigests);
+        if (slotEntry?.envReady !== true || lockDiff.changed) {
+          if (cfg.setupCommand) {
+            const runner = typeof cfg.setupCommandRunner === 'function' ? cfg.setupCommandRunner : runSlotSetupCommand;
+            await runner(leased.slotPath, cfg.setupCommand, { signal });
+            await this.slotPool.updateSlotEnvironment(storeInfo.repoDir, leased.slotId, {
+              envReady: true,
+              lockDigests: currentLockDigests,
+            });
+          } else {
+            envAndCarry.envSetupRequired = true;
+            envAndCarry.envSetupReason = slotEntry?.envReady !== true ? 'first-use' : 'lockfiles-changed';
+            envAndCarry.envSetupStatus = 'worker-managed';
+            envAndCarry.envSetupNote = slotEntry?.envReady !== true
+              ? '正在隔离区建立环境（仅首次）'
+              : '依赖锁文件已变化，正在隔离区更新环境';
+            envAndCarry.changedLockFiles = lockDiff.changedFiles;
+            envAndCarry.pendingLockDigests = currentLockDigests;
+          }
         }
       }
 
@@ -461,7 +626,14 @@ export class IsolatedPlacement {
         unsupportedPaths: [],
         snapshotSkipped: [],
         carriedTouched: [],
-        carriedDigests: parentFacts?.carriedDigests ? { ...parentFacts.carriedDigests } : {},
+        carryPaths: envAndCarry.carryPaths,
+        carriedDigests,
+        envSetupRequired: envAndCarry.envSetupRequired,
+        envSetupReason: envAndCarry.envSetupReason,
+        envSetupStatus: envAndCarry.envSetupStatus,
+        envSetupNote: envAndCarry.envSetupNote,
+        changedLockFiles: envAndCarry.changedLockFiles,
+        pendingLockDigests: envAndCarry.pendingLockDigests,
         boundaryViolations: [],
         boundaryWarnings: [],
         ...(conflictContext ? { conflictContext } : {}),
@@ -536,12 +708,18 @@ export class IsolatedPlacement {
     }
     const extraPaths = String(committedDiffRes.stdout ?? '').split('\0').filter(Boolean);
 
+    const mergedCarry = [
+      ...(Array.isArray(options.carryPaths) ? options.carryPaths : []),
+      ...(Array.isArray(cfg.carryPaths) ? cfg.carryPaths : []),
+      ...(Array.isArray(placement.carryPaths) ? placement.carryPaths : []),
+      ...Object.keys(placement.carriedDigests ?? {}),
+    ];
     const snap = await snapshotWorkingTree(slotPath, placement.storePath, {
       baseCommit: placement.base,
       kind: 'candidate',
       id: task.taskId,
       extraPaths,
-      carryPaths: options.carryPaths ?? [],
+      carryPaths: [...new Set(mergedCarry)],
       carriedDigests: placement.carriedDigests ?? {},
       probeSource: false,
       limits: cfg.limits,
@@ -650,6 +828,102 @@ export class IsolatedPlacement {
       }
     }
 
+    const carryList = normalizeCarryPathsStrict(options.carryPaths ?? cfg.carryPaths ?? placement.carryPaths ?? []);
+    const reverifyOnSourceDrift = options.reverifyOnSourceDrift !== undefined
+      ? options.reverifyOnSourceDrift === true
+      : cfg.reverifyOnSourceDrift === true;
+    const runVerificationPlan = typeof options.runVerificationPlan === 'function' ? options.runVerificationPlan : null;
+
+    const reverifyMergedTree = reverifyOnSourceDrift && runVerificationPlan
+      ? async ({ mergedTree, originCommit, storePath: activeStore, repoDir: activeRepoDir, carryPaths: activeCarry, signal: revSignal }) => {
+        // Materialize merged tree `M` into a temporary commit inside Store and run verificationPlan in a slot.
+        const commitRes = await runGitRaw(
+          [
+            '--git-dir', activeStore,
+            'commit-tree', mergedTree,
+            '-p', originCommit,
+            '-m', `taskbridge reverify ${record.taskId}`,
+          ],
+          {
+            env: {
+              GIT_AUTHOR_NAME: 'TaskBridge',
+              GIT_AUTHOR_EMAIL: 'taskbridge@localhost',
+              GIT_COMMITTER_NAME: 'TaskBridge',
+              GIT_COMMITTER_EMAIL: 'taskbridge@localhost',
+            },
+            signal: revSignal,
+          },
+        );
+        if (commitRes.code !== 0 || !/^[0-9a-f]{40}$/u.test(String(commitRes.stdout ?? '').trim())) {
+          return { passed: false, message: 'failed to materialize merged tree commit for drift re-verification' };
+        }
+        const mergedCommitSha = String(commitRes.stdout).trim();
+        const reverifyOwner = `reverify:${record.taskId}:${randomBytes(4).toString('hex')}`;
+        const storeInfoStub = {
+          sourcePath,
+          repoDir: activeRepoDir,
+          storePath: activeStore,
+          repoKey: placement.repoKey,
+        };
+        let leasedReverify = null;
+        let tempCloneDir = null;
+        try {
+          let workDir = null;
+          try {
+            leasedReverify = await this.slotPool.leaseSlot(storeInfoStub, reverifyOwner, {
+              maxSlots: cfg.maxSlots,
+              preferredSlotId: placement.slotId ?? null,
+              signal: revSignal,
+            });
+            await this.slotPool.resetSlotToCommit(storeInfoStub, leasedReverify.slotId, mergedCommitSha, {
+              processReaper: options.processReaper ?? cfg.processReaper,
+              signal: revSignal,
+            });
+            workDir = leasedReverify.slotPath;
+          } catch (error) {
+            if (!(error instanceof WorkspaceError && error.code === LOCK_CODES.busy)) throw error;
+            // All repo slots are busy with other concurrent tasks: fall back to a disposable shared clone.
+            tempCloneDir = join(tmpdir(), `tb-reverify-${process.pid}-${randomBytes(6).toString('hex')}`);
+            const cloneRes = await runGitRaw(
+              ['clone', '--shared', '--no-checkout', activeStore, tempCloneDir],
+              { signal: revSignal },
+            );
+            if (cloneRes.code !== 0) {
+              return { passed: false, message: 'failed to create temporary drift re-verification checkout' };
+            }
+            const coRes = await runGitRaw(
+              ['-C', tempCloneDir, 'checkout', '-f', '--detach', mergedCommitSha],
+              { signal: revSignal },
+            );
+            if (coRes.code !== 0) {
+              return { passed: false, message: 'failed to checkout merged tree for drift re-verification' };
+            }
+            workDir = tempCloneDir;
+          }
+          if (activeCarry.length > 0) {
+            const carried = await copyCarryPathsToSlot(sourcePath, workDir, activeCarry);
+            if (leasedReverify) {
+              await this.slotPool.recordCarriedPaths(activeRepoDir, leasedReverify.slotId, carried.copiedPaths);
+            }
+          }
+          const verification = await runVerificationPlan(workDir, { signal: revSignal });
+          const passed = verification?.status === 'passed';
+          return {
+            passed,
+            verification,
+            message: passed ? null : 'post-merge verification failed after source repository drift; source left untouched',
+          };
+        } finally {
+          if (leasedReverify) {
+            await this.slotPool.releaseSlot(activeRepoDir, leasedReverify.slotId, reverifyOwner).catch(() => {});
+          }
+          if (tempCloneDir) {
+            await rm(tempCloneDir, { recursive: true, force: true }).catch(() => {});
+          }
+        }
+      }
+      : null;
+
     try {
       return await promoteCandidate({
         taskId: record.taskId,
@@ -657,17 +931,47 @@ export class IsolatedPlacement {
         storePath,
         repoDir,
         placement,
-        carryPaths: options.carryPaths ?? [],
+        carryPaths: carryList,
         limits: cfg.limits,
         signal: options.signal,
         onTransactionState: options.onTransactionState,
         beforeApply: options.beforeApply ?? cfg.beforeApply,
         applyPatch: options.applyPatch ?? cfg.applyPatch,
         afterOriginSnapshot: options.afterOriginSnapshot ?? cfg.afterOriginSnapshot,
+        reverifyOnSourceDrift,
+        reverifyMergedTree,
       });
     } finally {
       if (sourceLease) this.locks.release(sourcePath, sourceLease.nonce);
     }
+  }
+
+  /**
+   * Mark slot environment ready and persist current lockfile digests after successful delivery (Spec §5.6, D3).
+   * @param {object} task - delivered isolated task record.
+   */
+  async markEnvReadyAfterDelivery(task) {
+    const placement = task?.placement;
+    if (!placement || placement.mode !== 'isolated' || !placement.slotId) return;
+    const slotPath = task.executionPath ?? placement.slotPath;
+    if (!slotPath) return;
+    const cfg = await this.resolveOptions(task);
+    const repoDir = await locateRepoDir({
+      storePath: placement.storePath,
+      slotPath,
+      sourcePath: task.sourcePath,
+      repoKey: placement.repoKey,
+      dataDir: cfg.dataDir,
+      configuredSlotRoot: cfg.configuredSlotRoot,
+    });
+    if (!repoDir) return;
+    const lockDigests = await computeSlotLockDigests(slotPath);
+    await this.slotPool.updateSlotEnvironment(repoDir, placement.slotId, {
+      envReady: true,
+      lockDigests,
+    }).catch(() => {});
+    placement.envSetupStatus = 'ready';
+    placement.envSetupRequired = false;
   }
 
   /**

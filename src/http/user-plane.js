@@ -28,6 +28,7 @@
 // small JSON control documents, and streaming would buy nothing but an
 // unbounded read.
 
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { publicSettings, resolveEffectiveConfig } from '../config/settings.js';
 import { redactDeep } from '../config/redact.js';
 import { describeCatalog } from '../model/routing.js';
@@ -38,11 +39,18 @@ import { MAX_CREDENTIAL_VALUE_CHARS } from '../credentials/seam.js';
 import { CODEX_ACTIONS, publicCodexStatus, runCodexAction } from '../codex/installer.js';
 import { ANTIGRAVITY_ACTIONS, publicAntigravityStatus } from '../antigravity/installer.js';
 import { classifyError, HttpError, jsonResponse, readJsonRequest } from '../http/respond.js';
-import { sameRecordedDirectory } from '../jobs/continuation-identity.js';
+import { recordedPathIsMasked, sameRecordedDirectory } from '../jobs/continuation-identity.js';
 import { buildTaskTree } from '../jobs/task-tree.js';
 import { findDisplayNode } from '../jobs/task-display.js';
 import { MAX_PLAN_BATCH, PLAN_CODES } from '../jobs/plan-store.js';
 import { cleanupOverview, runCleanup, runOrphanCleanup } from '../jobs/record-cleanup.js';
+import {
+  SlotPool,
+  deleteIsolatedRepoStore,
+  deleteIsolatedSlot,
+  inspectIsolatedStorage,
+} from '../workspace/placement/index.js';
+import { fallbackSlotRoot, windowsDriveSlotRoot } from '../workspace/placement/store.js';
 
 /**
  * Route prefix, already below `/api` because the native exact-route registry
@@ -496,6 +504,70 @@ export function userPlaneRoutes(deps) {
         const body = await readJsonRequest(request);
         const outcome = await runOrphanCleanup(deps, body);
         return jsonResponse(200, { ok: true, ...outcome });
+      },
+    },
+    // ---- isolated workspace storage & D7 migration controls (Spec §5.7, §10.4) --
+    {
+      path: `${USER_PLANE_PREFIX}/isolation/slots`,
+      methods: ['GET'],
+      requestBody: BODY_MODE,
+      fetch: async () => {
+        const roots = await candidateIsolationSlotRoots(deps);
+        const overview = await inspectIsolatedStorage(roots);
+        return jsonResponse(200, { ok: true, ...overview });
+      },
+    },
+    {
+      path: `${USER_PLANE_PREFIX}/isolation/slots/delete`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const body = await readJsonRequest(request);
+        const repoDir = typeof body.repoDir === 'string' ? body.repoDir.trim() : '';
+        const slotId = typeof body.slotId === 'string' ? body.slotId.trim() : '';
+        if (repoDir === '' || slotId === '') {
+          throw new HttpError(400, 'ISOLATION_CLEANUP_INVALID', 'repoDir and slotId are required');
+        }
+        const verifiedRepoDir = await resolveKnownIsolatedRepoDir(deps, repoDir);
+        const pool = deps.engine?.slotPool ?? deps.slotPool ?? new SlotPool();
+        const outcome = await deleteIsolatedSlot(pool, verifiedRepoDir, slotId);
+        return jsonResponse(200, { ok: true, ...outcome });
+      },
+    },
+    {
+      path: `${USER_PLANE_PREFIX}/isolation/store/delete`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const body = await readJsonRequest(request);
+        const repoDir = typeof body.repoDir === 'string' ? body.repoDir.trim() : '';
+        if (repoDir === '' || body.confirm !== true) {
+          throw new HttpError(
+            400,
+            'ISOLATION_CLEANUP_INVALID',
+            'repoDir and confirm: true are required to delete a repository Store',
+          );
+        }
+        const verifiedRepoDir = await resolveKnownIsolatedRepoDir(deps, repoDir);
+        const pool = deps.engine?.slotPool ?? deps.slotPool ?? new SlotPool();
+        const outcome = await deleteIsolatedRepoStore(pool, verifiedRepoDir);
+        return jsonResponse(200, { ok: true, ...outcome });
+      },
+    },
+    {
+      path: `${USER_PLANE_PREFIX}/isolation/migration-action`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const body = await readJsonRequest(request);
+        const action = typeof body.action === 'string' ? body.action.trim() : '';
+        if (action !== 'keep' && action !== 'revert-shared') {
+          throw new HttpError(400, 'ISOLATION_SETTINGS_INVALID', 'action must be "keep" or "revert-shared"', {
+            field: 'action',
+          });
+        }
+        const committed = await deps.settings.applyIsolationMigrationAction(action);
+        return jsonResponse(200, { ok: true, action, settings: publicSettings(committed) });
       },
     },
     {
@@ -1697,6 +1769,72 @@ export function assertUserPlaneRoutes(routes) {
  * @param {object} deps - dependency object passed to {@link userPlaneRoutes}.
  * @returns {Array<object>} validated, wrapped routes.
  */
+async function candidateIsolationSlotRoots(deps) {
+  const roots = new Set();
+  const add = (dir) => {
+    if (typeof dir === 'string' && dir.trim() !== '' && isAbsolute(dir) && !recordedPathIsMasked(dir)) {
+      roots.add(resolve(dir));
+    }
+  };
+  const settings = await deps.settings?.read?.().catch(() => null);
+  const explicitSlotRoot = settings?.isolation?.slotRoot
+    ?? deps.placementOptions?.slotRoot
+    ?? deps.engine?.deps?.placementOptions?.slotRoot
+    ?? null;
+  add(explicitSlotRoot);
+  const dataDir = deps.dataDir ?? deps.engine?.deps?.dataDir ?? null;
+  add(defaultFallbackSlotRootSafe(dataDir));
+
+  const sourcePaths = [];
+  if (settings?.projectOverrides && typeof settings.projectOverrides === 'object') {
+    for (const projectPath of Object.keys(settings.projectOverrides)) sourcePaths.push(projectPath);
+  }
+  const live = typeof deps.engine?.list === 'function' ? deps.engine.list() : [];
+  for (const task of live) {
+    if (typeof task?.sourcePath === 'string') sourcePaths.push(task.sourcePath);
+    if (typeof task?.placement?.slotPath === 'string') add(dirname(dirname(task.placement.slotPath)));
+    if (typeof task?.placement?.storePath === 'string') add(dirname(dirname(task.placement.storePath)));
+  }
+  const historyStore = deps.history ?? deps.engine?.history ?? null;
+  if (historyStore && typeof historyStore.load === 'function') {
+    const rows = await historyStore.load().catch(() => []);
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (typeof row?.sourcePath === 'string') sourcePaths.push(row.sourcePath);
+      if (typeof row?.placement?.slotPath === 'string') add(dirname(dirname(row.placement.slotPath)));
+      if (typeof row?.placement?.storePath === 'string') add(dirname(dirname(row.placement.storePath)));
+    }
+  }
+  if (process.platform === 'win32' && !explicitSlotRoot) {
+    for (const sourcePath of sourcePaths) {
+      if (!isAbsolute(sourcePath) || recordedPathIsMasked(sourcePath)) continue;
+      const driveRoot = windowsDriveSlotRoot(sourcePath);
+      if (driveRoot) add(driveRoot);
+    }
+  }
+  return [...roots];
+}
+
+function defaultFallbackSlotRootSafe(dataDir) {
+  return fallbackSlotRoot(dataDir);
+}
+
+async function resolveKnownIsolatedRepoDir(deps, requestedRepoDir) {
+  const roots = await candidateIsolationSlotRoots(deps);
+  const overview = await inspectIsolatedStorage(roots);
+  const target = resolve(requestedRepoDir);
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const matched = overview.repositories.find((repo) => fold(resolve(repo.repoDir)) === fold(target));
+  if (!matched) {
+    throw new HttpError(
+      404,
+      'ISOLATION_REPO_NOT_FOUND',
+      'requested isolated repository directory was not found under any managed slot root',
+      { repoDir: requestedRepoDir },
+    );
+  }
+  return matched.repoDir;
+}
+
 export function wrapUserPlaneRoutes(deps) {
   const routes = userPlaneRoutes(deps);
   return assertUserPlaneRoutes(routes).map((route) => ({

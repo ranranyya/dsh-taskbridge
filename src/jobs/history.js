@@ -1039,6 +1039,27 @@ function placementView(value, ctx) {
     snapshotSkipped: pathList(value.snapshotSkipped, ctx, 'placement.snapshotSkipped'),
     carriedTouched: pathList(value.carriedTouched, ctx, 'placement.carriedTouched'),
     ...(carriedDigests ? { carriedDigests } : {}),
+    ...(Array.isArray(value.carryPaths) && value.carryPaths.length > 0
+      ? { carryPaths: pathList(value.carryPaths, ctx, 'placement.carryPaths').slice(0, 64) }
+      : {}),
+    ...(knownValue(value.envSetupStatus, ['ready', 'running-setup-command', 'worker-managed'])
+      ? { envSetupStatus: value.envSetupStatus }
+      : {}),
+    ...(typeof value.envSetupRequired === 'boolean' ? { envSetupRequired: value.envSetupRequired } : {}),
+    ...(label(value.envSetupNote) ? { envSetupNote: label(value.envSetupNote) } : {}),
+    ...(Array.isArray(value.verificationPlan) && value.verificationPlan.length > 0
+      ? {
+        verificationPlan: value.verificationPlan
+          .filter((item) => isPlainObject(item) && Array.isArray(item.argv) && item.argv.length > 0)
+          .slice(0, 16)
+          .map((item) => ({
+            argv: item.argv.filter((a) => typeof a === 'string').slice(0, 64),
+            cwd: typeof item.cwd === 'string' ? item.cwd.slice(0, MAX_PATH_CHARS) : '.',
+            ...(Number.isInteger(item.minPassed) ? { minPassed: item.minPassed } : {}),
+            ...(Number.isInteger(item.maxSkipped) ? { maxSkipped: item.maxSkipped } : {}),
+          })),
+      }
+      : {}),
     ...(Array.isArray(value.boundaryViolations) && value.boundaryViolations.length > 0
       ? { boundaryViolations: boundaryListView(value.boundaryViolations) }
       : {}),

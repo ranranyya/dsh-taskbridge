@@ -19,9 +19,14 @@
 
 import {
   DEFAULT_AUTO_APPROVE_FULL_ACCESS,
+  DEFAULT_ISOLATION,
+  DEFAULT_ISOLATION_LIMITS,
   DEFAULT_WORKER_SANDBOX_MODE,
+  ISOLATION_MODES,
   WORKER_SANDBOX_MODES,
+  defaultIsolationSettings,
 } from '../config/defaults.js';
+import { isSensitivePath } from '../config/redact.js';
 
 // Task-record cleanup helpers. The page draws the checkbox state from these and the
 // store builds its request with them, so both sides share ONE projection. They are
@@ -109,6 +114,10 @@ export const ROUTES = Object.freeze({
   // One path, two methods: `GET` diagnoses, `POST` performs one explicit action.
   codex: `${USER_PLANE_PREFIX}/codex`,
   antigravity: `${USER_PLANE_PREFIX}/antigravity`,
+  isolationSlots: `${USER_PLANE_PREFIX}/isolation/slots`,
+  isolationDeleteSlot: `${USER_PLANE_PREFIX}/isolation/slots/delete`,
+  isolationDeleteStore: `${USER_PLANE_PREFIX}/isolation/store/delete`,
+  isolationMigrationAction: `${USER_PLANE_PREFIX}/isolation/migration-action`,
 });
 
 /** A refusal or transport failure carrying the contract's stable code. */
@@ -409,6 +418,22 @@ export function createApi(options = {}) {
     async runAntigravityAction(action) {
       return await request('POST', ROUTES.antigravity, { action });
     },
+    /** Inspect isolated repository Stores and slot occupancy (read-only). */
+    async getIsolationSlots() {
+      return await request('GET', ROUTES.isolationSlots);
+    },
+    /** Delete one idle/broken isolated slot while keeping its Store intact. */
+    async deleteIsolationSlot(repoDir, slotId) {
+      return await request('POST', ROUTES.isolationDeleteSlot, { repoDir, slotId });
+    },
+    /** Delete an entire repository isolated directory (Store + slots) after operator confirmation. */
+    async deleteIsolationStore(repoDir) {
+      return await request('POST', ROUTES.isolationDeleteStore, { repoDir, confirm: true });
+    },
+    /** Apply a D7 migration banner choice (`keep` or `revert-shared`). */
+    async runIsolationMigrationAction(action) {
+      return await request('POST', ROUTES.isolationMigrationAction, { action });
+    },
   };
 }
 
@@ -441,9 +466,71 @@ export const EFFORT_UNSET = '';
 
 /** Chinese labels for workspace modes (including legacy worktree history rows). */
 export const ISOLATION_LABELS = Object.freeze({
-  shared: '共享工作区（直接修改所选目录）',
+  isolated: '隔离工作区（审查后并入）',
+  shared: '原地直改（共享工作区）',
   worktree: '旧版独立工作树（历史记录）',
 });
+
+/** Chinese labels for isolated promotion transaction states. */
+export const PROMOTION_STATE_LABELS = Object.freeze({
+  pending: '待写回',
+  applying: '写回进行中',
+  applied: '已写回源仓',
+  conflict: '合并冲突（零写入源仓）',
+  'needs-attention': '需要人工检查（已保留用户现场）',
+  failed: '写回失败',
+});
+
+/** Chinese labels for isolated promotion refusal reasons. */
+export const PROMOTION_REASON_LABELS = Object.freeze({
+  conflict: '源仓同期改动与任务改动存在冲突',
+  'source-changed-during-promote': '写回途中源仓正在被持续修改',
+  unsupported: '改动涉及子模块、符号链接或 Git LFS',
+  sensitive: '改动触及敏感文件路径',
+  'base-lost': 'Store 中所需的基线或候选对象已缺失',
+  'reverify-failed': '源仓漂移后复验合并结果未通过',
+  'apply-failed': '写回源仓工作树失败',
+  'needs-attention': '恢复或回滚遇到用户新编辑的第三状态文件，已保留现场未覆盖',
+});
+
+export { isSensitivePath };
+
+/** Normalize the `isolation` block from a document or draft for display/editing. */
+export function isolationOf(source) {
+  const defaults = defaultIsolationSettings();
+  const raw = source?.isolation;
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return defaults;
+  const carryPaths = Array.isArray(raw.carryPaths)
+    ? raw.carryPaths.map((entry) => (typeof entry === 'string'
+      ? entry
+      : (entry && typeof entry === 'object' ? { path: String(entry.path ?? ''), ...(entry.allowSensitive ? { allowSensitive: true } : {}) } : null)))
+      .filter(Boolean)
+    : [];
+  return {
+    slotRoot: typeof raw.slotRoot === 'string' && raw.slotRoot.trim() !== '' ? raw.slotRoot : null,
+    maxSlotsPerRepo: Number.isFinite(Number(raw.maxSlotsPerRepo))
+      ? Number(raw.maxSlotsPerRepo)
+      : defaults.maxSlotsPerRepo,
+    carryPaths,
+    setupCommand: typeof raw.setupCommand === 'string' && raw.setupCommand.trim() !== '' ? raw.setupCommand : null,
+    maxUntrackedFileBytes: Number.isFinite(Number(raw.maxUntrackedFileBytes))
+      ? Number(raw.maxUntrackedFileBytes)
+      : defaults.maxUntrackedFileBytes,
+    maxUntrackedTotalBytes: Number.isFinite(Number(raw.maxUntrackedTotalBytes))
+      ? Number(raw.maxUntrackedTotalBytes)
+      : defaults.maxUntrackedTotalBytes,
+    reverifyOnSourceDrift: raw.reverifyOnSourceDrift === true,
+  };
+}
+
+/** Human-readable byte size for isolated storage inspection. */
+export function formatBytes(bytes) {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
 
 /**
  * The retired directory-level conversation modes, kept for display compatibility.
@@ -609,6 +696,8 @@ export const TASK_PHASE_LABELS = Object.freeze({
   settings: '读取设置',
   providers: '确认提供方',
   worktree: '准备工作树',
+  placement: '准备隔离工作区',
+  'isolation-env-setup': '正在隔离区建立环境（仅首次）',
   audit: '记录基线',
   'before-create': '即将创建执行器',
   execute: '执行中',
@@ -1006,13 +1095,14 @@ export function defaultDraft() {
       reasoningEffort: null,
       timeoutSeconds: 1800,
       maxParallelism: 1,
-      isolation: 'shared',
+      isolation: DEFAULT_ISOLATION,
     },
     // Silence thresholds. Present in a fresh draft so the controls render without a
     // second load, and normalized from the served document below so an older host
     // (or an older stored file) still opens with the documented defaults.
     monitoring: { ...MONITORING_DEFAULTS },
     execution: executionOf(null),
+    isolation: defaultIsolationSettings(),
     projectOverrides: {},
     presets: [],
     // Deprecated and inert, kept only so a save round-trips the stored document
@@ -1052,7 +1142,13 @@ export function draftFromSettings(document) {
           : [],
       }))
       : [],
-    worker: { ...base.worker, ...(source.worker ?? {}) },
+    worker: {
+      ...base.worker,
+      ...(source.worker ?? {}),
+      isolation: source.worker?.isolation === 'worktree'
+        ? 'shared'
+        : (source.worker?.isolation ?? base.worker.isolation),
+    },
     // A document written before this block existed has no `monitoring` key at all,
     // and a host that predates it never serves one. Both open with the documented
     // defaults instead of a blank control, and the values are coerced to whole
@@ -1062,11 +1158,22 @@ export function draftFromSettings(document) {
     // predates the block opens at the documented OFF default, so an upgraded
     // installation never presents agent collaboration as already decided on.
     execution: executionOf(source),
+    isolation: isolationOf(source),
     projectOverrides: Object.fromEntries(Object.entries(source.projectOverrides ?? {})
-      .filter(([, block]) => block?.review === undefined || block.worker !== undefined || block.sandboxMode !== undefined)
+      .filter(([, block]) => block?.review === undefined
+        || block.worker !== undefined
+        || block.sandboxMode !== undefined
+        || block.isolation !== undefined
+        || block.carryPaths !== undefined
+        || block.setupCommand !== undefined
+        || block.maxSlotsPerRepo !== undefined)
       .map(([path, block]) => [path, {
         ...(block?.worker === undefined ? {} : { worker: clone(block.worker) }),
-        ...(block?.sandboxMode === undefined ? {} : { sandboxMode: block.sandboxMode }),
+        ...(block?.isolation === undefined || block.isolation === null || block.isolation === '' ? {} : { isolation: block.isolation }),
+        ...(block?.sandboxMode === undefined || block.sandboxMode === null || block.sandboxMode === '' ? {} : { sandboxMode: block.sandboxMode }),
+        ...(block?.carryPaths === undefined ? {} : { carryPaths: clone(block.carryPaths) }),
+        ...(block?.setupCommand === undefined || block.setupCommand === null || block.setupCommand === '' ? {} : { setupCommand: block.setupCommand }),
+        ...(block?.maxSlotsPerRepo === undefined || block.maxSlotsPerRepo === null ? {} : { maxSlotsPerRepo: block.maxSlotsPerRepo }),
       }])),
     presets: Array.isArray(source.presets)
       ? source.presets.filter((preset) => preset.worker != null).map((preset) => ({
@@ -1114,6 +1221,7 @@ export function documentFromDraft(draft) {
     // Sent on every save so the round-trip is faithful. The value is a plain boolean and
     // a missing one is written as the documented OFF default, exactly as the host would.
     execution: executionOf(source),
+    isolation: isolationOf(source),
     projectOverrides: clone(source.projectOverrides ?? {}),
     presets: (source.presets ?? []).map((preset) => ({
       id: preset.id,
@@ -1164,10 +1272,17 @@ export function previewEffective(draft, projectPath = null) {
         worker = { ...worker, ...block.worker };
         applied.push('项目覆盖：执行设置');
       }
+      if (block.isolation !== undefined && block.isolation !== null && block.isolation !== '') {
+        worker = { ...worker, isolation: block.isolation };
+        applied.push('项目覆盖：工作区模式');
+      }
       if (block.sandboxMode !== undefined) {
         sandboxMode = block.sandboxMode;
         applied.push('项目覆盖：Worker 沙箱权限');
       }
+      if (block.carryPaths !== undefined) applied.push('项目覆盖：携带清单');
+      if (block.setupCommand !== undefined) applied.push('项目覆盖：环境初始化命令');
+      if (block.maxSlotsPerRepo !== undefined) applied.push('项目覆盖：槽位上限');
     }
   }
   return {
@@ -1293,9 +1408,37 @@ export function precheckDraft(draft) {
     problems.push('「自动放行 Worker 的完全权限申请」只能是开启或关闭');
   }
   if (!WORKER_SANDBOX_MODES.includes(sandboxMode)) problems.push('请选择有效的全局 Worker 沙箱权限');
+  if (draft?.worker?.isolation !== undefined && !ISOLATION_MODES.includes(draft.worker.isolation)) {
+    problems.push('请选择有效的工作区模式（隔离工作区或原地直改）');
+  }
+  const iso = draft?.isolation;
+  if (iso && typeof iso === 'object') {
+    const slots = Number(iso.maxSlotsPerRepo ?? DEFAULT_ISOLATION_LIMITS.maxSlotsPerRepo);
+    if (!Number.isInteger(slots) || slots < 1 || slots > 4) {
+      problems.push('单仓隔离槽位上限需为 1–4 之间的整数');
+    }
+    const maxFile = Number(iso.maxUntrackedFileBytes ?? DEFAULT_ISOLATION_LIMITS.maxUntrackedFileBytes);
+    if (!Number.isInteger(maxFile) || maxFile < 1 || maxFile > 1024 * 1024 * 1024) {
+      problems.push('单个未跟踪文件快照上限超出允许范围');
+    }
+    const maxTotal = Number(iso.maxUntrackedTotalBytes ?? DEFAULT_ISOLATION_LIMITS.maxUntrackedTotalBytes);
+    if (!Number.isInteger(maxTotal) || maxTotal < 1 || maxTotal > 2 * 1024 * 1024 * 1024) {
+      problems.push('累计未跟踪文件快照上限超出允许范围');
+    }
+    for (const entry of Array.isArray(iso.carryPaths) ? iso.carryPaths : []) {
+      const p = typeof entry === 'string' ? entry : entry?.path;
+      const allowSensitive = typeof entry === 'object' && entry?.allowSensitive === true;
+      if (typeof p === 'string' && isSensitivePath(p) && !allowSensitive) {
+        problems.push(`携带路径「${p}」命中敏感规则，需显式勾选确认`);
+      }
+    }
+  }
   for (const [path, block] of Object.entries(draft.projectOverrides ?? {})) {
     if (block?.sandboxMode !== undefined && !WORKER_SANDBOX_MODES.includes(block.sandboxMode)) {
       problems.push('请选择有效的项目 Worker 沙箱权限（' + path + '）');
+    }
+    if (block?.isolation !== undefined && block.isolation !== null && block.isolation !== '' && !ISOLATION_MODES.includes(block.isolation)) {
+      problems.push('请选择有效的项目工作区模式（' + path + '）');
     }
   }
   return problems;
@@ -1536,17 +1679,23 @@ export function taskProgress(task) {
   // repeating the raw phase label a second time.
   const outcome = taskOutcome(task);
   const phase = outcome.label;
+  const envSetupBanner = (task?.phase === 'isolation-env-setup'
+    || (isLiveTask(task) && task?.placement?.envSetupRequired === true && typeof task?.placement?.envSetupNote === 'string'))
+    ? (task?.placement?.envSetupNote ?? '正在隔离区建立环境（仅首次）')
+    : null;
   if (activity === null) {
     return {
       available: false,
-      headline: `${phase} · 未采集到进展信息`,
-      detail: '这条记录没有进展信息（可能是旧版本写入的记录，或任务尚未进入执行）。没有信息不等于没有进展，也不代表失败。',
-      tone: 'off',
+      headline: envSetupBanner ? `${phase} · ${envSetupBanner}` : `${phase} · 未采集到进展信息`,
+      detail: envSetupBanner
+        ? `${envSetupBanner}。首次建环境只发生在每个项目初次使用或槽位重建时，后续任务会复用依赖环境。`
+        : '这条记录没有进展信息（可能是旧版本写入的记录，或任务尚未进入执行）。没有信息不等于没有进展，也不代表失败。',
+      tone: envSetupBanner ? 'on' : 'off',
     };
   }
   const settled = typeof activity.finalizedAt === 'number';
   const idle = formatDuration(activity.idleForMs);
-  const parts = [phase, `距上次进展 ${idle}`];
+  const parts = [phase, ...(envSetupBanner ? [envSetupBanner] : []), `距上次进展 ${idle}`];
   if (activity.currentTool !== null) {
     parts.push(`正在运行 ${activity.currentTool.name}（已 ${formatDuration(activity.currentTool.elapsedMs)}）`);
   }
@@ -2249,6 +2398,22 @@ export function describeError(error) {
     ANTIGRAVITY_HOME_UNUSABLE: 'Antigravity 配置目录不可用（非普通目录或链接无法解析）。',
     ANTIGRAVITY_ACTION_INVALID: '不支持的 Antigravity 集成操作。',
     ANTIGRAVITY_PATH_CONFLICT: 'Antigravity 插件目录存在冲突或符号链接边界，插件未写入。',
+    ISOLATION_SETTINGS_INVALID: '隔离工作区设置项不合法，已保留上次有效配置。',
+    ISOLATION_CARRY_SENSITIVE_REQUIRED: '携带清单包含敏感路径，请显式勾选确认后再保存。',
+    ISOLATION_SLOT_IN_USE: '该隔离槽位正被活跃任务或待复验任务占用，无法删除。',
+    ISOLATION_STORE_IN_USE: '该仓库的隔离区仍有槽位在使用或写回事务未结束，无法删除 Store。',
+    ISOLATION_CLEANUP_INVALID: '隔离区清理参数不完整。',
+    ISOLATION_REPO_NOT_FOUND: '未找到对应的隔离区仓库目录，请刷新后重试。',
+    JOB_PROMOTION_CONFLICT: '隔离区改动写回源仓时发生三方合并冲突（源仓保持零写入），请用 continueFromTaskId 续接解决冲突。',
+    JOB_PROMOTION_RETRY: '写回期间源仓持续被外部修改（已自动重试 1 次，零写入），请稍后重试签收。',
+    JOB_PROMOTION_UNSUPPORTED: '候选改动涉及子模块、符号链接或 Git LFS，隔离模式拒绝写回。',
+    JOB_PROMOTION_SENSITIVE: '候选或最终写回触及敏感文件路径，已拦截并保持零写入。',
+    JOB_PROMOTION_BASE_LOST: '隔离区 Store 所需基线或候选对象缺失，请重新派工。',
+    JOB_PROMOTION_REVERIFY_FAILED: '源仓发生漂移后，合并结果在隔离区复验未通过，已保持源仓零写入。',
+    JOB_PROMOTION_FAILED: '写回源仓时发生环境错误或需要人工检查保留现场，请查看任务详情。',
+    JOB_BOUNDARY_VIOLATION: '检测到 Worker 越界访问源仓或 Store；默认拒绝签收，经人工确认后可带确认参数签收。',
+    JOB_ISOLATION_REQUIRES_FULL_ACCESS: '隔离工作区需要完全权限（danger-full-access），请调整权限或对该项目改用原地直改。',
+    JOB_SLOT_UNAVAILABLE: '隔离槽位或 Store 不可用（例如浅克隆、部分克隆、Git LFS 或路径重叠），请检查配置或改用原地直改。',
   };
   const known = messages[code];
   if (known !== undefined) return `${known}（${code}）`;
@@ -2664,6 +2829,8 @@ export function createStore(options = {}) {
     antigravity: null,
     antigravityError: null,
     antigravityOutcome: null,
+    isolationStorage: null,
+    isolationStorageError: null,
   };
   /** @type {Set<() => void>} */
   const listeners = new Set();
@@ -3739,6 +3906,88 @@ export function createStore(options = {}) {
       });
     },
 
+    async loadIsolationSlots() {
+      if (typeof api.getIsolationSlots !== 'function') return { ok: false, unsupported: true };
+      return await track('isolationSlots', async () => {
+        try {
+          const body = await api.getIsolationSlots();
+          patch({
+            isolationStorage: {
+              slotRoots: Array.isArray(body.slotRoots) ? body.slotRoots : [],
+              repositories: Array.isArray(body.repositories) ? body.repositories : [],
+            },
+            isolationStorageError: null,
+          });
+          return { ok: true, body };
+        } catch (error) {
+          if (error?.code === 'HTTP_404' || error?.code === 'USER_PLANE_UNKNOWN_ROUTE') {
+            patch({ isolationStorage: null, isolationStorageError: null });
+            return { ok: false, unsupported: true };
+          }
+          patch({ isolationStorageError: describeError(error) });
+          return { ok: false, error };
+        }
+      });
+    },
+
+    async deleteIsolationSlot(repoDir, slotId) {
+      if (typeof api.deleteIsolationSlot !== 'function') return { ok: false, unsupported: true };
+      return await track('isolationCleanup', async () => {
+        try {
+          const outcome = await api.deleteIsolationSlot(repoDir, slotId);
+          notify('success', `已删除隔离槽位 ${slotId}（Store 候选记录保留不受影响）。`);
+          await store.loadIsolationSlots();
+          return { ok: true, outcome };
+        } catch (error) {
+          notify('error', describeError(error));
+          return { ok: false, error };
+        }
+      });
+    },
+
+    async deleteIsolationStore(repoDir) {
+      if (typeof api.deleteIsolationStore !== 'function') return { ok: false, unsupported: true };
+      return await track('isolationCleanup', async () => {
+        try {
+          const outcome = await api.deleteIsolationStore(repoDir);
+          notify('success', '已删除该仓库的隔离区 Store 与槽位。');
+          await store.loadIsolationSlots();
+          return { ok: true, outcome };
+        } catch (error) {
+          notify('error', describeError(error));
+          return { ok: false, error };
+        }
+      });
+    },
+
+    async runIsolationMigrationAction(action) {
+      if (typeof api.runIsolationMigrationAction !== 'function') return { ok: false, unsupported: true };
+      return await track('isolationMigration', async () => {
+        try {
+          const body = await api.runIsolationMigrationAction(action);
+          const committed = body.settings;
+          patch({
+            settings: committed,
+            draft: draftFromSettings(committed),
+            dirty: false,
+            saveState: 'saved',
+            saveError: null,
+            saveProblems: [],
+          });
+          notify(
+            'success',
+            action === 'revert-shared'
+              ? '已切回原地直改（共享工作区），不会再次自动切换。'
+              : '已保留隔离工作区（审查后并入）作为默认模式。',
+          );
+          return { ok: true, settings: committed };
+        } catch (error) {
+          notify('error', describeError(error));
+          return { ok: false, error };
+        }
+      });
+    },
+
     /**
      * Load everything the page needs; tolerates the short cold-start window right after
      * "Enable immediately" when the frontend mounts before backend HTTP routes finish
@@ -3808,6 +4057,7 @@ export function createStore(options = {}) {
         void store.refreshCodexStatus();
         void store.refreshAntigravityStatus();
         void store.loadCatalog();
+        if (typeof api.getIsolationSlots === 'function') void store.loadIsolationSlots();
       })().finally(() => {
         if (initInFlight === run) initInFlight = null;
       });

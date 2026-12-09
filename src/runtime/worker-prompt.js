@@ -55,6 +55,17 @@ export function buildWorkerPrompt(input) {
       : '';
     lines.push(`- Isolated workspace boundary: your working directory is the isolated slot \`${input.workspacePath}\`.${sourceHint}`);
   }
+  if (input.isolation === 'isolated' && input.envSetupRequired === true) {
+    const changedLocks = Array.isArray(input.changedLockFiles)
+      ? input.changedLockFiles.filter((name) => typeof name === 'string' && name !== '')
+      : [];
+    const reasonText = input.envSetupReason === 'lockfiles-changed' && changedLocks.length > 0
+      ? `dependency lockfiles changed (${changedLocks.join(', ')})`
+      : 'this isolated slot is being initialized for the first time (or after rebuild)';
+    lines.push(
+      `- Isolated environment setup: ${reasonText}. Prepare or update project dependencies strictly inside the current isolated working directory only (e.g. local node_modules or .venv), and never modify any project directory outside this isolated slot.`,
+    );
+  }
   if (input.conflictContext && typeof input.conflictContext === 'object') {
     const conflictPaths = Array.isArray(input.conflictContext.conflictingPaths)
       ? input.conflictContext.conflictingPaths.filter((p) => typeof p === 'string' && p !== '').slice(0, 30)
@@ -74,7 +85,11 @@ export function buildWorkerPrompt(input) {
   }
   lines.push('- Do not commit, push, tag, or rewrite git history.');
   lines.push('- Do not read or print credentials, tokens, or .env contents.');
-  lines.push('- Do not install packages or make external network requests unless the task explicitly requires it.');
+  if (input.isolation === 'isolated' && input.envSetupRequired === true) {
+    lines.push('- Only install project dependencies required to prepare this isolated environment inside the current directory; do not make unrelated external network requests.');
+  } else {
+    lines.push('- Do not install packages or make external network requests unless the task explicitly requires it.');
+  }
   lines.push('');
   lines.push('## Checks');
   lines.push('- Run the complete project-native tests, builds, or type checks required. Use targeted checks or scratch probes for failures. Never skip required tests or weaken assertions.');

@@ -438,11 +438,25 @@ export async function snapshotWorkingTree(dir, storePath, options = {}) {
     });
   }
 
+  const carrySet = new Set((options.carryPaths ?? []).map(normalizeRepoPath).filter(Boolean));
+  const carriedDigests = options.carriedDigests && typeof options.carriedDigests === 'object'
+    ? options.carriedDigests
+    : {};
+
   const candidateSet = new Set(parsePorcelainPathsZ(statusRes.stdout));
   if (Array.isArray(options.extraPaths)) {
     for (const rawPath of options.extraPaths) {
       const normalized = normalizeRepoPath(rawPath);
       if (normalized !== '') candidateSet.add(normalized);
+    }
+  }
+  if (kind === 'candidate') {
+    for (const rawCarried of Object.keys(carriedDigests)) {
+      const normalized = normalizeRepoPath(rawCarried);
+      if (normalized !== '') {
+        candidateSet.add(normalized);
+        carrySet.add(normalized);
+      }
     }
   }
   const candidatePaths = [...candidateSet].sort();
@@ -466,10 +480,6 @@ export async function snapshotWorkingTree(dir, storePath, options = {}) {
   }
 
   const baseEntries = await readCommitTreeMap(storePath, baseCommit, { signal });
-  const carrySet = new Set((options.carryPaths ?? []).map(normalizeRepoPath).filter(Boolean));
-  const carriedDigests = options.carriedDigests && typeof options.carriedDigests === 'object'
-    ? options.carriedDigests
-    : {};
 
   // Step 2: Node-side filtering, per-segment realpath validation, and strict file-type classification.
   const deletes = [];

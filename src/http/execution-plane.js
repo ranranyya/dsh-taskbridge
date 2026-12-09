@@ -257,7 +257,13 @@ async function submitTask({ req, res, connection, deps }) {
   async function start(request) {
     try {
       const task = await deps.engine.start({ ...request, ...executionFields });
-      sendJson(res, 202, { ok: true, task, ...(preflightResult ? { preflight: preflightResult } : {}) });
+      const notices = Array.isArray(task?.notices) && task.notices.length > 0 ? task.notices : null;
+      sendJson(res, 202, {
+        ok: true,
+        task,
+        ...(notices ? { notices } : {}),
+        ...(preflightResult ? { preflight: preflightResult } : {}),
+      });
     } catch (error) {
       if (error?.code !== 'JOB_AUTO_PREFLIGHT_BLOCKED') throw error;
       sendJson(res, 200, { ok: true, submitted: false, preflight: error.details.preflight });

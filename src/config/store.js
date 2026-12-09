@@ -102,6 +102,7 @@ export class JsonDocument {
     this.schemaVersion = schemaVersion;
     this.initial = initial;
     this.current = null;
+    this.loadedFromDisk = false;
     // In-flight first read. Concurrent `load()` calls share it instead of each
     // issuing their own read of the same file.
     this.loading = null;
@@ -130,6 +131,7 @@ export class JsonDocument {
       raw = await readFile(this.path, 'utf8');
     } catch (error) {
       if (error?.code === 'ENOENT') {
+        this.loadedFromDisk = false;
         this.current = deepFreeze(this.initial());
         return this.current;
       }
@@ -150,6 +152,7 @@ export class JsonDocument {
         `stored schemaVersion ${String(parsed.schemaVersion)} is not supported by this release`,
       );
     }
+    this.loadedFromDisk = true;
     this.current = deepFreeze(parsed);
     return this.current;
   }
@@ -174,6 +177,7 @@ export class JsonDocument {
       }
       next.schemaVersion = this.schemaVersion;
       await writeFileAtomic(this.path, `${JSON.stringify(next, null, 2)}\n`);
+      this.loadedFromDisk = true;
       this.current = deepFreeze(next);
       return this.current;
     });

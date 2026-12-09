@@ -23,13 +23,24 @@
 //   * Every snapshot handed out (read, resolution of a mutator, hook argument)
 //     is deep-frozen, so an external caller cannot mutate service state.
 
-import { DEFAULT_ISOLATION, DEFAULT_WORKER_SANDBOX_MODE, SETTINGS_FILE, SCHEMA_VERSION, defaultSettings } from './defaults.js';
+import {
+  DEFAULT_ISOLATION,
+  DEFAULT_ISOLATION_LIMITS,
+  DEFAULT_WORKER_SANDBOX_MODE,
+  WORKSPACE_WRITE_SANDBOX_MODE,
+  SETTINGS_FILE,
+  SCHEMA_VERSION,
+  defaultIsolationSettings,
+  defaultSettings,
+} from './defaults.js';
 import { JsonDocument, deepFreeze } from './store.js';
 import {
   ConfigError,
   canonicalProjectKey,
+  extractCarryPathStrings,
   validateConversationSettings,
   validateExecutionSettings,
+  validateIsolationSettings,
   validateJobOverrides,
   validateMonitoringSettings,
   validateProjectOverride,
@@ -101,7 +112,7 @@ export function resolveWorkerSandboxMode(settings, projectPath) {
 
 /**
  * Resolve the effective workspace isolation mode for a source repository root.
- * Precedence: per-project `isolation` → per-project `worker.isolation` → global `worker.isolation` → default (`shared`).
+ * Precedence: per-project `isolation` → per-project `worker.isolation` → global `worker.isolation` → default (`isolated`).
  * @param {object | null | undefined} settings - validated settings snapshot.
  * @param {string | null | undefined} projectPath - source repository root.
  * @returns {'isolated' | 'shared'} effective isolation mode.
@@ -114,6 +125,47 @@ export function resolveWorkerIsolation(settings, projectPath) {
     : projectOverrideIndex(settings.projectOverrides).get(projectKey(projectPath).key);
   const mode = project?.isolation ?? project?.worker?.isolation ?? settings.worker?.isolation ?? DEFAULT_ISOLATION;
   return mode === 'isolated' ? 'isolated' : 'shared';
+}
+
+/**
+ * Resolve effective isolated-placement configuration for a source repository root.
+ * Per-project `carryPaths`, `setupCommand`, and `maxSlotsPerRepo` override global defaults when specified.
+ * @param {object | null | undefined} settings - validated settings snapshot.
+ * @param {string | null | undefined} projectPath - source repository root.
+ * @returns {object}
+ */
+export function resolveIsolationConfig(settings, projectPath = null) {
+  const defaults = defaultIsolationSettings();
+  const globalIso = settings?.isolation && typeof settings.isolation === 'object'
+    ? { ...defaults, ...settings.isolation }
+    : defaults;
+  let project = null;
+  if (projectPath != null && settings?.projectOverrides) {
+    try {
+      project = projectOverrideIndex(settings.projectOverrides).get(projectKey(projectPath).key) ?? null;
+    } catch {
+      project = null;
+    }
+  }
+  const carryPaths = project?.carryPaths !== undefined
+    ? structuredClone(project.carryPaths)
+    : structuredClone(globalIso.carryPaths ?? []);
+  const setupCommand = project?.setupCommand !== undefined
+    ? project.setupCommand
+    : (globalIso.setupCommand ?? null);
+  const maxSlotsPerRepo = project?.maxSlotsPerRepo !== undefined
+    ? project.maxSlotsPerRepo
+    : (globalIso.maxSlotsPerRepo ?? DEFAULT_ISOLATION_LIMITS.maxSlotsPerRepo);
+  return {
+    slotRoot: globalIso.slotRoot ?? null,
+    maxSlotsPerRepo,
+    carryPaths,
+    carryPathStrings: extractCarryPathStrings(carryPaths),
+    setupCommand,
+    maxUntrackedFileBytes: globalIso.maxUntrackedFileBytes ?? DEFAULT_ISOLATION_LIMITS.maxUntrackedFileBytes,
+    maxUntrackedTotalBytes: globalIso.maxUntrackedTotalBytes ?? DEFAULT_ISOLATION_LIMITS.maxUntrackedTotalBytes,
+    reverifyOnSourceDrift: globalIso.reverifyOnSourceDrift === true,
+  };
 }
 
 /**
@@ -143,6 +195,9 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
     applied.push('project:isolation');
   }
   if (projectBlock?.sandboxMode !== undefined) applied.push('project:sandboxMode');
+  if (projectBlock?.carryPaths !== undefined) applied.push('project:carryPaths');
+  if (projectBlock?.setupCommand !== undefined) applied.push('project:setupCommand');
+  if (projectBlock?.maxSlotsPerRepo !== undefined) applied.push('project:maxSlotsPerRepo');
 
   const normalizedOverrides = validateJobOverrides(overrides, settings.providers);
   if (Object.keys(normalizedOverrides).length > 0) {
@@ -154,6 +209,7 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
   // project block cannot leave a provider/model pair that global settings once
   // made legal and a later edit invalidated.
   const selection = validateSelection(worker, settings.providers, 'effective.worker');
+  const isolationConfig = resolveIsolationConfig(settings, canonical?.display ?? null);
 
   return deepFreeze({
     schemaVersion: SCHEMA_VERSION,
@@ -179,6 +235,15 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
       // server-side facts resolved at call time. The later routing step freezes
       // its decision against this field rather than re-deriving it.
       providerRoute: selection.providerId,
+    },
+    isolation: {
+      slotRoot: isolationConfig.slotRoot,
+      maxSlotsPerRepo: isolationConfig.maxSlotsPerRepo,
+      carryPaths: isolationConfig.carryPaths,
+      setupCommand: isolationConfig.setupCommand,
+      maxUntrackedFileBytes: isolationConfig.maxUntrackedFileBytes,
+      maxUntrackedTotalBytes: isolationConfig.maxUntrackedTotalBytes,
+      reverifyOnSourceDrift: isolationConfig.reverifyOnSourceDrift,
     },
     // The conversation rule is frozen with the task. The monitoring thresholds
     // apply to new tasks when settings change.
@@ -272,7 +337,9 @@ export function publicSettings(settings) {
     // is inert. A restored configuration therefore cannot reintroduce implicit
     // conversation reuse.
     conversation: { ...validateConversationSettings(settings.conversation) },
-    ...(settings.isolation ? { isolation: { ...settings.isolation } } : {}),
+    isolation: structuredClone(validateIsolationSettings(settings.isolation)),
+    ...(settings.isolationMigratedAt === undefined ? {} : { isolationMigratedAt: settings.isolationMigratedAt }),
+    ...(settings.isolationMigration === undefined ? {} : { isolationMigration: structuredClone(settings.isolationMigration) }),
   });
 }
 
@@ -361,8 +428,81 @@ export class SettingsService {
   async snapshot() {
     if (this.cached !== null) return this.cached;
     const raw = await this.document.load();
-    this.cached = deepFreeze(validateSettings(raw));
+    let validated = validateSettings(raw);
+    if (this.document.loadedFromDisk === true && raw.isolationMigratedAt === undefined) {
+      validated = await this.migrateLegacyIsolationOnce(raw, validated);
+    }
+    this.cached = deepFreeze(validated);
     return this.cached;
+  }
+
+  /**
+   * One-time D7 migration when loading a pre-2.0 settings document from disk (Spec §10.4, §14-D7).
+   *
+   * Never silently escalates a restricted `workspace-write` ceiling:
+   *  - Global `execution.sandboxMode === 'workspace-write'` stays `shared` with banner note.
+   *  - Global `danger-full-access` switches 1.9.x `shared` to `isolated`, marks every
+   *    project override with `sandboxMode === 'workspace-write'` as `isolation: 'shared'`,
+   *    arms the one-time UI banner and first-dispatch notice, and stamps `isolationMigratedAt`
+   *    so later operator reverts to `shared` are never overwritten.
+   * @param {object} raw - unvalidated raw document read from disk.
+   * @param {object} validated - validated document.
+   * @returns {Promise<object>} migrated validated document.
+   */
+  async migrateLegacyIsolationOnce(raw, validated) {
+    const migratedAt = new Date().toISOString();
+    const next = structuredClone(validated);
+    next.isolationMigratedAt = migratedAt;
+
+    const globalRestricted = next.execution?.sandboxMode === WORKSPACE_WRITE_SANDBOX_MODE;
+    const restrictedProjects = [];
+    if (next.projectOverrides && typeof next.projectOverrides === 'object') {
+      for (const [projectPath, block] of Object.entries(next.projectOverrides)) {
+        if (block?.sandboxMode === WORKSPACE_WRITE_SANDBOX_MODE) {
+          restrictedProjects.push(projectPath);
+          if (!globalRestricted) {
+            block.isolation = 'shared';
+          }
+        }
+      }
+    }
+
+    if (globalRestricted) {
+      // Preserve explicit workspace-write ceiling; never auto-switch to isolated.
+      next.worker.isolation = 'shared';
+      next.isolationMigration = {
+        outcome: 'kept-shared-restricted',
+        bannerDismissed: false,
+        noticePending: false,
+        restrictedProjects,
+        migratedAt,
+      };
+    } else if (raw?.worker?.isolation !== 'isolated') {
+      next.worker.isolation = 'isolated';
+      next.isolationMigration = {
+        outcome: 'switched-to-isolated',
+        bannerDismissed: false,
+        noticePending: true,
+        restrictedProjects,
+        migratedAt,
+      };
+    } else {
+      next.isolationMigration = {
+        outcome: 'already-isolated',
+        bannerDismissed: true,
+        noticePending: false,
+        restrictedProjects,
+        migratedAt,
+      };
+    }
+
+    const normalized = validateSettings(next);
+    try {
+      await this.document.commit(() => structuredClone(normalized));
+    } catch {
+      // Best effort on read-only storage: keep migrated view in memory.
+    }
+    return normalized;
   }
 
   /**
@@ -397,6 +537,8 @@ export class SettingsService {
           autoApproveFullAccess: previous.execution.autoApproveFullAccess,
           sandboxMode: previous.execution.sandboxMode,
         },
+        ...(previous.isolationMigratedAt === undefined ? {} : { isolationMigratedAt: previous.isolationMigratedAt }),
+        ...(previous.isolationMigration === undefined ? {} : { isolationMigration: structuredClone(previous.isolationMigration) }),
       };
       return await this.persistWithinQueue(next, previous);
     });
@@ -574,6 +716,83 @@ export class SettingsService {
   }
 
   /**
+   * Update isolated placement settings independently of the rest of the document.
+   * @param {unknown} candidate - isolation settings block.
+   * @returns {Promise<object>} committed settings.
+   */
+  async setIsolation(candidate) {
+    const isolation = validateIsolationSettings(candidate);
+    return await this.serialize(async () => {
+      const previous = await this.snapshot();
+      return await this.persistWithinQueue({ ...previous, isolation }, previous);
+    });
+  }
+
+  /**
+   * Apply a user decision from the one-time D7 migration banner (`keep` or `revert-shared`).
+   * Keeps `isolationMigratedAt` intact so reverting to `shared` is never overwritten again.
+   * @param {'keep' | 'revert-shared'} action
+   * @returns {Promise<object>} committed settings.
+   */
+  async applyIsolationMigrationAction(action) {
+    if (action !== 'keep' && action !== 'revert-shared') {
+      throw new ConfigError('SETTINGS_INVALID', 'unsupported isolation migration action', {
+        field: 'action',
+        supported: ['keep', 'revert-shared'],
+      });
+    }
+    return await this.serialize(async () => {
+      const previous = await this.snapshot();
+      const migratedAt = previous.isolationMigratedAt ?? new Date().toISOString();
+      const prevMigration = previous.isolationMigration ?? {
+        outcome: previous.worker.isolation === 'isolated' ? 'switched-to-isolated' : 'kept-shared-restricted',
+        bannerDismissed: false,
+        noticePending: false,
+        restrictedProjects: [],
+        migratedAt,
+      };
+      const next = {
+        ...previous,
+        worker: action === 'revert-shared'
+          ? { ...previous.worker, isolation: 'shared' }
+          : { ...previous.worker },
+        isolationMigratedAt: migratedAt,
+        isolationMigration: {
+          ...prevMigration,
+          bannerDismissed: true,
+          noticePending: action === 'revert-shared' ? false : prevMigration.noticePending,
+        },
+      };
+      return await this.persistWithinQueue(next, previous);
+    });
+  }
+
+  /**
+   * Consume the one-time post-migration dispatch notice (`isolation-default-switched`).
+   * Zero disk writes when no notice is pending.
+   * @returns {Promise<string[]>}
+   */
+  async consumeIsolationSwitchNotice() {
+    const current = await this.read();
+    if (current?.isolationMigration?.noticePending !== true) return [];
+    let consumed = false;
+    await this.serialize(async () => {
+      const previous = await this.snapshot();
+      if (previous?.isolationMigration?.noticePending !== true) return previous;
+      consumed = true;
+      const next = {
+        ...previous,
+        isolationMigration: {
+          ...previous.isolationMigration,
+          noticePending: false,
+        },
+      };
+      return await this.persistWithinQueue(next, previous);
+    });
+    return consumed ? ['isolation-default-switched'] : [];
+  }
+
+  /**
    * Validate and commit a whole settings-shaped document.
    *
    * Unlike the block mutators this accepts an entire document, which is the path
@@ -619,7 +838,19 @@ export class SettingsService {
    * @returns {Promise<object>} committed settings.
    */
   async persistWithinQueue(candidate, previous) {
-    const next = deepFreeze(validateSettings(candidate));
+    let stamped = candidate;
+    if (candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      const needsMigratedAt = candidate.isolationMigratedAt === undefined;
+      const needsMigrationState = candidate.isolationMigration === undefined && previous?.isolationMigration !== undefined;
+      if (needsMigratedAt || needsMigrationState) {
+        stamped = {
+          ...candidate,
+          ...(needsMigratedAt ? { isolationMigratedAt: previous?.isolationMigratedAt ?? new Date().toISOString() } : {}),
+          ...(needsMigrationState ? { isolationMigration: structuredClone(previous.isolationMigration) } : {}),
+        };
+      }
+    }
+    const next = deepFreeze(validateSettings(stamped));
 
     if (this.beforeCommit !== null) {
       // A throw here is a refusal: no write, no cache change. The hook is what

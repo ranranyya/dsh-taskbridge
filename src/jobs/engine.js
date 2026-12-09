@@ -960,6 +960,12 @@ export class JobEngine {
     }
 
     this.drive(task);
+    if (typeof this.settings?.consumeIsolationSwitchNotice === 'function') {
+      const notices = await this.settings.consumeIsolationSwitchNotice().catch(() => []);
+      if (Array.isArray(notices) && notices.length > 0) {
+        task.notices = notices;
+      }
+    }
     return this.view(task, { includePrompt: true });
   }
 
@@ -2043,6 +2049,9 @@ export class JobEngine {
         prepared = await this.guardPreflight(task, 'placement', () => placement.prepare(task, {
           signal,
           ...(runLeaseOwner ? { leaseOwner: runLeaseOwner } : {}),
+          onEnvSetupStart: () => {
+            task.phase = 'isolation-env-setup';
+          },
           beforeSourceSnapshot: async (srcPath) => {
             if (request[MANAGED_RUN_MARKER] === true && !request.previousStage
               && typeof request.expectedBaselineDigest === 'string' && request.expectedBaselineDigest !== '') {
@@ -2097,6 +2106,9 @@ export class JobEngine {
         validateVerificationPlanPolicy(task.verificationPlan, { workspacePath: task.executionPath }));
       if (!policy.ok) {
         throw new JobError('JOB_VERIFICATION_POLICY_REJECTED', policy.reason, redactDeep(policy));
+      }
+      if (task.placement && typeof task.placement === 'object') {
+        task.placement.verificationPlan = structuredClone(task.verificationPlan);
       }
     }
 
@@ -4140,6 +4152,9 @@ export class JobEngine {
         sandboxMode: task.effective.worker.sandboxMode,
         baseline: task.baseline,
         conflictContext: task.placement?.conflictContext ?? null,
+        envSetupRequired: task.placement?.envSetupRequired === true,
+        envSetupReason: task.placement?.envSetupReason ?? null,
+        changedLockFiles: task.placement?.changedLockFiles ?? [],
         continuation: task.continueFromTaskId !== null,
         continueFromTaskId: task.continueFromTaskId,
       });
@@ -4455,6 +4470,9 @@ export class JobEngine {
         return;
       }
 
+      if (task.placement?.mode === 'isolated') {
+        await this.placementFor('isolated').markEnvReadyAfterDelivery(task).catch(() => {});
+      }
       task.state = TASK_STATES.awaitingHostReview;
       task.phase = 'awaiting-host-review';
       task.endedAt = Date.now();
@@ -4884,8 +4902,32 @@ export class JobEngine {
           const placement = this.placementFor('isolated');
           const resolved = await this.resolveIsolatedPaths(current);
           const sourcePath = resolved.sourcePath ?? current.sourcePath;
+          const liveTaskForPlan = this.tasks.get(current.taskId);
+          const storedPlan = liveTaskForPlan?.verificationPlan
+            ?? current?.placement?.verificationPlan
+            ?? current?.execution?.verification?.hostVerification?.plan
+            ?? null;
+          const driftPlan = Array.isArray(storedPlan) && storedPlan.length > 0 ? storedPlan : null;
+          const normalizedDriftPlan = driftPlan ? normalizeVerificationPlan(driftPlan) : null;
           const promoted = await placement.promote(current, {
             sourcePath,
+            ...(normalizedDriftPlan ? {
+              runVerificationPlan: async (workDir, { signal: revSignal } = {}) => {
+                const resolvedWorkDir = await resolveWorkspacePath(workDir);
+                const checks = await executeHostVerificationPlan(normalizedDriftPlan, {
+                  workspacePath: resolvedWorkDir,
+                  isolation: 'isolated',
+                  signal: revSignal,
+                  snapshotInputs: async (check) => (await captureContentSnapshot(this.deps, resolvedWorkDir, check)).digest,
+                });
+                const failed = checks.some((check) => check.status === 'failed');
+                const passed = checks.length === normalizedDriftPlan.length && checks.every((check) => check.status === 'passed');
+                return {
+                  status: passed ? 'passed' : (failed ? 'failed' : 'blocked'),
+                  checks,
+                };
+              },
+            } : {}),
             onTransactionState: async (tx) => {
               if (record.placement && typeof record.placement === 'object') {
                 record.placement.promotion = structuredClone(tx);
@@ -6642,12 +6684,15 @@ export class JobEngine {
       // The silence thresholds this task froze at admission. Published so a reader
       // can interpret the activity block without consulting a settings document
       // that may have changed since.
-      monitoring: { ...(task.effective.monitoring ?? MONITORING_DEFAULTS) },      provenance: task.effective.provenance,
+      monitoring: { ...(task.effective.monitoring ?? MONITORING_DEFAULTS) },
+      ...(task.effective.isolation ? { isolation: structuredClone(task.effective.isolation) } : {}),
+      provenance: task.effective.provenance,
     };
     const view = {
       taskId: task.taskId,
       ...(task.runId ? { runId: task.runId } : {}),
       ...(task.managedRun === true ? { managedRun: true } : {}),
+      ...(Array.isArray(task.notices) && task.notices.length > 0 ? { notices: [...task.notices] } : {}),
       state: task.state,
       title: task.title ?? taskTitle(null, task.prompt),
       phase: task.phase,

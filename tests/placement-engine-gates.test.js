@@ -644,11 +644,12 @@ test('T-PERM-CAP: unified sourcePath + ceiling resolution refuses isolated under
   }
 });
 
-test('T-SHARED: isolated is off by default, defaultSettings() stays unchanged, and shared mode executes directly in sourcePath', async () => {
-  assert.equal(DEFAULT_ISOLATION, 'shared');
+test('T-SHARED: 2.0 defaults to isolated while explicit shared mode executes directly in sourcePath with zero regression', async () => {
+  assert.equal(DEFAULT_ISOLATION, 'isolated');
   const defaults = defaultSettings();
-  assert.equal(defaults.worker.isolation, 'shared');
-  assert.equal('isolation' in defaults, false, 'defaultSettings() must omit hidden isolation block in M1');
+  assert.equal(defaults.worker.isolation, 'isolated');
+  assert.equal(defaults.isolation.maxSlotsPerRepo, 1);
+  assert.equal(defaults.isolation.reverifyOnSourceDrift, false);
 
   let observedCwd = null;
   const h = await createRealEngineHarness({

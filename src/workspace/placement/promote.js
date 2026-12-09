@@ -1170,6 +1170,55 @@ export async function promoteCandidate(input) {
       await rm(tempObjDir, { recursive: true, force: true }).catch(() => {});
     }
 
+    // Optional Spec §7.6: reverify merged tree `M` in a slot when source drifted since snapshot.
+    if (input.reverifyOnSourceDrift === true
+      && sourceChangedSinceSnapshot
+      && typeof input.reverifyMergedTree === 'function') {
+      const reverify = await input.reverifyMergedTree({
+        mergedTree: mergedTreeSha,
+        baseCommit,
+        originCommit,
+        candidateCommit,
+        storePath,
+        repoDir,
+        sourcePath: sourceReal,
+        carryPaths,
+        signal,
+      });
+      if (!reverify || reverify.passed !== true) {
+        await deleteStoreRef(storePath, refO, { signal });
+        await deleteStoreRef(storePath, refM, { signal });
+        const failedReverifyPromo = {
+          taskId,
+          state: 'failed',
+          applied: false,
+          mode: 'isolated',
+          reason: 'reverify-failed',
+          base: baseCommit,
+          O: originCommit,
+          M: mergedTreeSha,
+          T: candidateCommit,
+          changedFiles: [],
+          conflictingPaths: [],
+          sourceChangedSinceSnapshot,
+          sourceHeadMoved,
+          alreadyPresent: false,
+          rolledBack: false,
+          at: Date.now(),
+        };
+        await onTransactionState?.(structuredClone(failedReverifyPromo));
+        throw new PlacementError(
+          PLACEMENT_CODES.promotionReverifyFailed,
+          reverify?.message ?? 'post-merge verification failed after source repository drift; source left untouched',
+          {
+            promotion: publicPromotionResult(failedReverifyPromo),
+            verification: reverify?.verification ?? null,
+            reason: 'reverify-failed',
+          },
+        );
+      }
+    }
+
     // Step 7: Build binary patch O..M, check deterministic collisions, verify pre-apply drift, apply --check.
     const patchRes = await runGitRaw(
       ['--git-dir', storePath, '-c', 'core.quotepath=false', 'diff', '--binary', '--full-index', originCommit, mergedTreeSha],

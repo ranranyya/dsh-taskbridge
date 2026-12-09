@@ -226,6 +226,8 @@ function statusForCode(code) {
   if (code === 'CODEX_HOME_INVALID' || code === 'CODEX_ACTION_INVALID'
     || code === 'ANTIGRAVITY_HOME_INVALID' || code === 'ANTIGRAVITY_ACTION_INVALID') return 400;
   if (code.startsWith('CODEX_') || code.startsWith('ANTIGRAVITY_') || code.startsWith('MCP_') || code.startsWith('AGENT_')) return 409;
+  if (code === 'ISOLATION_SLOT_IN_USE' || code === 'ISOLATION_STORE_IN_USE') return 409;
+  if (code.startsWith('ISOLATION_')) return 400;
   if (code === 'BODY_TOO_LARGE') return 413;
   if (code === 'BODY_INVALID_JSON' || code === 'BODY_NOT_OBJECT') return 400;
   return 400;

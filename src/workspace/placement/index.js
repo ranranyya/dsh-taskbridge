@@ -5,6 +5,16 @@ import { IsolatedPlacement } from './isolated.js';
 import { SlotPool, reapSlotProcesses } from './slots.js';
 import { BoundaryObserver, inspectToolCallForBoundary } from './boundary.js';
 import { PLACEMENT_CODES, PlacementError } from './store.js';
+import {
+  computeSlotLockDigests,
+  copyCarryPathsToSlot,
+  deleteIsolatedRepoStore,
+  deleteIsolatedSlot,
+  diffLockDigests,
+  inspectIsolatedStorage,
+  normalizeCarryPathsStrict,
+  runSlotSetupCommand,
+} from './carry-and-env.js';
 
 /**
  * Create a placement strategy instance for the resolved isolation mode.
@@ -26,6 +36,14 @@ export {
   PlacementError,
   SharedPlacement,
   SlotPool,
+  computeSlotLockDigests,
+  copyCarryPathsToSlot,
+  deleteIsolatedRepoStore,
+  deleteIsolatedSlot,
+  diffLockDigests,
+  inspectIsolatedStorage,
   inspectToolCallForBoundary,
+  normalizeCarryPathsStrict,
   reapSlotProcesses,
+  runSlotSetupCommand,
 };
