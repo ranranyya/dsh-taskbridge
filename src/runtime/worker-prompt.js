@@ -49,6 +49,20 @@ export function buildWorkerPrompt(input) {
   }
   lines.push('## Working rules');
   lines.push('Worker sandbox for this task: ' + sandboxMode + '.');
+  if (input.isolation === 'isolated' && typeof input.workspacePath === 'string' && input.workspacePath !== '') {
+    const sourceHint = typeof input.sourcePath === 'string' && input.sourcePath !== ''
+      ? ` Never read, modify, or run commands inside the source repository \`${input.sourcePath}\` or its git store.`
+      : '';
+    lines.push(`- Isolated workspace boundary: your working directory is the isolated slot \`${input.workspacePath}\`.${sourceHint}`);
+  }
+  if (input.conflictContext && typeof input.conflictContext === 'object') {
+    const conflictPaths = Array.isArray(input.conflictContext.conflictingPaths)
+      ? input.conflictContext.conflictingPaths.filter((p) => typeof p === 'string' && p !== '').slice(0, 30)
+      : [];
+    lines.push(
+      `- Conflict resolution continuation: this slot was checked out from the latest source state and overlaid with three-way merge markers${conflictPaths.length > 0 ? ` (${conflictPaths.join(', ')})` : ''}. Resolve all conflict markers while preserving the user's concurrent edits and newly added files.`,
+    );
+  }
   lines.push('- Follow the plan and make routine choices within scope; report premise conflicts to the host before changing course.');
   lines.push('- Prefer native file/search/edit tools and workspace-relative paths. Keep deliverable edits inside the workspace above. Use only a runtime-permitted OS temporary directory for scratch scripts, probes, caches and logs.');
   lines.push('- Keep code reading and search inside the assigned workspace: do not inspect, search, or copy external repos, sibling checkouts, or parent/cache dirs unless explicitly instructed (only use explicitly provided paths or tool binaries).');

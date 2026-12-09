@@ -626,8 +626,9 @@ test('the MCP catalog advertises delegate_review with a closed schema, and its r
   assert.ok(review !== undefined, 'delegate_review must be advertised');
   assert.deepEqual(
     Object.keys(review.inputSchema.properties).sort(),
-    ['candidate', 'completionSummary', 'decision', 'note', 'receiptOnly', 'taskId'],
+    ['acknowledgeBoundaryViolation', 'candidate', 'completionSummary', 'decision', 'note', 'receiptOnly', 'taskId'],
   );
+  assert.equal(review.inputSchema.properties.acknowledgeBoundaryViolation.type, 'boolean');
   assert.equal(review.inputSchema.properties.receiptOnly.type, 'boolean');
   assert.deepEqual(review.inputSchema.required, ['taskId', 'decision', 'note']);
   assert.equal(review.inputSchema.additionalProperties, false);

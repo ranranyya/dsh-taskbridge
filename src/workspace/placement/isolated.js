@@ -1,6 +1,9 @@
 // IsolatedPlacement: TaskBridge 2.0 isolated workspace lifecycle strategy
 // (`prepare`, `seal`, `buildReviewDiff`, `promote`, `release`, plus slot/tx inspection).
 
+import { randomBytes } from 'node:crypto';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 
 import { recordedPathIsMasked } from '../../jobs/continuation-identity.js';
@@ -8,7 +11,10 @@ import { LOCK_CODES, WorkspaceError } from '../locks.js';
 import {
   PLACEMENT_CODES,
   PlacementError,
+  deleteStoreRef,
   ensureStore,
+  formatAlternatesLine,
+  hasTreeObject,
   locateRepoDir,
   readStoreRef,
   runGitRaw,
@@ -17,7 +23,7 @@ import {
 import { parsePorcelainPathsZ, snapshotWorkingTree } from './tree-snapshot.js';
 import { SlotPool } from './slots.js';
 import { buildStoreReviewDiff } from './review-diff.js';
-import { promoteCandidate, readPromotionTx, readPromotionTxSync } from './promote.js';
+import { parseMergeTreeZ, promoteCandidate, readPromotionTx, readPromotionTxSync } from './promote.js';
 
 export class IsolatedPlacement {
   /**
@@ -68,6 +74,7 @@ export class IsolatedPlacement {
       beforeApply: injected.beforeApply,
       applyPatch: injected.applyPatch,
       afterOriginSnapshot: injected.afterOriginSnapshot,
+      processReaper: injected.processReaper,
     };
   }
 
@@ -122,7 +129,10 @@ export class IsolatedPlacement {
         if (sourceLease) this.locks.release(storeInfo.sourcePath, sourceLease.nonce);
       }
 
-      const reset = await this.slotPool.resetSlotToCommit(storeInfo, leased.slotId, baseSnap.commit, { signal });
+      const reset = await this.slotPool.resetSlotToCommit(storeInfo, leased.slotId, baseSnap.commit, {
+        processReaper: options.processReaper ?? cfg.processReaper,
+        signal,
+      });
       const facts = {
         mode: 'isolated',
         repoKey: storeInfo.repoKey,
@@ -139,6 +149,8 @@ export class IsolatedPlacement {
         snapshotSkipped: baseSnap.snapshotSkipped,
         carriedTouched: [],
         carriedDigests: {},
+        boundaryViolations: [],
+        boundaryWarnings: [],
         promotion: null,
       };
 
@@ -151,6 +163,331 @@ export class IsolatedPlacement {
       await this.slotPool.releaseSlot(storeInfo.repoDir, leased.slotId, leaseOwner).catch(() => {});
       throw error;
     }
+  }
+
+  /**
+   * Continue in-place inside a managed multi-stage run's leased slot without resetting it (Spec §4.2, K10).
+   * Preserves `runPlacement.base` (B₀) so final review and final promotion cover all stages `B₀..T_N`.
+   * @param {object} task - pending stage task record.
+   * @param {object} runPlacement - `{ repoKey, storePath, slotId, slotPath, slotGeneration, base, sourceHead, leaseOwner }`.
+   * @param {{ taskId?: string, candidate?: string } | null} previousStage - immediately preceding stage receipt.
+   * @param {object} [options] - `{ signal }`.
+   * @returns {Promise<{ executionPath: string, facts: object, storeInfo: object }>}
+   */
+  async continueInPlace(task, runPlacement, previousStage = null, options = {}) {
+    const signal = options.signal;
+    if (!runPlacement || runPlacement.mode !== 'isolated' || !runPlacement.slotId || !runPlacement.base) {
+      throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'managed run isolated placement is incomplete', {});
+    }
+    const cfg = await this.resolveOptions(task);
+    const storeInfo = await ensureStore(task.sourcePath, {
+      dataDir: cfg.dataDir,
+      configuredSlotRoot: cfg.configuredSlotRoot,
+      probeWritable: cfg.probeWritable,
+      baseKeyOverride: cfg.baseKeyOverride,
+      signal,
+    });
+    const leaseOwner = runPlacement.leaseOwner ?? task.runId ?? task.taskId;
+    const ownsLease = await this.slotPool.isSlotLeasedBy(storeInfo.repoDir, runPlacement.slotId, leaseOwner);
+    if (!ownsLease) {
+      throw new PlacementError(
+        PLACEMENT_CODES.slotUnavailable,
+        `managed run no longer holds occupancy lease on isolated slot ${runPlacement.slotId}`,
+        { slotId: runPlacement.slotId, leaseOwner },
+      );
+    }
+    const slotEntry = await this.slotPool.getSlot(storeInfo.repoDir, runPlacement.slotId);
+    if (!slotEntry || slotEntry.state !== 'leased' || slotEntry.slotGeneration !== runPlacement.slotGeneration) {
+      throw new PlacementError(
+        PLACEMENT_CODES.slotUnavailable,
+        `isolated slot ${runPlacement.slotId} was rebuilt or drifted since the run started`,
+        {
+          slotId: runPlacement.slotId,
+          expectedGeneration: runPlacement.slotGeneration,
+          actualGeneration: slotEntry?.slotGeneration ?? null,
+        },
+      );
+    }
+    if (previousStage?.taskId && slotEntry.lastSealedTaskId !== previousStage.taskId) {
+      throw new PlacementError(
+        PLACEMENT_CODES.slotUnavailable,
+        'isolated slot does not match the immediately preceding sealed stage',
+        {
+          slotId: runPlacement.slotId,
+          expectedSealedTaskId: previousStage.taskId,
+          actualSealedTaskId: slotEntry.lastSealedTaskId ?? null,
+        },
+      );
+    }
+    const slotPath = slotEntry.slotPath ?? runPlacement.slotPath ?? join(storeInfo.repoDir, runPlacement.slotId);
+    const facts = {
+      mode: 'isolated',
+      repoKey: storeInfo.repoKey,
+      storePath: storeInfo.storePath,
+      slotId: runPlacement.slotId,
+      slotPath,
+      slotGeneration: slotEntry.slotGeneration,
+      base: runPlacement.base,
+      sourceHead: runPlacement.sourceHead ?? null,
+      sourceBaselineDigest: runPlacement.sourceBaselineDigest ?? null,
+      candidateCommit: null,
+      sensitiveTouched: [],
+      unsupportedPaths: [],
+      snapshotSkipped: [],
+      carriedTouched: [],
+      carriedDigests: runPlacement.carriedDigests ? { ...runPlacement.carriedDigests } : {},
+      boundaryViolations: [],
+      boundaryWarnings: [],
+      promotion: null,
+    };
+    return { executionPath: slotPath, facts, storeInfo };
+  }
+
+  /**
+   * Resolve whether a parent isolated task is stalled on `JOB_PROMOTION_CONFLICT` with a pinned `conflictO`
+   * (reads both `parentPlacement.promotion` and Store's `refs/taskbridge/conflict/<parentTaskId>`).
+   * @param {string} parentTaskId - parent task id.
+   * @param {object | null} parentPlacement - parent placement metadata.
+   * @param {{ sourcePath?: string, slotPath?: string, signal?: AbortSignal }} [context]
+   * @returns {Promise<{ conflictBase: string | null, conflictingPaths: string[], storePath: string | null }>}
+   */
+  async resolveConflictBase(parentTaskId, parentPlacement, context = {}) {
+    const cfg = await this.resolveOptions(null);
+    const repoDir = await locateRepoDir({
+      storePath: parentPlacement?.storePath,
+      slotPath: context.slotPath ?? parentPlacement?.slotPath,
+      sourcePath: context.sourcePath,
+      repoKey: parentPlacement?.repoKey,
+      dataDir: cfg.dataDir,
+      configuredSlotRoot: cfg.configuredSlotRoot,
+    });
+    const storePath = repoDir ? join(repoDir, 'store.git') : null;
+    const promo = parentPlacement?.promotion ?? null;
+    const conflictingPaths = Array.isArray(promo?.conflictingPaths) ? [...promo.conflictingPaths] : [];
+    if (promo?.state === 'conflict' && typeof promo.conflictO === 'string' && /^[0-9a-f]{40}$/u.test(promo.conflictO)) {
+      return { conflictBase: promo.conflictO, conflictingPaths, storePath };
+    }
+    if (storePath && typeof parentTaskId === 'string' && parentTaskId !== '') {
+      const refSha = await readStoreRef(storePath, `refs/taskbridge/conflict/${parentTaskId}`, { signal: context.signal });
+      if (refSha) {
+        return { conflictBase: refSha, conflictingPaths, storePath };
+      }
+    }
+    return { conflictBase: null, conflictingPaths: [], storePath };
+  }
+
+  /**
+   * Resume a parent isolated task in its original slot (`continueFromTaskId`, Spec §4.2, K1, §7.5 E27/E32).
+   *  - Normal continuation: leases the parent slot, preserves in-place working tree if still matching
+   *    `lastSealedTaskId === parentTaskId` and generation, otherwise restores from Store `parentFacts.candidateCommit`;
+   *    keeps `base = options.baseOverride ?? parentFacts.base`.
+   *  - Conflict continuation (`options.conflictBase` = `conflictO`): checks out `conflictO` as the slot starting point
+   *    (preserving user-added files like `user-only.txt`), three-way merges Worker non-conflicting edits + conflict
+   *    markers via a disposable `tempObjDir` (zero Store pollution), and sets `facts.base = conflictBase`!
+   * @param {object} task - pending follow-up task record.
+   * @param {object | null} parentFacts - parent task's placement metadata.
+   * @param {object} [options] - `{ signal, leaseOwner, conflictBase, conflictingPaths, baseOverride, processReaper }`.
+   * @returns {Promise<{ executionPath: string, facts: object, storeInfo: object }>}
+   */
+  async resume(task, parentFacts, options = {}) {
+    const signal = options.signal;
+    const cfg = await this.resolveOptions(task);
+    const storeInfo = await ensureStore(task.sourcePath, {
+      dataDir: cfg.dataDir,
+      configuredSlotRoot: cfg.configuredSlotRoot,
+      probeWritable: cfg.probeWritable,
+      baseKeyOverride: cfg.baseKeyOverride,
+      signal,
+    });
+    const preferredSlotId = parentFacts?.slotId ?? 'slot-1';
+    const leaseOwner = options.leaseOwner ?? task.taskId;
+    const alreadyOwned = await this.slotPool.isSlotLeasedBy(storeInfo.repoDir, preferredSlotId, leaseOwner);
+    const leased = await this.slotPool.leaseSlot(storeInfo, leaseOwner, {
+      maxSlots: cfg.maxSlots,
+      preferredSlotId,
+      signal,
+    });
+
+    try {
+      let slotGeneration = leased.slotGeneration;
+      const conflictBase = typeof options.conflictBase === 'string' && /^[0-9a-f]{40}$/u.test(options.conflictBase)
+        ? options.conflictBase
+        : null;
+      let effectiveBase = options.baseOverride ?? parentFacts?.base ?? null;
+      let conflictContext = null;
+
+      if (conflictBase !== null) {
+        // Conflict continuation (Spec §7.5, E27, E32):
+        // 1. Validate parentBase, conflictO, and parentT exist in Store.
+        const parentBase = parentFacts?.base;
+        const parentCandidate = parentFacts?.candidateCommit;
+        const [hasBase, hasConflictO, hasParentT] = await Promise.all([
+          hasTreeObject(storeInfo.storePath, parentBase, { signal }),
+          hasTreeObject(storeInfo.storePath, conflictBase, { signal }),
+          hasTreeObject(storeInfo.storePath, parentCandidate, { signal }),
+        ]);
+        if (!hasBase || !hasConflictO || !hasParentT) {
+          throw new PlacementError(
+            PLACEMENT_CODES.promotionBaseLost,
+            'required Store objects for conflict continuation are missing',
+            { hasBase, hasConflictO, hasParentT },
+          );
+        }
+
+        // 2. Check out `conflictO` into the slot first so every user-added file (e.g. `user-only.txt`)
+        //    and non-conflicting user edit is preserved intact in the slot working tree.
+        const reset = await this.slotPool.resetSlotToCommit(storeInfo, leased.slotId, conflictBase, {
+          processReaper: options.processReaper ?? cfg.processReaper,
+          signal,
+        });
+        slotGeneration = reset.slotGeneration;
+
+        // 3. Three-way merge `parentBase -> conflictO` and `parentBase -> parentT` inside a disposable
+        //    `tempObjDir` (zero conflict-tree pollution in permanent Store), then apply the `conflictO..mergedTree`
+        //    delta onto the slot working tree to bring in Worker non-conflicting changes + conflict markers!
+        const tempObjDir = join(tmpdir(), `tb-cresume-${process.pid}-${randomBytes(8).toString('hex')}`);
+        let reportedConflicts = Array.isArray(options.conflictingPaths) ? [...options.conflictingPaths] : [];
+        try {
+          await mkdir(join(tempObjDir, 'info'), { recursive: true });
+          await writeFile(
+            join(tempObjDir, 'info', 'alternates'),
+            Buffer.from(formatAlternatesLine(join(storeInfo.storePath, 'objects')), 'utf8'),
+          );
+          const mergeEnv = { GIT_OBJECT_DIRECTORY: tempObjDir };
+          const mergeRes = await runGitRaw(
+            [
+              '--git-dir', storeInfo.storePath,
+              '-c', 'core.quotepath=false',
+              'merge-tree', '--write-tree', '--name-only', '-z',
+              `--merge-base=${parentBase}`,
+              conflictBase,
+              parentCandidate,
+            ],
+            { env: mergeEnv, signal },
+          );
+          if (mergeRes.code !== 0 && mergeRes.code !== 1) {
+            throw new PlacementError(
+              PLACEMENT_CODES.promotionFailed,
+              'git merge-tree failed while preparing conflict continuation slot',
+              { exitCode: mergeRes.code, stderr: String(mergeRes.stderr ?? '').trim().slice(0, 300) },
+            );
+          }
+          const parsed = parseMergeTreeZ(mergeRes.stdout);
+          if (parsed.conflictingPaths.length > 0) {
+            reportedConflicts = parsed.conflictingPaths;
+          }
+          const mergedTreeSha = parsed.tree;
+          if (!mergedTreeSha || !/^[0-9a-f]{40}$/u.test(mergedTreeSha)) {
+            throw new PlacementError(
+              PLACEMENT_CODES.promotionFailed,
+              'merge-tree produced no valid tree while preparing conflict continuation slot',
+              {},
+            );
+          }
+          const diffRes = await runGitRaw(
+            [
+              '--git-dir', storeInfo.storePath,
+              '-c', 'core.quotepath=false',
+              'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
+              conflictBase, mergedTreeSha,
+            ],
+            { binary: true, env: mergeEnv, signal },
+          );
+          if (diffRes.code !== 0) {
+            throw new PlacementError(
+              PLACEMENT_CODES.promotionFailed,
+              'failed to generate conflict continuation overlay patch',
+              { exitCode: diffRes.code, stderr: String(diffRes.stderr ?? '').trim().slice(0, 300) },
+            );
+          }
+          if (Buffer.isBuffer(diffRes.stdout) && diffRes.stdout.length > 0) {
+            const applyRes = await runGitRaw(
+              ['-C', leased.slotPath, 'apply', '--binary', '--whitespace=nowarn'],
+              { stdin: diffRes.stdout, signal },
+            );
+            if (applyRes.code !== 0) {
+              throw new PlacementError(
+                PLACEMENT_CODES.promotionFailed,
+                'failed to apply conflict continuation overlay onto slot',
+                { exitCode: applyRes.code, stderr: String(applyRes.stderr ?? '').trim().slice(0, 300) },
+              );
+            }
+          }
+        } finally {
+          await rm(tempObjDir, { recursive: true, force: true }).catch(() => {});
+        }
+
+        // 4. Pin the new task's base to `conflictO` so diff & next promote anchor on `conflictO`.
+        effectiveBase = conflictBase;
+        await writeStoreRef(storeInfo.storePath, `refs/taskbridge/base/${task.taskId}`, conflictBase, { signal });
+        conflictContext = {
+          conflictBase,
+          parentTaskId: task.continueFromTaskId ?? null,
+          parentCandidate,
+          conflictingPaths: reportedConflicts.slice(0, 100),
+        };
+      } else {
+        // Ordinary continuation (or managed rework stage): keep in-place if slot still matches parent seal,
+        // otherwise restore slot working tree from immutable Store commit `parentFacts.candidateCommit`.
+        const needsRestore = Boolean(
+          parentFacts?.candidateCommit
+          && (leased.slotGeneration !== parentFacts.slotGeneration
+            || leased.slot.lastSealedTaskId !== task.continueFromTaskId),
+        );
+        if (needsRestore) {
+          const reset = await this.slotPool.resetSlotToCommit(storeInfo, leased.slotId, parentFacts.candidateCommit, {
+            processReaper: options.processReaper ?? cfg.processReaper,
+            signal,
+          });
+          slotGeneration = reset.slotGeneration;
+        }
+        if (effectiveBase) {
+          await writeStoreRef(storeInfo.storePath, `refs/taskbridge/base/${task.taskId}`, effectiveBase, { signal });
+        }
+      }
+
+      const facts = {
+        mode: 'isolated',
+        repoKey: storeInfo.repoKey,
+        storePath: storeInfo.storePath,
+        slotId: leased.slotId,
+        slotPath: leased.slotPath,
+        slotGeneration,
+        base: effectiveBase,
+        sourceHead: parentFacts?.sourceHead ?? null,
+        sourceBaselineDigest: parentFacts?.sourceBaselineDigest ?? null,
+        candidateCommit: null,
+        sensitiveTouched: [],
+        unsupportedPaths: [],
+        snapshotSkipped: [],
+        carriedTouched: [],
+        carriedDigests: parentFacts?.carriedDigests ? { ...parentFacts.carriedDigests } : {},
+        boundaryViolations: [],
+        boundaryWarnings: [],
+        ...(conflictContext ? { conflictContext } : {}),
+        promotion: null,
+      };
+      return {
+        executionPath: leased.slotPath,
+        facts,
+        storeInfo,
+      };
+    } catch (error) {
+      if (!alreadyOwned) {
+        await this.slotPool.releaseSlot(storeInfo.repoDir, leased.slotId, leaseOwner).catch(() => {});
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Best-effort cleanup of a resolved parent conflict ref after a conflict-continuation task promotes cleanly.
+   * @param {string} storePath - bare Store path.
+   * @param {string} parentTaskId - parent task id whose conflict was resolved.
+   */
+  async clearConflictRef(storePath, parentTaskId) {
+    if (!storePath || !parentTaskId) return;
+    await deleteStoreRef(storePath, `refs/taskbridge/conflict/${parentTaskId}`).catch(() => {});
   }
 
   /**

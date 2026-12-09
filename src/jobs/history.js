@@ -1039,8 +1039,45 @@ function placementView(value, ctx) {
     snapshotSkipped: pathList(value.snapshotSkipped, ctx, 'placement.snapshotSkipped'),
     carriedTouched: pathList(value.carriedTouched, ctx, 'placement.carriedTouched'),
     ...(carriedDigests ? { carriedDigests } : {}),
+    ...(Array.isArray(value.boundaryViolations) && value.boundaryViolations.length > 0
+      ? { boundaryViolations: boundaryListView(value.boundaryViolations) }
+      : {}),
+    ...(Array.isArray(value.boundaryWarnings) && value.boundaryWarnings.length > 0
+      ? { boundaryWarnings: boundaryListView(value.boundaryWarnings) }
+      : {}),
+    ...(isPlainObject(value.conflictContext)
+      ? {
+        conflictContext: {
+          ...(label(value.conflictContext.conflictBase) ? { conflictBase: label(value.conflictContext.conflictBase) } : {}),
+          ...(label(value.conflictContext.parentTaskId) ? { parentTaskId: label(value.conflictContext.parentTaskId) } : {}),
+          ...(label(value.conflictContext.parentCandidate) ? { parentCandidate: label(value.conflictContext.parentCandidate) } : {}),
+          conflictingPaths: pathList(value.conflictContext.conflictingPaths, ctx, 'placement.conflictContext.conflictingPaths').slice(0, 100),
+        },
+      }
+      : {}),
     promotion: promotionView(value.promotion, ctx),
   };
+}
+
+function boundaryListView(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value.slice(0, 32)) {
+    if (!isPlainObject(item)) continue;
+    const severity = knownValue(item.severity, ['hard', 'soft']);
+    const kind = label(item.kind);
+    if (!severity || !kind) continue;
+    out.push({
+      severity,
+      kind,
+      ...(label(item.area) ? { area: label(item.area) } : {}),
+      ...(label(item.tool) ? { tool: label(item.tool) } : {}),
+      ...(label(item.target) ? { target: label(item.target) } : {}),
+      ...(label(item.excerpt) ? { excerpt: label(item.excerpt) } : {}),
+      ...(time(item.at) === null ? {} : { at: time(item.at) }),
+    });
+  }
+  return out;
 }
 
 function diskDigestMapView(value) {
@@ -1733,6 +1770,7 @@ function acceptanceView(value, ctx, options = {}) {
     note,
     noteChars: typeof value.note === 'string' ? Array.from(value.note).length : null,
     ...(summary === null ? {} : { completionSummary: summary }),
+    ...(value.boundaryViolationAcknowledged === true ? { boundaryViolationAcknowledged: true } : {}),
   };
 }
 

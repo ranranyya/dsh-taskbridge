@@ -554,6 +554,7 @@ async function resolvePlacement(deps, request) {
     connectionId: request?.connectionId,
     sourcePath: request?.sourcePath,
     isolation: request?.isolation,
+    slotId: request?.slotId,
     presetId: request?.placementPresetId,
   });
   return placement;

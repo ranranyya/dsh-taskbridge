@@ -2,7 +2,8 @@
 
 import { SharedPlacement } from './shared.js';
 import { IsolatedPlacement } from './isolated.js';
-import { SlotPool } from './slots.js';
+import { SlotPool, reapSlotProcesses } from './slots.js';
+import { BoundaryObserver, inspectToolCallForBoundary } from './boundary.js';
 import { PLACEMENT_CODES, PlacementError } from './store.js';
 
 /**
@@ -19,9 +20,12 @@ export function createPlacement(mode, deps = {}) {
 }
 
 export {
+  BoundaryObserver,
   IsolatedPlacement,
   PLACEMENT_CODES,
   PlacementError,
   SharedPlacement,
   SlotPool,
+  inspectToolCallForBoundary,
+  reapSlotProcesses,
 };

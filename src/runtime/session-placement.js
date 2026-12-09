@@ -317,6 +317,26 @@ export function prefixedWorkspaceTitle(targetPath) {
 }
 
 /**
+ * Derive a display name for an isolated slot Workspace (Spec §4.3 K9):
+ * `<repoName> · 隔离区` for slot-1 (or unspecified), `<repoName> · 隔离区 N` for slot-2+.
+ * @param {string} sourcePath - canonical source repository path.
+ * @param {string | null} [slotId] - slot identifier such as `slot-1`, `slot-2`.
+ * @returns {string | null}
+ */
+export function isolatedWorkspaceTitle(sourcePath, slotId = null) {
+  if (typeof sourcePath !== 'string') return null;
+  const trimmed = sourcePath.trim().replace(/[\\/]+$/u, '');
+  if (trimmed === '') return null;
+  const repoName = trimmed.split(/[\\/]/u).pop()?.trim() ?? '';
+  if (repoName === '' || /^[A-Za-z]:$/u.test(repoName)) return null;
+  const match = typeof slotId === 'string' ? /^slot-(\d+)$/u.exec(slotId.trim()) : null;
+  const slotNum = match ? Number(match[1]) : 1;
+  return Number.isInteger(slotNum) && slotNum >= 2
+    ? `${repoName} · 隔离区 ${slotNum}`
+    : `${repoName} · 隔离区`;
+}
+
+/**
  * Resolve the native Workspace a delegated run belongs to.
  *
  * `workspaceController.create({ path })` creates the Workspace for an existing
@@ -357,7 +377,9 @@ export async function ensureWorkspace(workspaces, path, options = {}) {
   let namingError = null;
   const shouldRename = value?.created === true && options?.renameOnCreate !== false;
   if (shouldRename && typeof workspaces.rename === 'function') {
-    const preferredTitle = prefixedWorkspaceTitle(resolvedPath);
+    const preferredTitle = options?.isolation === 'isolated' && typeof options?.sourcePath === 'string'
+      ? (isolatedWorkspaceTitle(options.sourcePath, options.slotId) ?? prefixedWorkspaceTitle(resolvedPath))
+      : prefixedWorkspaceTitle(resolvedPath);
     if (preferredTitle !== null && workspaceTitle !== preferredTitle) {
       const taskId = typeof options?.taskId === 'string' ? options.taskId : '';
       const suffix = (taskId || workspaceId).slice(-6);
@@ -440,6 +462,9 @@ export async function placeSession(deps, request) {
   const workspace = await ensureWorkspace(workspaces, execPath, {
     renameOnCreate: continueFromTaskId === null,
     taskId: request?.taskId ?? deps.taskId ?? '',
+    isolation: request?.isolation ?? deps.isolation ?? null,
+    sourcePath: request?.sourcePath ?? deps.sourcePath ?? null,
+    slotId: request?.slotId ?? deps.slotId ?? null,
   });
   if (workspace.namingError) deps.logger?.warn?.(`TaskBridge workspace title: ${workspace.namingError}`);
 

@@ -648,6 +648,10 @@ export const TOOLS = Object.freeze([
           description: 'Optional summary (<=2000 cp).',
         },
         candidate: { type: 'string', minLength: 64, maxLength: 64, description: 'Digest required after explicit reverify.' },
+        acknowledgeBoundaryViolation: {
+          type: 'boolean',
+          description: 'Optional: explicitly acknowledge hard boundary violations to permit acceptance.',
+        },
         receiptOnly: {
           type: 'boolean',
           description: 'Prefer true: compact receipt without full snapshot (default false).',

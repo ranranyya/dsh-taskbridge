@@ -7,6 +7,7 @@
 //  - `WorkspaceLocks` remains the short-lived path operation mutex acquired
 //    during execution, `#verifyPendingDelivery`, and review verification.
 
+import { spawn } from 'node:child_process';
 import { mkdir, readFile, rm, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
@@ -227,6 +228,9 @@ export class SlotPool {
       const slotPath = entry.slotPath ?? join(storeInfo.repoDir, slotId);
 
       // Clear previous task's sealed marker and carried copies before checkout.
+      const shouldReapUpfront = entry.lastSealedTaskId !== null
+        || options.forceReap === true
+        || typeof options.processReaper === 'function';
       entry.lastSealedTaskId = null;
       const prevCarried = Array.isArray(entry.lastCarriedPaths) ? entry.lastCarriedPaths : [];
       for (const relPath of prevCarried) {
@@ -239,11 +243,19 @@ export class SlotPool {
       entry.updatedAt = Date.now();
       await this.writeDocument(storeInfo.repoDir, doc);
 
+      // Layer 3 residual process sweep before reusing an existing slot (Spec §5.5, T-REAP).
+      if (shouldReapUpfront) {
+        await reapSlotProcesses(slotPath, {
+          processReaper: options.processReaper,
+          signal: options.signal,
+        }).catch(() => {});
+      }
+
       // Mirror source repo's local line-ending config (`core.autocrlf`, `core.eol`) read-only
       // into the slot so Windows checkouts match S even when system `/etc/gitconfig` differs.
       await syncSlotLineEndingConfig(storeInfo.sourcePath, slotPath, { signal: options.signal });
 
-      // Attempt checkout + clean (retry once on transient failure).
+      // Attempt checkout + clean (retry once on transient failure after sweeping residual processes).
       let lastError = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         try {
@@ -253,17 +265,26 @@ export class SlotPool {
           lastError = error;
           if (options.signal?.aborted) throw error;
           if (attempt === 0) {
+            await reapSlotProcesses(slotPath, {
+              processReaper: options.processReaper,
+              signal: options.signal,
+            }).catch(() => {});
             await new Promise((r) => { setTimeout(r, 100); });
           }
         }
       }
 
-      // Self-heal: mark broken, delete slot directory, re-clone --shared, increment generation.
+      // Layer 4 final fallback: mark broken, reap residual processes, delete slot directory,
+      // re-clone --shared, increment generation (Store untouched).
       entry.state = 'broken';
       entry.updatedAt = Date.now();
       await this.writeDocument(storeInfo.repoDir, doc);
 
       try {
+        await reapSlotProcesses(slotPath, {
+          processReaper: options.processReaper,
+          signal: options.signal,
+        }).catch(() => {});
         await provisionSlotDirectory(storeInfo.storePath, slotPath, { signal: options.signal });
         await syncSlotLineEndingConfig(storeInfo.sourcePath, slotPath, { signal: options.signal });
         await checkoutAndClean(slotPath, baseCommit, { signal: options.signal });
@@ -326,6 +347,10 @@ export class SlotPool {
       await this.writeDocument(storeInfo.repoDir, doc);
 
       try {
+        await reapSlotProcesses(slotPath, {
+          processReaper: options.processReaper,
+          signal: options.signal,
+        }).catch(() => {});
         await provisionSlotDirectory(storeInfo.storePath, slotPath, { signal: options.signal });
       } catch (error) {
         prev.state = 'broken';
@@ -449,6 +474,297 @@ export class SlotPool {
     const entry = await this.getSlot(repoDir, slotId);
     return entry !== null && entry.state === 'leased' && entry.leasedBy === ownerId;
   }
+
+  /**
+   * Reconcile `slots.json` on startup after a restart (Spec §7.3, §9.2):
+   *  - Retains occupancy leases owned by active managed runs;
+   *  - Retains/restores occupancy leases for `awaiting-host-verification` tasks whose
+   *    slot is intact and matches `lastSealedTaskId` + `slotGeneration`;
+   *  - Marks missing/corrupt leased slots as `broken` and frees stale/orphan leases to `idle`.
+   * @param {string} repoDir - repository slot pool directory.
+   * @param {{ activeRunIds?: Set<string>, pendingVerificationByTaskId?: Map<string, object> }} [context]
+   * @returns {Promise<{ retained: string[], released: string[], broken: string[] }>}
+   */
+  async reconcileRepoSlots(repoDir, context = {}) {
+    const activeRunIds = context.activeRunIds instanceof Set ? context.activeRunIds : new Set();
+    const pendingByTask = context.pendingVerificationByTaskId instanceof Map
+      ? context.pendingVerificationByTaskId
+      : new Map();
+
+    return await this.serialize(repoDir, async () => {
+      const metaPath = join(repoDir, SLOTS_FILE);
+      try {
+        await stat(metaPath);
+      } catch {
+        return { retained: [], released: [], broken: [] };
+      }
+
+      const doc = await this.readDocument(repoDir);
+      let dirty = false;
+      const retained = [];
+      const released = [];
+      const broken = [];
+
+      for (const [slotId, entry] of Object.entries(doc.slots ?? {})) {
+        if (!entry || typeof entry !== 'object') continue;
+        const slotPath = entry.slotPath ?? join(repoDir, slotId);
+        const valid = await slotDirValid(slotPath);
+
+        let matchedPendingTask = null;
+        for (const [taskId, taskRow] of pendingByTask.entries()) {
+          const p = taskRow?.placement;
+          if (!p || p.slotId !== slotId) continue;
+          if (entry.leasedBy === taskId
+            || (entry.lastSealedTaskId === taskId
+              && (p.slotGeneration === undefined || p.slotGeneration === null || entry.slotGeneration === p.slotGeneration))) {
+            matchedPendingTask = { taskId, taskRow };
+            break;
+          }
+        }
+
+        if (entry.state === 'leased' && typeof entry.leasedBy === 'string' && activeRunIds.has(entry.leasedBy)) {
+          if (valid) {
+            retained.push(slotId);
+          } else {
+            entry.state = 'broken';
+            entry.leasedBy = null;
+            entry.updatedAt = Date.now();
+            dirty = true;
+            broken.push(slotId);
+          }
+          continue;
+        }
+
+        if (matchedPendingTask !== null) {
+          const { taskId, taskRow } = matchedPendingTask;
+          const expectedGen = taskRow?.placement?.slotGeneration;
+          const intactForTask = valid
+            && entry.lastSealedTaskId === taskId
+            && (expectedGen === undefined || expectedGen === null || entry.slotGeneration === expectedGen);
+          if (intactForTask) {
+            if (entry.state !== 'leased' || entry.leasedBy !== taskId) {
+              entry.state = 'leased';
+              entry.leasedBy = taskId;
+              entry.updatedAt = Date.now();
+              dirty = true;
+            }
+            retained.push(slotId);
+          } else {
+            entry.state = valid ? 'idle' : 'broken';
+            entry.leasedBy = null;
+            entry.updatedAt = Date.now();
+            dirty = true;
+            (valid ? released : broken).push(slotId);
+          }
+          continue;
+        }
+
+        if (entry.state === 'leased' || entry.state === 'provisioning') {
+          entry.state = valid ? 'idle' : 'broken';
+          entry.leasedBy = null;
+          entry.updatedAt = Date.now();
+          dirty = true;
+          (valid ? released : broken).push(slotId);
+        }
+      }
+
+      if (dirty) {
+        await this.writeDocument(repoDir, doc);
+      }
+      return { retained, released, broken };
+    });
+  }
+}
+
+function runCommandWithTimeout(command, args, timeoutMs = 4000, signal = null) {
+  return new Promise((resolvePromise) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let child;
+    try {
+      child = spawn(command, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      resolvePromise({ code: -1, stdout: '', stderr: String(error?.message ?? error) });
+      return;
+    }
+    const done = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      resolvePromise({ code, stdout, stderr });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      done(-1);
+    }, timeoutMs);
+    timer.unref?.();
+    const onAbort = signal ? () => {
+      try { child.kill('SIGKILL'); } catch {}
+      done(-1);
+    } : null;
+    if (signal) {
+      if (signal.aborted) {
+        try { child.kill('SIGKILL'); } catch {}
+        done(-1);
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    child.stdout?.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.stderr?.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', () => done(-1));
+    child.on('close', (code) => done(typeof code === 'number' ? code : -1));
+  });
+}
+
+function ancestorPidsFromTable(rows, startPid) {
+  const parentOf = new Map();
+  for (const row of rows) {
+    if (Number.isInteger(row.pid) && Number.isInteger(row.ppid)) {
+      parentOf.set(row.pid, row.ppid);
+    }
+  }
+  const protectedPids = new Set([startPid]);
+  let cur = startPid;
+  for (let i = 0; i < 32; i += 1) {
+    const parent = parentOf.get(cur);
+    if (!Number.isInteger(parent) || parent <= 0 || protectedPids.has(parent)) break;
+    protectedPids.add(parent);
+    cur = parent;
+  }
+  return protectedPids;
+}
+
+function pathMatchesSlot(text, slotNorm) {
+  if (typeof text !== 'string' || text === '') return false;
+  const hay = process.platform === 'win32'
+    ? text.replace(/\//gu, '\\').toLowerCase()
+    : text;
+  const idx = hay.indexOf(slotNorm);
+  if (idx < 0) return false;
+  const after = hay[idx + slotNorm.length];
+  return after === undefined || after === '\\' || after === '/' || /[\s"'`;|&)]/u.test(after);
+}
+
+/**
+ * Layer 3 residual process reaper for an isolated slot directory (Spec §5.5, E19, T-REAP).
+ * Terminates background processes whose executable path lies inside `slotPath` or whose
+ * command line references `slotPath`, while strictly protecting the current process and its
+ * ancestor chain. Never throws.
+ * @param {string} slotPath - canonical isolated slot directory.
+ * @param {object} [options] - `{ processReaper, signal }`.
+ * @returns {Promise<{ matchedPids: number[], terminatedPids: number[] }>}
+ */
+export async function reapSlotProcesses(slotPath, options = {}) {
+  if (typeof slotPath !== 'string' || slotPath.trim() === '') {
+    return { matchedPids: [], terminatedPids: [] };
+  }
+  if (typeof options.processReaper === 'function') {
+    const custom = await options.processReaper(slotPath, options);
+    return custom && typeof custom === 'object'
+      ? {
+        matchedPids: Array.isArray(custom.matchedPids) ? custom.matchedPids : [],
+        terminatedPids: Array.isArray(custom.terminatedPids) ? custom.terminatedPids : [],
+      }
+      : { matchedPids: [], terminatedPids: [] };
+  }
+  const resolvedSlot = resolve(slotPath).replace(/[\\/]+$/u, '');
+  const slotNorm = process.platform === 'win32'
+    ? resolvedSlot.replace(/\//gu, '\\').toLowerCase()
+    : resolvedSlot;
+
+  const matchedPids = [];
+  const terminatedPids = [];
+
+  try {
+    if (process.platform === 'win32') {
+      const psScript = [
+        '$ErrorActionPreference="SilentlyContinue";',
+        'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,ExecutablePath,CommandLine | ConvertTo-Json -Compress',
+      ].join(' ');
+      const res = await runCommandWithTimeout(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', psScript],
+        4000,
+        options.signal,
+      );
+      if (res.code !== 0 || !res.stdout.trim()) return { matchedPids, terminatedPids };
+      let parsed;
+      try {
+        parsed = JSON.parse(res.stdout);
+      } catch {
+        return { matchedPids, terminatedPids };
+      }
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const rows = list
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => ({
+          pid: Number(item.ProcessId),
+          ppid: Number(item.ParentProcessId),
+          exe: typeof item.ExecutablePath === 'string' ? item.ExecutablePath : '',
+          cmd: typeof item.CommandLine === 'string' ? item.CommandLine : '',
+        }))
+        .filter((row) => Number.isInteger(row.pid) && row.pid > 0);
+      const protectedPids = ancestorPidsFromTable(rows, process.pid);
+      for (const row of rows) {
+        if (protectedPids.has(row.pid)) continue;
+        if (pathMatchesSlot(row.exe, slotNorm) || pathMatchesSlot(row.cmd, slotNorm)) {
+          matchedPids.push(row.pid);
+        }
+      }
+      for (const pid of matchedPids) {
+        const killRes = await runCommandWithTimeout('taskkill.exe', ['/PID', String(pid), '/T', '/F'], 3000, options.signal);
+        if (killRes.code === 0) {
+          terminatedPids.push(pid);
+        } else {
+          try {
+            process.kill(pid, 'SIGKILL');
+            terminatedPids.push(pid);
+          } catch {
+            // Process may have exited already.
+          }
+        }
+      }
+    } else {
+      const res = await runCommandWithTimeout('ps', ['-eo', 'pid=,ppid=,args='], 3000, options.signal);
+      if (res.code !== 0 || !res.stdout.trim()) return { matchedPids, terminatedPids };
+      const rows = [];
+      for (const line of res.stdout.split(/\r?\n/u)) {
+        const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/u.exec(line);
+        if (!m) continue;
+        rows.push({ pid: Number(m[1]), ppid: Number(m[2]), cmd: m[3] ?? '' });
+      }
+      const protectedPids = ancestorPidsFromTable(rows, process.pid);
+      for (const row of rows) {
+        if (protectedPids.has(row.pid)) continue;
+        if (pathMatchesSlot(row.cmd, slotNorm)) {
+          matchedPids.push(row.pid);
+        }
+      }
+      for (const pid of matchedPids) {
+        try {
+          process.kill(pid, 'SIGTERM');
+        } catch {
+          continue;
+        }
+        await new Promise((r) => { setTimeout(r, 100); });
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Exited cleanly on SIGTERM.
+        }
+        terminatedPids.push(pid);
+      }
+    }
+  } catch {
+    // Best-effort sweep; Layer 4 rebuild handles any remaining locked handles.
+  }
+  return { matchedPids, terminatedPids };
 }
 
 async function slotDirValid(slotPath) {

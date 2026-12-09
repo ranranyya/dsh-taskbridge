@@ -17,9 +17,15 @@ import {
   parseStructuredFindings,
   parseStructuredSuggestions,
 } from '../mcp/run-review-protocol.js';
-import { JobError, MANAGED_RUN_MARKER, MANAGED_RUN_SANDBOX_CEILING } from './engine.js';
-import { resolveWorkerSandboxMode } from '../config/settings.js';
-import { WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
+import {
+  JOB_CODES,
+  JobError,
+  MANAGED_RUN_MARKER,
+  MANAGED_RUN_PLACEMENT,
+  MANAGED_RUN_SANDBOX_CEILING,
+} from './engine.js';
+import { resolveWorkerIsolation, resolveWorkerSandboxMode } from '../config/settings.js';
+import { FULL_WORKER_SANDBOX_MODE, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 
 const ACTIONABLE = new Set([
   'ready',
@@ -339,6 +345,9 @@ export class RunCoordinator {
       return current;
     }, now, { lifecycle: true });
     if (updated) {
+      if (updated.status === 'ready' || updated.status === 'blocked') {
+        await this.releaseRunPlacement(updated);
+      }
       this.changes.emit(key);
       return true;
     }
@@ -510,12 +519,25 @@ export class RunCoordinator {
     }
 
     const now = this.now();
+    const settingsSnapshot = this.engine.settings?.read
+      ? await this.engine.settings.read()
+      : null;
+    const sandboxCeiling = settingsSnapshot
+      ? resolveWorkerSandboxMode(settingsSnapshot, workspace)
+      : WORKSPACE_WRITE_SANDBOX_MODE;
+    const isolation = settingsSnapshot
+      ? resolveWorkerIsolation(settingsSnapshot, workspace)
+      : 'shared';
+    if (isolation === 'isolated' && sandboxCeiling !== FULL_WORKER_SANDBOX_MODE) {
+      throw new JobError(
+        JOB_CODES.isolationRequiresFullAccess,
+        'isolated workspace mode requires danger-full-access; update sandbox settings or use shared mode for this repository',
+        { isolation: 'isolated', sandboxMode: sandboxCeiling, sourcePath: workspace },
+      );
+    }
     const initialSnapshot = typeof this.engine.captureWorkspaceSnapshot === 'function'
       ? await this.engine.captureWorkspaceSnapshot(workspace).catch(() => null)
       : null;
-    const sandboxCeiling = this.engine.settings?.read
-      ? resolveWorkerSandboxMode(await this.engine.settings.read(), workspace)
-      : WORKSPACE_WRITE_SANDBOX_MODE;
     const run = await this.control.update((state) => {
       const previous = state.runs[key];
       if (previous && previous.identity !== identity) throw error('CONFLICT', 'runId already belongs to different work');
@@ -528,6 +550,8 @@ export class RunCoordinator {
         planGoal: optionalBoundedText(plan.goalDescription, 2000),
         identity,
         workspace,
+        isolation,
+        placement: null,
         sandboxCeiling,
         stages: packets,
         policyVersion,
@@ -733,6 +757,24 @@ export class RunCoordinator {
         }
       }, now, { lifecycle: true });
     }
+    // Reconcile persisted isolated slot leases against active runs and awaitingHostVerification tasks (Spec §7.3, §9.2).
+    const postRecoverRuns = await this.control.read((state) => Object.values(state.runs ?? {}));
+    const activeRunIds = new Set();
+    const extraRepoDirs = [];
+    for (const run of postRecoverRuns) {
+      if (run?.placement?.mode === 'isolated' && typeof run.placement.storePath === 'string') {
+        const repoDir = run.placement.storePath.replace(/[\\/]+store\.git$/u, '');
+        if (repoDir) extraRepoDirs.push(repoDir);
+      }
+      if (['running', 'paused', 'needs-prereview', 'needs-host-prereview', 'needs-verification'].includes(run?.status)) {
+        activeRunIds.add(run.runId);
+      } else if (run?.placement?.mode === 'isolated') {
+        await this.releaseRunPlacement(run);
+      }
+    }
+    if (typeof this.engine.reconcileIsolatedSlots === 'function') {
+      await this.engine.reconcileIsolatedSlots({ activeRunIds, extraRepoDirs }).catch(() => {});
+    }
     for (const key of toKick) this.kick(key);
     // For any run restored into `needs-prereview` after restart, arm a bounded gate timer so
     // a same-authority adapter can re-attach, or converge cleanly if liveness is never restored.
@@ -745,6 +787,13 @@ export class RunCoordinator {
           this.armGateTimer(key, run.owner, run.runId, deadline);
         }
       }
+    }
+  }
+
+  async releaseRunPlacement(run) {
+    if (!run || run.placement?.mode !== 'isolated') return;
+    if (typeof this.engine.releaseManagedRunSlot === 'function') {
+      await this.engine.releaseManagedRunSlot(run.placement, run.runId, run.workspace).catch(() => {});
     }
   }
 
@@ -791,9 +840,16 @@ export class RunCoordinator {
           }, { expectedVersion });
           if (!run) return;
           const dispatchVersion = run.version ?? 1;
+          const isIsolatedRun = run.isolation === 'isolated' || run.placement?.mode === 'isolated';
+          const managedPlacementHint = isIsolatedRun
+            ? (run.placement?.mode === 'isolated'
+              ? { ...run.placement, leaseOwner: run.runId, isFirstStage: false }
+              : { leaseOwner: run.runId, isFirstStage: true })
+            : undefined;
           const submitted = await this.engine.start({
             [MANAGED_RUN_MARKER]: true,
             [MANAGED_RUN_SANDBOX_CEILING]: run.sandboxCeiling,
+            ...(managedPlacementHint ? { [MANAGED_RUN_PLACEMENT]: managedPlacementHint } : {}),
             runId: run.runId,
             requestId,
             workspacePath: run.workspace,
@@ -825,10 +881,25 @@ export class RunCoordinator {
           const baselineDigest = run.index === 0 && !run.repairCandidate
             ? (submitted?.baseline?.contentDigest ?? run.stageBaselineDigest ?? null)
             : null;
+          const capturedPlacement = !run.placement && submitted?.placement?.mode === 'isolated'
+            ? {
+              mode: 'isolated',
+              repoKey: submitted.placement.repoKey ?? null,
+              storePath: submitted.placement.storePath ?? null,
+              slotId: submitted.placement.slotId ?? null,
+              slotPath: submitted.placement.slotPath ?? null,
+              slotGeneration: submitted.placement.slotGeneration ?? null,
+              base: submitted.placement.base ?? null,
+              sourceHead: submitted.placement.sourceHead ?? null,
+              sourceBaselineDigest: submitted.placement.sourceBaselineDigest ?? null,
+              carriedDigests: submitted.placement.carriedDigests ?? {},
+            }
+            : null;
           run = await this.save(key, {
             taskId: submitted.taskId,
             pendingDispatch: null,
             ...(baselineDigest ? { stageBaselineDigest: baselineDigest } : {}),
+            ...(capturedPlacement ? { placement: capturedPlacement } : {}),
           }, { expectedVersion: dispatchVersion });
           if (!run) return;
         }
@@ -1029,7 +1100,12 @@ export class RunCoordinator {
       }
       return run;
     }, now, { lifecycle: true });
-    if (result !== null) this.changes.emit(key);
+    if (result !== null) {
+      if (result.status === 'ready' || result.status === 'blocked') {
+        await this.releaseRunPlacement(result);
+      }
+      this.changes.emit(key);
+    }
     return result;
   }
 
@@ -1149,6 +1225,9 @@ export class RunCoordinator {
     }, now, { lifecycle: true });
 
     this.changes.emit(key);
+    if (!outcome.repeated && (outcome.run.status === 'ready' || outcome.run.status === 'blocked')) {
+      await this.releaseRunPlacement(outcome.run);
+    }
     if (!outcome.repeated && outcome.run.status === 'running') {
       this.kick(key);
     }
@@ -1236,6 +1315,9 @@ export class RunCoordinator {
     }
 
     if (targetFrom === 'running') {
+      const activeWorkspace = run.placement?.mode === 'isolated' && run.placement.slotPath
+        ? run.placement.slotPath
+        : run.workspace;
       const trustedBaseline = run.repairCandidate
         ?? (run.index > 0 ? run.completed.at(-1)?.candidate ?? null : null)
         ?? run.stageBaselineDigest
@@ -1287,7 +1369,7 @@ export class RunCoordinator {
           if (reservation.refusal) {
             if (reservation.refusal.code === 'JOB_RUN_PAUSED') {
               if (trustedBaseline && typeof this.engine.captureWorkspaceSnapshot === 'function') {
-                const currentSnapshot = await this.engine.captureWorkspaceSnapshot(run.workspace).catch(() => null);
+                const currentSnapshot = await this.engine.captureWorkspaceSnapshot(activeWorkspace).catch(() => null);
                 if (!currentSnapshot || currentSnapshot.digest !== trustedBaseline) {
                   return {
                     status: 'blocked',
@@ -1364,7 +1446,7 @@ export class RunCoordinator {
               ?? resStored?.diff?.incremental?.before
               ?? null;
             const currentSnapshot = typeof this.engine.captureWorkspaceSnapshot === 'function'
-              ? await this.engine.captureWorkspaceSnapshot(run.workspace).catch(() => null)
+              ? await this.engine.captureWorkspaceSnapshot(activeWorkspace).catch(() => null)
               : null;
             if (effectiveBaseline && currentSnapshot?.digest === effectiveBaseline) {
               const previousTasks = Array.isArray(run.previousTasks) ? [...run.previousTasks] : [];
@@ -1417,7 +1499,7 @@ export class RunCoordinator {
             };
           }
           const currentSnapshot = typeof this.engine.captureWorkspaceSnapshot === 'function'
-            ? await this.engine.captureWorkspaceSnapshot(run.workspace).catch(() => null)
+            ? await this.engine.captureWorkspaceSnapshot(activeWorkspace).catch(() => null)
             : null;
           if (trustedBaseline && currentSnapshot?.digest === trustedBaseline) {
             const previousTasks = Array.isArray(run.previousTasks) ? [...run.previousTasks] : [];
@@ -1448,7 +1530,7 @@ export class RunCoordinator {
         }
 
         if (trustedBaseline && typeof this.engine.captureWorkspaceSnapshot === 'function') {
-          const currentSnapshot = await this.engine.captureWorkspaceSnapshot(run.workspace).catch(() => null);
+          const currentSnapshot = await this.engine.captureWorkspaceSnapshot(activeWorkspace).catch(() => null);
           if (!currentSnapshot || currentSnapshot.digest !== trustedBaseline) {
             return {
               status: 'blocked',
@@ -1496,7 +1578,7 @@ export class RunCoordinator {
 
       if (isCancelledStage) {
         const currentSnapshot = typeof this.engine.captureWorkspaceSnapshot === 'function'
-          ? await this.engine.captureWorkspaceSnapshot(run.workspace).catch(() => null)
+          ? await this.engine.captureWorkspaceSnapshot(activeWorkspace).catch(() => null)
           : null;
         if (trustedBaseline && currentSnapshot?.digest === trustedBaseline) {
           const previousTasks = Array.isArray(run.previousTasks) ? [...run.previousTasks] : [];
@@ -1847,6 +1929,9 @@ export class RunCoordinator {
 
     if (updated.duplicate) return { saved: true, duplicate: true };
     this.clearGateTimer(key);
+    if (updated.run.status === 'ready' || updated.run.status === 'blocked') {
+      await this.releaseRunPlacement(updated.run);
+    }
     this.changes.emit(key);
     await this.operations.get(key)?.catch(() => {});
     if (updated.run.status === 'running') this.kick(key);
@@ -1955,6 +2040,9 @@ export class RunCoordinator {
     }, now, { lifecycle: true });
 
     if (updated.duplicate) return { saved: true, duplicate: true };
+    if (updated.run.status === 'ready' || updated.run.status === 'blocked') {
+      await this.releaseRunPlacement(updated.run);
+    }
     this.changes.emit(key);
     await this.operations.get(key)?.catch(() => {});
     if (updated.run.status === 'running') this.kick(key);
@@ -1984,6 +2072,11 @@ export class RunCoordinator {
     const isManagedTask = record.managedRun === true || belongsToManagedRun(run, record);
     if (!isManagedTask) return;
     await this.engine.assertRunActive(record.connectionId, record.runId);
+    const isFinalConflictResume = run.status === 'ready'
+      && record.placement?.conflictContext?.parentTaskId === run.taskId;
+    if (isFinalConflictResume) {
+      return run?.stages?.[run.index]?.checks;
+    }
     if (run.status !== 'ready' || run.taskId !== record.taskId || run.candidate !== record.diff?.candidate?.digest) {
       throw error('FINAL_REVIEW_REQUIRED', 'this run has not reached final review for this candidate');
     }
@@ -1996,7 +2089,9 @@ export class RunCoordinator {
     const now = this.now();
     await this.control.update((state) => {
       const run = state.runs[key];
-      if (!run || run.status !== 'ready' || run.taskId !== record.taskId) return;
+      const matchesFinal = run && run.status === 'ready'
+        && (run.taskId === record.taskId || record.placement?.conflictContext?.parentTaskId === run.taskId);
+      if (!matchesFinal) return;
       run.finalReviewDecision = decision;
       if (decision === 'accepted') {
         run.finalReviewRecordedAt ??= now;

@@ -526,7 +526,14 @@ async function answerQuestion({ req, res, connection, deps }) {
   });
   sendJson(res, 200, { ok: true, ...result });
 }
-const REVIEW_FIELDS = Object.freeze(['taskId', 'decision', 'note', 'completionSummary', 'candidate']);
+const REVIEW_FIELDS = Object.freeze([
+  'taskId',
+  'decision',
+  'note',
+  'completionSummary',
+  'candidate',
+  'acknowledgeBoundaryViolation',
+]);
 
 /**
  * Longest review note the route will even read, in Unicode code points.
@@ -587,6 +594,12 @@ async function recordHostReview({ req, res, connection, deps }) {
       unit: summary.refusal.unit,
     });
   }
+  if (body.acknowledgeBoundaryViolation !== undefined && typeof body.acknowledgeBoundaryViolation !== 'boolean') {
+    throw new HttpError(400, 'REVIEW_ARGUMENT_INVALID', 'acknowledgeBoundaryViolation must be a boolean', {
+      field: 'acknowledgeBoundaryViolation',
+    });
+  }
+  const ackBoundary = body.acknowledgeBoundaryViolation === true;
   // The canonical value is sent only when there is one, so `undefined` means "stated none".
   const summaryField = summary.value === null ? {} : { completionSummary: summary.value };
   let result;
@@ -598,6 +611,7 @@ async function recordHostReview({ req, res, connection, deps }) {
       decision: body.decision,
       note,
       ...(body.candidate === undefined ? {} : { candidate: body.candidate }),
+      ...(ackBoundary ? { acknowledgeBoundaryViolation: true } : {}),
       ...summaryField,
     });
   } catch (error) {
@@ -609,6 +623,7 @@ async function recordHostReview({ req, res, connection, deps }) {
       connectionId: connection.connectionId,
     }, body.decision, redactText(note), null, summary.value ?? undefined, {
       candidate: body.candidate,
+      acknowledgeBoundaryViolation: ackBoundary,
     });
   }
   sendJson(res, 200, { ok: true, ...result });
