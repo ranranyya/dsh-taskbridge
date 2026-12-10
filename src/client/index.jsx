@@ -231,7 +231,7 @@ function IntegerField({ label, value, min, max, onChange, hint, disabled = false
         max={max}
         step={1}
         disabled={disabled}
-        value={Number.isFinite(Number(value)) ? String(value) : ''}
+        value={value === '' || value === null || value === undefined ? '' : (Number.isFinite(Number(value)) ? String(value) : '')}
         onChange={(event) => {
           const raw = event.target.value;
           onChange(raw === '' ? '' : Number(raw));
@@ -1313,26 +1313,30 @@ function IsolationSettingsCard({ store, snapshot }) {
         <IntegerField
           id="dshdg-isolation-max-file-mib"
           label="单未跟踪文件快照上限（MiB）"
-          value={Math.round(iso.maxUntrackedFileBytes / (1024 * 1024))}
+          value={iso.maxUntrackedFileBytes === '' ? '' : Math.round(iso.maxUntrackedFileBytes / (1024 * 1024))}
           min={1}
           max={1024}
           hint="默认 20 MiB；超出上限的未跟踪文件会被跳过并记录在任务详情。"
           onChange={(value) => {
             editIso((next) => {
-              next.maxUntrackedFileBytes = Number.isFinite(Number(value)) ? Math.round(Number(value) * 1024 * 1024) : value;
+              next.maxUntrackedFileBytes = value === ''
+                ? ''
+                : (Number.isFinite(Number(value)) ? Math.round(Number(value) * 1024 * 1024) : value);
             });
           }}
         />
         <IntegerField
           id="dshdg-isolation-max-total-mib"
           label="累计未跟踪文件快照上限（MiB）"
-          value={Math.round(iso.maxUntrackedTotalBytes / (1024 * 1024))}
+          value={iso.maxUntrackedTotalBytes === '' ? '' : Math.round(iso.maxUntrackedTotalBytes / (1024 * 1024))}
           min={1}
           max={2048}
           hint="默认 200 MiB。"
           onChange={(value) => {
             editIso((next) => {
-              next.maxUntrackedTotalBytes = Number.isFinite(Number(value)) ? Math.round(Number(value) * 1024 * 1024) : value;
+              next.maxUntrackedTotalBytes = value === ''
+                ? ''
+                : (Number.isFinite(Number(value)) ? Math.round(Number(value) * 1024 * 1024) : value);
             });
           }}
         />

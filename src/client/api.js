@@ -506,19 +506,19 @@ export function isolationOf(source) {
       : (entry && typeof entry === 'object' ? { path: String(entry.path ?? ''), ...(entry.allowSensitive ? { allowSensitive: true } : {}) } : null)))
       .filter(Boolean)
     : [];
+  const numericOrDraft = (value, fallback) => {
+    if (value === '') return '';
+    if (value === null || value === undefined) return fallback;
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  };
   return {
     slotRoot: typeof raw.slotRoot === 'string' && raw.slotRoot.trim() !== '' ? raw.slotRoot : null,
-    maxSlotsPerRepo: Number.isFinite(Number(raw.maxSlotsPerRepo))
-      ? Number(raw.maxSlotsPerRepo)
-      : defaults.maxSlotsPerRepo,
+    maxSlotsPerRepo: numericOrDraft(raw.maxSlotsPerRepo, defaults.maxSlotsPerRepo),
     carryPaths,
     setupCommand: typeof raw.setupCommand === 'string' && raw.setupCommand.trim() !== '' ? raw.setupCommand : null,
-    maxUntrackedFileBytes: Number.isFinite(Number(raw.maxUntrackedFileBytes))
-      ? Number(raw.maxUntrackedFileBytes)
-      : defaults.maxUntrackedFileBytes,
-    maxUntrackedTotalBytes: Number.isFinite(Number(raw.maxUntrackedTotalBytes))
-      ? Number(raw.maxUntrackedTotalBytes)
-      : defaults.maxUntrackedTotalBytes,
+    maxUntrackedFileBytes: numericOrDraft(raw.maxUntrackedFileBytes, defaults.maxUntrackedFileBytes),
+    maxUntrackedTotalBytes: numericOrDraft(raw.maxUntrackedTotalBytes, defaults.maxUntrackedTotalBytes),
     reverifyOnSourceDrift: raw.reverifyOnSourceDrift === true,
   };
 }
