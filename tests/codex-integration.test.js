@@ -110,7 +110,7 @@ for (const version of ['1.4.3-test.1', '1.4.3-test.2']) test(`local ${version} m
     assert.equal(isKnownPriorTemplate(`${text}\n# User edit\n`), false);
   }
 });
-const DELIVERABLE_VERSION = '1.9.6';
+const DELIVERABLE_VERSION = '1.9.7';
 
 test('the 1.5.0 template allow-list keeps the PUBLISHED bytes, not the edited working-tree text', () => {
   const released = Object.freeze([
@@ -153,7 +153,7 @@ for (const ending of ['LF', 'CRLF']) test(`the installed test.2 ${ending} compan
     assert.deepEqual(refreshed.changed, ['agent', 'legacyAgent']);
     assert.deepEqual(refreshed.refused, []);
     assert.equal(refreshed.status.agent.state, 'installed');
-    assert.match(readFileSync(fixture.skillPath, 'utf8'), /^<!-- dsh-taskbridge-version: 1\.9\.6 -->$/mu);
+    assert.match(readFileSync(fixture.skillPath, 'utf8'), /^<!-- dsh-taskbridge-version: 1\.9\.7 -->$/mu);
     assert.equal(existsSync(fixture.legacyAgentPath), false, 'untouched legacy agent must be retired');
     assert.equal(readFileSync(fixture.configPath, 'utf8'), config);
   } finally {
@@ -4168,9 +4168,17 @@ test('the installed 1.5.1-test.1 bytes are a real, enumerated prior build', () =
     && entry.sha256 === '5d98f8f7cd8addf81882057d5ac4bb9607912c811483e5fec30f795469214db0'), true);
   assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.4'
     && entry.sha256 === 'c1e1fcdd414c4dcf64f8c458629ccf46f193f0611267b5f845b1c45e421f8667'), true);
+  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.5'
+    && entry.sha256 === '784fd11f8bf5abd75f259879fa0d0baf08448c9b9acf6a6f6857b6eb11e31c45'), true);
+  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.5'
+    && entry.sha256 === '45e6f62dfbeec622ce07bf356a7262673332a6b85835f0e43b376bc9f5e3fdb9'), true);
+  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.6'
+    && entry.sha256 === 'f28e42307c1748dd0c35b4c2a2726092ff7d484ee96543e232161021a7668098'), true);
+  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.6'
+    && entry.sha256 === '9b6650c2ff88123b349cd251e779dac30cc876c03f015bf14dc24240304c9474'), true);
   assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => /-(?:test|pre|preview)/iu.test(entry.version)), false);
   // The public version matches this formal release; historical identity registration is separate.
-  assert.equal(DELIVERABLE_VERSION, '1.9.6');
+  assert.equal(DELIVERABLE_VERSION, '1.9.7');
 });
 
 test('an untouched 1.5.1-test.1 install (LF and CRLF) migrates to native skill, idempotently', async () => {

@@ -53,6 +53,31 @@ test('native provider without a base URL passes client precheck', () => {
   assert.deepEqual(precheckDraft(draft), []);
 });
 
+test('provider id precheck matches backend PROVIDER_ID_PATTERN for short and symbol native ids', () => {
+  for (const id of ['a', 'ao', 'AP', 'My_Provider:1.0/a@b-2']) {
+    const draft = configuredDraft({
+      id,
+      name: `Provider ${id}`,
+      source: 'native',
+      models: [{ id: 'cn:deepseek-v4.1-flash', efforts: ['max'] }],
+    });
+    assert.deepEqual(precheckDraft(draft), [], `expected provider id "${id}" to pass client precheck`);
+  }
+
+  for (const bad of ['', '-ao', 'ao bad', 'a'.repeat(161)]) {
+    const draft = configuredDraft({
+      id: bad,
+      name: 'Bad Provider',
+      source: 'native',
+      models: [{ id: 'cn:deepseek-v4.1-flash', efforts: ['max'] }],
+    });
+    assert.ok(
+      precheckDraft(draft).some((problem) => problem.includes('提供方标识')),
+      `expected invalid provider id "${bad}" to be refused by client precheck`,
+    );
+  }
+});
+
 test('custom provider still requires a base URL', () => {
   const draft = configuredDraft({
     id: 'relay',

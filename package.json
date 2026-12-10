@@ -1,6 +1,6 @@
 {
   "name": "dsh-taskbridge",
-  "version": "1.9.6",
+  "version": "1.9.7",
   "description": "Let Codex and Antigravity focus on planning and code review while DeepSeek Harness handles heavy coding and test loops directly in your Git repository — saves 65%–75% in host model costs with zero-polling waits, per-project permission controls, delivery verification, and multi-stage runs (Claude Code planned for 2.0).",
   "license": "MIT",
   "repository": {
@@ -95,7 +95,8 @@
     "docs/releases/1.9.3.zh.md",
     "docs/releases/1.9.4.zh.md",
     "docs/releases/1.9.5.zh.md",
-    "docs/releases/1.9.6.zh.md"
+    "docs/releases/1.9.6.zh.md",
+    "docs/releases/1.9.7.zh.md"
   ],
   "dsh": {
     "manifestVersion": 1,

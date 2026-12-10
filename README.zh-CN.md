@@ -41,7 +41,7 @@
 - **直接在原 Git 仓库安全协作**：任务直接在授权的 Git 仓库根目录运行（同一仓库内自动排队互斥，不同仓库可并行），遇到未提交改动会先提示确认；默认开启完整执行权限以顺畅运行项目构建与测试，任务结束自动恢复默认限制。
 - **后台静默长等，交付有据可查**：单次调用最长静默等待 60 分钟、全程零轮询；交付时自动汇总实际运行的测试命令、通过数与文件快照摘要，由宿主模型核验通过后再正式签收。
 
-> **当前正式版 `1.9.6`**：全面转向**原 Git 仓库直接协作模式**（移除旧版工作树拷贝与手动同步流程），默认开启 **Worker 完整执行权限（支持全局切换与按项目单独配置）**，新增 **Antigravity 命令行后台零 Token 静默等待**、**交付结果自动校验**与**多阶段连续托管运行**，并支持从 `1.9.5` 自动无感升级。详见 [1.9.6 更新说明](docs/releases/1.9.6.zh.md) 与 [1.9.5 更新说明](docs/releases/1.9.5.zh.md)。
+> **当前正式版 `1.9.7`**：面向 `1.9.6` 的稳定性补丁版——对齐前端与后端的提供方 ID 校验规则（修复 1–2 位短 ID 如 `ao` 或含特殊字符的 DSH 原生接口无法保存），强化顶部未保存告警与失效接口徽标，在归档派工对话或清理残留时自动安全移除已清空的 `TaskBridge · ` 侧栏工作区分组（不触碰磁盘文件与用户自有工作区），修复 Antigravity 基准工作流沙箱 `__file__` 路径解析，并补齐 `1.9.6` 正式版模板哈希支持无感升级。详见 [1.9.7 更新说明](docs/releases/1.9.7.zh.md) 与 [1.9.6 更新说明](docs/releases/1.9.6.zh.md)。
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.zh.png" width="100%" alt="DSH TaskBridge 四层协同架构：顶层宿主适配层、共享派工指挥内核、有界 MCP 协议与 DSH 共享工作区执行与验证引擎" />
@@ -59,7 +59,7 @@
 dsh-taskbridge
 ```
 
-> 若区域镜像尚未同步最新版，可切换 npm 官方源，或从 [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases) 下载 `dsh-taskbridge-1.9.6.tgz` 本地安装。本机 MCP 连接需要 Node.js 24+，插件集成安装器会自动解析可用 Node 运行时（绝不会误写桌面端可执行文件 `DeepSeek Harness.exe`）。
+> 若区域镜像尚未同步最新版，可切换 npm 官方源，或从 [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases) 下载 `dsh-taskbridge-1.9.7.tgz` 本地安装。本机 MCP 连接需要 Node.js 24+，插件集成安装器会自动解析可用 Node 运行时（绝不会误写桌面端可执行文件 `DeepSeek Harness.exe`）。
 
 ### 2. 配好执行模型与权限
 
@@ -233,7 +233,7 @@ dsh-taskbridge
 ## 更多文档
 
 - [参与贡献与本地开发指南](CONTRIBUTING.md) · [跨宿主 7 题基准测试使用说明](benchmarks/README.md) · [为什么 1.9.6 弃用 Worktree 隔离及沙箱说明](docs/worktree-and-sandbox.md)
-- [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
+- [1.9.7 更新说明](docs/releases/1.9.7.zh.md) · [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
 - [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md) · [共享工作区契约](docs/workspace-contract.md) · [会话放置与续接](docs/conversation-placement.md)
 - [运行时兼容性](docs/runtime-compatibility.md) · [插件发现与更新](docs/plugin-market.md) · [旧名称迁移](docs/taskbridge-upgrade.md)
 
@@ -279,7 +279,7 @@ Desktop 侧的包操作只能交给应用完成——不要在 Desktop 的正式
 
    ```bash
    npm pack
-   #    → dsh-taskbridge-1.9.6.tgz
+   #    → dsh-taskbridge-1.9.7.tgz
    ```
 
 2. 使用本地包时，通过 **添加插件**入口选择下载或生成的 `.tgz`（或本仓库目录）完成安装。
@@ -293,7 +293,7 @@ Desktop 侧的包操作只能交给应用完成——不要在 Desktop 的正式
 
 ```bash
 # 装进一个 profile（例：web）
-dsh plugin --profile web add ./dsh-taskbridge-1.9.6.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-1.9.7.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # 启动（首次启动会自动把插件 bundle 追加到 dsh.profile.bundles）
 dsh --profile web
@@ -306,7 +306,7 @@ dsh --profile web
 ### 说明与注意
 
 - **不要装进你正在用的正式 profile 做试验。** 建议先用一次性 profile：
-  `dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.6.tgz`，再把
+  `dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.7.tgz`，再把
   `DSH_HOME` 指向临时目录做隔离验证。该命令同样只用于 CLI profile。
 - 该包声明了 `@deepseek-ai/dsh-*` 的 peer，若你的包管理器默认自动安装 peer，
   安装过程会尝试解析这些版本。可显式关闭：`npm_config_auto_install_peers=false`
@@ -713,7 +713,7 @@ Codex 托管规则（1.1.0–1.8.x 为子智能体文件，1.9.0 起升级为原
 # 不要在 Desktop 的正式 profile 下执行下面的 CLI 命令。
 
 # CLI web profile 的升级：换成本地新包或（将来）新版本
-dsh plugin --profile web add ./dsh-taskbridge-1.9.6.tgz
+dsh plugin --profile web add ./dsh-taskbridge-1.9.7.tgz
 
 # 导出：界面里"导出非敏感配置"按钮，或用只读 API
 #   GET /api/dsh-delegate/settings

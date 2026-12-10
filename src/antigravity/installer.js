@@ -988,6 +988,8 @@ export const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
     '2f55cc3cb2d849fd29d56c7acd7017a33a765bd72f66187482a7f741e4636884',
     // Published 1.9.5 SKILL.md (LF)
     '907a4aa4f0b05ce2be2b696505505657a1fdd1c2e921833555d90fd335488156',
+    // Published 1.9.6 SKILL.md (LF)
+    'f356997c6daf2d54b5b95401d6541ab2365054eeea6898cf1b60346e19f672e3',
   ]),
   'agents/dsh-taskbridge.md': Object.freeze([
     // Published 1.8.0 agents/dsh-taskbridge.md (LF)
@@ -998,6 +1000,12 @@ export const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
     'bce0331fdb204aec61dcf8d7397bd5e9849264dfec2194906fa6cbf216c7bead',
     // Published 1.9.5 agents/dsh-taskbridge.md (LF)
     'a7286d02283ea6852fe7cc6250ad17df72a999330e347e269d09b4334f2c51ae',
+    // Published 1.9.6 agents/dsh-taskbridge.md (LF)
+    '7d2957abffcd5811602887bef680897ab12a23be6acdbe26b64fec0717509cc3',
+  ]),
+  'workflows/taskbridge-review.py': Object.freeze([
+    // Published 1.9.6 workflows/taskbridge-review.py (LF)
+    'e24ab63e2d32f38aed7ed37bf00cf8dcc705d0e157aba78be460a086fe65e0f5',
   ]),
 });
 

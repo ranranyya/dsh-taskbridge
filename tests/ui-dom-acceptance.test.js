@@ -733,6 +733,9 @@ test('DOM: an invalid edit is reported in the status line and never sent', async
     const status = page.root.querySelector('[data-dshdg-autosave]').textContent;
     assert.match(status, /未保存/u, 'the status line says it was not saved');
     assert.match(page.root.textContent, /上次有效配置仍然生效|最大并发/u, 'and it names the reason / last valid config');
+    const topAlert = page.root.querySelector('[data-dshdg-autosave-alert]');
+    assert.ok(topAlert !== null, 'an invalid save also surfaces a top-of-page alert');
+    assert.match(topAlert.textContent, /未保存/u);
 
     await page.act(async () => {
       page.root.querySelector('#dshdg-auto-approve-full-access').click();

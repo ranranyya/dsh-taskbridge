@@ -1143,3 +1143,114 @@ test('the orphan sweep archives only sessions whose task record is gone, and nev
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('linked cleanup and orphan sweep remove only empty TaskBridge-managed DSH Workspace groups and never touch user workspaces or disk files', { timeout: 30000 }, async () => {
+  const dir = await dataDir();
+  const built = await buildDeps(dir);
+  try {
+    const repoManagedEmpty = await directory(join(dir, 'smoke-empty'));
+    const repoManagedManual = await directory(join(dir, 'smoke-manual'));
+    const repoUserOwned = await directory(join(dir, 'user-project'));
+    const repoRetained = await directory(join(dir, 'retained-project'));
+    await writeFile(join(repoManagedEmpty, 'keep.txt'), 'disk untouched', 'utf8');
+
+    const sessions = new SessionStore(dir);
+    for (const [taskId, executionPath, workspaceId, sessionId] of [
+      ['task-del-empty', repoManagedEmpty, 'ws-tb-empty', 'sess-del-empty'],
+      ['task-del-manual', repoManagedManual, 'ws-tb-manual', 'sess-del-manual'],
+      ['task-del-user', repoUserOwned, 'ws-user-owned', 'sess-del-user'],
+      ['task-keep-active', repoRetained, 'ws-tb-retained', 'sess-keep-active'],
+    ]) {
+      await sessions.put({ taskId, sourcePath: executionPath, executionPath, workspaceId, sessionId, isolation: 'shared' });
+      await built.history.save(isolated(taskId, {
+        executionPath, isolation: 'shared', session: sessionId, workspace: workspaceId, createdAt: 1_700_000_100_000,
+      }));
+    }
+
+    const archivedSet = new Set(['sess-already-archived']);
+    const deletedWorkspaces = [];
+    const liveItems = [
+      { workspaceId: 'ws-tb-empty', title: 'TaskBridge · smoke-empty', sessionIds: ['sess-del-empty'] },
+      { workspaceId: 'ws-tb-manual', title: 'TaskBridge · smoke-manual', sessionIds: ['sess-del-manual', 'sess-user-chat'] },
+      { workspaceId: 'ws-user-owned', title: 'user-project', sessionIds: ['sess-del-user'] },
+      { workspaceId: 'ws-tb-retained', title: 'TaskBridge · retained-project', sessionIds: ['sess-keep-active'] },
+      { workspaceId: 'ws-tb-orphan-empty', title: 'TaskBridge · already-archived-smoke', sessionIds: ['sess-already-archived'] },
+      { workspaceId: 'ws-tb-orphan-busy', title: 'TaskBridge · busy-orphan', sessionIds: ['sess-still-open'] },
+      { workspaceId: 'ws-user-empty', title: 'My Normal Workspace', sessionIds: [] },
+    ];
+    let followAborted = 0;
+    const hostController = {
+      async archiveSession(arg) {
+        const sid = typeof arg === 'string' ? arg : arg?.sessionId;
+        archivedSet.add(sid);
+      },
+      async *follow(signal) {
+        signal?.addEventListener?.('abort', () => { followAborted += 1; });
+        yield {
+          type: 'baseline',
+          workspaces: liveItems.filter((item) => !deletedWorkspaces.includes(item.workspaceId)),
+          archivedSessionIds: [...archivedSet],
+        };
+        await new Promise((resolve) => { signal?.addEventListener?.('abort', resolve); });
+      },
+      async delete(request) {
+        if (!request || typeof request.workspaceId !== 'string') throw new Error('expected { workspaceId }');
+        deletedWorkspaces.push(request.workspaceId);
+        return { deleted: true };
+      },
+    };
+    const linked = { ...built.deps, sessionStore: sessions, workspaces: hostController, sessionController: null };
+
+    const cleanupRes = await call(linked, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
+      confirm: true,
+      chains: [
+        { chainId: 'task-del-empty', taskIds: ['task-del-empty'] },
+        { chainId: 'task-del-manual', taskIds: ['task-del-manual'] },
+        { chainId: 'task-del-user', taskIds: ['task-del-user'] },
+      ],
+      archiveSessions: true,
+    });
+    assert.equal(cleanupRes.status, 200, JSON.stringify(cleanupRes.body));
+    assert.deepEqual(cleanupRes.body.cleaned.removedWorkspaceIds, ['ws-tb-empty']);
+    assert.deepEqual(deletedWorkspaces, ['ws-tb-empty']);
+    assert.equal(await readFile(join(repoManagedEmpty, 'keep.txt'), 'utf8'), 'disk untouched');
+    assert.ok(followAborted >= 1, 'follow stream must be aborted after reading baseline frame');
+
+    // Now run orphan sweep: removes already-empty TaskBridge workspace while preserving
+    // busy TaskBridge workspace, retained-task workspace, and user-owned empty workspace.
+    const orphanRes = await call(linked, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`, { confirm: true });
+    assert.equal(orphanRes.status, 200, JSON.stringify(orphanRes.body));
+    assert.deepEqual(orphanRes.body.cleaned.removedWorkspaceIds, ['ws-tb-orphan-empty']);
+    assert.deepEqual(deletedWorkspaces, ['ws-tb-empty', 'ws-tb-orphan-empty']);
+
+    // Fail-closed: if archiveSession refuses or follow is unavailable, workspace is not removed.
+    const refusingHost = {
+      async archiveSession() { throw new Error('workspace/session-active'); },
+      async list() {
+        return {
+          items: [{ workspaceId: 'ws-tb-retained', title: 'TaskBridge · retained-project', sessionIds: ['sess-keep-active'] }],
+          archivedSessionIds: [],
+        };
+      },
+      async delete(req) { deletedWorkspaces.push(`BAD:${req?.workspaceId ?? req}`); },
+    };
+    const refusedRes = await call(
+      { ...built.deps, sessionStore: sessions, workspaces: refusingHost, sessionController: null },
+      'POST',
+      `${USER_PLANE_PREFIX}/tasks/cleanup`,
+      {
+        confirm: true,
+        chains: [{ chainId: 'task-keep-active', taskIds: ['task-keep-active'] }],
+        archiveSessions: true,
+      },
+    );
+    assert.equal(refusedRes.status, 200, JSON.stringify(refusedRes.body));
+    assert.deepEqual(refusedRes.body.cleaned.removedWorkspaceIds, []);
+    assert.deepEqual(deletedWorkspaces, ['ws-tb-empty', 'ws-tb-orphan-empty']);
+
+    await sessions.dispose();
+  } finally {
+    await teardown(built);
+    await rm(dir, { recursive: true, force: true });
+  }
+});

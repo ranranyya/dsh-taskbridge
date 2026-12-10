@@ -336,9 +336,11 @@ export function describeCleanupOutcome(outcome) {
       + 'DSH 会话、工作区与源文件均未删除。';
   }
   const archivedCount = Array.isArray(cleaned?.archivedSessionIds) ? cleaned.archivedSessionIds.length : 0;
+  const workspaceCount = Array.isArray(cleaned?.removedWorkspaceIds) ? cleaned.removedWorkspaceIds.length : 0;
   const planCount = Array.isArray(cleaned?.removedPlanNodeIds) ? cleaned.removedPlanNodeIds.length : 0;
   const extras = [];
   if (archivedCount > 0) extras.push(`归档 ${archivedCount} 个派工对话`);
+  if (workspaceCount > 0) extras.push(`移除 ${workspaceCount} 个已清空的派工工作区分组`);
   if (planCount > 0) extras.push(`清理 ${planCount} 个空规划节点`);
   const linkedClause = extras.length > 0
     ? `同步${extras.join('、')}；`
@@ -356,13 +358,15 @@ export function describeOrphanCleanupOutcome(outcome) {
   if (outcome === null || typeof outcome !== 'object') return '';
   const cleaned = outcome.cleaned ?? {};
   const archivedCount = Array.isArray(cleaned.archivedSessionIds) ? cleaned.archivedSessionIds.length : 0;
+  const workspaceCount = Array.isArray(cleaned.removedWorkspaceIds) ? cleaned.removedWorkspaceIds.length : 0;
   const forgottenCount = Number.isFinite(outcome.orphanSessionsForgotten) ? outcome.orphanSessionsForgotten : 0;
-  if (archivedCount === 0 && forgottenCount === 0) {
+  if (archivedCount === 0 && forgottenCount === 0 && workspaceCount === 0) {
     return '未发现已删记录的残留派工对话；主项目源文件与共享工作区均未改动。';
   }
   const parts = [];
   if (archivedCount > 0) parts.push(`归档 ${archivedCount} 个已删记录的派工对话`);
   else if (forgottenCount > 0) parts.push(`清理 ${forgottenCount} 条残留会话映射`);
+  if (workspaceCount > 0) parts.push(`移除 ${workspaceCount} 个已清空的派工工作区分组`);
   return `已完成残留清理：${parts.join('、')}；主项目源文件与共享工作区均未删除。`;
 }
 
@@ -379,7 +383,7 @@ export function cleanupConfirmText(summary, options = {}) {
     return `确认永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录及审查意见？删除后无法按任务编号查询或续接。DSH 会话、工作区与源文件不会被删除。`;
   }
   const linked = [];
-  if (archiveSessions) linked.push('归档对应的 DSH 派工对话（不影响你自己的普通对话）');
+  if (archiveSessions) linked.push('归档对应的 DSH 派工对话（并移除已清空的 TaskBridge 派工工作区分组，不影响你自己的普通对话）');
   if (cleanPlans) linked.push('清理已无关联任务的空规划节点');
   return `确认永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录及审查意见，并同时${linked.join('、')}？删除后无法按任务编号查询或续接；主项目源文件与共享工作区不会被删除。`;
 }

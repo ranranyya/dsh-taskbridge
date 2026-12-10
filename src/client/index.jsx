@@ -431,13 +431,16 @@ function ProvidersPanel({ store, snapshot }) {
       {providers.map((provider) => {
         const current = nativeProviders.find((entry) => entry.id === provider.id);
         const legacy = provider.source !== 'native';
+        const missingNative = !legacy && current === undefined && snapshot.loading?.nativeProviders !== true && nativeProviders.length > 0;
         const used = isUsed(provider.id);
         return (
           <div className="dshdg-item" key={provider.id}>
             <div className="dshdg-item-head">
               <strong>{provider.name}</strong>
               <span className="dshdg-mono dshdg-faint">{provider.id}</span>
-              <Badge tone={legacy ? 'warn' : 'on'}>{legacy ? '旧版自定义接口' : 'DSH 接口'}</Badge>
+              <Badge tone={legacy ? 'warn' : (missingNative ? 'warn' : 'on')}>
+                {legacy ? '旧版自定义接口' : (missingNative ? '已在 DSH 中停用或移除' : 'DSH 接口')}
+              </Badge>
               <span className="dshdg-spacer" />
               {current !== undefined && !legacy ? (
                 <button
@@ -464,6 +467,11 @@ function ProvidersPanel({ store, snapshot }) {
               </button>
             </div>
             {legacy ? <p className="dshdg-hint">此接口来自旧版插件配置。新接口请从上方 DSH 列表选择。</p> : null}
+            {missingNative ? (
+              <p className="dshdg-fail">
+                该接口当前未在 DSH 中注册；请先在「执行设置」切换为其他接口后再移除，否则派工会因提供方不可用被拒绝。
+              </p>
+            ) : null}
             {current?.error ? <p className="dshdg-fail">{current.error}</p> : null}
             <div className="dshdg-list">
               {(current?.models ?? provider.models ?? []).map((model) => (
@@ -2222,7 +2230,7 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
             type="button"
             data-dshdg-cleanup-orphans=""
             disabled={orphanSweepBusy || cleanupBusy}
-            title="归档任务记录已删除的派工对话（绝不触碰共享工作区与源码）"
+            title="归档任务记录已删除的派工对话，并移除已清空的 TaskBridge 派工工作区分组（绝不触碰共享工作区与源码）"
             onClick={() => { void runOrphanSweep(); }}
           >
             {orphanSweepBusy ? '正在清理残留…' : '清理残留派工对话'}
@@ -2322,7 +2330,7 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
                 disabled={cleanupBusy}
                 onChange={() => toggleCleanupOption('archiveSessions')}
               />
-              <span>同时归档对应的 DSH 派工对话（不影响你自己的普通对话）</span>
+              <span>同时归档对应的 DSH 派工对话（空掉的 TaskBridge 派工工作区分组也会从侧栏移除，不影响磁盘文件与你自己的普通对话）</span>
             </label>
             <label className="dshdg-check">
               <input
@@ -3105,6 +3113,12 @@ export function DelegateConfigPage(props) {
       <Notices store={store} notices={snapshot.notices ?? []} />
 
       <AuthorizationPanel store={store} snapshot={snapshot} />
+
+      {snapshot.saveState === 'invalid' || snapshot.saveState === 'failed' ? (
+        <div className="dshdg-notice dshdg-notice-error" role="alert" data-dshdg-autosave-alert="">
+          <span>{autosaveLine(snapshot, problems)}</span>
+        </div>
+      ) : null}
 
       <div className="dshdg-tabs" role="tablist" aria-label="DSH 委托设置">
         {TABS.map((entry) => (

@@ -1221,6 +1221,8 @@ export function duplicateProviderIds(draft) {
   return [...duplicates];
 }
 
+const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,159}$/;
+
 /**
  * Pre-flight checks for the write button.
  *
@@ -1235,11 +1237,12 @@ export function precheckDraft(draft) {
   const providers = draft?.providers ?? [];
   const ids = new Set();
   for (const provider of providers) {
-    if (!/^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/.test(String(provider.id ?? ''))) {
-      problems.push(`提供方标识「${provider.id || '（空）'}」需为 3–40 位小写字母、数字或连字符`);
+    const providerId = String(provider.id ?? '').trim();
+    if (!PROVIDER_ID_PATTERN.test(providerId)) {
+      problems.push(`提供方标识「${provider.id || '（空）'}」需为 1–160 位字母或数字开头的标识（允许 . _ : @ / -）`);
     }
-    if (ids.has(provider.id)) problems.push(`提供方标识「${provider.id}」重复`);
-    ids.add(provider.id);
+    if (ids.has(providerId)) problems.push(`提供方标识「${providerId}」重复`);
+    ids.add(providerId);
     if (!String(provider.name ?? '').trim()) problems.push(`提供方「${provider.id}」缺少显示名称`);
     if (provider.source !== 'native' && !String(provider.baseUrl ?? '').trim()) {
       problems.push(`提供方「${provider.id}」缺少接口地址`);
@@ -3827,6 +3830,32 @@ export function createStore(options = {}) {
   return store;
 }
 
+function isManagedWorkspaceTitleClient(title) {
+  if (typeof title !== 'string') return false;
+  const trimmed = title.trim();
+  return trimmed.startsWith('TaskBridge · ') || trimmed.endsWith(' · 隔离区');
+}
+
+async function tryClientDeleteWorkspace(wsService, workspaceId) {
+  const attempts = [
+    () => (typeof wsService.deleteWorkspace === 'function' ? wsService.deleteWorkspace(workspaceId) : undefined),
+    () => (typeof wsService.delete === 'function' ? wsService.delete({ workspaceId }) : undefined),
+    () => (typeof wsService.delete === 'function' ? wsService.delete(workspaceId) : undefined),
+    () => (typeof wsService.removeWorkspace === 'function' ? wsService.removeWorkspace(workspaceId) : undefined),
+  ];
+  for (const attempt of attempts) {
+    try {
+      const result = attempt();
+      if (result === undefined) continue;
+      await result;
+      return true;
+    } catch {
+      // Best-effort client-side workspace removal.
+    }
+  }
+  return false;
+}
+
 async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleaned) {
   if (!cleaned || typeof cleaned !== 'object') return;
   let wsService = null;
@@ -3837,15 +3866,66 @@ async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleane
   }
   if (!wsService || typeof wsService !== 'object') return;
 
+  const clientArchivedSet = new Set();
   if (typeof wsService.archiveSession === 'function' && Array.isArray(cleaned.archivedSessionIds)) {
     for (const sessionId of cleaned.archivedSessionIds) {
       if (typeof sessionId === 'string' && sessionId !== '') {
         try {
           await wsService.archiveSession(sessionId);
+          clientArchivedSet.add(sessionId);
         } catch {
           // Best-effort client-side session archive.
         }
       }
+    }
+  }
+
+  const hasDeleteMethod = typeof wsService.deleteWorkspace === 'function'
+    || typeof wsService.delete === 'function'
+    || typeof wsService.removeWorkspace === 'function';
+  if (!hasDeleteMethod || typeof wsService.list?.getSnapshot !== 'function') return;
+
+  let snapshot = null;
+  try {
+    snapshot = wsService.list.getSnapshot();
+  } catch {
+    snapshot = null;
+  }
+  if (!snapshot || snapshot.phase !== 'ready' || !Array.isArray(snapshot.items)) return;
+
+  const alreadyRemoved = new Set(Array.isArray(cleaned.removedWorkspaceIds) ? cleaned.removedWorkspaceIds : []);
+  const activeWorkspaces = new Set(Array.isArray(cleaned.activeWorkspaceIds) ? cleaned.activeWorkspaceIds : []);
+  const archivedSet = new Set(Array.isArray(snapshot.archivedSessionIds) ? snapshot.archivedSessionIds : []);
+  for (const sid of clientArchivedSet) archivedSet.add(sid);
+
+  const candidates = [];
+  const seen = new Set();
+  for (const wid of Array.isArray(cleaned.candidateWorkspaceIds) ? cleaned.candidateWorkspaceIds : []) {
+    if (typeof wid === 'string' && wid !== '' && !seen.has(wid)) {
+      seen.add(wid);
+      candidates.push(wid);
+    }
+  }
+  if (cleaned.sweepOwnedEmpty === true) {
+    for (const item of snapshot.items) {
+      if (item && typeof item.workspaceId === 'string' && isManagedWorkspaceTitleClient(item.title) && !seen.has(item.workspaceId)) {
+        seen.add(item.workspaceId);
+        candidates.push(item.workspaceId);
+      }
+    }
+  }
+
+  const byId = new Map(snapshot.items.filter((item) => item && typeof item.workspaceId === 'string').map((item) => [item.workspaceId, item]));
+  for (const workspaceId of candidates) {
+    if (alreadyRemoved.has(workspaceId) || activeWorkspaces.has(workspaceId)) continue;
+    const item = byId.get(workspaceId);
+    if (!item || !isManagedWorkspaceTitleClient(item.title)) continue;
+    if (!Array.isArray(item.sessionIds)) continue;
+    if (item.sessionIds.some((sid) => !archivedSet.has(sid))) continue;
+    if (await tryClientDeleteWorkspace(wsService, workspaceId)) {
+      alreadyRemoved.add(workspaceId);
+      if (!Array.isArray(cleaned.removedWorkspaceIds)) cleaned.removedWorkspaceIds = [];
+      cleaned.removedWorkspaceIds.push(workspaceId);
     }
   }
 }
