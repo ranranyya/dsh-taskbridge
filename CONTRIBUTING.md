@@ -36,7 +36,7 @@ npm test
 │   ├── config/                 # 设置 schema 校验、脱敏规则、持久化存储与配置预设
 │   ├── credentials/            # DSH 原生凭据只读桥接（绝不向外暴露密钥明文）
 │   ├── model/                  # 原生模型目录同步、推理强度校验、连通性探测与路由绑定
-│   ├── workspace/              # Git 根目录只读预检、固定基线/敏感路径排除 diff 审计、同仓互斥锁
+│   ├── workspace/              # Git 预检、共享工作区互斥、隔离槽位、候选封存与签收写回
 │   ├── runtime/                # 原生 Agent 驱动、沙箱策略写入与回读、单次审批桥、提问通道与交付验证
 │   ├── jobs/                   # L4 任务引擎、多阶段 start-run 协调器、静默监控、结构化交付报告、历史与联动清理
 │   ├── http/                   # 用户配置平面（UI 路由）与本机执行平面（/dsh-delegate/x/*）
@@ -48,14 +48,14 @@ npm test
 ├── scripts/                    # 构建与校验脚本（build-client、build-integrations、build-plugin-market 等）
 ├── benchmarks/                 # 7 题跨宿主端到端基准测试与黑盒阅卷套件（G1..L1，本地 runs/baselines 已 .gitignore）
 ├── docs/                       # 架构规范、各子系统契约与版本更新说明
-└── tests/                      # 100 个基于 node:test 的自动化单测、集成测试与打包白名单门禁
+└── tests/                      # 基于 node:test 的自动化单测、集成测试与打包白名单门禁
 ```
 
 核心契约建议优先阅读：
 - [分层集成规范](integrations/README.md)
 - [跨宿主 7 题端到端基准测试使用说明](benchmarks/README.md) · [基准执行规程](benchmarks/general-benchmark/RUNBOOK.md)
 - [为什么 1.9.6 弃用 Git Worktree 隔离及 DSH 沙箱限制说明](docs/worktree-and-sandbox.md)
-- [共享工作区契约](docs/workspace-contract.md) · [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md)
+- [双模式工作区契约](docs/workspace-contract.md) · [任务生命周期](docs/placement-lifecycle.md) · [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md)
 - [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 2.0 接入规划](docs/claude-code.md)
 
 ---
@@ -93,13 +93,15 @@ node --test tests/mcp.test.js
 1. **宿主集成单一真源**：修改派工规则、提示词或工作流时，只允许编辑 `integrations/core/` 与 `integrations/adapters/`，然后运行 `npm run build:integrations`。**严禁直接手改 `integrations/targets/**`**，也不要在仓库根目录重建旧版 `codex/` 或 `antigravity/` 目录（`tests/integrations-layering.test.js` 会逐字节校验）。
 2. **前端产物保持同步**：修改 `src/client/**` 中的任何 `.js` / `.jsx` 文件后，必须运行 `npm run build:client` 更新 `lib/client.js`（CI 中的 `npm run check:client` 会拦截未同步产物）。
 3. **安装器模板哈希铁律（极易踩坑）**：在本地打 `test` / `preview` 候选测试包反复安装验证时，**严禁**向 `src/codex/installer.js` 或 `src/antigravity/installer.js` 的已知发布模板列表中追加临时测试包哈希！本机连续覆盖安装测试包直接依赖 `$DSH_HOME/data/dsh-delegate/*-ownership` 自动记录的所有权摘要即可无损刷新；只有**正式公开发布**的版本才允许在下一版升级时登记正式版模板哈希。
-4. **不要恢复旧版 detached `worktree` + 散装补丁同步**：`1.9.6` 因 DSH 原生沙箱限制（Windows `stdio: 'pipe'` `spawn EPERM`、CPython 3.12 `0o700` `WinError 5` 及链接工作树外部 `.git` 边界冲突）已刻意弃用 `worktree` 拷贝回写模式。背景、复现脚本与 `2.0+` 隔离重启方向请先阅读 [`docs/worktree-and-sandbox.md`](docs/worktree-and-sandbox.md)。
+4. **按 2.0 工作区契约开发**　默认 `isolated` 模式要求 `danger-full-access`，以独立 Store 保存基线与候选，槽位执行后由宿主审查，签收时三方合并。`shared` 在源仓独占执行，兼容 `workspace-write`。禁止自动提权、静默切换模式或恢复旧版 detached worktree 补丁同步。详见[架构决策](docs/worktree-and-sandbox.md)。
 
 ---
 
 ## 5. 本地打包进 DSH 真机联调
 
-改完代码并通过 `npm test` 后，可在仓库根目录打出本地安装包：
+制作带版本号的测试包时，按[候选包构建说明](docs/candidate-builds.md)从已提交的源码生成独立快照。保留开发分支的正式版基础版本号。
+
+仅需按当前清单版本本地联调时，运行以下命令。
 
 ```bash
 npm pack
@@ -116,7 +118,7 @@ npm pack
 - **方式 B：DSH CLI 一次性隔离 Profile（适合干净环境回归）**
   使用独立的临时 `DSH_HOME` 和测试 profile，零污染验证安装、启停与卸载：
   ```bash
-  dsh plugin --profile taskbridge-dev add ./dsh-taskbridge-1.9.6.tgz
+  dsh plugin --profile taskbridge-dev add ./dsh-taskbridge-1.9.7.tgz
   dsh --profile taskbridge-dev
   ```
 

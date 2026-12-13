@@ -1,4 +1,4 @@
-# DSH TaskBridge System Specification (1.9.6+)
+# DSH TaskBridge System Specification (2.0)
 
 > For contributor setup, build commands, and local DSH testing, start with [`CONTRIBUTING.md`](../CONTRIBUTING.md). For the architectural rationale behind retiring legacy `git worktree` isolation, see [`docs/worktree-and-sandbox.md`](./worktree-and-sandbox.md).
 
@@ -7,7 +7,7 @@
 **DSH TaskBridge** (`dsh-taskbridge`) is an installable **DeepSeek Harness (DSH) plugin** paired with a bounded local `stdio` MCP server and host integrations for **Codex** and **Antigravity** (with Claude Code / Claude Desktop planned for `2.0`):
 
 - **Host agent = Architect & Reviewer:** Inspects the repository, defines module contracts and verification criteria, dispatches bounded work units, and performs independent final review before recording acceptance.
-- **DSH Worker = Executor:** Runs in the authorized Git repository checkout using DSH's configured provider, model, and reasoning effort, returning structured delivery reports, audited Git diffs, and objective test observations.
+- **DSH Worker = Executor:** Runs in a leased slot or the authorized checkout according to the selected mode, using DSH's configured provider, model, and reasoning effort, returning structured delivery reports, audited Git diffs, and objective test observations.
 
 ## 2. Core Behavioral & Security Invariants
 
@@ -25,10 +25,11 @@
    - Provider choices come from DSH's native provider registry; model and reasoning-effort capabilities come from exact DSH model metadata.
    - Unsupported model/effort combinations, missing providers, or unavailable routes fail closed — never silently falling back to Harness defaults or another provider.
 
-4. **Direct shared-workspace execution & per-repository exclusivity:**
-   - Delegated tasks execute directly in the authorized Git checkout root (`git rev-parse --show-toplevel`, requiring at least one commit) under an exclusive per-repository lease (`src/workspace/locks.js`). Separate repository roots can run concurrently up to configured parallelism; subdirectories are refused (`PREFLIGHT_NOT_A_REPOSITORY_ROOT`).
-   - `delegate_submit({ autoPreflight: true })` auto-submits clean checkouts and returns `submitted: false` with changed-path facts on dirty checkouts so the host can confirm before submitting explicitly.
-   - Baseline capture pins the exact 40-hex `HEAD` commit prior to execution and excludes sensitive paths literally (`:(exclude,literal)<path>`) before `git diff` reads them ([`docs/workspace-contract.md`](./workspace-contract.md)).
+4. **Execution modes and write boundaries**
+   - Authorize a Git root with a commit. Reject subdirectories with `PREFLIGHT_NOT_A_REPOSITORY_ROOT`. Resolve the project override and global mode separately from the permission ceiling.
+   - The default `isolated` mode requires `danger-full-access`. Supported dirty roots can pass combined preflight. TaskBridge captures a baseline in a separate Store and runs the Worker in a leased slot. Multiple slots may serve the same source. The plugin leaves the source worktree, index and Git metadata untouched during execution. A full-access Worker can still write outside the slot. See the [workspace contract](./workspace-contract.md).
+   - Explicit `shared` mode edits the source checkout under an exclusive lease and supports `workspace-write`. On a dirty shared checkout, `autoPreflight: true` returns `submitted: false`. Inspect existing changes before submitting explicitly. Shared review records a decision without merging.
+   - Shared audit pins the initial HEAD and excludes sensitive paths. For isolated tasks, fetch the sealed Store diff by task ID with `includeDiff: true`. A slot can be reused while review is pending. Acceptance merges baseline B, current source O and sealed candidate T into the source worktree without staging or committing. Require `promotion.applied === true` for isolated success and `reviewPersistence.state === "saved"` plus `reviewPersistence.durable === true` in both modes. See [recovery and continuation](./placement-lifecycle.md).
 
 5. **Worker permissions, three-state overrides & bounded approval bridge:**
    - New tasks default to `danger-full-access` (requiring a verified native `ask` approval bridge and restoring `workspace-write` + `never` automatically on task exit), avoiding Windows sandbox `stdio: 'pipe'` and Python `0o700` ACL blocks during standard builds and test runs.
@@ -38,7 +39,7 @@
 6. **Verification gates, structured handoffs & multi-stage `start-run` orchestration:**
    - Workers deliver structured summaries (`submit_delivery_report`) alongside objective test observations that filter OS Temp scratch probes, prevent piped exit-code masking, and flag stale suites.
    - Optional `verificationPlan` and candidate SHA-256 content snapshots prevent post-test drift across single tasks and 2–12 stage `delegate_plan({ action: "start-run" })` pipelines (with pause/resume and optional candidate-bound stage prereview).
-   - Execution completion enters `awaiting-host-review` and is never auto-marked `accepted`; host acceptance is persisted explicitly via `delegate_review`.
+   - Eligible deliveries enter `awaiting-host-review`. A pending host check can hold the slot in `awaiting-host-verification`. The host records its decision via `delegate_review`. A task state alone cannot establish durable acceptance.
 
 7. **Proven session continuations & tiered silent waiting:**
    - Fresh submissions always create a new DSH Session in the repository's native Workspace; `continueFromTaskId` resumes the exact prior Session only when proven to belong to the same authenticated `connectionId` and a continuable terminal record ([`docs/conversation-placement.md`](./conversation-placement.md)).

@@ -1,16 +1,13 @@
 # DSH conversation placement and task threads
 
-In 1.9.6, new tasks use the DSH workspace for the authorized Git checkout. A
-continuation resumes its original shared session in that checkout.
+In 2.0, `workspacePath` identifies the source repository. A DSH Session runs in a leased slot for `isolated` tasks and in the source checkout for `shared` tasks.
 
 Which DSH **Workspace** a delegated run appears in, and which conversation it
 drives. Implementation: `src/runtime/session-placement.js`, wired in
 `src/index.js`, called by `src/runtime/agent-runner.js` and
 `src/jobs/engine.js`.
 
-This is unrelated to `docs/workspace-contract.md`: that document is about the
-repository root a run mutates. This one is about the DSH Workspace *group* the
-run's Session is filed under, and about which task thread it continues.
+The [workspace contract](./workspace-contract.md) defines where edits occur. This guide covers the DSH Workspace group and the task thread a Session continues.
 
 ## The rule, in one paragraph
 
@@ -149,19 +146,12 @@ step 3 (settings) and before step 4 (effective config and the concurrency slot):
    no history store, an unreadable or malformed history document, no record for
    the id, a truncated record and a record with no owner all answer the same
    `JOB_TASK_NOT_FOUND`.
-2. **One snapshot, one shape.** History is read **exactly once** and reduced to
-   `{ state, sourcePath, executionWorkspacePath, isolation, conversation }`, with
-   `conversation` taken from `row.execution.conversation`; a live parent supplies
-   the same shape from its own record. There is no second read of history and no
-   "the row was null, so skip the checks" branch — a failed read is a refusal,
-   never a pass.
+2. **Verify the parent.** The live task or durable history must establish the source, execution directory, isolation, owner and conversation. Managed conflict rework also checks the saved review decision and original verification plan.
 3. **The identity map** (`sessions.json`) is read exactly once and judged together
    with that snapshot. Its Workspace id, execution dir, source repository and
    isolation must agree with the snapshot; a missing row or an empty Session id is
    refused.
-4. **Shared execution is required.** Admission records the verified identity of
-   a shared parent for placement. A legacy worktree parent is refused with
-   `SESSION_CONTINUATION_UNAVAILABLE`.
+4. **Preserve the mode.** An isolated parent resumes in isolation under its permission ceiling. A shared parent requires `shared`. After a mode switch, explicitly restore shared mode or submit a fresh isolated task. A legacy worktree parent remains unavailable.
 
 | Check | Refusal |
 | --- | --- |
@@ -239,14 +229,11 @@ must have executed in this run's directory. A row that keeps the parent's
 Workspace id while pointing the conversation at another directory is refused, and
 so is a parent whose execution dir differs from the one this run resolved.
 
-**Task locking.** A continuation acquires the same exclusive checkout lease as
-any other task. Two follow-ups cannot drive the same thread at once.
+**Task locking.** A continuation needs the original slot or an exclusive shared lease. Two follow-ups cannot drive the same thread at once.
 
 ## Preserving workspace state for a follow-up
 
-The caller supplies the original authorized `workspacePath`. The follow-up
-uses the same source checkout, captures a fresh baseline there and resumes the
-recorded session. Legacy worktree records are retained for history. See the
+The caller supplies the original authorized `workspacePath`. Shared follow-ups capture a fresh source baseline. When a slot has been reused, an isolated follow-up restores the parent candidate from the Store. A resumable merge conflict starts from its pinned source snapshot. Legacy worktree records are retained for history. See the
 [upgrade guide](taskbridge-upgrade.md) for pending worktree changes.
 
 ## Settings: what was removed, and what remains

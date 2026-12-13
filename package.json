@@ -148,6 +148,7 @@
     "codex-agent": "node bin/dsh-delegate-codex-agent.js",
     "control": "node bin/dsh-delegate-control.js",
     "pack:dry": "npm pack --dry-run",
+    "pack:candidate": "node scripts/build-candidate.mjs",
     "build:market": "node scripts/build-plugin-market.mjs",
     "verify:silent-wait": "node scripts/verify-silent-wait.mjs --duration-seconds 1200"
   },
