@@ -478,7 +478,18 @@ export class IsolatedPlacement {
         ? options.conflictBase
         : null;
       let effectiveBase = options.baseOverride ?? parentFacts?.base ?? null;
-      let conflictContext = null;
+      const previous = parentFacts?.conflictContext;
+      const parentTaskId = task.continueFromTaskId;
+      const chain = {
+        rootFinalTaskId: previous?.rootFinalTaskId ?? previous?.parentTaskId ?? parentTaskId,
+        parentTaskId,
+        conflictTaskIds: previous?.conflictTaskIds ?? (previous?.parentTaskId ? [previous.parentTaskId] : []),
+      };
+      // Ordinary changes-requested rework retains the original final-review
+      // anchor but has no new merge markers or conflict ref of its own.
+      let conflictContext = previous && task.finalConflictResume
+        ? { ...chain, parentCandidate: parentFacts.candidateCommit, conflictingPaths: [] }
+        : null;
       let needsResetForResume = false;
 
       if (conflictBase !== null) {
@@ -571,8 +582,9 @@ export class IsolatedPlacement {
         effectiveBase = conflictBase;
         await writeStoreRef(storeInfo.storePath, `refs/taskbridge/base/${task.taskId}`, conflictBase, { signal });
         conflictContext = {
+          ...chain,
           conflictBase,
-          parentTaskId: task.continueFromTaskId ?? null,
+          conflictTaskIds: [...chain.conflictTaskIds, parentTaskId],
           parentCandidate,
           conflictingPaths: reportedConflicts.slice(0, 100),
         };
@@ -1117,7 +1129,7 @@ export class IsolatedPlacement {
    * @param {string | null} [repoDirHint] - optional unmasked repoDir.
    * @returns {object | null}
    */
-  readPromotionStateSync(record, repoDirHint = null) {
+  readPromotionStateSync(record, repoDirHint = null, forCleanup = false) {
     const fromRecord = record?.placement?.promotion ?? null;
     const candidates = [];
     if (typeof repoDirHint === 'string' && repoDirHint.trim() !== '') {
@@ -1133,8 +1145,8 @@ export class IsolatedPlacement {
       && isAbsolute(slotPath) && !recordedPathIsMasked(slotPath)) {
       candidates.push(join(slotPath, '..'));
     }
-    for (const dir of candidates) {
-      const tx = readPromotionTxSync(dir, record?.taskId);
+    for (const dir of new Set(candidates)) {
+      const tx = readPromotionTxSync(dir, record?.taskId, forCleanup);
       if (tx !== null) return tx;
     }
     return fromRecord;

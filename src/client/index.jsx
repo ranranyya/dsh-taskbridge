@@ -2118,6 +2118,7 @@ function IsolationCleanupCard({ store, snapshot }) {
               <div className="dshdg-item" key={repo.repoDir} data-dshdg-isolation-repo={repo.repoKey}>
                 <div className="dshdg-item-head">
                   <strong className="dshdg-mono">{repo.sourcePath ?? repo.repoKey}</strong>
+                  {repo.sourceMissing && <span>源仓路径已不存在，请确认后再清理</span>}
                   <Badge tone={hasLeased ? 'on' : 'off'}>{`Store ${formatBytes(repo.storeBytes)}`}</Badge>
                   <span className="dshdg-spacer" />
                   {confirming ? (

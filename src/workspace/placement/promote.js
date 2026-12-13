@@ -15,7 +15,7 @@
 //    (`needs-attention`) and bind `accepted` intent in `tx.json` + task record.
 
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import {
   chmod,
   copyFile,
@@ -119,16 +119,23 @@ export function promotionBackupDir(repoDir, taskId) {
  * @param {string} taskId - task id.
  * @returns {object | null}
  */
-export function readPromotionTxSync(repoDir, taskId) {
+export function readPromotionTxSync(repoDir, taskId, forCleanup = false) {
   if (typeof repoDir !== 'string' || repoDir.trim() === '' || typeof taskId !== 'string' || taskId.trim() === '') {
     return null;
   }
   try {
     const raw = readFileSync(join(promotionBackupDir(repoDir, taskId), TX_FILE), 'utf8');
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
+    if (parsed && typeof parsed === 'object' && (!forCleanup || typeof parsed.state === 'string')) return parsed;
+    return forCleanup ? { state: 'needs-attention' } : null;
+  } catch (error) {
+    if (!forCleanup) return null;
+    if (error.code === 'ENOENT') {
+      try { lstatSync(promotionBackupDir(repoDir, taskId)); }
+      catch (missing) { if (missing.code === 'ENOENT') return null; }
+    }
+    // A partially persisted backup still needs its history entry.
+    return { state: 'needs-attention' };
   }
 }
 

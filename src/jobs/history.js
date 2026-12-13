@@ -1069,6 +1069,10 @@ function placementView(value, ctx) {
       ? {
         conflictContext: {
           ...(label(value.conflictContext.conflictBase) ? { conflictBase: label(value.conflictContext.conflictBase) } : {}),
+          ...(label(value.conflictContext.rootFinalTaskId) ? { rootFinalTaskId: label(value.conflictContext.rootFinalTaskId) } : {}),
+          ...(Array.isArray(value.conflictContext.conflictTaskIds) ? {
+            conflictTaskIds: value.conflictContext.conflictTaskIds.filter(id => typeof id === 'string' && /^[a-zA-Z0-9_-]+$/u.test(id)),
+          } : {}),
           ...(label(value.conflictContext.parentTaskId) ? { parentTaskId: label(value.conflictContext.parentTaskId) } : {}),
           ...(label(value.conflictContext.parentCandidate) ? { parentCandidate: label(value.conflictContext.parentCandidate) } : {}),
           conflictingPaths: pathList(value.conflictContext.conflictingPaths, ctx, 'placement.conflictContext.conflictingPaths').slice(0, 100),

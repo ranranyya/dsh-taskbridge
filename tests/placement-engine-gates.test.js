@@ -644,7 +644,7 @@ test('T-PERM-CAP: unified sourcePath + ceiling resolution refuses isolated under
           prompt: 'Follow-up must not escalate past parent workspace-write cap',
           continueFromTaskId: s1.taskId,
         }),
-        (err) => err.code === JOB_CODES.isolationRequiresFullAccess,
+        (err) => err.code === JOB_CODES.continuationRefused && /shared/u.test(err.message),
       );
       assert.equal(await pathExists(h.slotRoot), false);
     } finally {

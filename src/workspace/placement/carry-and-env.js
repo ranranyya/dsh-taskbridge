@@ -6,10 +6,10 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { isInside } from '../locks.js';
-import { PLACEMENT_CODES, PlacementError, repoKeyBaseFor, assertSlotRootSeparated, withStoreAccess, runGitRaw } from './store.js';
+import { PLACEMENT_CODES, PlacementError, repoKeyBaseFor, assertSlotRootSeparated, withStoreAccess, runGitRaw, writeFileAtomic } from './store.js';
 import { confirmSlotCleanup } from './slots.js';
 
 const LOCKFILE_EXACT_NAMES = new Set([
@@ -412,36 +412,53 @@ async function hasApplyingPromotionTx(repoDir) {
   catch (error) { return error.code !== 'ENOENT'; }
 }
 
+function samePath(a, b) {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 export async function managedStoreMetadata(repoDir) {
   try {
-    const root = resolve(repoDir);
-    if (await realpath(root) !== root) return null;
+    const root = await realpath(repoDir);
+    if (!samePath(root, resolve(repoDir))) return null;
     for (const name of ['store.git', 'store.git/HEAD', 'slots.json', 'source-digest.txt']) {
-      if (await realpath(join(root, name)) !== join(root, name)) return null;
+      if (!samePath(await realpath(join(root, name)), join(root, name))) return null;
     }
     const meta = JSON.parse(await readFile(join(root, 'slots.json'), 'utf8'));
     if (meta?.schemaVersion !== 1 || !meta.slots || typeof meta.slots !== 'object' || Array.isArray(meta.slots)
       || typeof meta.sourcePath !== 'string' || !meta.sourcePath || meta.repoKey !== basename(root)) return null;
-    const { digest, baseKey } = repoKeyBaseFor(await realpath(meta.sourcePath));
+    if (!isAbsolute(meta.sourcePath) || resolve(meta.sourcePath) !== meta.sourcePath) return null;
+    let sourceMissing = false;
+    try {
+      if (!samePath(await realpath(meta.sourcePath), meta.sourcePath)) return null;
+    } catch (error) {
+      if (error.code !== 'ENOENT') return null;
+      // A dangling link or an inaccessible source is not proof of removal.
+      try { await lstat(meta.sourcePath); return null; }
+      catch (missing) { if (missing.code !== 'ENOENT') return null; }
+      sourceMissing = true;
+    }
+    const { digest, baseKey } = repoKeyBaseFor(meta.sourcePath);
     if (digest !== meta.sourcePathDigest || (await readFile(join(root, 'source-digest.txt'), 'utf8')).trim() !== digest
       || !new RegExp('^' + baseKey + '(?:-[0-9]+)?$').test(meta.repoKey)) return null;
-    await assertSlotRootSeparated(dirname(root), meta.sourcePath);
+    const { sourceReal } = await assertSlotRootSeparated(dirname(root), meta.sourcePath);
+    if (!samePath(sourceReal, meta.sourcePath)) return null;
     for (const [id, value] of Object.entries(meta.slots)) {
-      if (!/^slot-[1-4]$/u.test(id) || value?.slotId !== id || value.slotPath !== join(root, id)
+      if (!/^slot-[1-4]$/u.test(id) || value?.slotId !== id || typeof value.slotPath !== 'string' || !samePath(value.slotPath, join(root, id))
         || !['absent', 'idle', 'broken', 'leased', 'provisioning'].includes(value.state)) return null;
     }
     for (const item of await readdir(root, { withFileTypes: true })) {
       if (item.isSymbolicLink() || (!Object.hasOwn(meta.slots, item.name)
         && !['store.git', 'slots.json', 'source-digest.txt', 'promote-backup'].includes(item.name))) return null;
     }
-    return meta;
+    return { ...meta, sourceMissing };
   } catch { return null; }
 }
 
 async function maintainStore(pool, repoDir, slotId, fn) {
   const owner = await managedStoreMetadata(repoDir);
   if (!owner) throw new PlacementError('ISOLATION_CLEANUP_INVALID', 'Store ownership cannot be verified', {});
-  return withStoreAccess(owner.sourcePath, true, () => pool.serialize(repoDir, async () => {
+  const canonical = await realpath(repoDir);
+  return withStoreAccess(owner.sourcePath, true, () => pool.serialize(canonical, async () => {
     const doc = await managedStoreMetadata(repoDir);
     if (!doc || doc.sourcePathDigest !== owner.sourcePathDigest || (slotId && !doc.slots[slotId])) {
       throw new PlacementError('ISOLATION_CLEANUP_INVALID', 'Store metadata changed', {});
@@ -450,7 +467,7 @@ async function maintainStore(pool, repoDir, slotId, fn) {
       throw new PlacementError('ISOLATION_STORE_IN_USE', 'unresolved promotion or slot operation', {});
     }
     return pool.withPaths((slotId ? [slotId] : Object.keys(doc.slots)).map(id => join(repoDir, id)), () => fn(doc));
-  }));
+  }), owner.sourcePathDigest);
 }
 
 /**
@@ -523,6 +540,7 @@ export async function inspectIsolatedStorage(slotRoots) {
         slotRoot: root,
         sourcePath: typeof meta?.sourcePath === 'string' ? meta.sourcePath : null,
         sourcePathDigest: typeof meta?.sourcePathDigest === 'string' ? meta.sourcePathDigest : null,
+        sourceMissing: meta.sourceMissing,
         storeExists,
         storeBytes: storeSize.bytes,
         storeBytesTruncated: storeSize.truncated,
@@ -611,10 +629,54 @@ export async function deleteIsolatedRepoStore(slotPool, repoDir, options = {}) {
   });
 }
 
-// Startup maintenance only. History supplies positive terminal evidence, never an
-// assumption that an absent row has expired. Keep slot alternates readable.
+// Idle slots borrow Store objects via alternates. Pin their actual roots
+// while pruning, even if the last candidate ref just disappeared. If a slot
+// has local commits or a staged index we cannot prove its dependencies here.
+async function protectSlotRoots(slots, git) {
+  const roots = new Set();
+  for (const slot of slots) {
+    if (slot.state === 'absent') continue;
+    const gitDir = join(slot.slotPath, '.git');
+    if (!(await lstat(gitDir)).isDirectory() || !samePath(await realpath(gitDir), gitDir)) return null;
+    for (const path of ['commondir', 'logs', 'refs']) {
+      const entry = await lstat(join(gitDir, path)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (entry && (path === 'commondir' || !entry.isDirectory())) return null;
+    }
+    const run = args => runGitRaw(['-C', slot.slotPath, ...args]);
+    const status = await run(['diff-index', '--cached', '--quiet', 'HEAD', '--']);
+    if (status.code) return null;
+    const heads = await run(['rev-parse', 'HEAD', '--all']);
+    if (heads.code) return null;
+    for (const sha of heads.stdout.trim().split(/\s+/u)) {
+      if (!/^[a-f0-9]{40}$/u.test(sha)) return null;
+      roots.add(sha);
+    }
+  }
+  if (roots.size) {
+    const check = await git(['cat-file', '--batch-check=%(objectname)'], [...roots].join('\n') + '\n');
+    if (check.trim() !== [...roots].join('\n')) return null;
+  }
+  return roots;
+}
+
+async function orphanRefAge(store, ref, now) {
+  // Packing rewrites the timestamp, which can only defer collection.
+  for (const file of [join(store, ref), join(store, 'packed-refs')]) {
+    try {
+      const info = await lstat(file);
+      return info.isFile() && info.mtimeMs > 0 ? now - info.mtimeMs : 0;
+    } catch (error) { if (error.code !== 'ENOENT') return 0; }
+  }
+  return 0;
+}
+
+// Startup maintenance requires a successful history read and an exclusive Store lease.
 export async function collectExpiredCandidates(pool, repoDir, rows, now = Date.now()) {
   return maintainStore(pool, repoDir, null, async (doc) => {
+    if (doc.sourceMissing) return 0;
     const slots = Object.values(doc.slots);
     if (slots.some(slot => slot.state !== 'idle' && slot.state !== 'absent')) return 0;
     const git = async (args, stdin) => {
@@ -622,42 +684,59 @@ export async function collectExpiredCandidates(pool, repoDir, rows, now = Date.n
       if (result.code) throw new PlacementError('ISOLATION_GC_FAILED', 'Store maintenance failed', { operation: args[0] });
       return result.stdout;
     };
+    const week = 7 * 86400000;
     const parents = new Set(rows.map(row => row.continueFromTaskId).filter(Boolean));
-    const eligible = rows.filter(row => {
-      const review = row.hostAcceptance;
-      const state = row.placement?.promotion?.state;
-      return row.placement?.repoKey === doc.repoKey && row.sourcePathDigest === doc.sourcePathDigest
-        && row.state === 'awaiting-host-review' && /^[a-zA-Z0-9_-]+$/u.test(row.taskId)
-        && !parents.has(row.taskId) && !['applying', 'needs-attention'].includes(state)
-        && ['accepted', 'changes-requested'].includes(review?.state)
-        && Number.isFinite(review.acceptedAt) && review.acceptedAt > 0 && now - review.acceptedAt > 7 * 86400000;
-    });
-    if (!eligible.length) return 0;
+    const history = new Map(rows.map(row => [row.taskId, row]));
+    const store = join(repoDir, 'store.git');
     const refs = new Map((await git(['for-each-ref', '--format=%(refname) %(objectname)', 'refs/taskbridge']))
-      .trim().split('\n').map(line => line.split(' ')));
+      .trim().split('\n').filter(Boolean).map(line => line.split(' ')));
     const deletes = [];
-    for (const row of eligible) {
-      const id = row.taskId;
-      if (refs.has('refs/taskbridge/conflict/' + id)
-        || [...refs.keys()].some(ref => ref.startsWith('refs/taskbridge/promote/' + id + '/'))) continue;
-      for (const kind of ['base', 'cand']) {
-        const ref = 'refs/taskbridge/' + kind + '/' + id;
-        const sha = refs.get(ref);
-        if (sha && sha === (kind === 'base' ? row.placement.base : row.placement.candidateCommit)) {
-          deletes.push('delete ' + ref + ' ' + sha);
-        }
-      }
+    const protectedIds = new Set([...refs.keys()].map(ref =>
+      /^refs\/taskbridge\/(?:conflict|promote)\/([^/]+)/u.exec(ref)?.[1]).filter(Boolean));
+    for (const [ref, sha] of refs) {
+      const match = /^refs\/taskbridge\/(base|cand)\/([a-zA-Z0-9_-]+)$/u.exec(ref);
+      if (!match) continue;
+      const [, kind, id] = match;
+      if (parents.has(id) || protectedIds.has(id)) continue;
+      const row = history.get(id);
+      if (row) {
+        if (row.placement?.repoKey !== doc.repoKey || row.sourcePathDigest !== doc.sourcePathDigest
+          || ['applying', 'needs-attention'].includes(row.placement.promotion?.state)) continue;
+        const expected = kind === 'base' ? row.placement.base : row.placement.candidateCommit;
+        if (expected && expected !== sha) continue;
+        const review = row.hostAcceptance;
+        const reviewed = row.state === 'awaiting-host-review'
+          && ['accepted', 'changes-requested'].includes(review?.state);
+        if (!reviewed && !['failed', 'cancelled', 'interrupted'].includes(row.state)) continue;
+        const ended = reviewed ? review.acceptedAt : row.endedAt;
+        if (!Number.isFinite(ended) || ended <= 0 || now - ended <= week) continue;
+      } else if (await orphanRefAge(store, ref, now) <= week) continue;
+      deletes.push('delete ' + ref + ' ' + sha);
     }
-    if (deletes.length) await git(['update-ref', '--stdin'], deletes.join('\n') + '\n');
-    const loose = new Set((await git(['fsck', '--unreachable', '--no-progress'])).split('\n')
-      .filter(line => line.startsWith('unreachable ')).map(line => line.split(' ')[2]));
+
+    // Keep a recovery marker until a complete prune succeeds. A failed GC
+    // must be retryable after the original task refs have already gone.
+    const pending = join(store, 'taskbridge-gc-pending');
+    const prefix = 'refs/taskbridge/slot-hold/';
+    const old = [...refs.keys()].filter(ref => ref.startsWith(prefix));
+    if (!deletes.length && !old.length && !(await lstat(pending).catch(() => null))) return 0;
+    const roots = await protectSlotRoots(slots, git);
+    if (!roots) return 0;
+    const updates = [...deletes];
+    for (const ref of old) if (!roots.has(ref.slice(prefix.length))) updates.push('delete ' + ref + ' ' + refs.get(ref));
+    for (const sha of roots) if (!refs.has(prefix + sha)) updates.push('create ' + prefix + sha + ' ' + sha);
+    if (!updates.length && !(await lstat(pending).catch(() => null))) return 0;
     for (const slot of slots) {
       if (slot.state === 'absent') continue;
-      const data = await runGitRaw(['-C', slot.slotPath, 'rev-list', '--all', '--reflog', '--indexed-objects',
-        '--objects', '--no-object-names', 'HEAD']);
-      if (data.code || data.stdout.split('\n').some(oid => loose.has(oid))) return deletes.length;
+      // Only expire the managed scratch checkout's reflogs after proving
+      // that every current slot root is readable from the Store.
+      const result = await runGitRaw(['-C', slot.slotPath, 'reflog', 'expire', '--expire=now', '--all']);
+      if (result.code) return 0;
     }
-    if (loose.size) await git(['gc', '--prune=now']);
+    await writeFileAtomic(pending, 'pending\n');
+    if (updates.length) await git(['update-ref', '--stdin'], updates.join('\n') + '\n');
+    await git(['gc', '--prune=now']);
+    await rm(pending, { force: true });
     return deletes.length;
   });
 }

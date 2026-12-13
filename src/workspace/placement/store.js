@@ -735,8 +735,8 @@ function serializeStoreInit(key, fn) {
 
 // Reads and slot operations may overlap. GC and destructive maintenance require exclusive access.
 const storesInUse = new Map();
-export async function withStoreAccess(source, exclusive, fn) {
-  const key = pathDigest(await realpath(source));
+export async function withStoreAccess(source, exclusive, fn, verifiedDigest = null) {
+  const key = verifiedDigest ?? pathDigest(await realpath(source));
   const count = storesInUse.get(key) ?? 0;
   if (count < 0 || (exclusive && count)) {
     throw new PlacementError('ISOLATION_STORE_IN_USE', 'isolated Store operation in progress', {});

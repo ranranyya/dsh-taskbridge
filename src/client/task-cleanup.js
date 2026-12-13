@@ -25,6 +25,7 @@ export const CLEANUP_BLOCKER_LABELS = Object.freeze({
   CLEANUP_NEXT_ROUND: '还有续接记录，不能清理',
   CLEANUP_PLAN_CHILDREN: '有规划子节点引用此记录，不能清理',
   CLEANUP_HIERARCHY_CHILDREN: '有子任务引用此记录，不能清理',
+  CLEANUP_PROMOTION_UNRESOLVED: '写回事务尚未完成，请先补记签收或核对保留的文件',
   CLEANUP_REVIEW_WRITE: '审查意见正在写入，请稍后重试',
   CLEANUP_UNAVAILABLE: '清理暂不可用',
   CLEANUP_STALE: '任务记录已变化，请重新选择',

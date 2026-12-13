@@ -60,6 +60,29 @@ export async function confirmSlotCleanup(slotPath, options) {
  * calls never clobber each other.
  */
 export class SlotPool {
+  // A dead lease owner is necessary but not sufficient. A process may have
+  // survived its owner, or the process survey may itself be unavailable.
+  async recoverUnconfirmed(repoDir, entry, options = {}, startup = false) {
+    const pid = entry.stopUnconfirmedPid;
+    if (pid !== undefined) {
+      if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+      try { process.kill(pid, 0); return false; }
+      catch (error) { if (error.code !== 'ESRCH') return false; }
+    } else if (!startup) return false; // Legacy metadata without a PID.
+    if (!/^slot-[1-4]$/u.test(entry.slotId) || entry.slotPath !== join(repoDir, entry.slotId)) return false;
+    try {
+      await this.withPaths([entry.slotPath], () => confirmSlotCleanup(entry.slotPath, options));
+    } catch { return false; }
+    entry.state = 'broken';
+    entry.leasedBy = null;
+    entry.lastSealedTaskId = null;
+    entry.updatedAt = Date.now();
+    delete entry.stopUnconfirmed;
+    delete entry.stopUnconfirmedPid;
+    delete entry.preparingPid;
+    return true;
+  }
+
   async withPaths(paths, fn) {
     const held = [];
     try {
@@ -165,7 +188,13 @@ export class SlotPool {
       // The first admission may crash before writing history. Only reclaim
       // a preparation lease if its originating process has actually exited.
       for (const entry of Object.values(doc.slots)) {
-        if (!entry.preparingPid || entry.stopUnconfirmed) continue;
+        if (entry.stopUnconfirmed) {
+          if (await this.recoverUnconfirmed(storeInfo.repoDir, entry, options)) {
+            await this.writeDocument(storeInfo.repoDir, doc);
+          }
+          continue;
+        }
+        if (!entry.preparingPid) continue;
         try { process.kill(entry.preparingPid, 0); }
         catch (error) {
           if (error.code !== 'ESRCH') continue;
@@ -175,6 +204,7 @@ export class SlotPool {
         }
       }
       let chosenId = null;
+      let blocked = null;
       if (preferredSlotId !== null) {
         const existing = doc.slots[preferredSlotId];
         if (existing && (existing.stopUnconfirmed || (existing.state === 'leased' && existing.leasedBy !== ownerId))) {
@@ -189,7 +219,21 @@ export class SlotPool {
         for (let i = 1; i <= maxSlots; i += 1) {
           const id = `slot-${i}`;
           const entry = doc.slots[id];
+          if (entry?.stopUnconfirmed) continue;
           if (!entry || entry.state === 'idle' || entry.state === 'absent' || entry.state === 'broken') {
+            // Screen reusable candidates before taking the lease. Reset still
+            // performs its own sweep immediately before touching carried files.
+            if (maxSlots > 1 && entry && (entry.state !== 'absent' || entry.lastCarriedPaths?.length)) {
+              const path = join(storeInfo.repoDir, id);
+              try {
+                await this.withPaths([path], () => confirmSlotCleanup(path, options));
+              } catch (error) {
+                options.signal?.throwIfAborted();
+                if (error.details?.reason !== 'process-cleanup-incomplete' && error.code !== LOCK_CODES.busy) throw error;
+                blocked ??= error;
+                continue;
+              }
+            }
             chosenId = id;
             break;
           }
@@ -201,6 +245,7 @@ export class SlotPool {
       }
 
       if (chosenId === null) {
+        if (blocked) throw blocked;
         const activeOwners = Object.values(doc.slots)
           .filter((entry) => entry?.state === 'leased')
           .map((entry) => entry.leasedBy);
@@ -542,10 +587,12 @@ export class SlotPool {
     });
   }
 
-  async markStopUnconfirmed(repoDir, slotId) {
+  async markStopUnconfirmed(repoDir, slotId, ownerId = null) {
     await this.serialize(repoDir, async () => {
       const doc = await this.readDocument(repoDir);
       if (doc.slots[slotId]?.state !== 'leased') return;
+      if (ownerId && doc.slots[slotId].leasedBy !== ownerId) return;
+      doc.slots[slotId].stopUnconfirmedPid = process.pid;
       doc.slots[slotId].stopUnconfirmed = true;
       await this.writeDocument(repoDir, doc);
     });
@@ -558,6 +605,7 @@ export class SlotPool {
       if (!entry || entry.leasedBy !== ownerId) return false;
       entry.leasedBy = null;
       delete entry.stopUnconfirmed;
+      delete entry.stopUnconfirmedPid;
       delete entry.preparingPid;
       if (entry.state === 'leased') entry.state = 'idle';
       entry.updatedAt = Date.now();
@@ -644,6 +692,13 @@ export class SlotPool {
         const valid = await slotDirValid(slotPath);
 
         if (entry.stopUnconfirmed) {
+          if (!activeRunIds.has(entry.leasedBy) && !pendingByTask.has(entry.leasedBy)
+            && !pendingByTask.has(entry.lastSealedTaskId)
+            && await this.recoverUnconfirmed(repoDir, entry, context, true)) {
+            dirty = true;
+            broken.push(slotId);
+            continue;
+          }
           retained.push(slotId);
           continue;
         }

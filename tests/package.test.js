@@ -732,6 +732,7 @@ test('the archive publishes the operator-facing contracts, not internal notes', 
   assert.match(contract, /CODEX_HOME/u);
   assert.match(contract, /never touch|never overwrite|untouched/u);
   // Build/acceptance scaffolding is for maintainers, not consumers.
+  assert.ok(PACKED.every(path => !path.endsWith('.tgz') && !path.startsWith('snapshots/')));
   for (const excluded of ['AGENTS.md', 'docs/SPEC.md', 'docs/ACCEPTANCE.md', 'scripts/build-client.mjs', 'package-lock.json']) {
     assert.ok(!PACKED.includes(excluded), `internal file must not be published: ${excluded}`);
   }
@@ -854,6 +855,9 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
   // TaskBridge 2.0 M2 & M3 (managed multi-stage K10, conflict continuation, boundary detection,
   // carryPaths/D3 env setup/setupCommand, D7 migration, user-plane isolation cleanup, and M3 UI/rules).
   const ISOLATED_PLACEMENT_M2_M3_GROWTH_BYTES = 160_000;
+  // 2.0 test3: lease recovery, multi-round review, Store retention and cleanup
+  // gates, client hints and changelog. Fixed allowance, no new dependencies.
+  const ISOLATED_RECOVERY_GROWTH_BYTES = 16_000;
   const growth = TASK_RECORDS_GROWTH_BYTES + MONITORING_GROWTH_BYTES
     + AGENT_TEAMS_DEFAULT_GROWTH_BYTES + AGENT_TEAMS_CHOICE_FIDELITY_BYTES
     + CONCURRENT_ISOLATION_GROWTH_BYTES + GROUPED_WORKSPACES_GROWTH_BYTES
@@ -866,7 +870,8 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
     + BILINGUAL_ROOT_README_GROWTH_BYTES + PERMISSION_POLICY_GATE_GROWTH_BYTES
     + AGY_CLI_WAIT_AND_DELIVERY_REPORT_BYTES + EXECUTION_CONTROL_AND_CHECKS_BYTES + MANAGED_RUN_AND_REVIEW_BYTES
     + HOST_VERIFICATION_GROWTH_BYTES + WINDOWS_WORKTREE_VERIFICATION_GROWTH_BYTES
-    + ISOLATED_PLACEMENT_M1_GROWTH_BYTES + ISOLATED_PLACEMENT_M2_M3_GROWTH_BYTES;
+    + ISOLATED_PLACEMENT_M1_GROWTH_BYTES + ISOLATED_PLACEMENT_M2_M3_GROWTH_BYTES
+    + ISOLATED_RECOVERY_GROWTH_BYTES;
   assert.ok(total < 3_120_000 + growth, `unpacked size grew unexpectedly: ${total} bytes`);
   const RELEASE_BUDGET_BYTES = 3_080_000;
   const budget = RELEASE_BUDGET_BYTES + growth;

@@ -1261,7 +1261,7 @@ export class JobEngine {
     const sandboxMode = restricted ? WORKSPACE_WRITE_SANDBOX_MODE : effective.worker.sandboxMode;
     // Continuations preserve the parent's isolation mode rather than switching directories mid-thread.
     const parentIsolation = task.continuationRecord?.isolation;
-    if (parentIsolation === 'shared' && sandboxMode === FULL_WORKER_SANDBOX_MODE && effective.worker.isolation !== 'shared') {
+    if (parentIsolation === 'shared' && effective.worker.isolation !== 'shared') {
       throw this.continuationRefusal('This session edits the source checkout directly. Select shared explicitly to resume it, or submit a new isolated task.', {
         parentIsolation, sourcePath: task.sourcePath, session: SESSION_CODES.continuationUnavailable,
       });
@@ -1742,7 +1742,9 @@ export class JobEngine {
     }
     if (task.native.started === true && task.native.settled !== true) {
       if (task.placement?.mode === 'isolated') {
-        await this.slotPool.markStopUnconfirmed(dirname(task.placement.slotPath), task.placement.slotId);
+        await this.slotPool.markStopUnconfirmed(dirname(task.placement.slotPath), task.placement.slotId,
+          task.slotLeaseOwner ?? task.runId);
+        this.retryAfterNativeStop(task);
       }
       task.cleanupError = {
         code: JOB_CODES.nativeNotStopped,
@@ -1771,6 +1773,24 @@ export class JobEngine {
     this.releaseSlot(task);
     task.finalizedAt = task.finalizedAt ?? Date.now();
     return true;
+  }
+
+  retryAfterNativeStop(task) {
+    const pending = task.native.promise;
+    if (!pending || task.waitingForNativeStop === pending) return;
+    task.waitingForNativeStop = pending;
+    const retry = async () => {
+      // A rejected promise can explicitly report nativeStopped:false.
+      // Never release on promise settlement alone.
+      await task.settled;
+      if (!task.native.settled || task.native.promise !== pending || LIVE.has(task.state)) return;
+      if (!task.cleanupSettled && await this.finalize(task)) task.settle(true);
+      if (task.pendingRunRelease) {
+        const { placement, owner, source } = task.pendingRunRelease;
+        await this.releaseManagedRunSlot(placement, owner, source);
+      }
+    };
+    pending.then(retry, retry).catch(error => this.deps.logger?.warn?.('late slot release deferred', error?.code));
   }
 
   /**
@@ -2164,7 +2184,7 @@ export class JobEngine {
   async reconcileIsolatedSlots(options = {}) {
     const activeRunIds = options.activeRunIds instanceof Set ? options.activeRunIds : new Set();
     const repoDirs = new Set(Array.isArray(options.extraRepoDirs) ? options.extraRepoDirs.filter(Boolean) : []);
-    let retainedHistory = [];
+    let retainedHistory = null;
     const pendingVerificationByTaskId = new Map();
     const placement = this.placementFor('isolated');
     const cfg = await placement.resolveOptions(null).catch(() => ({}));
@@ -2176,9 +2196,9 @@ export class JobEngine {
       }
     }
     if (this.history && typeof this.history.load === 'function') {
-      const rows = await this.history.load().catch(() => []);
-      retainedHistory = Array.isArray(rows) ? rows : [];
-      for (const row of retainedHistory) {
+      const rows = await this.history.load().catch(() => null);
+      retainedHistory = Array.isArray(rows) ? rows : null;
+      for (const row of retainedHistory ?? []) {
         if (row?.isolation !== 'isolated' && row?.placement?.mode !== 'isolated') continue;
         const resolved = await this.resolveIsolatedPaths(row).catch(() => ({ sourcePath: null, slotPath: null }));
         const repoDir = await locateRepoDir({
@@ -2208,7 +2228,7 @@ export class JobEngine {
       retained += res.retained.length;
       released += res.released.length;
       broken += res.broken.length;
-      await collectExpiredCandidates(this.slotPool, repoDir, retainedHistory, this.clock())
+      if (retainedHistory) await collectExpiredCandidates(this.slotPool, repoDir, retainedHistory, this.clock())
         .catch(cause => this.deps.logger?.warn?.('isolated Store GC deferred', cause?.code));
     }
     return { repoCount: repoDirs.size, retained, released, broken };
@@ -2225,7 +2245,12 @@ export class JobEngine {
     let confirmed = false;
     for (const task of this.tasks.values()) {
       if (task.runId !== leaseOwner || task.placement?.slotPath !== runPlacement.slotPath) continue;
-      if (task.native.started && !task.native.settled || LIVE.has(task.state)) return false;
+      if (task.native.started && !task.native.settled) {
+        task.pendingRunRelease = { placement: runPlacement, owner: leaseOwner, source: sourcePath };
+        this.retryAfterNativeStop(task);
+        return false;
+      }
+      if (LIVE.has(task.state)) return false;
       if (!task.cleanupSettled && !(await this.finalize(task))) return false;
       if (task.native.started && task.native.settled) confirmed = true;
     }
@@ -2393,6 +2418,7 @@ export class JobEngine {
         parentWorker = { ...parent.route, providerId: parent.effective.worker.providerId };
       }
       row = {
+        execution: parent.execution,
         runId: parent.runId, managedRun: parent.managedRun, candidate: parent.diff?.candidate?.digest,
         state: parent.state,
         sourcePath: parent.sourcePath,
@@ -2414,6 +2440,7 @@ export class JobEngine {
       parentUsage = durable.execution?.usage ?? null;
       parentWorker = durable.route;
       row = {
+        execution: durable.execution,
         runId: durable.runId, managedRun: durable.managedRun, candidate: durable.diff?.candidate?.digest,
         state: durable.state ?? null,
         sourcePath: durable.sourcePath ?? null,
@@ -2476,13 +2503,16 @@ export class JobEngine {
     // reads to resume the parent instead of starting over.
     if (row.managedRun && row.isolation === 'isolated' && !task.managedRun) {
       const coordinator = this.deps.runCoordinator;
-      if (!coordinator || !row.runId || (task.runId && task.runId !== row.runId)
-        || !row.placement?.promotion?.conflictO || row.placement.promotion.state !== 'conflict') {
+      const promo = row.placement?.promotion;
+      const conflicted = promo?.state === 'conflict' && promo.resumable !== false && promo.conflictO;
+      const rework = !conflicted && row.placement?.conflictContext
+        && (await this.storedTaskRow(parentId, caller))?.hostAcceptance?.state === HOST_REVIEW_STATES.changesRequested;
+      if (!coordinator || !row.runId || (task.runId && task.runId !== row.runId) || (!conflicted && !rework)) {
         throw this.continuationRefusal('only a conflicted managed final candidate can resume outside its run', { parentId });
       }
       const checks = await coordinator.assertReviewAllowed({
         runId: row.runId, managedRun: true, connectionId: caller, taskId: parentId,
-        placement: row.placement, diff: { candidate: { digest: row.candidate } },
+        placement: row.placement, execution: row.execution, diff: { candidate: { digest: row.candidate } },
       });
       const required = normalizeVerificationPlan(checks);
       if (!required || row.placement.registeredPlanDigest !== executionIdentity(required)) {
@@ -5079,7 +5109,10 @@ export class JobEngine {
               const storePath = current?.placement?.storePath
                 ?? (resolved.slotPath ? resolve(dirname(resolved.slotPath), 'store.git') : null);
               if (storePath && !recordedPathIsMasked(storePath)) {
-                await placement.clearConflictRef(storePath, parentConflictId);
+                const context = current.placement.conflictContext;
+                for (const id of context.conflictTaskIds ?? [parentConflictId]) {
+                  await placement.clearConflictRef(storePath, id);
+                }
               }
             }
           };
@@ -6760,6 +6793,10 @@ export class JobEngine {
     if (this.cleanupIds.has(taskId)) {
       throw new JobError(JOB_CODES.taskNotFound, 'task record is being removed; refresh and retry', { taskId });
     }
+  }
+
+  cleanupPromotionState(row, repoDir) {
+    return this.placementFor('isolated').readPromotionStateSync(row, repoDir, true);
   }
 
   isTaskSettledForCleanup(taskId) {

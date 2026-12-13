@@ -2391,6 +2391,7 @@ export function describeError(error) {
     CLEANUP_NEXT_ROUND: '所选执行链还有后续续接轮次，未删除任何记录；请把整条链一起选中。',
     CLEANUP_PLAN_CHILDREN: '所选执行链下还有规划子节点，未删除任何记录；请先处理这些子节点。',
     CLEANUP_HIERARCHY_CHILDREN: '仍有子任务依赖这条记录，未删除任何记录。',
+    CLEANUP_PROMOTION_UNRESOLVED: '写回事务尚未完成，请先补记签收或核对保留的文件',
     CLEANUP_REVIEW_WRITE: '该任务的审查意见正在写入，未删除任何记录；请稍后重试。',
     CLEANUP_UNAVAILABLE: '当前宿主不提供记录清理能力（或记录暂时无法读取），未删除任何记录。',
     CLEANUP_FAILED: '记录写入失败，未删除任何记录；旧记录仍会显示。',

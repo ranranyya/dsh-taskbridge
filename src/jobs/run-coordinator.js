@@ -2078,6 +2078,12 @@ export class RunCoordinator {
     return { saved: true, ...receiptOf(updated.run) };
   }
 
+  isFinalConflictChild(run, record) {
+    const context = record.placement?.conflictContext;
+    return !!context?.parentTaskId && record.managedRun === true && run.status === 'ready'
+      && (context.rootFinalTaskId ?? context.parentTaskId) === run.taskId;
+  }
+
   async assertReviewAllowed(record) {
     if (!record?.runId) {
       if (record?.managedRun === true) {
@@ -2101,8 +2107,7 @@ export class RunCoordinator {
     const isManagedTask = record.managedRun === true || belongsToManagedRun(run, record);
     if (!isManagedTask) return;
     await this.engine.assertRunActive(record.connectionId, record.runId);
-    const isFinalConflictResume = run.status === 'ready'
-      && record.placement?.conflictContext?.parentTaskId === run.taskId;
+    const isFinalConflictResume = this.isFinalConflictChild(run, record);
     if ((run.finalReviewRecordedAt || run.finalReviewPending) && (run.finalReviewTaskId ?? run.taskId) !== record.taskId) {
       throw error('FINAL_REVIEW_REQUIRED', 'another final candidate has already been accepted');
     }
@@ -2126,7 +2131,7 @@ export class RunCoordinator {
     const key = executionIdentity(record.connectionId, record.runId);
     await this.control.update((state) => {
       const run = state.runs[key];
-      if (!run || run.status !== 'ready' || record.placement.conflictContext.parentTaskId !== run.taskId) return;
+      if (!run || !this.isFinalConflictChild(run, record)) return;
       run.finalReviewTaskId = record.taskId;
       run.finalReviewCandidate = record.diff.candidate.digest;
       run.finalReviewPending = true;
@@ -2140,7 +2145,7 @@ export class RunCoordinator {
     await this.control.update((state) => {
       const run = state.runs[key];
       const matchesFinal = run && run.status === 'ready'
-        && (run.taskId === record.taskId || record.placement?.conflictContext?.parentTaskId === run.taskId);
+        && (run.taskId === record.taskId || this.isFinalConflictChild(run, record));
       if (!matchesFinal) return;
       run.finalReviewTaskId = record.taskId;
       run.finalReviewCandidate = record.diff?.candidate?.digest ?? run.candidate;

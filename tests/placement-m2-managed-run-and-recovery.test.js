@@ -85,6 +85,11 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
       assert.equal(await readFile(join(cwd, 's1.js'), 'utf8'), 'export const s1 = 11;\n', 'stage 1 edit must survive conflict overlay');
       assert.equal(await readFile(join(cwd, 's2.js'), 'utf8'), 'export const s2 = 22;\n', 'stage 2 edit must survive conflict overlay');
       const s3Raw = await readFile(join(cwd, 's3.js'), 'utf8');
+      if (step === 7) {
+        assert.match(s3Raw, /merged user/u);
+        await writeRepoFile(cwd, 'rework.txt', 'fixed');
+        return 'reworked after changes requested';
+      }
       assert.match(s3Raw, /<<<<<<<[\s\S]*=======[\s\S]*>>>>>>>/u, 's3.js must have conflict markers');
       await writeRepoFile(cwd, 's3.js', 'line1\nexport const s3 = 3300; // merged user+worker\nline3\n');
       return 'resolved managed final conflict';
@@ -250,7 +255,7 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
       continueFromTaskId: readyRun.taskId,
       verificationPlan: check,
     });
-    const fixSettled = await h.waitForSettled(fixTask.taskId);
+    let fixSettled = await h.waitForSettled(fixTask.taskId);
     assert.equal(
       fixSettled.state,
       TASK_STATES.awaitingHostReview,
@@ -258,6 +263,29 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
     );
     assert.equal(fixSettled.placement?.conflictContext?.parentTaskId, readyRun.taskId);
 
+    // NEW-03: a second concurrent edit conflicts with C1. Rework C2
+    // without another conflict and verify the actual C3 becomes the final task.
+    await writeRepoFile(h.repoPath, 's3.js', 'line1\nsecond concurrent edit\nline3\n');
+    await assert.rejects(h.engine.recordHostReview({
+      taskId: fixSettled.taskId, connectionId: owner, decision: 'accepted',
+      candidate: fixSettled.diff.candidate.digest, acknowledgeBoundaryViolation: true, note: 'C1',
+    }), err => err.code === PLACEMENT_CODES.promotionConflict);
+    for (const round of [2, 3]) {
+      const parent = fixSettled.taskId;
+      const next = await h.engine.start({
+        workspacePath: h.repoPath, prompt: 'repair final ' + round, continueFromTaskId: parent,
+      });
+      fixSettled = await h.waitForSettled(next.taskId);
+      assert.equal(fixSettled.state, TASK_STATES.awaitingHostReview, JSON.stringify(fixSettled.error));
+      assert.equal(fixSettled.placement.conflictContext.rootFinalTaskId, readyRun.taskId);
+      assert.equal(fixSettled.placement.conflictContext.parentTaskId, parent);
+      assert.equal(fixSettled.execution.verification.status, 'passed');
+      if (round === 2) {
+        await h.engine.recordHostReview({
+          taskId: fixSettled.taskId, connectionId: owner, decision: 'changes-requested', note: 'please rework',
+        });
+      }
+    }
     const finalAccepted = await h.engine.recordHostReview({
       taskId: fixSettled.taskId,
       connectionId: owner,
@@ -267,6 +295,7 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
       note: 'Accept resolved managed conflict continuation',
     });
     assert.equal(finalAccepted.promotion?.applied, true);
+    assert.equal(await readFile(join(h.repoPath, 'rework.txt'), 'utf8'), 'fixed');
     assert.equal(fixSettled.placement.boundaryViolations.length, 1);
     assert.equal(finalAccepted.hostAcceptance.boundaryViolationAcknowledged, true);
     assert.equal(fixSettled.runId, readyRun.runId);

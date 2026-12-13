@@ -1,3 +1,4 @@
+import { dirname } from 'node:path';
 import { buildTaskTree } from './task-tree.js';
 import { HISTORY_CODES, HISTORY_DELETE_MAX_TASKS } from './history.js';
 import { isManagedWorkspaceTitle } from '../runtime/session-placement.js';
@@ -17,6 +18,7 @@ export const CLEANUP_CODES = Object.freeze({
   planChildren: 'CLEANUP_PLAN_CHILDREN',
   hierarchyChildren: 'CLEANUP_HIERARCHY_CHILDREN',
   reviewWrite: 'CLEANUP_REVIEW_WRITE',
+  promotion: 'CLEANUP_PROMOTION_UNRESOLVED',
   unavailable: 'CLEANUP_UNAVAILABLE',
   failed: 'CLEANUP_FAILED',
 });
@@ -113,6 +115,17 @@ function cleanupContext(engine, archived, plans) {
   return { byChain, liveById, archivedById, continuations, taskChildren, planParents, engine };
 }
 
+// Resolve masked historical paths before entering the synchronous history write gate.
+async function cleanupRepoDirs(engine, rows) {
+  const dirs = new Map();
+  for (const row of rows) {
+    if (row.isolation !== 'isolated' && row.placement?.mode !== 'isolated') continue;
+    const paths = await engine?.resolveIsolatedPaths?.(row);
+    if (paths?.slotPath) dirs.set(row.taskId, dirname(paths.slotPath));
+  }
+  return dirs;
+}
+
 function blockersFor(chain, context) {
   const blockers = new Set();
   const members = new Set(chain.taskIds);
@@ -123,6 +136,15 @@ function blockersFor(chain, context) {
       blockers.add(CLEANUP_CODES.live);
     } else if (!archived || (live && !context.engine.isTaskSettledForCleanup?.(taskId))) {
       blockers.add(CLEANUP_CODES.notDurable);
+    }
+    const row = archived ?? live;
+    if (row?.isolation === 'isolated' || row?.placement?.mode === 'isolated' || live?.placement?.mode === 'isolated') {
+      const disk = context.engine?.cleanupPromotionState?.(row, context.repoDirs.get(taskId));
+      const promotion = disk ?? live?.placement?.promotion ?? archived?.placement?.promotion;
+      if (promotion?.state === 'applying' || promotion?.state === 'needs-attention'
+        || (promotion?.state === 'applied' && archived?.hostAcceptance?.state !== 'accepted')) {
+        blockers.add(CLEANUP_CODES.promotion);
+      }
     }
     if (context.engine?.reviewWriteDone?.(taskId)) blockers.add(CLEANUP_CODES.reviewWrite);
     for (const child of context.continuations.get(taskId) ?? []) {
@@ -140,6 +162,7 @@ export async function cleanupOverview(deps) {
   const archived = await deps.history.load();
   const plans = await planStore(deps)?.load() ?? [];
   const context = cleanupContext(deps.engine, archived, plans);
+  context.repoDirs = await cleanupRepoDirs(deps.engine, archived);
   const chains = [...context.byChain.values()].map((chain) => {
     const blockers = blockersFor(chain, context);
     return { chainId: chain.chainId, taskIds: [...chain.taskIds], eligible: blockers.length === 0, blockers };
@@ -175,6 +198,7 @@ export async function runCleanup(deps, body) {
   }
   const ids = chains.flatMap((chain) => chain.taskIds);
   const idsSet = new Set(ids);
+  let repoDirs;
   let deletedRowsSnapshot = [];
   let remainingRowsSnapshot = [];
   const deleteRecords = async (planNodes) => {
@@ -185,6 +209,7 @@ export async function runCleanup(deps, body) {
           // Read the latest engine state inside the history queue. No asynchronous
           // work may run between checking relationships and reserving these ids.
           const context = cleanupContext(engine, archived, planNodes);
+          context.repoDirs = repoDirs;
           checkBatch(chains, context);
           const allTasks = new Map([...context.archivedById, ...context.liveById]);
           deletedRowsSnapshot = ids.map((id) => allTasks.get(id)).filter(Boolean);
@@ -201,6 +226,7 @@ export async function runCleanup(deps, body) {
   };
   let result;
   try {
+    repoDirs = await cleanupRepoDirs(engine, (await store.load()).filter(row => idsSet.has(row.taskId)));
     result = plans ? await plans.withStableNodes(deleteRecords) : await deleteRecords([]);
   } catch (error) {
     if (error instanceof CleanupError) throw error;
