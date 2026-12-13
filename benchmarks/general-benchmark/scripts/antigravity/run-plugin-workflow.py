@@ -32,7 +32,29 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
-GENERAL_DIR = Path(__file__).resolve().parents[2]
+def _resolve_general_dir() -> Path:
+    raw_file = globals().get("__file__")
+    if isinstance(raw_file, str) and raw_file.strip():
+        candidate = Path(raw_file).resolve().parents[2]
+        if (candidate / "RUNBOOK.md").exists():
+            return candidate
+    cwd = Path.cwd().resolve()
+    for base in (cwd, *cwd.parents):
+        for rel in (
+            Path("source") / "benchmarks" / "general-benchmark",
+            Path("benchmarks") / "general-benchmark",
+            Path("general-benchmark"),
+        ):
+            candidate = (base / rel).resolve()
+            if (candidate / "RUNBOOK.md").exists() and (candidate.parent / "bench.mjs").exists():
+                return candidate
+    raise RuntimeError(
+        f"Unable to locate benchmarks/general-benchmark from cwd={cwd}; "
+        "run from the TaskBridge workspace or repository root."
+    )
+
+
+GENERAL_DIR = _resolve_general_dir()
 BENCH_MJS = GENERAL_DIR.parent / "bench.mjs"
 RUN_STATE_PY = GENERAL_DIR / "scripts" / "codex" / "run_state.py"
 SOURCE_PKG = GENERAL_DIR.parent.parent / "package.json"
