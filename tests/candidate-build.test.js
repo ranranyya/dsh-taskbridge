@@ -70,15 +70,17 @@ test('2.0 contributor documents share the workspace and acceptance requirements'
   }
 });
 
-test('archived milestones have a matching SHA-256 file and portable report links', () => {
-  for (const version of ['2.0.0-test2', '2.0.0-test3']) {
-    const doc = new URL('../docs/releases/' + version + '.zh.md', import.meta.url);
-    const links = [...readFileSync(doc, 'utf8').matchAll(/\]\(([^)]+)\)/gu)].map(match => match[1]);
-    const archive = links.find(link => link.startsWith('../../snapshots/') && link.endsWith('.tgz'));
-    assert.ok(archive, 'missing archive for ' + version);
-    assert.ok(links.includes(archive + '.sha256'));
-    const hash = createHash('sha256').update(readFileSync(new URL(archive, doc))).digest('hex');
-    assert.equal(readFileSync(new URL(archive + '.sha256', doc), 'utf8').trim(), hash + '  ' + candidateName(version));
-    assert.ok(readFileSync(doc, 'utf8').includes(hash));
+test('candidate validation requires the selected build identity and every runtime entry', () => {
+  const files = ['package.json', 'src/index.js', 'lib/client.js', 'bin/dsh-delegate-mcp.js'].map(path => ({ path }));
+  const info = {
+    name: 'dsh-taskbridge', version, filename: candidateName(version), files, entryCount: files.length,
+    size: bytes.length, integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
+  };
+  for (const change of [{ version: '1.9.7' }, { filename: 'old.tgz' }, { name: 'another' }, { size: 0 }]) {
+    assert.throws(() => validatePack({ ...info, ...change }, version, bytes), /identity/u);
+  }
+  for (const omitted of files) {
+    const rest = files.filter(file => file !== omitted);
+    assert.throws(() => validatePack({ ...info, files: rest, entryCount: rest.length }, version, bytes), /Missing package entry/u);
   }
 });

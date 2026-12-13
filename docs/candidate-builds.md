@@ -21,13 +21,19 @@ npm run pack:candidate -- --version 2.0.0-test4 --ref HEAD --out ../snapshots --
 可从当前开发分支运行脚本并指定历史源码提交。`--verify` 只比对重建结果，不生成新快照。以归档的 test3 为例，使用实际构建该包的提交。
 
 ```powershell
-npm run pack:candidate -- --version 2.0.0-test3 --ref d0d04c9 --verify ./snapshots/test-2.0.0-test3-20261213-092914/dsh-taskbridge-2.0.0-test3.tgz
+# 在仓外选用新的临时目录，避免覆盖已有归档。
+$dest = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString()))
+git archive --format=tar --output="$($dest.FullName)/history.tar" archive-2.0.0-test2-test3-20261213 -- snapshots/test-2.0.0-test3-20261213-092914
+tar -xf "$($dest.FullName)/history.tar" -C $dest.FullName
+npm run pack:candidate -- --version 2.0.0-test3 --ref d0d04c9 --verify "$($dest.FullName)/snapshots/test-2.0.0-test3-20261213-092914/dsh-taskbridge-2.0.0-test3.tgz"
 ```
 
 SHA-256 不一致时，先核实源码提交、锁文件和 Node.js、npm 的版本，保留原包。复现模式检查构建产物和包内容。需要复测时另加 `--full`。
 
 ## 归档责任
 
-日常候选包和原始验证记录保存在独立维护目录。历史 test2、test3 是明确要求入仓的里程碑，仓内 `snapshots/` 和 `docs/releases/` 分别保存归档包与可移植报告。后续新增 Git 里程碑需明确指定，保留测试包的默认忽略规则和 npm 允许清单。
+日常候选包和原始验证记录保存在独立维护目录。历史 test2、test3 是明确要求入仓的里程碑，固定归档提交 `e6d0bfa` 的 `snapshots/` 和 `docs/releases/` 分别保存归档包与可移植报告。后续新增 Git 里程碑需明确指定，保留测试包的默认忽略规则和 npm 允许清单。
 
 同一版本若有多次构建，使用完整快照目录、提交和 SHA-256 区分。交接报告标明当前采用的构建与被替代的构建。正式版另按发布流程维护安装器所有权、发布索引及校验文件。
+
+历史包、校验文件和归档报告按固定提交校验。后续分支可以不含二进制副本，普通源码测试也不依赖归档标签或本地维护目录。上例需要持有该本地标签及打包提交的仓库。仅在外层维护仓切换记录，正式发布另走发布流程。
