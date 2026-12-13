@@ -6,11 +6,11 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 import { isInside } from '../locks.js';
-import { PLACEMENT_CODES, PlacementError } from './store.js';
-import { reapSlotProcesses } from './slots.js';
+import { PLACEMENT_CODES, PlacementError, repoKeyBaseFor, assertSlotRootSeparated, withStoreAccess, runGitRaw } from './store.js';
+import { confirmSlotCleanup } from './slots.js';
 
 const LOCKFILE_EXACT_NAMES = new Set([
   'package-lock.json',
@@ -133,6 +133,18 @@ async function verifyNoSymlinkEscape(rootReal, relPath, { requireExisting = fals
   return { exists: false, leafStat: null, absPath: join(rootReal, ...segments) };
 }
 
+async function carryDestination(slotReal, relPath) {
+  const dst = await verifyNoSymlinkEscape(slotReal, relPath);
+  if (dst.exists && (!dst.leafStat?.isFile() || dst.leafStat.nlink !== 1)) {
+    throw new PlacementError(
+      PLACEMENT_CODES.slotUnavailable,
+      'carryPaths destination is not an independent regular file',
+      { path: relPath, reason: dst.leafStat?.isDirectory() ? 'slot-target-is-directory' : 'unsafe-carry-destination' },
+    );
+  }
+  return dst;
+}
+
 /**
  * Safely copy configured `carryPaths` regular files from `sourceRoot` to `slotRoot` (Spec §5.6, T-CARRY).
  * Rejects path traversal (`..`), symlinks/junctions in either `S` or `slot`, and non-regular files.
@@ -140,9 +152,10 @@ async function verifyNoSymlinkEscape(rootReal, relPath, { requireExisting = fals
  * @param {string} sourceRoot - source repository root.
  * @param {string} slotRoot - isolated slot root.
  * @param {unknown} carryPaths - configured carry path list.
+ * @param {object} [options] - beforeWrite persists the paths including the pending write.
  * @returns {Promise<{ carriedDigests: Record<string, string>, copiedPaths: string[], missingPaths: string[] }>}
  */
-export async function copyCarryPathsToSlot(sourceRoot, slotRoot, carryPaths) {
+export async function copyCarryPathsToSlot(sourceRoot, slotRoot, carryPaths, options = {}) {
   const relPaths = normalizeCarryPathsStrict(carryPaths);
   const carriedDigests = {};
   const copiedPaths = [];
@@ -157,6 +170,8 @@ export async function copyCarryPathsToSlot(sourceRoot, slotRoot, carryPaths) {
   for (const relPath of relPaths) {
     const srcCheck = await verifyNoSymlinkEscape(sourceReal, relPath, { requireExisting: true });
     if (!srcCheck.exists || !srcCheck.leafStat) {
+      await carryDestination(slotReal, relPath);
+      await options.beforeWrite?.([...copiedPaths, ...missingPaths, relPath]);
       missingPaths.push(relPath);
       continue;
     }
@@ -168,28 +183,15 @@ export async function copyCarryPathsToSlot(sourceRoot, slotRoot, carryPaths) {
       );
     }
 
-    const dstCheck = await verifyNoSymlinkEscape(slotReal, relPath, { requireExisting: false });
-    if (dstCheck.exists && dstCheck.leafStat && dstCheck.leafStat.isDirectory()) {
-      throw new PlacementError(
-        PLACEMENT_CODES.slotUnavailable,
-        `carryPaths destination "${relPath}" collides with a directory in the isolated slot`,
-        { path: relPath, reason: 'slot-target-is-directory' },
-      );
-    }
-
+    const dstCheck = await carryDestination(slotReal, relPath);
     const bytes = await readFile(srcCheck.absPath);
     const digest = createHash('sha256').update(bytes).digest('hex');
     await mkdir(dirname(dstCheck.absPath), { recursive: true });
-    // Re-verify destination parent realpath after mkdir before writing.
-    const dstParentReal = await realpath(dirname(dstCheck.absPath)).catch(() => null);
-    if (!dstParentReal || !isInside(slotReal, dstParentReal)) {
-      throw new PlacementError(
-        PLACEMENT_CODES.slotUnavailable,
-        `carryPaths destination parent for "${relPath}" resolves outside the isolated slot`,
-        { path: relPath, reason: 'slot-outside-root' },
-      );
-    }
-    await writeFile(dstCheck.absPath, bytes);
+    await options.beforeWrite?.([...copiedPaths, ...missingPaths, relPath]);
+    // The journal update is asynchronous. Recheck the entire destination
+    // chain after it completes, including the leaf and any hard links.
+    const ready = await carryDestination(slotReal, relPath);
+    await writeFile(ready.absPath, bytes, { flag: ready.exists ? 'w' : 'wx' });
     carriedDigests[relPath] = digest;
     copiedPaths.push(relPath);
   }
@@ -404,24 +406,51 @@ async function measureDirectoryBytes(dirPath) {
  * @returns {Promise<boolean>}
  */
 async function hasApplyingPromotionTx(repoDir) {
-  const backupRoot = join(repoDir, 'promote-backup');
-  let entries;
+  // Even a partially written backup can be the only recovery evidence.
+  const root = join(repoDir, 'promote-backup');
+  try { return (await readdir(root)).length > 0; }
+  catch (error) { return error.code !== 'ENOENT'; }
+}
+
+export async function managedStoreMetadata(repoDir) {
   try {
-    entries = await readdir(backupRoot, { withFileTypes: true });
-  } catch {
-    return false;
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    try {
-      const raw = await readFile(join(backupRoot, entry.name, 'tx.json'), 'utf8');
-      const parsed = JSON.parse(raw);
-      if (parsed?.state === 'applying') return true;
-    } catch {
-      // Ignore unreadable/partial files.
+    const root = resolve(repoDir);
+    if (await realpath(root) !== root) return null;
+    for (const name of ['store.git', 'store.git/HEAD', 'slots.json', 'source-digest.txt']) {
+      if (await realpath(join(root, name)) !== join(root, name)) return null;
     }
-  }
-  return false;
+    const meta = JSON.parse(await readFile(join(root, 'slots.json'), 'utf8'));
+    if (meta?.schemaVersion !== 1 || !meta.slots || typeof meta.slots !== 'object' || Array.isArray(meta.slots)
+      || typeof meta.sourcePath !== 'string' || !meta.sourcePath || meta.repoKey !== basename(root)) return null;
+    const { digest, baseKey } = repoKeyBaseFor(await realpath(meta.sourcePath));
+    if (digest !== meta.sourcePathDigest || (await readFile(join(root, 'source-digest.txt'), 'utf8')).trim() !== digest
+      || !new RegExp('^' + baseKey + '(?:-[0-9]+)?$').test(meta.repoKey)) return null;
+    await assertSlotRootSeparated(dirname(root), meta.sourcePath);
+    for (const [id, value] of Object.entries(meta.slots)) {
+      if (!/^slot-[1-4]$/u.test(id) || value?.slotId !== id || value.slotPath !== join(root, id)
+        || !['absent', 'idle', 'broken', 'leased', 'provisioning'].includes(value.state)) return null;
+    }
+    for (const item of await readdir(root, { withFileTypes: true })) {
+      if (item.isSymbolicLink() || (!Object.hasOwn(meta.slots, item.name)
+        && !['store.git', 'slots.json', 'source-digest.txt', 'promote-backup'].includes(item.name))) return null;
+    }
+    return meta;
+  } catch { return null; }
+}
+
+async function maintainStore(pool, repoDir, slotId, fn) {
+  const owner = await managedStoreMetadata(repoDir);
+  if (!owner) throw new PlacementError('ISOLATION_CLEANUP_INVALID', 'Store ownership cannot be verified', {});
+  return withStoreAccess(owner.sourcePath, true, () => pool.serialize(repoDir, async () => {
+    const doc = await managedStoreMetadata(repoDir);
+    if (!doc || doc.sourcePathDigest !== owner.sourcePathDigest || (slotId && !doc.slots[slotId])) {
+      throw new PlacementError('ISOLATION_CLEANUP_INVALID', 'Store metadata changed', {});
+    }
+    if (await hasApplyingPromotionTx(repoDir) || Object.values(doc.slots).some(slot => slot.state === 'provisioning')) {
+      throw new PlacementError('ISOLATION_STORE_IN_USE', 'unresolved promotion or slot operation', {});
+    }
+    return pool.withPaths((slotId ? [slotId] : Object.keys(doc.slots)).map(id => join(repoDir, id)), () => fn(doc));
+  }));
 }
 
 /**
@@ -454,17 +483,9 @@ export async function inspectIsolatedStorage(slotRoots) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
       const repoDir = join(root, entry.name);
       const storePath = join(repoDir, 'store.git');
-      const slotsMetaPath = join(repoDir, 'slots.json');
-      const storeExists = await stat(join(storePath, 'HEAD')).then((s) => s.isFile()).catch(() => false);
-      let meta = null;
-      try {
-        const raw = await readFile(slotsMetaPath, 'utf8');
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') meta = parsed;
-      } catch {
-        meta = null;
-      }
-      if (!storeExists && !meta) continue;
+      const meta = await managedStoreMetadata(repoDir);
+      if (!meta) continue;
+      const storeExists = true;
 
       const storeSize = storeExists ? await measureDirectoryBytes(storePath) : { bytes: 0, truncated: false };
       const slots = [];
@@ -528,8 +549,7 @@ export async function deleteIsolatedSlot(slotPool, repoDir, slotId, options = {}
   if (!/^slot-\d+$/u.test(String(slotId ?? ''))) {
     throw new PlacementError('ISOLATION_CLEANUP_INVALID', 'invalid slotId', { slotId });
   }
-  return await slotPool.serialize(repoDir, async () => {
-    const doc = await slotPool.readDocument(repoDir);
+  return maintainStore(slotPool, repoDir, slotId, async (doc) => {
     const entry = doc.slots?.[slotId] ?? null;
     if (entry && entry.state === 'leased') {
       throw new PlacementError(
@@ -539,10 +559,7 @@ export async function deleteIsolatedSlot(slotPool, repoDir, slotId, options = {}
       );
     }
     const slotPath = join(repoDir, slotId);
-    await reapSlotProcesses(slotPath, {
-      processReaper: options.processReaper,
-      signal: options.signal,
-    }).catch(() => {});
+    await confirmSlotCleanup(slotPath, options);
     await rm(slotPath, { recursive: true, force: true });
     if (entry) {
       entry.state = 'absent';
@@ -569,8 +586,7 @@ export async function deleteIsolatedSlot(slotPool, repoDir, slotId, options = {}
  * @returns {Promise<{ deleted: boolean, repoDir: string }>}
  */
 export async function deleteIsolatedRepoStore(slotPool, repoDir, options = {}) {
-  return await slotPool.serialize(repoDir, async () => {
-    const doc = await slotPool.readDocument(repoDir);
+  return maintainStore(slotPool, repoDir, null, async (doc) => {
     for (const [slotId, entry] of Object.entries(doc.slots ?? {})) {
       if (entry?.state === 'leased') {
         throw new PlacementError(
@@ -588,12 +604,60 @@ export async function deleteIsolatedRepoStore(slotPool, repoDir, options = {}) {
       );
     }
     for (const slotId of Object.keys(doc.slots ?? {})) {
-      await reapSlotProcesses(join(repoDir, slotId), {
-        processReaper: options.processReaper,
-        signal: options.signal,
-      }).catch(() => {});
+      await confirmSlotCleanup(join(repoDir, slotId), options);
     }
     await rm(repoDir, { recursive: true, force: true });
     return { deleted: true, repoDir };
+  });
+}
+
+// Startup maintenance only. History supplies positive terminal evidence, never an
+// assumption that an absent row has expired. Keep slot alternates readable.
+export async function collectExpiredCandidates(pool, repoDir, rows, now = Date.now()) {
+  return maintainStore(pool, repoDir, null, async (doc) => {
+    const slots = Object.values(doc.slots);
+    if (slots.some(slot => slot.state !== 'idle' && slot.state !== 'absent')) return 0;
+    const git = async (args, stdin) => {
+      const result = await runGitRaw(['--git-dir', join(repoDir, 'store.git'), ...args], { stdin, timeoutMs: 120000 });
+      if (result.code) throw new PlacementError('ISOLATION_GC_FAILED', 'Store maintenance failed', { operation: args[0] });
+      return result.stdout;
+    };
+    const parents = new Set(rows.map(row => row.continueFromTaskId).filter(Boolean));
+    const eligible = rows.filter(row => {
+      const review = row.hostAcceptance;
+      const state = row.placement?.promotion?.state;
+      return row.placement?.repoKey === doc.repoKey && row.sourcePathDigest === doc.sourcePathDigest
+        && row.state === 'awaiting-host-review' && /^[a-zA-Z0-9_-]+$/u.test(row.taskId)
+        && !parents.has(row.taskId) && !['applying', 'needs-attention'].includes(state)
+        && ['accepted', 'changes-requested'].includes(review?.state)
+        && Number.isFinite(review.acceptedAt) && review.acceptedAt > 0 && now - review.acceptedAt > 7 * 86400000;
+    });
+    if (!eligible.length) return 0;
+    const refs = new Map((await git(['for-each-ref', '--format=%(refname) %(objectname)', 'refs/taskbridge']))
+      .trim().split('\n').map(line => line.split(' ')));
+    const deletes = [];
+    for (const row of eligible) {
+      const id = row.taskId;
+      if (refs.has('refs/taskbridge/conflict/' + id)
+        || [...refs.keys()].some(ref => ref.startsWith('refs/taskbridge/promote/' + id + '/'))) continue;
+      for (const kind of ['base', 'cand']) {
+        const ref = 'refs/taskbridge/' + kind + '/' + id;
+        const sha = refs.get(ref);
+        if (sha && sha === (kind === 'base' ? row.placement.base : row.placement.candidateCommit)) {
+          deletes.push('delete ' + ref + ' ' + sha);
+        }
+      }
+    }
+    if (deletes.length) await git(['update-ref', '--stdin'], deletes.join('\n') + '\n');
+    const loose = new Set((await git(['fsck', '--unreachable', '--no-progress'])).split('\n')
+      .filter(line => line.startsWith('unreachable ')).map(line => line.split(' ')[2]));
+    for (const slot of slots) {
+      if (slot.state === 'absent') continue;
+      const data = await runGitRaw(['-C', slot.slotPath, 'rev-list', '--all', '--reflog', '--indexed-objects',
+        '--objects', '--no-object-names', 'HEAD']);
+      if (data.code || data.stdout.split('\n').some(oid => loose.has(oid))) return deletes.length;
+    }
+    if (loose.size) await git(['gc', '--prune=now']);
+    return deletes.length;
   });
 }

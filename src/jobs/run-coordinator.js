@@ -160,6 +160,11 @@ function receiptOf(run) {
     stage: run.index + 1,
     actionable: ACTIONABLE.has(run.status),
     terminal: run.status === 'ready' || run.status === 'blocked',
+    ...(run.finalReviewDecision ? {
+      finalReviewTaskId: run.finalReviewTaskId ?? run.taskId,
+      finalReviewDecision: run.finalReviewDecision,
+      finalReviewRecordedAt: run.finalReviewRecordedAt ?? null,
+    } : {}),
     stageCount: run.stages.length,
     ...(run.policyVersion === REVIEW_POLICY_VERSION ? { policyVersion: REVIEW_POLICY_VERSION, reviewPolicy: run.reviewPolicy } : {}),
     ...(run.candidate ? { candidate: run.candidate } : {}),
@@ -611,13 +616,14 @@ export class RunCoordinator {
       // failed after history.json recorded the final decision.
       if (run.status === 'ready' && run.taskId && !run.finalReviewRecordedAt
         && typeof this.engine.storedTaskRow === 'function') {
-        const stored = await this.engine.storedTaskRow(run.taskId, run.owner).catch(() => null);
+        const stored = await this.engine.storedTaskRow(run.finalReviewTaskId ?? run.taskId, run.owner).catch(() => null);
         const acceptance = stored?.hostAcceptance;
         const candidateMatches = !run.candidate || !stored?.diff?.candidate?.digest
-          || stored.diff.candidate.digest === run.candidate;
+          || stored.diff.candidate.digest === (run.finalReviewCandidate ?? run.candidate);
         if (acceptance && typeof acceptance.state === 'string' && candidateMatches) {
           const accepted = acceptance.state === 'accepted' || acceptance.accepted === true;
           patches.set(key, {
+            finalReviewPending: false,
             finalReviewDecision: acceptance.state,
             ...(accepted ? { finalReviewRecordedAt: typeof acceptance.acceptedAt === 'number' ? acceptance.acceptedAt : now } : {}),
           });
@@ -844,7 +850,20 @@ export class RunCoordinator {
           const managedPlacementHint = isIsolatedRun
             ? (run.placement?.mode === 'isolated'
               ? { ...run.placement, leaseOwner: run.runId, isFirstStage: false }
-              : { leaseOwner: run.runId, isFirstStage: true })
+              : {
+                leaseOwner: run.runId, isFirstStage: true,
+                takeLease: async (taskId, placement) => {
+                  await this.control.update((state) => {
+                    const current = state.runs[key];
+                    if (!current || current.status !== 'running' || (current.version ?? 1) !== dispatchVersion
+                      || current.pendingDispatch?.requestId !== requestId) {
+                      throw error('ADMISSION_CHANGED', 'run changed before slot handoff');
+                    }
+                    current.placement = structuredClone(placement);
+                    current.taskId = taskId;
+                  }, this.now(), { lifecycle: true });
+                },
+              })
             : undefined;
           const submitted = await this.engine.start({
             [MANAGED_RUN_MARKER]: true,
@@ -892,6 +911,9 @@ export class RunCoordinator {
               base: submitted.placement.base ?? null,
               sourceHead: submitted.placement.sourceHead ?? null,
               sourceBaselineDigest: submitted.placement.sourceBaselineDigest ?? null,
+              carryPaths: submitted.placement.carryPaths ?? [],
+              reverifyOnSourceDrift: submitted.placement.reverifyOnSourceDrift,
+              boundaryViolations: submitted.placement.boundaryViolations ?? [],
               carriedDigests: submitted.placement.carriedDigests ?? {},
             }
             : null;
@@ -903,10 +925,17 @@ export class RunCoordinator {
           }, { expectedVersion: dispatchVersion });
           if (!run) return;
         }
-        const stageVersion = run.version ?? 1;
+        let stageVersion = run.version ?? 1;
         const stored = await this.engine.runTaskResult(run.taskId, run.owner);
         await this.engine.assertRunActive(run.owner, run.runId);
         if (this.shutdown.signal.aborted) return;
+        if (run.placement && stored?.placement?.boundaryViolations?.length) {
+          run = await this.save(key, {
+            placement: { ...run.placement, boundaryViolations: stored.placement.boundaryViolations },
+          }, { expectedVersion: stageVersion });
+          if (!run) return;
+          stageVersion = run.version;
+        }
         const latestBeforeSave = await this.control.read((state) => state.runs[key]);
         if (!latestBeforeSave || (latestBeforeSave.version ?? 1) !== stageVersion || latestBeforeSave.taskId !== run.taskId) {
           return;
@@ -2074,13 +2103,34 @@ export class RunCoordinator {
     await this.engine.assertRunActive(record.connectionId, record.runId);
     const isFinalConflictResume = run.status === 'ready'
       && record.placement?.conflictContext?.parentTaskId === run.taskId;
+    if ((run.finalReviewRecordedAt || run.finalReviewPending) && (run.finalReviewTaskId ?? run.taskId) !== record.taskId) {
+      throw error('FINAL_REVIEW_REQUIRED', 'another final candidate has already been accepted');
+    }
     if (isFinalConflictResume) {
-      return run?.stages?.[run.index]?.checks;
+      const checks = normalizeVerificationPlan(run.stages[run.index].checks);
+      if (run.index !== run.stages.length - 1 || !checks || record.managedRun !== true
+        || record.placement.registeredPlanDigest !== executionIdentity(checks)
+        || record.execution?.verification?.status !== 'passed'
+        || record.execution.verification.snapshot !== record.diff?.candidate?.digest) {
+        throw error('FINAL_REVIEW_REQUIRED', 'final conflict candidate must pass the registered final checks');
+      }
+      return checks;
     }
     if (run.status !== 'ready' || run.taskId !== record.taskId || run.candidate !== record.diff?.candidate?.digest) {
       throw error('FINAL_REVIEW_REQUIRED', 'this run has not reached final review for this candidate');
     }
     return run?.stages?.[run.index]?.checks;
+  }
+
+  async noteFinalReviewTarget(record) {
+    const key = executionIdentity(record.connectionId, record.runId);
+    await this.control.update((state) => {
+      const run = state.runs[key];
+      if (!run || run.status !== 'ready' || record.placement.conflictContext.parentTaskId !== run.taskId) return;
+      run.finalReviewTaskId = record.taskId;
+      run.finalReviewCandidate = record.diff.candidate.digest;
+      run.finalReviewPending = true;
+    }, this.now(), { lifecycle: true });
   }
 
   async finalReviewRecorded(record, decision) {
@@ -2092,6 +2142,9 @@ export class RunCoordinator {
       const matchesFinal = run && run.status === 'ready'
         && (run.taskId === record.taskId || record.placement?.conflictContext?.parentTaskId === run.taskId);
       if (!matchesFinal) return;
+      run.finalReviewTaskId = record.taskId;
+      run.finalReviewCandidate = record.diff?.candidate?.digest ?? run.candidate;
+      delete run.finalReviewPending;
       run.finalReviewDecision = decision;
       if (decision === 'accepted') {
         run.finalReviewRecordedAt ??= now;

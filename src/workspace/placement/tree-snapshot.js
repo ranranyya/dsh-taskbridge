@@ -46,9 +46,10 @@ export function normalizeRepoPath(rawPath) {
  * symlink or Windows NTFS junction escapes before reading any bytes (Spec §6 step 2c, E31).
  * @param {string} rootReal - canonical realpath of repository root.
  * @param {string} relPath - normalized POSIX repo-relative path.
+ * @param {object} [options] - requireDirectoryAncestors rejects a parent replaced by a file during cleanup.
  * @returns {Promise<{ safe: boolean, reason: string | null, leafStat: import('node:fs').Stats | null, missing: boolean }>}
  */
-export async function inspectPathSafely(rootReal, relPath) {
+export async function inspectPathSafely(rootReal, relPath, options = {}) {
   if (typeof relPath !== 'string' || relPath === '' || relPath.includes('\0')) {
     return { safe: false, reason: 'invalid-path', leafStat: null, missing: false };
   }
@@ -80,6 +81,9 @@ export async function inspectPathSafely(rootReal, relPath) {
       return { safe: false, reason: 'ancestor-reparse-point', leafStat: null, missing: false };
     }
     if (!info.isDirectory()) {
+      if (options.requireDirectoryAncestors) {
+        return { safe: false, reason: 'parent-not-directory', leafStat: null, missing: false };
+      }
       // An ancestor was replaced by a regular file; the child path no longer exists.
       return { safe: true, reason: null, leafStat: null, missing: true };
     }
@@ -451,7 +455,7 @@ export async function snapshotWorkingTree(dir, storePath, options = {}) {
     }
   }
   if (kind === 'candidate') {
-    for (const rawCarried of Object.keys(carriedDigests)) {
+    for (const rawCarried of [...carrySet, ...Object.keys(carriedDigests)]) {
       const normalized = normalizeRepoPath(rawCarried);
       if (normalized !== '') {
         candidateSet.add(normalized);
@@ -493,9 +497,9 @@ export async function snapshotWorkingTree(dir, storePath, options = {}) {
         const expectedDigest = carriedDigests[relPath] ?? null;
         const check = await inspectPathSafely(rootReal, relPath);
         let modified = false;
-        if (!check.safe || check.missing || !check.leafStat?.isFile()) {
-          modified = true;
-        } else if (expectedDigest !== null) {
+        if (!check.safe || check.missing || !check.leafStat?.isFile() || expectedDigest === null) {
+          modified = !(check.safe && check.missing && expectedDigest === null);
+        } else {
           const bytes = await readFile(join(rootReal, ...relPath.split('/')));
           const actualDigest = createHash('sha256').update(bytes).digest('hex');
           if (actualDigest !== expectedDigest) modified = true;
@@ -589,6 +593,11 @@ export async function snapshotWorkingTree(dir, storePath, options = {}) {
     };
   }
 
+  if (options.contentSnapshot && deletes.some((name) => {
+    const entry = options.contentSnapshot.entries.get(name);
+    return entry && JSON.parse(entry)[1] !== 'missing';
+  })) throw new PlacementError('JOB_CANDIDATE_DRIFT', 'candidate deletion changed while sealing', {});
+
   // Step 4: controlled `GIT_DIR=<store>` temporary index construction.
   await syncStoreInfoAttributes(rootReal, storePath);
 
@@ -601,6 +610,15 @@ export async function snapshotWorkingTree(dir, storePath, options = {}) {
     const useNoFilters = await shouldPreserveHistoricalCrlf(storePath, item.path, baseEntry, attrMap, { signal });
     const absPath = join(rootReal, ...item.path.split('/'));
     const fileBytes = await readFile(absPath);
+    // Bind the exact bytes sent to Git, even if a writer changes them back before the final scan.
+    if (options.contentSnapshot) {
+      const entry = options.contentSnapshot.entries.get(item.path);
+      const blob = entry && JSON.parse(entry)[1];
+      if (!Array.isArray(blob) || blob[1] !== createHash('sha256').update(fileBytes).digest('hex')
+        || blob[0] !== (item.lstatMode & 0o177777)) {
+        throw new PlacementError('JOB_CANDIDATE_DRIFT', 'candidate changed while sealing', { path: item.path });
+      }
+    }
     const blobSha = await hashWorkingTreeBytes(rootReal, storePath, item.path, fileBytes, {
       useNoFilters,
       autocrlf: gitConfig.autocrlf,

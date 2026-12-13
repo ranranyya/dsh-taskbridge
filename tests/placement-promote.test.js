@@ -61,9 +61,78 @@ async function prepareTask(sourceDir, slotRoot, taskId = 'task-1', extraOpts = {
   return { placement, slotPool, locks, task, prep };
 }
 
-// ---------------------------------------------------------------------------
-// T-SENSITIVE-ONLY: Worker ONLY modifies sensitive file (T == B) -> rejected BEFORE empty short-circuit
-// ---------------------------------------------------------------------------
+test('T-PREFIX: nested paths, additions, deletions and binary data survive diff.noprefix', async (t) => {
+  const root = await makeTempDir('tb-prefix-');
+  t.after(() => cleanupDirs(root));
+  const src = join(root, 'src');
+  await initRealRepo(src, {
+    'src/lib/edit.txt': 'old\n', 'src/lib/delete.txt': 'remove\n', 'lib/edit.txt': 'unrelated\n',
+  });
+  const { placement, task, prep } = await prepareTask(src, join(root, 'slots'));
+  const binary = Buffer.from([0, 1, 127, 128, 255]);
+  await writeRepoFile(task.executionPath, 'src/lib/edit.txt', 'new\n');
+  await rm(join(task.executionPath, 'src/lib/delete.txt'));
+  await writeRepoFile(task.executionPath, 'src/lib/新增 file.bin', binary);
+  await placement.seal(task);
+  await git(task.placement.storePath, ['config', 'diff.noprefix', 'true']);
+  await git(task.placement.storePath, ['config', 'color.diff', 'always']);
+  const gitBefore = await fingerprintTreeBytes(join(src, '.git'));
+  const { promotion, finalizeCleanup } = await placement.promote(task);
+  assert.equal(promotion.applied, true);
+  assert.deepEqual(await fingerprintTreeBytes(join(src, '.git')), gitBefore);
+  assert.equal(await readFile(join(src, 'src/lib/edit.txt'), 'utf8'), 'new\n');
+  assert.equal(await readFile(join(src, 'lib/edit.txt'), 'utf8'), 'unrelated\n');
+  assert.equal(await pathExists(join(src, 'src/lib/delete.txt')), false);
+  assert.equal(await pathExists(join(src, 'lib/新增 file.bin')), false);
+  assert.deepEqual(await readFile(join(src, 'src/lib/新增 file.bin')), binary);
+  const tx = await readPromotionTx(prep.storeInfo.repoDir, task.taskId);
+  assert.deepEqual(tx.paths.sort(), ['src/lib/delete.txt', 'src/lib/edit.txt', 'src/lib/新增 file.bin']);
+  assert.deepEqual(Object.keys(tx.preDiskDigests).sort(), tx.paths);
+  assert.deepEqual(Object.keys(tx.expectedPostDiskDigests).sort(), tx.paths);
+  await finalizeCleanup();
+});
+
+test('T-PREFIX: a successful apply with unexpected bytes cannot publish applied', async (t) => {
+  const root = await makeTempDir('tb-post-check-');
+  t.after(() => cleanupDirs(root));
+  const src = join(root, 'src');
+  await initRealRepo(src, { 'nested/file.txt': 'base\n' });
+  const { placement, task, prep } = await prepareTask(src, join(root, 'slots'));
+  await writeRepoFile(task.executionPath, 'nested/file.txt', 'expected\n');
+  await placement.seal(task);
+  await assert.rejects(
+    placement.promote(task, { applyPatch: () => writeRepoFile(src, 'nested/file.txt', 'late save\n') }),
+    (err) => err.code === PLACEMENT_CODES.promotionFailed && err.details.promotion.applied === false,
+  );
+  const tx = await readPromotionTx(prep.storeInfo.repoDir, task.taskId);
+  assert.equal(tx.state, 'needs-attention');
+  assert.deepEqual(tx.preservedUserPaths, ['nested/file.txt']);
+  assert.equal(await readFile(join(src, 'nested/file.txt'), 'utf8'), 'late save\n');
+});
+
+test('T-LATE-SAVE: a save after backup invalidates the old transaction before apply', async (t) => {
+  const root = await makeTempDir('tb-late-save-');
+  t.after(() => cleanupDirs(root));
+  const src = join(root, 'src');
+  const body = 'unchanged\n'.repeat(12);
+  await initRealRepo(src, { 'file.txt': 'user\n' + body + 'base\n' });
+  const { placement, task } = await prepareTask(src, join(root, 'slots'));
+  await writeRepoFile(task.executionPath, 'file.txt', 'user\n' + body + 'worker\n');
+  await placement.seal(task);
+  let saves = 0;
+  let applies = 0;
+  await assert.rejects(placement.promote(task, {
+    beforeApply: async () => {
+      saves++;
+      await writeRepoFile(src, 'file.txt', 'save ' + saves + '\n' + body + 'base\n');
+    },
+    applyPatch: () => { applies++; },
+  }), (err) => err.code === PLACEMENT_CODES.promotionRetry);
+  assert.equal(saves, 2);
+  assert.equal(applies, 0);
+  assert.equal(await readFile(join(src, 'file.txt'), 'utf8'), 'save 2\n' + body + 'base\n');
+});
+
 test('T-SENSITIVE-ONLY: modifying only a sensitive file (T == B) returns JOB_PROMOTION_SENSITIVE before empty short-circuit', async () => {
   const root = await makeTempDir('tb-sens-only-');
   const sourceDir = join(root, 'source');
@@ -431,6 +500,7 @@ test('T-COLLISION-IGNORED: colliding with an existing .gitignore-ignored file or
     }
     assert.ok(err1);
     assert.equal(err1.code, PLACEMENT_CODES.promotionConflict, 'must report deterministic CONFLICT, not RETRY');
+    assert.equal(err1.details.resumable, false);
     assert.ok(err1.details.conflictingPaths.includes('local-cache.txt'));
     assert.equal(await readFile(join(sourceDir, 'local-cache.txt'), 'utf8'), 'user-ignored-file-do-not-overwrite\n');
     await p1.release(t1.placement, t1.taskId, { sourcePath: sourceDir });
@@ -449,6 +519,7 @@ test('T-COLLISION-IGNORED: colliding with an existing .gitignore-ignored file or
       err2 = error;
     }
     assert.ok(err2);
+    assert.equal(err2.details.resumable, false);
     assert.equal(err2.code, PLACEMENT_CODES.promotionConflict);
     assert.ok(err2.details.conflictingPaths.includes('empty-dir-collision'));
   } finally {
@@ -564,8 +635,52 @@ async function placementSealAndCheck(placement, task, expectedMode) {
 }
 
 // ---------------------------------------------------------------------------
-// T-CRASH: All 4 `applying` crash recovery states under CRLF + subdir `.gitattributes` + POSIX mode check
+// T-ROLLBACK-SAVE and T-CRASH: recovery under concurrent saves, CRLF and mode changes
 // ---------------------------------------------------------------------------
+test('T-ROLLBACK-SAVE: mixed recovery protects late edits, replacement directories, and corrupt backups', async (t) => {
+  const root = await makeTempDir('tb-rollback-save-');
+  t.after(() => cleanupDirs(root));
+  const src = join(root, 'repo');
+  await initRealRepo(src, { a: 'base\n', b: 'base\n', d: 'base\n', removed: 'base\n', pending: 'base\n' });
+  const { placement, task, prep } = await prepareTask(src, join(root, 'slots'));
+  for (const path of ['a', 'b', 'c', 'pending']) await writeRepoFile(task.executionPath, path, 'worker\n');
+  await rm(join(task.executionPath, 'd'));
+  await rm(join(task.executionPath, 'removed'));
+  await writeRepoFile(task.executionPath, 'added', 'worker\n');
+  await placement.seal(task);
+  await assert.rejects(placement.promote(task, {
+    beforeApply() { throw new Error('crash before apply'); },
+  }), /crash before apply/u);
+  const { repoDir, storePath } = prep.storeInfo;
+  const backup = promotionBackupDir(repoDir, task.taskId);
+  const manifest = JSON.parse(await readFile(join(backup, 'manifest.json'), 'utf8'));
+  for (const path of ['a', 'b', 'c']) await writeRepoFile(src, path, 'worker\n');
+  await rm(join(src, 'd'));
+  await rm(join(src, 'removed'));
+  await writeRepoFile(src, 'added', 'worker\n');
+  // "pending" remains at pre. Every other path matches expectedPost during the initial scan.
+  await assert.rejects(promoteCandidate({
+    taskId: task.taskId, sourcePath: src, storePath, repoDir, placement: task.placement,
+    async beforeRecoveryRestore() {
+      await writeRepoFile(src, 'a', 'user save\n');
+      await writeFile(join(backup, 'files', manifest.b.backupFile), 'invalid backup\n');
+      await rm(join(src, 'c'));
+      await writeRepoFile(src, 'c/keep.txt', 'new directory\n');
+      await writeRepoFile(src, 'd', 'recreated\n');
+    },
+  }), (err) => err.code === PLACEMENT_CODES.promotionFailed && err.details.promotion.rollbackIncomplete);
+  const tx = await readPromotionTx(repoDir, task.taskId);
+  assert.equal(tx.state, 'needs-attention');
+  assert.deepEqual(tx.preservedUserPaths, ['a', 'b', 'c', 'd']);
+  assert.equal(await readFile(join(src, 'a'), 'utf8'), 'user save\n');
+  assert.equal(await readFile(join(src, 'b'), 'utf8'), 'worker\n');
+  assert.equal(await readFile(join(src, 'c/keep.txt'), 'utf8'), 'new directory\n');
+  assert.equal(await readFile(join(src, 'd'), 'utf8'), 'recreated\n');
+  assert.equal(await readFile(join(src, 'removed'), 'utf8'), 'base\n');
+  assert.equal(await pathExists(join(src, 'added')), false);
+  assert.equal(await readFile(join(src, 'pending'), 'utf8'), 'base\n');
+});
+
 test('T-CRASH: recovers all 4 applying crash states with full attribute chain, POSIX mode awareness, and third-state preservation', async () => {
   const root = await makeTempDir('tb-crash-');
   const slotRoot = join(root, 'slots');

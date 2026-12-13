@@ -1,9 +1,17 @@
-# Workspace contract: preflight, audit evidence and shared execution
+# Workspace contract: preflight, audit evidence and placement
 
 The workspace layer (`src/workspace/preflight.js`, `src/workspace/audit.js`, and
 `src/workspace/locks.js`) provides read-only Git checks and an in-process lease
 for the job engine (`src/jobs/engine.js`). In 1.9.6, tasks run directly in the
 authorized checkout. See the [release notes](releases/1.9.6.zh.md) for migration.
+
+## Isolated placement and shared execution
+
+The default `isolated` mode requires `danger-full-access`. TaskBridge snapshots the authorized Git root, including supported uncommitted changes, into a separate Store. Workers use reusable slots. The plugin leaves the source worktree and Git metadata untouched during execution. A full-access worker is not OS-confined. Review the sealed Store diff by task ID, never a reused slot. Acceptance three-way merges into the source worktree without staging or committing. Confirm `promotion.applied === true`, `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` before reporting success. Resume conflicts only with `resumable: true`. Preserve files on `needs-attention`. A failed receipt after application requires retrying the same acceptance.
+
+Choose `shared` globally or per project for direct serialized edits, including restricted `workspace-write` sessions. Combined preflight requires confirmation of existing changes in shared mode. Review records a decision there. Use an initialized checkout root with at least one commit in either mode.
+
+Isolated mode requires SHA-1 repositories and support for Git merge-tree --merge-base and diff --default-prefix. Linked worktrees require a slot root separated from both Git directories. Before writing or restoring a path, the engine checks its fingerprint. External edits during an individual filesystem operation remain possible. Seven-day cleanup retains active or unresolved candidates, continuation parents and objects needed by slot alternates. An unreadable backup or uncertain process ownership defers cleanup.
 
 ### Repository root
 
@@ -21,7 +29,9 @@ top level is a refusal, never an assumed root: "could not tell" must not read as
 
 ---
 
-## 1. What "audited" means
+## 1. Audit evidence
+
+Sections 1–3 describe the shared checkout audit. For isolated tasks, review the Store diff from the pinned baseline B to the sealed candidate T. The current contents of a reusable slot can belong to a different task.
 
 The claim this layer supports is narrow and checkable:
 
@@ -238,7 +248,7 @@ is not attempted at all for a path that fails that comparison.
   "ok": true,
   "readOnly": true,
   "workspacePath": "<resolved path>",
-  "isolation": "shared | block",
+  "isolation": "isolated | shared | block",
   "reason": "PREFLIGHT_…",
   "facts": {
     "gitAvailable": true,
@@ -273,10 +283,11 @@ sensitive name appears in `sensitivePaths` by name alone.
 | inside a repository but not its root (a subdirectory) | `block` | `PREFLIGHT_NOT_A_REPOSITORY_ROOT` |
 | repository with no commit | `block` | `PREFLIGHT_NO_COMMITS` |
 | a read-only git read failed | `block` | `PREFLIGHT_GIT_FAILED` |
-| clean repository root | `shared` | `PREFLIGHT_CLEAN_REPOSITORY` |
-| dirty repository root | `shared` | `PREFLIGHT_DIRTY_REPOSITORY` |
+| supported clean or dirty isolated root | `isolated` | `PREFLIGHT_CLEAN_REPOSITORY` or `PREFLIGHT_DIRTY_REPOSITORY` |
+| clean shared repository root | `shared` | `PREFLIGHT_CLEAN_REPOSITORY` |
+| dirty shared repository root | `shared` | `PREFLIGHT_DIRTY_REPOSITORY` |
 
-**Combined `autoPreflight` only auto-submits clean repositories.** When
+**In shared mode combined `autoPreflight` only auto-submits clean repositories.** When
 `delegate_submit({ autoPreflight: true })` sees `PREFLIGHT_DIRTY_REPOSITORY`, it
 returns `submitted: false` together with the changed path facts so the host can
 inspect existing uncommitted edits and decide whether to submit explicitly in
@@ -301,7 +312,7 @@ when delegation is off or every slot is busy.
 
 ## 5. Engine integration contract
 
-The engine resolves the authorized repository root as both the source and
+In `shared` mode the authorized repository root serves as both the source and
 execution path. Once admission reserves a slot, it acquires an exclusive
 workspace lease before capturing the baseline or starting the worker. A
 conflicting task gets `JOB_WORKSPACE_BUSY`. Separate repositories can run
@@ -311,6 +322,8 @@ The engine captures the repository baseline and subsequent diff in the same
 checkout. Worker edits are present there during execution. Host acceptance
 records a decision about the delivered candidate. The lease is released after
 execution is confirmed stopped.
+
+In `isolated` mode the source identifies the repository and the leased slot is the execution directory. Managed stages retain their lease until the run can safely release it. Once sealed, a candidate is reviewed by task ID even after slot reuse. Acceptance merges the baseline B, current source O and candidate T. A resumable merge conflict pins O. Resolve a non-resumable landing collision in the source before retrying acceptance. If application succeeded but the receipt was lost, retry the same decision to record it without reapplying the patch.
 
 ## 6. Known limits
 

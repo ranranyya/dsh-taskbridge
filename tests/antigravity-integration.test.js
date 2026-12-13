@@ -509,4 +509,22 @@ test('KNOWN_PRIOR_ANTIGRAVITY_FILES includes published 1.9.3/1.9.4 SKILL.md and 
     ),
     'published 1.9.0–1.9.4 agents/dsh-taskbridge.md LF digest must be registered for seamless upgrade',
   );
+  assert.ok(
+    KNOWN_PRIOR_ANTIGRAVITY_FILES['skills/dsh-taskbridge/SKILL.md'].includes(
+      'f356997c6daf2d54b5b95401d6541ab2365054eeea6898cf1b60346e19f672e3',
+    ),
+    'published 1.9.6 SKILL.md LF digest must be registered for seamless upgrade',
+  );
+  assert.ok(
+    KNOWN_PRIOR_ANTIGRAVITY_FILES['agents/dsh-taskbridge.md'].includes(
+      '7d2957abffcd5811602887bef680897ab12a23be6acdbe26b64fec0717509cc3',
+    ),
+    'published 1.9.6 agents/dsh-taskbridge.md LF digest must be registered for seamless upgrade',
+  );
+  assert.ok(
+    KNOWN_PRIOR_ANTIGRAVITY_FILES['workflows/taskbridge-review.py'].includes(
+      'e24ab63e2d32f38aed7ed37bf00cf8dcc705d0e157aba78be460a086fe65e0f5',
+    ),
+    'published 1.9.6 workflows/taskbridge-review.py LF digest must be registered for seamless upgrade',
+  );
 });

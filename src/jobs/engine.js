@@ -78,6 +78,10 @@ import { LOCK_CODES, WorkspaceError, resolveWorkspacePath } from '../workspace/l
 import { checkoutPreflight } from '../workspace/preflight.js';
 import { BoundaryObserver, PLACEMENT_CODES, PlacementError, SlotPool, createPlacement } from '../workspace/placement/index.js';
 import { validateSealedVerificationBinding } from '../workspace/placement/review-diff.js';
+import { readdir as readSlotRoot } from 'node:fs/promises';
+import { managedStoreMetadata, collectExpiredCandidates } from '../workspace/placement/carry-and-env.js';
+import { fallbackSlotRoot } from '../workspace/placement/store.js';
+import { withWorkerProcessOwnership } from '../workspace/placement/slots.js';
 import { ensureStore, locateRepoDir } from '../workspace/placement/store.js';
 import { tryArchiveHostSession } from './record-cleanup.js';
 import {
@@ -407,6 +411,7 @@ export class JobEngine {
     this.settings = deps.settings;
     this.locks = deps.locks;
     this.slotPool = deps?.slotPool instanceof SlotPool ? deps.slotPool : new SlotPool();
+    this.slotPool.locks = this.locks;
     // The history store projects durable task evidence and marks interrupted
     // records on startup.
     this.history = deps?.history ?? null;
@@ -952,6 +957,14 @@ export class JobEngine {
         await this.guardPreflight(task, 'submission-checkpoint', () => this.history.save(this.view(task)));
       }
       await this.admit(task, request);
+      const handoff = request[MANAGED_RUN_PLACEMENT]?.takeLease;
+      if (handoff && task.placement?.mode === 'isolated') {
+        await handoff(task.taskId, task.placement);
+      }
+      if (task.placement?.mode === 'isolated') {
+        await this.slotPool.confirmAdmission(dirname(task.placement.slotPath), task.placement.slotId);
+        if (handoff) task.slotLeaseOwner = null;
+      }
     } catch (error) {
       await this.failAdmission(task, error);
       throw this.admissionError(error);
@@ -1244,12 +1257,16 @@ export class JobEngine {
       });
     }
     const restricted = (task.continueFromTaskId !== null && task.continuationSandboxMode !== FULL_WORKER_SANDBOX_MODE)
-      || (task.managedRun && request[MANAGED_RUN_SANDBOX_CEILING] !== FULL_WORKER_SANDBOX_MODE);
+      || (task.managedRun && !task.finalConflictResume && request[MANAGED_RUN_SANDBOX_CEILING] !== FULL_WORKER_SANDBOX_MODE);
     const sandboxMode = restricted ? WORKSPACE_WRITE_SANDBOX_MODE : effective.worker.sandboxMode;
     // Continuations preserve the parent's isolation mode rather than switching directories mid-thread.
-    const resolvedIsolation = task.continuationRecord?.isolation === 'isolated'
-      ? 'isolated'
-      : effective.worker.isolation;
+    const parentIsolation = task.continuationRecord?.isolation;
+    if (parentIsolation === 'shared' && sandboxMode === FULL_WORKER_SANDBOX_MODE && effective.worker.isolation !== 'shared') {
+      throw this.continuationRefusal('This session edits the source checkout directly. Select shared explicitly to resume it, or submit a new isolated task.', {
+        parentIsolation, sourcePath: task.sourcePath, session: SESSION_CODES.continuationUnavailable,
+      });
+    }
+    const resolvedIsolation = parentIsolation === 'isolated' ? 'isolated' : effective.worker.isolation;
     if (sandboxMode !== effective.worker.sandboxMode || resolvedIsolation !== effective.worker.isolation) {
       effective = Object.freeze({
         ...effective,
@@ -1428,6 +1445,15 @@ export class JobEngine {
         aborted,
       ]);
       if (raced.kind === 'aborted') {
+        // A slow prepare can win a lease after the outer admission deadline.
+        if (phase === 'placement') {
+          void promise.then(async (result) => {
+            if (result?.facts?.mode !== 'isolated' || task.reusingRunSlot) return;
+            await this.placementFor('isolated').release(result.facts, task.pendingLeaseOwner ?? task.taskId, {
+              sourcePath: task.sourcePath,
+            });
+          }).catch(() => {});
+        }
         throw this.preflightAbort(task, phase);
       }
       if (raced.kind === 'error') throw raced.error;
@@ -1715,6 +1741,9 @@ export class JobEngine {
       await this.awaitNativeSettlement(task);
     }
     if (task.native.started === true && task.native.settled !== true) {
+      if (task.placement?.mode === 'isolated') {
+        await this.slotPool.markStopUnconfirmed(dirname(task.placement.slotPath), task.placement.slotId);
+      }
       task.cleanupError = {
         code: JOB_CODES.nativeNotStopped,
         message: 'the native executor did not confirm that it stopped; the workspace lease and slot stay held',
@@ -1988,6 +2017,8 @@ export class JobEngine {
     // Branch A (K10): Managed multi-stage follow-up or rework stage reuses the run's leased slot
     // without resetting or releasing the run-level occupancy lease; keeps `base = B₀`.
     const managedPlacement = request?.[MANAGED_RUN_PLACEMENT] ?? null;
+    task.reusingRunSlot = !!managedPlacement && managedPlacement.isFirstStage !== true;
+    task.pendingLeaseOwner = managedPlacement?.leaseOwner ?? task.taskId;
     if (managedPlacement && managedPlacement.isFirstStage !== true) {
       task.phase = 'placement';
       let prepared;
@@ -2072,7 +2103,7 @@ export class JobEngine {
       }
       task.executionPath = prepared.executionPath;
       task.placement = prepared.facts;
-      task.slotLeaseOwner = runLeaseOwner ? null : task.taskId;
+      task.slotLeaseOwner = runLeaseOwner ?? task.taskId;
     }
     this.assertLive(task, 'placement');
 
@@ -2109,6 +2140,7 @@ export class JobEngine {
       }
       if (task.placement && typeof task.placement === 'object') {
         task.placement.verificationPlan = structuredClone(task.verificationPlan);
+        task.placement.registeredPlanDigest = executionIdentity(task.verificationPlan);
       }
     }
 
@@ -2132,13 +2164,21 @@ export class JobEngine {
   async reconcileIsolatedSlots(options = {}) {
     const activeRunIds = options.activeRunIds instanceof Set ? options.activeRunIds : new Set();
     const repoDirs = new Set(Array.isArray(options.extraRepoDirs) ? options.extraRepoDirs.filter(Boolean) : []);
+    let retainedHistory = [];
     const pendingVerificationByTaskId = new Map();
     const placement = this.placementFor('isolated');
     const cfg = await placement.resolveOptions(null).catch(() => ({}));
 
+    const root = cfg.configuredSlotRoot ?? (cfg.dataDir ? fallbackSlotRoot(cfg.dataDir) : null);
+    if (root) {
+      for (const item of await readSlotRoot(root, { withFileTypes: true }).catch(() => [])) {
+        if (item.isDirectory() && !item.isSymbolicLink()) repoDirs.add(resolve(root, item.name));
+      }
+    }
     if (this.history && typeof this.history.load === 'function') {
       const rows = await this.history.load().catch(() => []);
-      for (const row of Array.isArray(rows) ? rows : []) {
+      retainedHistory = Array.isArray(rows) ? rows : [];
+      for (const row of retainedHistory) {
         if (row?.isolation !== 'isolated' && row?.placement?.mode !== 'isolated') continue;
         const resolved = await this.resolveIsolatedPaths(row).catch(() => ({ sourcePath: null, slotPath: null }));
         const repoDir = await locateRepoDir({
@@ -2160,6 +2200,7 @@ export class JobEngine {
     let released = 0;
     let broken = 0;
     for (const repoDir of repoDirs) {
+      if (!await managedStoreMetadata(repoDir)) continue;
       const res = await this.slotPool.reconcileRepoSlots(repoDir, {
         activeRunIds,
         pendingVerificationByTaskId,
@@ -2167,6 +2208,8 @@ export class JobEngine {
       retained += res.retained.length;
       released += res.released.length;
       broken += res.broken.length;
+      await collectExpiredCandidates(this.slotPool, repoDir, retainedHistory, this.clock())
+        .catch(cause => this.deps.logger?.warn?.('isolated Store GC deferred', cause?.code));
     }
     return { repoCount: repoDirs.size, retained, released, broken };
   }
@@ -2179,7 +2222,17 @@ export class JobEngine {
    */
   async releaseManagedRunSlot(runPlacement, leaseOwner, sourcePath = null) {
     if (!runPlacement || runPlacement.mode !== 'isolated' || !leaseOwner) return;
-    await this.placementFor('isolated').release(runPlacement, leaseOwner, { sourcePath }).catch(() => {});
+    let confirmed = false;
+    for (const task of this.tasks.values()) {
+      if (task.runId !== leaseOwner || task.placement?.slotPath !== runPlacement.slotPath) continue;
+      if (task.native.started && !task.native.settled || LIVE.has(task.state)) return false;
+      if (!task.cleanupSettled && !(await this.finalize(task))) return false;
+      if (task.native.started && task.native.settled) confirmed = true;
+    }
+    if (!confirmed && runPlacement.slotPath && (await this.slotPool.getSlot(
+      dirname(runPlacement.slotPath), runPlacement.slotId))?.stopUnconfirmed) return false;
+    await this.placementFor('isolated').release(runPlacement, leaseOwner, { sourcePath });
+    return true;
   }
 
   /**
@@ -2224,7 +2277,7 @@ export class JobEngine {
     if (!isIsolated) return;
     const syncPromo = this.placementFor('isolated').readPromotionStateSync(record);
     for (const promo of [resolvedPromo, syncPromo, record?.placement?.promotion]) {
-      if (promo && (promo.state === 'applying' || promo.state === 'applied') && promo.intent === 'accepted') {
+      if (promo && (promo.state === 'applying' || promo.state === 'applied' || promo.state === 'needs-attention') && promo.intent === 'accepted') {
         throw new JobError(
           JOB_CODES.reviewNotReviewable,
           'promotion has already entered applying/applied for accepted intent; changes-requested is not allowed',
@@ -2340,6 +2393,7 @@ export class JobEngine {
         parentWorker = { ...parent.route, providerId: parent.effective.worker.providerId };
       }
       row = {
+        runId: parent.runId, managedRun: parent.managedRun, candidate: parent.diff?.candidate?.digest,
         state: parent.state,
         sourcePath: parent.sourcePath,
         executionWorkspacePath: parent.executionPath,
@@ -2360,6 +2414,7 @@ export class JobEngine {
       parentUsage = durable.execution?.usage ?? null;
       parentWorker = durable.route;
       row = {
+        runId: durable.runId, managedRun: durable.managedRun, candidate: durable.diff?.candidate?.digest,
         state: durable.state ?? null,
         sourcePath: durable.sourcePath ?? null,
         executionWorkspacePath: durable.executionWorkspacePath ?? null,
@@ -2419,6 +2474,25 @@ export class JobEngine {
 
     // Recorded only after every check passed: these two facts are what admission
     // reads to resume the parent instead of starting over.
+    if (row.managedRun && row.isolation === 'isolated' && !task.managedRun) {
+      const coordinator = this.deps.runCoordinator;
+      if (!coordinator || !row.runId || (task.runId && task.runId !== row.runId)
+        || !row.placement?.promotion?.conflictO || row.placement.promotion.state !== 'conflict') {
+        throw this.continuationRefusal('only a conflicted managed final candidate can resume outside its run', { parentId });
+      }
+      const checks = await coordinator.assertReviewAllowed({
+        runId: row.runId, managedRun: true, connectionId: caller, taskId: parentId,
+        placement: row.placement, diff: { candidate: { digest: row.candidate } },
+      });
+      const required = normalizeVerificationPlan(checks);
+      if (!required || row.placement.registeredPlanDigest !== executionIdentity(required)) {
+        throw this.continuationRefusal('managed final conflict requires the original registered checks', { parentId });
+      }
+      task.runId = row.runId;
+      task.managedRun = true;
+      task.finalConflictResume = true;
+      task.verificationPlan = required;
+    }
     task.continuationParent = parent;
     task.continuationParentPlacement = row.placement ?? null;
     task.continuationSandboxMode = row.sandboxMode;
@@ -3393,12 +3467,8 @@ export class JobEngine {
     if (task === undefined || task.connectionId !== connectionId) {
       throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', { taskId });
     }
-    // NO posture gate here, deliberately. A review records a conclusion about a result
-    // that already exists: it creates no work, releases no permission, issues no grant and
-    // changes no setting. Like reading a task or cancelling it, it therefore stays
-    // available after the operator closes the switch — you must still be able to review
-    // what you already paid for. Starting a NEW task and answering a permission request
-    // remain gated by the switch at their own entry points.
+    // Recording a decision and replaying an applied transaction remain available
+    // after switch-off. Starting new drift checks is separately authorized.
     // Only a finished execution can be reviewed. `awaiting-host-review` is the state the
     // engine records after a completed run, and `native.settled` is the second,
     // independent proof that the executor is gone: neither can be inferred by the caller.
@@ -3950,7 +4020,7 @@ export class JobEngine {
           task.endedAt = Date.now();
         }
       })
-      .finally(() => task.settle());
+      .finally(() => task.settle(task.finalizedAt !== null));
   }
 
   /**
@@ -4135,6 +4205,7 @@ export class JobEngine {
         reasoningEffort: task.route.reasoningEffort,
       };
       if (task.placement?.mode === 'isolated') {
+        task.inheritedViolations = task.placement.boundaryViolations ?? [];
         task.boundaryObserver = new BoundaryObserver({
           sourcePath: task.sourcePath,
           storePath: task.placement.storePath,
@@ -4189,7 +4260,7 @@ export class JobEngine {
       // ({@link onExecutionEvent}) publish `execute`.
       if (task.runId !== null) this.assertKnownRunActive(task.connectionId, task.runId);
       task.native.started = true;
-      const pending = runAgent(this.deps, {
+      const pending = withWorkerProcessOwnership(task, () => runAgent(this.deps, {
         prompt,
         title: task.title,
         cwd: task.executionPath,
@@ -4269,7 +4340,7 @@ export class JobEngine {
           // unpublished. Always a boolean, never the freeze's own tri-state.
           agentTeamsImplicit: task.agentTeamsFromDefault === true,
         }),
-      });
+      }));
       task.native.promise = pending;
       let run;
       try {
@@ -4338,8 +4409,14 @@ export class JobEngine {
         const afterSnapshot = captureSlotSnapshot ? await this.captureCandidate(task) : null;
         let sealResult = null;
         try {
-          sealResult = await placement.seal(task);
+          if (task.verificationPlan && !afterSnapshot) throw new Error('candidate snapshot unavailable');
+          sealResult = await placement.seal(task, { contentSnapshot: afterSnapshot });
+          if (!sealResult?.candidateCommit || (afterSnapshot && (await this.captureCandidate(task))?.digest !== afterSnapshot.digest)) {
+            throw new JobError('JOB_CANDIDATE_DRIFT', 'candidate changed during sealing');
+          }
         } catch (error) {
+          sealResult = null;
+          task.placement.candidateCommit = null;
           task.diff = {
             error: {
               code: error?.code ?? 'AUDIT_FAILED',
@@ -4353,6 +4430,10 @@ export class JobEngine {
         }
         if (sealResult !== null) {
           const bindingCheck = validateSealedVerificationBinding(sealResult, task.verificationPlan);
+          if (task.verificationPlan && task.execution.verification?.status === 'passed'
+            && !(await this.verifyCheckBindings(task.executionPath, task.execution.verification))) {
+            task.execution.verification.status = 'stale';
+          }
           if (!bindingCheck.ok) {
             excludedVerification = bindingCheck;
             task.execution.verification = {
@@ -4375,9 +4456,9 @@ export class JobEngine {
             patchText: '',
             patchTruncated: false,
           }));
-          if (captureSlotSnapshot) {
+          if (task.diff && !task.diff.error && captureSlotSnapshot) {
             await this.applyDeliveryCandidateSnapshot(task, afterSnapshot, sealResult.candidateCommit);
-          } else {
+          } else if (task.diff && !task.diff.error) {
             task.diff.candidate = { commit: sealResult.candidateCommit };
           }
         }
@@ -4412,6 +4493,15 @@ export class JobEngine {
         && verification.hostVerification && task.diff.candidate?.digest === verification.snapshot) {
         task.state = TASK_STATES.awaitingHostVerification;
         task.phase = TASK_STATES.awaitingHostVerification;
+        task.endedAt = Date.now();
+        return;
+      }
+      if (task.placement?.mode === 'isolated' && (!task.placement.candidateCommit || task.diff?.error
+        || !Array.isArray(task.diff?.files) || task.diff.candidate?.commit !== task.placement.candidateCommit
+        || task.diff.candidateCommit !== task.placement.candidateCommit)) {
+        task.state = TASK_STATES.failed;
+        task.phase = 'failed';
+        task.error = task.diff?.error ?? { code: 'AUDIT_FAILED', message: 'sealed review material unavailable' };
         task.endedAt = Date.now();
         return;
       }
@@ -4528,7 +4618,12 @@ export class JobEngine {
 
   async runTaskResult(taskId, owner) {
     const task = this.tasks.get(taskId);
-    if (task?.connectionId === owner) await task.settled;
+    if (task?.connectionId === owner) {
+      await task.settled;
+      if (!task.cleanupSettled && task.native.started && !task.native.settled) {
+        throw new JobError(JOB_CODES.nativeNotStopped, 'native executor has not stopped, run slot retained');
+      }
+    }
     return await this.storedTaskRow(taskId, owner);
   }
 
@@ -4541,6 +4636,7 @@ export class JobEngine {
       throw new JobError('JOB_CANDIDATE_DRIFT', 'the previous stage has no verified delivery for this workspace');
     }
     if (expectedIsolation === 'isolated') {
+      this.assertSealedBinding(previous);
       const placement = this.placementFor('isolated');
       const resolved = await this.resolveIsolatedPaths(previous);
       const { storePath } = await placement.checkSlotInPlace(previous, {
@@ -4565,6 +4661,7 @@ export class JobEngine {
       if (resolved.slotPath) path = resolved.slotPath;
     }
     const verification = row.execution?.verification;
+    if (row.isolation === 'isolated') this.assertSealedBinding(row);
     if (allowPendingVerification && row.state === TASK_STATES.awaitingHostVerification) {
       if (!candidate || verification?.snapshot !== candidate || row.diff?.candidate?.digest !== candidate) {
         throw new JobError('JOB_CANDIDATE_DRIFT', 'the pending verification candidate changed');
@@ -4608,7 +4705,8 @@ export class JobEngine {
     const path = task?.executionPath ?? identity?.executionPath ?? row.executionWorkspacePath;
     let head;
     let diff;
-    if (row.isolation === 'isolated' && row.placement?.candidateCommit && row.placement?.base) {
+    if (row.isolation === 'isolated') {
+      this.assertSealedBinding(row);
       const placement = this.placementFor('isolated');
       const resolved = await this.resolveIsolatedPaths(task ?? row);
       const { inPlace, storePath } = await placement.checkSlotInPlace(task ?? row, {
@@ -4805,6 +4903,18 @@ export class JobEngine {
     return path;
   }
 
+  assertSealedBinding(record) {
+    const facts = record.placement;
+    const candidate = record.diff?.candidate;
+    const planDigest = record.execution?.verification?.registeredPlanDigest;
+    if (!facts?.candidateCommit || facts.candidateCommit !== candidate?.commit
+      || (facts.candidateDigest ?? null) !== (candidate.digest ?? null)
+      || (planDigest ?? null) !== (facts.registeredPlanDigest ?? null)
+      || (planDigest && (!facts.verificationPlan || executionIdentity(facts.verificationPlan) !== planDigest))) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'sealed candidate or registered verification binding is missing');
+    }
+  }
+
   async assertVerifiedCandidate(record, candidate, path) {
     const verification = record?.execution?.verification;
     if (!candidate || verification?.status !== 'passed' || verification.snapshot !== candidate
@@ -4838,7 +4948,30 @@ export class JobEngine {
           current = (await this.storedTaskRow(record.taskId, record.connectionId)) ?? record;
         }
         const isIsolated = current?.isolation === 'isolated' || current?.placement?.mode === 'isolated';
-        if (entry.candidate) {
+        let recovered = null;
+        if (isIsolated) {
+          const isolated = this.placementFor('isolated');
+          const paths = await this.resolveIsolatedPaths(current);
+          const prior = await isolated.readPromotionState(current, paths);
+          if (['applied', 'applying', 'needs-attention'].includes(prior?.state)) {
+            recovered = await isolated.promote(current, {
+              sourcePath: paths.sourcePath, recoveryOnly: true,
+              onTransactionState: async (tx) => { current.placement.promotion = record.placement.promotion = tx; },
+            });
+          }
+          if (!recovered) {
+            this.assertSealedBinding(current);
+            if (current.placement.registeredPlanDigest && (!entry.candidate
+              || current.execution?.verification?.status !== 'passed')) {
+              throw new JobError('JOB_CANDIDATE_DRIFT', 'registered verification has no confirmed passing candidate');
+            }
+            const { storePath } = await isolated.checkSlotInPlace(current, paths);
+            if (!storePath || !(await isolated.verifyImmutableCandidateRef(storePath, current))) {
+              throw new JobError('JOB_CANDIDATE_DRIFT', 'sealed candidate unavailable');
+            }
+          }
+        }
+        if (!recovered && entry.candidate) {
           if (isIsolated) {
             const placement = this.placementFor('isolated');
             const resolved = await this.resolveIsolatedPaths(current);
@@ -4871,17 +5004,17 @@ export class JobEngine {
             await this.assertVerifiedCandidate(current, entry.candidate, path);
           }
         }
-        if (current?.managedRun === true && !this.deps.runCoordinator) {
+        if (!recovered && current?.managedRun === true && !this.deps.runCoordinator) {
           throw new JobError('JOB_RUN_FINAL_REVIEW_REQUIRED', 'managed run final-review guardrail is unavailable');
         }
-        await this.deps.runCoordinator?.assertReviewAllowed(current);
+        if (!recovered) await this.deps.runCoordinator?.assertReviewAllowed(current);
 
         // §8.2 Boundary violation gate: hard violations reject acceptance unless explicitly acknowledged.
         if (isIsolated) {
           const hardViolations = Array.isArray(current?.placement?.boundaryViolations)
             ? current.placement.boundaryViolations
             : [];
-          if (hardViolations.length > 0 && entry.acknowledgeBoundaryViolation !== true) {
+          if (!recovered && hardViolations.length > 0 && entry.acknowledgeBoundaryViolation !== true) {
             throw new JobError(
               JOB_CODES.boundaryViolation,
               'isolated worker accessed paths outside its slot; reject or pass acknowledgeBoundaryViolation: true to accept',
@@ -4908,25 +5041,10 @@ export class JobEngine {
             ?? current?.execution?.verification?.hostVerification?.plan
             ?? null;
           const driftPlan = Array.isArray(storedPlan) && storedPlan.length > 0 ? storedPlan : null;
-          const normalizedDriftPlan = driftPlan ? normalizeVerificationPlan(driftPlan) : null;
-          const promoted = await placement.promote(current, {
+          const promoted = recovered ?? await placement.promote(current, {
             sourcePath,
-            ...(normalizedDriftPlan ? {
-              runVerificationPlan: async (workDir, { signal: revSignal } = {}) => {
-                const resolvedWorkDir = await resolveWorkspacePath(workDir);
-                const checks = await executeHostVerificationPlan(normalizedDriftPlan, {
-                  workspacePath: resolvedWorkDir,
-                  isolation: 'isolated',
-                  signal: revSignal,
-                  snapshotInputs: async (check) => (await captureContentSnapshot(this.deps, resolvedWorkDir, check)).digest,
-                });
-                const failed = checks.some((check) => check.status === 'failed');
-                const passed = checks.length === normalizedDriftPlan.length && checks.every((check) => check.status === 'passed');
-                return {
-                  status: passed ? 'passed' : (failed ? 'failed' : 'blocked'),
-                  checks,
-                };
-              },
+            ...(driftPlan || current.placement.registeredPlanDigest ? {
+              runVerificationPlan: (dir, options) => this.verifySourceDrift(current, sourcePath, dir, driftPlan, options),
             } : {}),
             onTransactionState: async (tx) => {
               if (record.placement && typeof record.placement === 'object') {
@@ -4993,6 +5111,11 @@ export class JobEngine {
         entry.state = REVIEW_PERSISTENCE_STATES.failed;
         throw entry.validationError;
       }
+      if (current.managedRun && current.placement?.conflictContext) {
+        // Journal the actual child before saving acceptance. Startup can repair
+        // the run even when the process exits between history and control writes.
+        await this.deps.runCoordinator?.noteFinalReviewTarget?.(current);
+      }
       const result = await write();
       // Step 11 (Spec §7.4): ONLY delete promote-backup & temp refs AFTER durable write() confirms!
       if (typeof finalizeCleanup === 'function') {
@@ -5002,6 +5125,44 @@ export class JobEngine {
       return result;
     } finally {
       if (lease) this.locks.release(path, lease.nonce);
+    }
+  }
+
+  async verifySourceDrift(record, sourcePath, workDir, rawPlan, { signal } = {}) {
+    const facts = record.placement;
+    const plan = normalizeVerificationPlan(rawPlan);
+    const ceiling = record.effective?.worker?.sandboxMode ?? record.permission?.standingSandboxMode;
+    const controller = new AbortController();
+    const runSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+    const workspacePath = await resolveWorkspacePath(workDir);
+    const assertBindings = async () => {
+      if (ceiling !== FULL_WORKER_SANDBOX_MODE || !plan || !Array.isArray(facts.carryPaths)
+        || typeof facts.reverifyOnSourceDrift !== 'boolean'
+        || executionIdentity(plan) !== facts.registeredPlanDigest
+        || facts.registeredPlanDigest !== record.execution?.verification?.registeredPlanDigest) {
+        throw new JobError('JOB_HOST_VERIFICATION_UNAVAILABLE', 'original verification inputs or authorization missing, submit a new task');
+      }
+      await this.assertStandingHostVerificationAccess(record, sourcePath, runSignal);
+      await this.deps.runCoordinator?.assertReviewAllowed(record);
+      runSignal.throwIfAborted();
+    };
+    if (this.hostVerificationExecutions.has(record.taskId)) throw new JobError('JOB_HOST_VERIFICATION_BUSY', 'verification already active');
+    const completed = Promise.withResolvers();
+    this.hostVerificationExecutions.set(record.taskId, {
+      owner: record.connectionId, runId: record.runId, controller, done: completed.promise,
+    });
+    try {
+      await assertBindings();
+      const checks = await executeHostVerificationPlan(plan, {
+        workspacePath, isolation: 'isolated', signal: runSignal, assertBindings,
+        snapshotInputs: async (check) => (await captureContentSnapshot(this.deps, workspacePath, check)).digest,
+      });
+      await assertBindings();
+      const passed = checks.length === plan.length && checks.every((check) => check.status === 'passed');
+      return { status: passed ? 'passed' : 'failed', checks };
+    } finally {
+      this.hostVerificationExecutions.delete(record.taskId);
+      completed.resolve();
     }
   }
 
@@ -5096,7 +5257,8 @@ export class JobEngine {
       }
       // K7 (E33): verify SlotPool occupancy lease ownership before acquiring WorkspaceLocks path mutex.
       if (row.isolation === 'isolated') {
-        const leaseOwner = row.runId ?? row.taskId;
+        this.assertSealedBinding(row);
+        const leaseOwner = row.placement?.conflictContext ? row.taskId : row.runId ?? row.taskId;
         const ownsSlot = await this.placementFor('isolated').verifySlotLeaseOwner(row, leaseOwner, {
           sourcePath: placement.source ?? row.sourcePath,
           slotPath: path,
@@ -5177,7 +5339,7 @@ export class JobEngine {
         live.historySavedAt = this.clock();
       }
       result = { taskId: row.taskId, candidate, status, state, checks };
-      if (row.isolation === 'isolated' && state !== TASK_STATES.awaitingHostVerification && !row.runId) {
+      if (row.isolation === 'isolated' && state !== TASK_STATES.awaitingHostVerification && (!row.runId || row.placement?.conflictContext)) {
         if (live) live.slotLeaseReleased = true;
         await this.placementFor('isolated').release(row.placement ?? live?.placement, row.taskId, {
           sourcePath: placement.source ?? row.sourcePath,
@@ -5439,7 +5601,8 @@ export class JobEngine {
     if (task.boundaryObserver && task.placement?.mode === 'isolated') {
       task.boundaryObserver.observe(event, this.clock());
       const snap = task.boundaryObserver.snapshot();
-      task.placement.boundaryViolations = snap.violations;
+      task.placement.boundaryViolations = [...task.inheritedViolations,
+        ...snap.violations.map((item) => ({ ...item, taskId: task.taskId }))];
       task.placement.boundaryWarnings = snap.warnings;
     }
     if (task.state === TASK_STATES.running

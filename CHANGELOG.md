@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9.7 — 修复短/特殊字符提供方 ID 无法保存、强化未保存与失效接口提示、修复 Antigravity 基准工作流路径与 `1.9.6` 无感升级（2026-12-10）
+
+- **修复前端提供方 ID 预检拦截保存（对齐后端 `PROVIDER_ID_PATTERN`）**：`src/client/api.js` 中 `precheckDraft()` 原先仍使用旧版 3–40 位小写字母/数字/连字符正则，导致 DSH 中配置的 1–2 位短 ID（如 `ao`）或含大写字母、下划线、冒号等合法原生接口 ID 在桌面端选中后被前端本地预检静默拦截、无法落盘 `settings.json`。现已对齐后端 `validate.js` 规则（1–160 位字母/数字开头，允许 `. _ : @ / -`）。
+- **强化配置未保存与失效原生接口提示**：在 DSH 设置面板顶部新增自动保存失败/校验拦截告警条（`data-dshdg-autosave-alert`），无需翻到页面最底部即可立刻看到拦截原因；在「接口管理」中为已从 DSH 停用或移除的原生接口显示明确警告徽标与操作提示，避免遗留失效接口触发 `NATIVE_PROVIDER_UNAVAILABLE`。
+- **自动移除已清空的派工工作区分组（零误伤门禁）**：在「任务记录」执行清理并勾选「同时归档对应的 DSH 派工对话」或执行「清理残留派工对话」时，同步检查对应工作区；仅在同时满足「属于 TaskBridge 新建命名工作区（`TaskBridge · ` 前缀 / `· 隔离区` 后缀）」「已无任何残留或待续接任务引用」「经 DSH 实时快照确认已无未归档活跃会话」三道 fail-closed 门禁后，才调用 `WorkspaceController.delete({ workspaceId })` 从左侧栏移除空壳分组（绝不删除磁盘目录、源码文件、会话日志或用户原有工作区）。
+- **修复 Antigravity 基准工作流脚本沙箱兼容**：`benchmarks/general-benchmark/scripts/antigravity/run-plugin-workflow.py` 在 `run_workflow` 沙箱中未定义 `__file__` 时会抛出 `NameError`，现改为自动兼容 `__file__` 与当前工作目录向上定位 `benchmarks/general-benchmark`。
+- **补齐 `1.9.6` 正式版托管模板哈希**：在 `src/codex/installer.js` 与 `src/antigravity/installer.js` 中登记已公开发布的 `1.9.6` 双端模板精确 SHA-256，确保从 `1.9.6` 升级至 `1.9.7` 时自动无感刷新托管文件并完整保留用户自定义改动。详见 [1.9.7 更新说明](docs/releases/1.9.7.zh.md)。
+
 ## 1.9.6 — 原仓库直接协作、默认完整权限、命令行零耗等待、验证把关与多阶段托管（2026-12-06）
 
 - **原 Git 仓库直接协作与同仓串行锁**：所有委派任务统一在授权的 Git 仓库根目录原地执行（移除 `worktree` 临时工作树拷贝与 `sync-source` 回写链路，保留对旧历史记录与旧配置字段的只读兼容）；同一仓库根目录内严格串行排他，不同仓库支持并发；`autoPreflight: true` 在干净仓库直接提交，遇到未提交改动时返回改动路径清单交宿主确认后再提交。

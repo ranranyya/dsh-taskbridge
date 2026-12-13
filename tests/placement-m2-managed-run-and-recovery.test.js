@@ -51,10 +51,13 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
         '',
       ].join('\n'),
     },
-    onFollowup: async ({ cwd, message }) => {
+    onFollowup: async ({ cwd, message, emit }) => {
       step += 1;
       observedCwds.push(cwd);
       if (step === 1) {
+        // T-RUN-BOUNDARY: the first attempt must survive rework and the final conflict child.
+        emit({ type: 'tool/call', data: { callId: 'early', name: 'edit_file',
+          arguments: JSON.stringify({ path: join(h.repoPath, 's1.js') }) } });
         // Stage 1 initial attempt.
         await writeRepoFile(cwd, 's1.js', 'export const s1 = 1;\n');
         return 'stage 1 initial';
@@ -218,6 +221,10 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
     assert.equal(await readFile(join(h.repoPath, 's1.js'), 'utf8'), 'export const s1 = 0;\n');
     assert.equal(await readFile(join(h.repoPath, 'pre-dirty.txt'), 'utf8'), 'user-preexisting-dirty-edit\n');
 
+    await assert.rejects(() => h.engine.recordHostReview({
+      taskId: readyRun.taskId, connectionId: owner, decision: 'accepted', candidate: readyRun.candidate,
+      note: 'unacknowledged early boundary',
+    }), err => err.code === 'JOB_BOUNDARY_VIOLATION' && !!err.details.boundaryViolations[0].taskId);
     // Now test managed final-review conflict continuation (E27, E32):
     // User concurrently modifies s3.js line 2 AND creates brand-new `user-only.txt` on S.
     await writeRepoFile(h.repoPath, 's3.js', 'line1\nexport const s3 = 999; // user edit\nline3\n');
@@ -229,6 +236,7 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
         connectionId: owner,
         decision: 'accepted',
         candidate: readyRun.candidate,
+        acknowledgeBoundaryViolation: true,
         note: 'Try accepting managed final stage',
       }),
       (err) => err.code === PLACEMENT_CODES.promotionConflict
@@ -255,9 +263,18 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
       connectionId: owner,
       decision: 'accepted',
       candidate: fixSettled.diff.candidate.digest,
+      acknowledgeBoundaryViolation: true,
       note: 'Accept resolved managed conflict continuation',
     });
     assert.equal(finalAccepted.promotion?.applied, true);
+    assert.equal(fixSettled.placement.boundaryViolations.length, 1);
+    assert.equal(finalAccepted.hostAcceptance.boundaryViolationAcknowledged, true);
+    assert.equal(fixSettled.runId, readyRun.runId);
+    assert.equal(fixSettled.managedRun, true);
+    const reviewedRun = await coordinator.control.read(state => state.runs[executionIdentity(owner, readyRun.runId)]);
+    assert.equal(reviewedRun.finalReviewTaskId, fixSettled.taskId);
+    assert.equal(reviewedRun.finalReviewDecision, 'accepted');
+    assert.ok(reviewedRun.finalReviewRecordedAt);
 
     // Source S now contains ALL 3 stages + pre-existing dirty edit + brand-new user-only.txt!
     assert.equal(await readFile(join(h.repoPath, 's1.js'), 'utf8'), 'export const s1 = 11;\n');

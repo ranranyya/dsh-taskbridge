@@ -7,11 +7,14 @@
 //  - `WorkspaceLocks` remains the short-lived path operation mutex acquired
 //    during execution, `#verifyPendingDelivery`, and review verification.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { tracingChannel } from 'node:diagnostics_channel';
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, rm, stat } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rm, stat, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
-import { LOCK_CODES, WorkspaceError, isInside } from '../locks.js';
+import { LOCK_CODES, WorkspaceError } from '../locks.js';
+import { inspectPathSafely } from './tree-snapshot.js';
 import {
   PLACEMENT_CODES,
   PlacementError,
@@ -24,12 +27,54 @@ import {
 const SLOTS_SCHEMA_VERSION = 1;
 const SLOTS_FILE = 'slots.json';
 
+// A live ChildProcess handle is the authority. Never signal a PID from a path scan.
+const workerContext = new AsyncLocalStorage();
+const children = new Map();
+const spawnEvents = tracingChannel('child_process.spawn');
+spawnEvents.start.subscribe(({ process: child, options }) => {
+  const owner = workerContext.getStore();
+  if (!owner || typeof options?.cwd !== 'string' || resolve(options.cwd) !== owner.slot) return;
+  child.once('spawn', () => {
+    children.set(child, owner);
+    child.once('exit', () => children.delete(child));
+  });
+});
+
+export function withWorkerProcessOwnership(task, fn) {
+  if (task.placement?.mode !== 'isolated') return fn();
+  return workerContext.run({ slot: resolve(task.executionPath), taskId: task.taskId }, fn);
+}
+
+export async function confirmSlotCleanup(slotPath, options) {
+  const sweep = await reapSlotProcesses(slotPath, options);
+  if (sweep.incomplete || sweep.matchedPids.some((pid) => !sweep.terminatedPids.includes(pid))) {
+    throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'residual process cleanup unconfirmed', {
+      reason: 'process-cleanup-incomplete',
+    });
+  }
+}
+
 /**
  * In-process + on-disk manager for isolated execution slots.
  * Serializes metadata mutations per repository directory so concurrent lease/release
  * calls never clobber each other.
  */
 export class SlotPool {
+  async withPaths(paths, fn) {
+    const held = [];
+    try {
+      if (this.locks) {
+        for (const path of paths) {
+          const lease = this.locks.acquire(path, { taskId: 'isolated-maintenance', explicitRelease: true });
+          held.push([path, lease.nonce]);
+        }
+      }
+      return await fn();
+    } finally {
+      for (const [path, nonce] of held.reverse()) this.locks.release(path, nonce);
+    }
+  }
+
   constructor() {
     /** @type {Map<string, Promise<unknown>>} repoDir key -> serial queue tail */
     this.queues = new Map();
@@ -61,12 +106,13 @@ export class SlotPool {
     try {
       const raw = await readFile(metaPath, 'utf8');
       const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && parsed.slots && typeof parsed.slots === 'object') {
+      if (parsed?.schemaVersion === SLOTS_SCHEMA_VERSION && parsed.slots && typeof parsed.slots === 'object' && !Array.isArray(parsed.slots)) {
         return parsed;
       }
+      throw new Error('invalid slots document');
     } catch (error) {
       if (error?.code !== 'ENOENT') {
-        // Corrupt metadata: recreate cleanly without touching Store.
+        throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'slot metadata unreadable, inspect before reuse', {});
       }
     }
     return {
@@ -116,10 +162,22 @@ export class SlotPool {
         doc.repoKey = storeInfo.repoKey;
       }
 
+      // The first admission may crash before writing history. Only reclaim
+      // a preparation lease if its originating process has actually exited.
+      for (const entry of Object.values(doc.slots)) {
+        if (!entry.preparingPid || entry.stopUnconfirmed) continue;
+        try { process.kill(entry.preparingPid, 0); }
+        catch (error) {
+          if (error.code !== 'ESRCH') continue;
+          entry.state = 'broken';
+          entry.leasedBy = null;
+          delete entry.preparingPid;
+        }
+      }
       let chosenId = null;
       if (preferredSlotId !== null) {
         const existing = doc.slots[preferredSlotId];
-        if (existing && existing.state === 'leased' && existing.leasedBy !== ownerId) {
+        if (existing && (existing.stopUnconfirmed || (existing.state === 'leased' && existing.leasedBy !== ownerId))) {
           throw new WorkspaceError(LOCK_CODES.busy, 'the requested isolated slot is currently in use by another task', {
             slotId: preferredSlotId,
             leasedBy: existing.leasedBy,
@@ -135,7 +193,7 @@ export class SlotPool {
             chosenId = id;
             break;
           }
-          if (entry.state === 'leased' && entry.leasedBy === ownerId) {
+          if (entry.state === 'leased' && !entry.stopUnconfirmed && entry.leasedBy === ownerId) {
             chosenId = id;
             break;
           }
@@ -152,58 +210,67 @@ export class SlotPool {
         });
       }
 
+      if (!/^slot-\d+$/u.test(chosenId)) {
+        throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'invalid slot id', { slotId: chosenId });
+      }
       const slotPath = join(storeInfo.repoDir, chosenId);
-      const prev = doc.slots[chosenId] ?? {
-        slotId: chosenId,
-        slotPath,
-        state: 'absent',
-        leasedBy: null,
-        slotGeneration: 0,
-        lastSealedTaskId: null,
-        lastCarriedPaths: [],
-        envReady: false,
-        lockDigests: null,
-        updatedAt: Date.now(),
-      };
+      return this.withPaths([slotPath], async () => {
+        const prev = doc.slots[chosenId] ?? {
+          slotId: chosenId,
+          slotPath,
+          state: 'absent',
+          leasedBy: null,
+          slotGeneration: 0,
+          lastSealedTaskId: null,
+          lastCarriedPaths: [],
+          envReady: false,
+          lockDigests: null,
+          updatedAt: Date.now(),
+        };
 
-      const needsProvision = prev.state === 'absent' || prev.state === 'broken' || !(await slotDirValid(slotPath));
-      if (needsProvision) {
-        prev.state = 'provisioning';
+        const needsProvision = prev.state === 'absent' || prev.state === 'broken' || !(await slotDirValid(slotPath));
+        if (needsProvision) {
+          // Retrying a quarantined slot must not bypass a failed process sweep.
+          if (prev.state !== 'absent' || prev.lastCarriedPaths?.length) await confirmSlotCleanup(slotPath, options);
+          prev.preparingPid = process.pid;
+          prev.state = 'provisioning';
+          prev.leasedBy = ownerId;
+          prev.updatedAt = Date.now();
+          doc.slots[chosenId] = prev;
+          await this.writeDocument(storeInfo.repoDir, doc);
+
+          try {
+            await provisionSlotDirectory(storeInfo.storePath, slotPath, { signal: options.signal });
+          } catch (error) {
+            prev.state = 'broken';
+            prev.leasedBy = null;
+            prev.updatedAt = Date.now();
+            doc.slots[chosenId] = prev;
+            await this.writeDocument(storeInfo.repoDir, doc);
+            throw error;
+          }
+          prev.slotGeneration = (Number.isSafeInteger(prev.slotGeneration) ? prev.slotGeneration : 0) + 1;
+          prev.envReady = false;
+          prev.lockDigests = null;
+          prev.lastSealedTaskId = null;
+          prev.lastCarriedPaths = [];
+        }
+
+        prev.slotPath = slotPath;
+        prev.preparingPid = process.pid;
+        prev.state = 'leased';
         prev.leasedBy = ownerId;
         prev.updatedAt = Date.now();
         doc.slots[chosenId] = prev;
         await this.writeDocument(storeInfo.repoDir, doc);
 
-        try {
-          await provisionSlotDirectory(storeInfo.storePath, slotPath, { signal: options.signal });
-        } catch (error) {
-          prev.state = 'broken';
-          prev.leasedBy = null;
-          prev.updatedAt = Date.now();
-          doc.slots[chosenId] = prev;
-          await this.writeDocument(storeInfo.repoDir, doc);
-          throw error;
-        }
-        prev.slotGeneration = (Number.isSafeInteger(prev.slotGeneration) ? prev.slotGeneration : 0) + 1;
-        prev.envReady = false;
-        prev.lockDigests = null;
-        prev.lastSealedTaskId = null;
-        prev.lastCarriedPaths = [];
-      }
-
-      prev.slotPath = slotPath;
-      prev.state = 'leased';
-      prev.leasedBy = ownerId;
-      prev.updatedAt = Date.now();
-      doc.slots[chosenId] = prev;
-      await this.writeDocument(storeInfo.repoDir, doc);
-
-      return {
-        slotId: chosenId,
-        slotPath,
-        slotGeneration: prev.slotGeneration,
-        slot: structuredClone(prev),
-      };
+        return {
+          slotId: chosenId,
+          slotPath,
+          slotGeneration: prev.slotGeneration,
+          slot: structuredClone(prev),
+        };
+      });
     });
   }
 
@@ -219,37 +286,16 @@ export class SlotPool {
    * @returns {Promise<{ slotGeneration: number, rebuilt: boolean }>}
    */
   async resetSlotToCommit(storeInfo, slotId, baseCommit, options = {}) {
-    return await this.serialize(storeInfo.repoDir, async () => {
+    if (!/^slot-\d+$/u.test(slotId)) throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'invalid slot id');
+    return this.serialize(storeInfo.repoDir, () => this.withPaths([join(storeInfo.repoDir, slotId)], async () => {
       const doc = await this.readDocument(storeInfo.repoDir, storeInfo);
       const entry = doc.slots[slotId];
       if (!entry) {
         throw new PlacementError(PLACEMENT_CODES.slotUnavailable, `isolated slot ${slotId} is not registered`, { slotId });
       }
-      const slotPath = entry.slotPath ?? join(storeInfo.repoDir, slotId);
+      const slotPath = join(storeInfo.repoDir, slotId);
 
-      // Clear previous task's sealed marker and carried copies before checkout.
-      const shouldReapUpfront = entry.lastSealedTaskId !== null
-        || options.forceReap === true
-        || typeof options.processReaper === 'function';
-      entry.lastSealedTaskId = null;
-      const prevCarried = Array.isArray(entry.lastCarriedPaths) ? entry.lastCarriedPaths : [];
-      for (const relPath of prevCarried) {
-        const target = resolve(slotPath, ...String(relPath).split('/'));
-        if (isInside(slotPath, target) && target !== slotPath) {
-          await rm(target, { recursive: true, force: true }).catch(() => {});
-        }
-      }
-      entry.lastCarriedPaths = [];
-      entry.updatedAt = Date.now();
-      await this.writeDocument(storeInfo.repoDir, doc);
-
-      // Layer 3 residual process sweep before reusing an existing slot (Spec §5.5, T-REAP).
-      if (shouldReapUpfront) {
-        await reapSlotProcesses(slotPath, {
-          processReaper: options.processReaper,
-          signal: options.signal,
-        }).catch(() => {});
-      }
+      await this.clearSlotCopies(storeInfo.repoDir, doc, slotId, options);
 
       // Mirror source repo's local line-ending config (`core.autocrlf`, `core.eol`) read-only
       // into the slot so Windows checkouts match S even when system `/etc/gitconfig` differs.
@@ -265,10 +311,7 @@ export class SlotPool {
           lastError = error;
           if (options.signal?.aborted) throw error;
           if (attempt === 0) {
-            await reapSlotProcesses(slotPath, {
-              processReaper: options.processReaper,
-              signal: options.signal,
-            }).catch(() => {});
+            await confirmSlotCleanup(slotPath, options);
             await new Promise((r) => { setTimeout(r, 100); });
           }
         }
@@ -281,10 +324,7 @@ export class SlotPool {
       await this.writeDocument(storeInfo.repoDir, doc);
 
       try {
-        await reapSlotProcesses(slotPath, {
-          processReaper: options.processReaper,
-          signal: options.signal,
-        }).catch(() => {});
+        await confirmSlotCleanup(slotPath, options);
         await provisionSlotDirectory(storeInfo.storePath, slotPath, { signal: options.signal });
         await syncSlotLineEndingConfig(storeInfo.sourcePath, slotPath, { signal: options.signal });
         await checkoutAndClean(slotPath, baseCommit, { signal: options.signal });
@@ -313,7 +353,7 @@ export class SlotPool {
       await this.writeDocument(storeInfo.repoDir, doc);
 
       return { slotGeneration: entry.slotGeneration, rebuilt: true };
-    });
+    }));
   }
 
   /**
@@ -325,7 +365,8 @@ export class SlotPool {
    * @returns {Promise<object>} updated slot record.
    */
   async rebuildSlot(storeInfo, slotId = 'slot-1', options = {}) {
-    return await this.serialize(storeInfo.repoDir, async () => {
+    if (!/^slot-\d+$/u.test(slotId)) throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'invalid slot id');
+    return this.serialize(storeInfo.repoDir, () => this.withPaths([join(storeInfo.repoDir, slotId)], async () => {
       const doc = await this.readDocument(storeInfo.repoDir, storeInfo);
       const slotPath = join(storeInfo.repoDir, slotId);
       const prev = doc.slots[slotId] ?? {
@@ -347,10 +388,7 @@ export class SlotPool {
       await this.writeDocument(storeInfo.repoDir, doc);
 
       try {
-        await reapSlotProcesses(slotPath, {
-          processReaper: options.processReaper,
-          signal: options.signal,
-        }).catch(() => {});
+        if (prev.state !== 'absent' || prev.lastCarriedPaths?.length) await confirmSlotCleanup(slotPath, options);
         await provisionSlotDirectory(storeInfo.storePath, slotPath, { signal: options.signal });
       } catch (error) {
         prev.state = 'broken';
@@ -375,7 +413,7 @@ export class SlotPool {
       doc.slots[slotId] = next;
       await this.writeDocument(storeInfo.repoDir, doc);
       return structuredClone(next);
-    });
+    }));
   }
 
   /**
@@ -395,6 +433,60 @@ export class SlotPool {
     });
   }
 
+  // Called inside the repository queue. Never let checkout or recursive
+  // self-healing run after a failed cleanup in the same reset.
+  async clearSlotCopies(repoDir, doc, slotId, resetOptions = null) {
+    const entry = doc.slots[slotId];
+    const slotPath = join(repoDir, slotId);
+    const paths = entry.lastCarriedPaths ?? [];
+    const shouldReap = resetOptions && (entry.lastSealedTaskId != null || paths.length > 0
+      || resetOptions.forceReap === true || typeof resetOptions.processReaper === 'function');
+    entry.lastSealedTaskId = null;
+    try {
+      if (!/^slot-\d+$/u.test(slotId) || !(await lstat(slotPath)).isDirectory() || !Array.isArray(paths)) {
+        throw new Error('invalid slot or carry metadata');
+      }
+      if (shouldReap) {
+        await confirmSlotCleanup(slotPath, resetOptions);
+      }
+      const root = await realpath(repoDir);
+      for (const path of paths) {
+        resetOptions?.signal?.throwIfAborted();
+        if (typeof path !== 'string' || path.includes('\\') || (process.platform === 'win32' && path.includes(':'))
+          || path.split('/').some((p) => p.toLowerCase() === '.git')) {
+          throw new Error('invalid carry path');
+        }
+        // Include the slot itself in the ancestor walk, even if it changed
+        // after the process sweep. Only unlink a verified regular file.
+        const relative = slotId + '/' + path;
+        const check = await inspectPathSafely(root, relative, { requireDirectoryAncestors: true });
+        if (!check.safe || (!check.missing && !check.leafStat?.isFile())) {
+          throw new Error(check.reason ?? 'carry target is not a regular file');
+        }
+        if (!check.missing) await unlink(join(root, relative));
+      }
+      entry.lastCarriedPaths = [];
+    } catch (error) {
+      entry.state = 'broken';
+      entry.leasedBy = null;
+      entry.updatedAt = Date.now();
+      await this.writeDocument(repoDir, doc);
+      throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'cannot safely clean isolated slot', {
+        slotId, reason: 'carry-cleanup-failed', cause: error.message,
+      });
+    }
+    entry.updatedAt = Date.now();
+    await this.writeDocument(repoDir, doc);
+  }
+
+  async rollbackCarryCopy(repoDir, slotId) {
+    return await this.serialize(repoDir, async () => {
+      const doc = await this.readDocument(repoDir);
+      // No worker or setup command has started yet.
+      await this.clearSlotCopies(repoDir, doc, slotId);
+    });
+  }
+
   /**
    * Persist `lastCarriedPaths` on a slot so the next reset explicitly deletes
    * previous carried copies (which `git clean -fd` without `-x` would otherwise keep).
@@ -406,8 +498,10 @@ export class SlotPool {
     return await this.serialize(repoDir, async () => {
       const doc = await this.readDocument(repoDir);
       const entry = doc.slots[slotId];
-      if (!entry) return;
-      entry.lastCarriedPaths = Array.isArray(carriedPaths) ? [...carriedPaths] : [];
+      if (entry?.state !== 'leased') {
+        throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'cannot record carry paths without a lease', { slotId });
+      }
+      entry.lastCarriedPaths = [...carriedPaths];
       entry.updatedAt = Date.now();
       await this.writeDocument(repoDir, doc);
     });
@@ -438,12 +532,33 @@ export class SlotPool {
    * @param {string} ownerId - taskId or runId.
    * @returns {Promise<boolean>} true when released.
    */
+  async confirmAdmission(repoDir, slotId) {
+    await this.serialize(repoDir, async () => {
+      const doc = await this.readDocument(repoDir);
+      const slot = doc.slots[slotId];
+      if (!slot || slot.state !== 'leased' || slot.stopUnconfirmed) throw new WorkspaceError(LOCK_CODES.busy, 'slot was not safely admitted');
+      delete slot.preparingPid;
+      await this.writeDocument(repoDir, doc);
+    });
+  }
+
+  async markStopUnconfirmed(repoDir, slotId) {
+    await this.serialize(repoDir, async () => {
+      const doc = await this.readDocument(repoDir);
+      if (doc.slots[slotId]?.state !== 'leased') return;
+      doc.slots[slotId].stopUnconfirmed = true;
+      await this.writeDocument(repoDir, doc);
+    });
+  }
+
   async releaseSlot(repoDir, slotId, ownerId) {
     return await this.serialize(repoDir, async () => {
       const doc = await this.readDocument(repoDir);
       const entry = doc.slots[slotId];
       if (!entry || entry.leasedBy !== ownerId) return false;
       entry.leasedBy = null;
+      delete entry.stopUnconfirmed;
+      delete entry.preparingPid;
       if (entry.state === 'leased') entry.state = 'idle';
       entry.updatedAt = Date.now();
       await this.writeDocument(repoDir, doc);
@@ -528,6 +643,10 @@ export class SlotPool {
         const slotPath = entry.slotPath ?? join(repoDir, slotId);
         const valid = await slotDirValid(slotPath);
 
+        if (entry.stopUnconfirmed) {
+          retained.push(slotId);
+          continue;
+        }
         let matchedPendingTask = null;
         for (const [taskId, taskRow] of pendingByTask.entries()) {
           const p = taskRow?.placement;
@@ -671,12 +790,12 @@ function pathMatchesSlot(text, slotNorm) {
 
 /**
  * Layer 3 residual process reaper for an isolated slot directory (Spec §5.5, E19, T-REAP).
- * Terminates background processes whose executable path lies inside `slotPath` or whose
- * command line references `slotPath`, while strictly protecting the current process and its
- * ancestor chain. Never throws.
+ * Unowned matches block reuse. Only directly observed Worker child handles
+ * are eligible for shutdown. Descendants and processes from prior sessions
+ * without matching handles require operator intervention.
  * @param {string} slotPath - canonical isolated slot directory.
  * @param {object} [options] - `{ processReaper, signal }`.
- * @returns {Promise<{ matchedPids: number[], terminatedPids: number[] }>}
+ * @returns {Promise<{ matchedPids: number[], terminatedPids: number[], incomplete?: boolean }>}
  */
 export async function reapSlotProcesses(slotPath, options = {}) {
   if (typeof slotPath !== 'string' || slotPath.trim() === '') {
@@ -688,6 +807,7 @@ export async function reapSlotProcesses(slotPath, options = {}) {
       ? {
         matchedPids: Array.isArray(custom.matchedPids) ? custom.matchedPids : [],
         terminatedPids: Array.isArray(custom.terminatedPids) ? custom.terminatedPids : [],
+        ...(custom.incomplete ? { incomplete: true } : {}),
       }
       : { matchedPids: [], terminatedPids: [] };
   }
@@ -711,12 +831,12 @@ export async function reapSlotProcesses(slotPath, options = {}) {
         4000,
         options.signal,
       );
-      if (res.code !== 0 || !res.stdout.trim()) return { matchedPids, terminatedPids };
+      if (res.code !== 0 || !res.stdout.trim()) return { matchedPids, terminatedPids, incomplete: true };
       let parsed;
       try {
         parsed = JSON.parse(res.stdout);
       } catch {
-        return { matchedPids, terminatedPids };
+        return { matchedPids, terminatedPids, incomplete: true };
       }
       const list = Array.isArray(parsed) ? parsed : [parsed];
       const rows = list
@@ -735,22 +855,9 @@ export async function reapSlotProcesses(slotPath, options = {}) {
           matchedPids.push(row.pid);
         }
       }
-      for (const pid of matchedPids) {
-        const killRes = await runCommandWithTimeout('taskkill.exe', ['/PID', String(pid), '/T', '/F'], 3000, options.signal);
-        if (killRes.code === 0) {
-          terminatedPids.push(pid);
-        } else {
-          try {
-            process.kill(pid, 'SIGKILL');
-            terminatedPids.push(pid);
-          } catch {
-            // Process may have exited already.
-          }
-        }
-      }
     } else {
       const res = await runCommandWithTimeout('ps', ['-eo', 'pid=,ppid=,args='], 3000, options.signal);
-      if (res.code !== 0 || !res.stdout.trim()) return { matchedPids, terminatedPids };
+      if (res.code !== 0 || !res.stdout.trim()) return { matchedPids, terminatedPids, incomplete: true };
       const rows = [];
       for (const line of res.stdout.split(/\r?\n/u)) {
         const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/u.exec(line);
@@ -764,23 +871,19 @@ export async function reapSlotProcesses(slotPath, options = {}) {
           matchedPids.push(row.pid);
         }
       }
-      for (const pid of matchedPids) {
-        try {
-          process.kill(pid, 'SIGTERM');
-        } catch {
-          continue;
-        }
-        await new Promise((r) => { setTimeout(r, 100); });
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          // Exited cleanly on SIGTERM.
-        }
+    }
+    for (const [child, owner] of children) {
+      if (owner.slot !== resolvedSlot || child.exitCode !== null || child.signalCode !== null) continue;
+      const pid = child.pid;
+      if (!matchedPids.includes(pid)) matchedPids.push(pid);
+      const exited = new Promise((done) => child.once('exit', () => done(true)));
+      if (!child.kill('SIGTERM')) continue;
+      if (await Promise.race([exited, new Promise((done) => setTimeout(done, 1500, false).unref())])) {
         terminatedPids.push(pid);
       }
     }
   } catch {
-    // Best-effort sweep; Layer 4 rebuild handles any remaining locked handles.
+    return { matchedPids, terminatedPids, incomplete: true };
   }
   return { matchedPids, terminatedPids };
 }

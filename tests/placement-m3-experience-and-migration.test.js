@@ -8,7 +8,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import {
@@ -17,7 +17,11 @@ import {
   WORKSPACE_WRITE_SANDBOX_MODE,
   defaultSettings,
 } from '../src/config/defaults.js';
-import { SettingsService, resolveWorkerIsolation } from '../src/config/settings.js';
+import { SettingsService, resolveEffectiveConfig, resolveWorkerIsolation } from '../src/config/settings.js';
+import { preflightWorkspace } from '../src/workspace/preflight.js';
+import { IsolatedPlacement } from '../src/workspace/placement/isolated.js';
+import { SlotPool } from '../src/workspace/placement/slots.js';
+import { ensureStore } from '../src/workspace/placement/store.js';
 import { validateSettings } from '../src/config/validate.js';
 import { JOB_CODES, TASK_STATES } from '../src/jobs/engine.js';
 import {
@@ -29,6 +33,7 @@ import {
   ISOLATION_LABELS,
   defaultDraft,
   precheckDraft,
+  previewEffective,
   taskProgress,
 } from '../src/client/api.js';
 
@@ -207,6 +212,77 @@ test('T-CARRY: carryPaths validates sensitive opt-in, excludes B/O/T, detects ed
   } finally {
     await h.close();
   }
+});
+
+test('T-CARRY-RESET: reap before cleanup, preserve junction targets and replacement directories', async (t) => {
+  const root = await makeTempDir('tb-carry-reset-');
+  t.after(() => cleanupDirs(root));
+  const { repoPath } = await initRealRepo(join(root, 'repo'), { '.gitignore': 'local/\n' });
+  const path = 'local/preferences.txt';
+  await writeRepoFile(repoPath, path, 'source sentinel');
+  const pool = new SlotPool();
+  const placement = new IsolatedPlacement({
+    slotPool: pool,
+    placementOptions: { slotRoot: join(root, 'slots'), carryPaths: [path] },
+  });
+  for (const kind of ['junction', 'directory', 'still-running']) {
+    const { storeInfo, executionPath, facts } = await placement.prepare({ taskId: kind, sourcePath: repoPath });
+    const target = join(executionPath, path);
+    let reaped = false;
+    const processReaper = async () => {
+      assert.equal(await readFile(target, 'utf8'), 'source sentinel');
+      reaped = true;
+      if (kind === 'junction') {
+        await rename(join(executionPath, 'local'), join(executionPath, 'old'));
+        await symlink(join(repoPath, 'local'), join(executionPath, 'local'), process.platform === 'win32' ? 'junction' : 'dir');
+      } else if (kind === 'directory') {
+        await rename(target, target + '.old');
+        await writeRepoFile(target, 'keep.txt', 'directory sentinel');
+      } else {
+        return { matchedPids: [123], terminatedPids: [] };
+      }
+    };
+    await assert.rejects(
+      pool.resetSlotToCommit(storeInfo, facts.slotId, facts.base, { processReaper }),
+      (err) => err.code === PLACEMENT_CODES.slotUnavailable && err.details.reason === 'carry-cleanup-failed',
+    );
+    assert.equal(reaped, true);
+    const entry = await pool.getSlot(storeInfo.repoDir, facts.slotId);
+    assert.equal(entry.state, 'broken');
+    assert.deepEqual(entry.lastCarriedPaths, [path]);
+    assert.equal(await readFile(join(repoPath, path), 'utf8'), 'source sentinel');
+    if (kind === 'directory') assert.equal(await readFile(join(target, 'keep.txt'), 'utf8'), 'directory sentinel');
+    if (kind === 'still-running') {
+      await assert.rejects(pool.leaseSlot(storeInfo, 'next', { processReaper }), /cleanup unconfirmed/u);
+      assert.equal(await readFile(target, 'utf8'), 'source sentinel');
+    }
+  }
+});
+
+test('T-CARRY-PARTIAL: journal before writing and undo ignored files when a later copy fails', async (t) => {
+  const root = await makeTempDir('tb-carry-partial-');
+  t.after(() => cleanupDirs(root));
+  const { repoPath } = await initRealRepo(join(root, 'repo'), { '.gitignore': 'local/\n' });
+  const slotRoot = join(root, 'slots');
+  const store = await ensureStore(repoPath, { configuredSlotRoot: slotRoot });
+  await writeRepoFile(repoPath, 'local/one', 'private');
+  await mkdir(join(repoPath, 'local', 'two'));
+  const pool = new SlotPool();
+  const placement = new IsolatedPlacement({
+    slotPool: pool, placementOptions: { slotRoot, carryPaths: ['local/one', 'local/two'] },
+  });
+  const rollback = t.mock.method(pool, 'rollbackCarryCopy', async (repoDir, slotId) => {
+    const entry = await pool.getSlot(repoDir, slotId);
+    assert.deepEqual(entry.lastCarriedPaths, ['local/one']);
+    assert.equal(await readFile(join(entry.slotPath, 'local/one'), 'utf8'), 'private');
+    await SlotPool.prototype.rollbackCarryCopy.call(pool, repoDir, slotId);
+  });
+  await assert.rejects(placement.prepare({ taskId: 'partial', sourcePath: repoPath }), /regular file/u);
+  assert.equal(rollback.mock.callCount(), 1);
+  const entry = await pool.getSlot(store.repoDir, 'slot-1');
+  assert.equal(entry.state, 'idle');
+  assert.deepEqual(entry.lastCarriedPaths, []);
+  await assert.rejects(stat(join(entry.slotPath, 'local/one')), { code: 'ENOENT' });
 });
 
 test('D3 env setup: auto-injects prompt on first run, lockfile change, and slot rebuild; runs setupCommand when configured', async () => {
@@ -422,6 +498,49 @@ test('reverifyOnSourceDrift: verifies merged tree M when S drifted, rejecting fa
   }
 });
 
+test('T-MIGRATE-WORKER: legacy project Worker defaults never override the isolation selector', async () => {
+  const h = await createRealEngineHarness({ files: { 'f.txt': 'source\n' }, onFollowup: async () => 'ok' });
+  const data = await makeTempDir('tb-project-worker-');
+  try {
+    const projectPath = h.repoPath;
+    const legacy = validSettings({ execution: { sandboxMode: FULL_WORKER_SANDBOX_MODE } });
+    // A 1.9.7 Worker-only project override had this field even with no project mode selector.
+    const worker = { ...legacy.worker, reasoningEffort: 'low', isolation: 'shared' };
+    legacy.projectOverrides = { [projectPath]: { worker } };
+    await writeFile(join(data, 'settings.json'), JSON.stringify(legacy));
+    const service = new SettingsService(data);
+    const migrated = await service.read();
+    const assertMode = async (snapshot, mode) => {
+      assert.equal(resolveWorkerIsolation(snapshot, projectPath), mode);
+      assert.equal(resolveEffectiveConfig(snapshot, { projectPath }).worker.isolation, mode);
+      assert.equal(previewEffective(snapshot, projectPath).worker.isolation, mode);
+      assert.equal((await preflightWorkspace({ settings: snapshot }, { workspacePath: projectPath })).isolation, mode);
+    };
+    const block = Object.values(migrated.projectOverrides)[0];
+    assert.equal(block.worker.reasoningEffort, 'low');
+    assert.equal(Object.hasOwn(block.worker, 'isolation'), false);
+    assert.equal(Object.hasOwn(block, 'isolation'), false);
+    await assertMode(migrated, 'isolated');
+    await assertMode({ ...migrated, projectOverrides: legacy.projectOverrides }, 'isolated');
+    await assertMode(await new SettingsService(data).read(), 'isolated');
+    h.engine.settings = service;
+    const job = await h.engine.start({ workspacePath: projectPath, prompt: 'inspect the slot' });
+    const result = await h.waitForSettled(job.taskId);
+    assert.equal(result.isolation, 'isolated');
+    assert.notEqual(result.executionWorkspacePath, projectPath);
+    await service.applyIsolationMigrationAction('revert-shared');
+    await assertMode(await new SettingsService(data).read(), 'shared');
+    const freshWorker = { ...worker };
+    delete freshWorker.isolation;
+    await assertMode(await service.setProjectOverride(projectPath, { worker: freshWorker }), 'shared');
+    await assertMode(await service.setProjectOverride(projectPath, { worker, isolation: 'isolated' }), 'isolated');
+    await assertMode(await service.setProjectOverride(projectPath, { worker, isolation: 'shared' }), 'shared');
+  } finally {
+    await h.close();
+    await cleanupDirs(data);
+  }
+});
+
 test('D7 upgrade migration: switches unrestricted 1.9.6 shared once with banner & notice, preserves workspace-write ceilings without escalation', async () => {
   const root = await makeTempDir('tb-m3-d7-');
   try {
@@ -438,7 +557,7 @@ test('D7 upgrade migration: switches unrestricted 1.9.6 shared once with banner 
       worker: { isolation: 'shared' },
       execution: { sandboxMode: FULL_WORKER_SANDBOX_MODE },
       projectOverrides: {
-        [repoRestricted]: { sandboxMode: WORKSPACE_WRITE_SANDBOX_MODE },
+        [repoRestricted]: { sandboxMode: WORKSPACE_WRITE_SANDBOX_MODE, worker: validSettings().worker },
       },
     });
     // Strip 2.0 fields to simulate a genuine 1.9.6 settings.json on disk.
@@ -509,9 +628,10 @@ test('D7 upgrade migration: switches unrestricted 1.9.6 shared once with banner 
     await writeFile(join(dataB, 'settings.json'), JSON.stringify({
       ...base196,
       execution: { ...base196.execution, sandboxMode: WORKSPACE_WRITE_SANDBOX_MODE },
-      projectOverrides: {},
+      projectOverrides: { [repoOpen]: { worker: validSettings().worker } },
     }, null, 2));
     const migratedB = await new SettingsService(dataB).read();
+    assert.equal(resolveWorkerIsolation(migratedB, repoOpen), 'shared');
     assert.equal(migratedB.worker.isolation, 'shared');
     assert.equal(migratedB.execution.sandboxMode, WORKSPACE_WRITE_SANDBOX_MODE);
     assert.equal(migratedB.isolationMigration.outcome, 'kept-shared-restricted');

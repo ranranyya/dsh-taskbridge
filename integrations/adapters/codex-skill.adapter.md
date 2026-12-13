@@ -80,19 +80,20 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
 
 ## LOCAL VERIFICATION
 Read the reference before moving leftover task-created scratch files and running `reverify`.
-After `ready`, call `tools.mcp__dsh_delegate__delegate_result({ taskId, compact: true, includeDiff: false })` once
-(paginate omitted notes/summaries only if needed), verify `!res.isError`, `data.ok === true`, and
-match the task/checkout receipt to the authorized source and submission/wait receipts. Inspect the
-relevant changed code and use the registered check receipts when they cover the requested checks
-and their snapshot matches `diff.candidate.digest`. If valid evidence is missing, run the necessary
-checks once in `executionWorkspacePath` with bounded output.
+After `ready`, match the authorized source, task ID and isolation. Verify `!res.isError` and `data.ok === true`.
+For `shared`, call `tools.mcp__dsh_delegate__delegate_result({ taskId, compact: true, includeDiff: false })`
+once, inspect the checkout and run missing checks once in the confirmed `executionWorkspacePath`.
+For `isolated`, call `delegate_result({ taskId, includeDiff: true })`. Review the immutable Store
+`base..T` or managed `B₀..T_N` diff. Never inspect or test a reusable slot as evidence.
+Match registered checks to `diff.candidate.digest` and commit. If evidence is missing or truncated,
+obtain the full sealed material or a protected candidate checkout, otherwise withhold acceptance.
 
 Then record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`,
 `receiptOnly: true`), passing `candidate: diff.candidate.digest` when accepting a reverified
 delivery. Confirm `reviewPersistence.state === "saved"` (`reviewPersistence.durable === true`;
-report honestly if `saving`/`timed-out`, retry if `failed`). Verified edits already live directly in
-the shared workspace (`sourcePath`) without committing; report `executionWorkspacePath` and the saved
-review receipt.
+report honestly if `saving`/`timed-out`, retry if `failed`). Shared edits are in place without committing.
+For isolated delivery also require `promotion.applied === true` before reporting success or proceeding.
+Only resume a conflict with `resumable: true`. Preserve user files on `needs-attention`.
 
 ```js
 text(await tools.mcp__dsh_delegate__delegate_review({ taskId, decision, note, receiptOnly: true }));

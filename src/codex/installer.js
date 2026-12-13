@@ -568,6 +568,12 @@ export const KNOWN_SKILL_TEMPLATES = [
   // Published 1.9.5 native Codex skill, in LF and CRLF.
   { version: '1.9.5', sha256: '784fd11f8bf5abd75f259879fa0d0baf08448c9b9acf6a6f6857b6eb11e31c45' },
   { version: '1.9.5', sha256: '45e6f62dfbeec622ce07bf356a7262673332a6b85835f0e43b376bc9f5e3fdb9' },
+  // Published 1.9.6 native Codex skill, in LF and CRLF.
+  { version: '1.9.6', sha256: 'f28e42307c1748dd0c35b4c2a2726092ff7d484ee96543e232161021a7668098' },
+  { version: '1.9.6', sha256: '9b6650c2ff88123b349cd251e779dac30cc876c03f015bf14dc24240304c9474' },
+  // Published 1.9.7 native Codex skill, in LF and CRLF.
+  { version: '1.9.7', sha256: 'c5974591d31f02bb937467545439d6e7ca1cf818d3ed87ac4f18f2b41243e04b' },
+  { version: '1.9.7', sha256: 'c99db18bb591ee4b3ae3bd85ac351f0a49ad1a910c356b1073038b089e1fa2fa' },
 ];
 
 /** The version provenance comment line inside a shipped Markdown Codex skill file. */

@@ -1,5 +1,6 @@
 import { buildTaskTree } from './task-tree.js';
 import { HISTORY_CODES, HISTORY_DELETE_MAX_TASKS } from './history.js';
+import { isManagedWorkspaceTitle } from '../runtime/session-placement.js';
 
 export const MAX_CLEANUP_CHAINS = 100;
 const FINISHED = new Set(['awaiting-host-review', 'failed', 'cancelled', 'interrupted']);
@@ -255,8 +256,16 @@ function extractTaskFacts(row, sessionRow = null) {
     row?.execution?.conversation?.sessionId,
     row?.conversation?.sessionId,
   );
+  const workspaceId = firstNonEmpty(
+    sessionRow?.workspaceId,
+    row?.workspaceId,
+    row?.execution?.workspaceId,
+    row?.execution?.conversation?.workspaceId,
+    row?.conversation?.workspaceId,
+  );
   return {
     sessionId,
+    workspaceId,
     planNodeId: firstNonEmpty(row?.planNodeId),
     parentNodeId: firstNonEmpty(row?.parentNodeId),
   };
@@ -268,6 +277,233 @@ function resolveController(serviceOrAccessor) {
     return serviceOrAccessor.current ?? null;
   }
   return serviceOrAccessor;
+}
+
+const HOST_WORKSPACE_SNAPSHOT_TIMEOUT_MS = 2000;
+
+function toStringSet(value) {
+  const out = new Set();
+  if (Array.isArray(value) || value instanceof Set) {
+    for (const entry of value) {
+      if (typeof entry === 'string' && entry.trim() !== '') out.add(entry.trim());
+    }
+  }
+  return out;
+}
+
+function extractWorkspaceItems(value) {
+  if (Array.isArray(value)) return value;
+  if (value instanceof Map) return [...value.values()];
+  if (value !== null && typeof value === 'object') {
+    const values = Object.values(value);
+    if (values.length > 0 && values.every((entry) => entry !== null && typeof entry === 'object' && (typeof entry.workspaceId === 'string' || typeof entry.id === 'string'))) {
+      return values;
+    }
+  }
+  return null;
+}
+
+function normalizeHostWorkspaceSnapshot(raw) {
+  if (raw === null || raw === undefined || typeof raw !== 'object') return null;
+  const containers = [raw, raw.snapshot, raw.baseline, raw.state, raw.data].filter(
+    (entry) => entry !== null && entry !== undefined && typeof entry === 'object',
+  );
+  let rawItems = null;
+  let archivedSessionIds = new Set();
+  for (const box of containers) {
+    if (rawItems === null) {
+      rawItems = extractWorkspaceItems(box.items)
+        ?? extractWorkspaceItems(box.workspaces)
+        ?? (Array.isArray(box) ? box : null);
+    }
+    for (const sid of toStringSet(box.archivedSessionIds)) archivedSessionIds.add(sid);
+  }
+  if (rawItems === null) return null;
+  const items = [];
+  for (const entry of rawItems) {
+    if (entry === null || typeof entry !== 'object') continue;
+    const workspaceId = firstNonEmpty(entry.workspaceId, entry.id);
+    if (workspaceId === null) continue;
+    const title = typeof entry.title === 'string' ? entry.title : (typeof entry.name === 'string' ? entry.name : '');
+    let sessionIds = null;
+    if (Array.isArray(entry.sessionIds)) {
+      sessionIds = entry.sessionIds.filter((sid) => typeof sid === 'string' && sid.trim() !== '').map((sid) => sid.trim());
+    } else if (Array.isArray(entry.sessions)) {
+      sessionIds = [];
+      for (const session of entry.sessions) {
+        if (typeof session === 'string' && session.trim() !== '') {
+          sessionIds.push(session.trim());
+        } else if (session !== null && typeof session === 'object') {
+          const sid = firstNonEmpty(session.sessionId, session.id);
+          if (sid !== null) {
+            sessionIds.push(sid);
+            if (session.archived === true) archivedSessionIds.add(sid);
+          }
+        }
+      }
+    }
+    items.push({ workspaceId, title, sessionIds });
+  }
+  return { items, archivedSessionIds };
+}
+
+async function readFirstFollowFrame(ws) {
+  if (typeof ws?.follow !== 'function') return null;
+  const controller = new AbortController();
+  let timer = null;
+  let iterator = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve(null);
+    }, HOST_WORKSPACE_SNAPSHOT_TIMEOUT_MS);
+    timer.unref?.();
+  });
+  try {
+    let stream = null;
+    try {
+      stream = await ws.follow(controller.signal);
+    } catch {
+      try {
+        stream = await ws.follow({}, controller.signal);
+      } catch {
+        return null;
+      }
+    }
+    iterator = stream?.[Symbol.asyncIterator]?.() ?? null;
+    if (iterator === null) return normalizeHostWorkspaceSnapshot(stream) !== null ? stream : null;
+    const nextResult = await Promise.race([
+      iterator.next().catch(() => ({ done: true, value: null })),
+      timeoutPromise,
+    ]);
+    if (nextResult === null || nextResult?.done === true) return null;
+    return nextResult.value ?? null;
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    controller.abort();
+    try {
+      await iterator?.return?.();
+    } catch {
+      // Ignore cleanup errors on aborted follow stream.
+    }
+  }
+}
+
+export async function readHostWorkspaceSnapshot(deps) {
+  const ws = resolveController(deps?.workspaces);
+  if (ws === null || typeof ws !== 'object') return null;
+  if (typeof ws.list === 'function') {
+    try {
+      const normalized = normalizeHostWorkspaceSnapshot(await ws.list());
+      if (normalized !== null) return normalized;
+    } catch {
+      // Fall through to other snapshot accessors.
+    }
+  } else if (typeof ws.list?.getSnapshot === 'function') {
+    try {
+      const snap = ws.list.getSnapshot();
+      if (snap?.phase === undefined || snap.phase === 'ready') {
+        const normalized = normalizeHostWorkspaceSnapshot(snap);
+        if (normalized !== null) return normalized;
+      }
+    } catch {
+      // Fall through.
+    }
+  }
+  if (typeof ws.getSnapshot === 'function') {
+    try {
+      const normalized = normalizeHostWorkspaceSnapshot(await ws.getSnapshot());
+      if (normalized !== null) return normalized;
+    } catch {
+      // Fall through.
+    }
+  }
+  if (typeof ws.follow === 'function') {
+    const frame = await readFirstFollowFrame(ws);
+    const normalized = normalizeHostWorkspaceSnapshot(frame);
+    if (normalized !== null) return normalized;
+  }
+  return null;
+}
+
+export async function tryDeleteHostWorkspace(deps, workspaceId) {
+  if (typeof workspaceId !== 'string' || workspaceId.trim() === '') return false;
+  const id = workspaceId.trim();
+  const ws = resolveController(deps?.workspaces);
+  if (ws === null || typeof ws !== 'object') return false;
+  const attempts = [
+    () => (typeof ws.delete === 'function' ? ws.delete({ workspaceId: id }) : undefined),
+    () => (typeof ws.delete === 'function' ? ws.delete(id) : undefined),
+    () => (typeof ws.deleteWorkspace === 'function' ? ws.deleteWorkspace({ workspaceId: id }) : undefined),
+    () => (typeof ws.deleteWorkspace === 'function' ? ws.deleteWorkspace(id) : undefined),
+    () => (typeof ws.removeWorkspace === 'function' ? ws.removeWorkspace({ workspaceId: id }) : undefined),
+    () => (typeof ws.removeWorkspace === 'function' ? ws.removeWorkspace(id) : undefined),
+  ];
+  for (const attempt of attempts) {
+    try {
+      const result = attempt();
+      if (result === undefined) continue;
+      await result;
+      return true;
+    } catch {
+      // Try next supported signature or degrade safely.
+    }
+  }
+  return false;
+}
+
+export async function cleanupEmptyDispatchedWorkspaces(deps, {
+  candidateWorkspaceIds = [],
+  activeWorkspaceIds = new Set(),
+  archivedSessionIds = [],
+  sweepOwnedEmpty = false,
+} = {}) {
+  const snapshot = await readHostWorkspaceSnapshot(deps);
+  if (snapshot === null) {
+    // Fail closed: never unregister a DSH Workspace without live proof it is managed and empty.
+    return { removedWorkspaceIds: [], snapshotRead: false };
+  }
+  const byId = new Map(snapshot.items.map((item) => [item.workspaceId, item]));
+  const archivedSessions = new Set(snapshot.archivedSessionIds);
+  for (const sid of archivedSessionIds) {
+    if (typeof sid === 'string' && sid.trim() !== '') archivedSessions.add(sid.trim());
+  }
+
+  const orderedCandidates = [];
+  const seen = new Set();
+  for (const wid of candidateWorkspaceIds) {
+    if (typeof wid === 'string' && wid.trim() !== '' && !seen.has(wid.trim())) {
+      seen.add(wid.trim());
+      orderedCandidates.push(wid.trim());
+    }
+  }
+  if (sweepOwnedEmpty) {
+    for (const item of snapshot.items) {
+      if (isManagedWorkspaceTitle(item.title) && !seen.has(item.workspaceId)) {
+        seen.add(item.workspaceId);
+        orderedCandidates.push(item.workspaceId);
+      }
+    }
+  }
+
+  const removedWorkspaceIds = [];
+  for (const workspaceId of orderedCandidates) {
+    if (activeWorkspaceIds.has(workspaceId)) continue;
+    const item = byId.get(workspaceId);
+    if (item === undefined) continue;
+    // Gate 1: Only TaskBridge-created Workspace groups may ever be unregistered.
+    if (!isManagedWorkspaceTitle(item.title)) continue;
+    // Gate 2: Live session membership must be known and contain zero unarchived sessions.
+    if (!Array.isArray(item.sessionIds)) continue;
+    const hasActiveSession = item.sessionIds.some((sid) => !archivedSessions.has(sid));
+    if (hasActiveSession) continue;
+    if (await tryDeleteHostWorkspace(deps, workspaceId)) {
+      removedWorkspaceIds.push(workspaceId);
+    }
+  }
+  return { removedWorkspaceIds, snapshotRead: true };
 }
 
 export async function tryArchiveHostSession(deps, sessionId) {
@@ -299,11 +535,15 @@ export async function tryArchiveHostSession(deps, sessionId) {
 
 function collectReservedContinuationRefs(rows, knownRowsById, sessionByTask, engine) {
   const sessionIds = [];
+  const workspaceIds = [];
   const upstreamTaskIds = new Set();
   if (typeof engine?.reservedContinuationRefsForCleanup === 'function') {
     const refs = engine.reservedContinuationRefsForCleanup();
     for (const id of Array.isArray(refs?.sessionIds) ? refs.sessionIds : []) {
       if (typeof id === 'string' && id.trim() !== '') sessionIds.push(id.trim());
+    }
+    for (const id of Array.isArray(refs?.workspaceIds) ? refs.workspaceIds : []) {
+      if (typeof id === 'string' && id.trim() !== '') workspaceIds.push(id.trim());
     }
   }
   for (const row of rows) {
@@ -313,8 +553,9 @@ function collectReservedContinuationRefs(rows, knownRowsById, sessionByTask, eng
     upstreamTaskIds.add(contId);
     const upstreamFacts = extractTaskFacts(knownRowsById.get(contId) ?? null, sessionByTask.get(contId) ?? null);
     if (upstreamFacts.sessionId !== null) sessionIds.push(upstreamFacts.sessionId);
+    if (upstreamFacts.workspaceId !== null) workspaceIds.push(upstreamFacts.workspaceId);
   }
-  return { sessionIds, upstreamTaskIds };
+  return { sessionIds, workspaceIds, upstreamTaskIds };
 }
 
 async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows, remainingRows, plans }) {
@@ -335,12 +576,15 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
   );
 
   const activeSessionIds = new Set();
+  const activeWorkspaceIds = new Set();
   for (const row of remainingRows) {
     const facts = extractTaskFacts(row, sessionByTask.get(row.taskId));
     if (facts.sessionId !== null) activeSessionIds.add(facts.sessionId);
+    if (facts.workspaceId !== null) activeWorkspaceIds.add(facts.workspaceId);
   }
   const reservedLinked = collectReservedContinuationRefs(remainingRows, knownRowsById, sessionByTask, deps?.engine);
   for (const sid of reservedLinked.sessionIds) activeSessionIds.add(sid);
+  for (const wid of reservedLinked.workspaceIds) activeWorkspaceIds.add(wid);
 
   const deletedFacts = deletedTaskIds.map((taskId) => {
     const row = deletedRows.find((item) => item?.taskId === taskId) ?? { taskId };
@@ -348,14 +592,33 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
   });
 
   const archivedSessionIds = [];
+  const serverArchivedSessionIds = [];
   const archivedSet = new Set();
+  const candidateWorkspaceIds = [];
+  const candidateWorkspaceSet = new Set();
+  let removedWorkspaceIds = [];
   if (options.archiveSessions) {
     for (const facts of deletedFacts) {
       if (facts.sessionId !== null && !activeSessionIds.has(facts.sessionId) && !archivedSet.has(facts.sessionId)) {
         archivedSet.add(facts.sessionId);
         archivedSessionIds.push(facts.sessionId);
-        await tryArchiveHostSession(deps, facts.sessionId);
+        if (await tryArchiveHostSession(deps, facts.sessionId)) {
+          serverArchivedSessionIds.push(facts.sessionId);
+        }
       }
+      if (facts.workspaceId !== null && !activeWorkspaceIds.has(facts.workspaceId) && !candidateWorkspaceSet.has(facts.workspaceId)) {
+        candidateWorkspaceSet.add(facts.workspaceId);
+        candidateWorkspaceIds.push(facts.workspaceId);
+      }
+    }
+    if (candidateWorkspaceIds.length > 0) {
+      const wsCleanup = await cleanupEmptyDispatchedWorkspaces(deps, {
+        candidateWorkspaceIds,
+        activeWorkspaceIds,
+        archivedSessionIds: serverArchivedSessionIds,
+        sweepOwnedEmpty: false,
+      });
+      removedWorkspaceIds = wsCleanup.removedWorkspaceIds;
     }
     if (typeof deps?.sessionStore?.forgetMany === 'function') {
       await deps.sessionStore.forgetMany(deletedSet).catch(() => []);
@@ -386,7 +649,9 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
 
   return {
     archivedSessionIds,
+    removedWorkspaceIds,
     removedPlanNodeIds,
+    ...(candidateWorkspaceIds.length > 0 ? { candidateWorkspaceIds } : {}),
   };
 }
 
@@ -440,6 +705,7 @@ export async function runOrphanCleanup(deps, body) {
   const sessionByTask = new Map(sessionRows.map((row) => [row.taskId, row]));
 
   const activeSessionIds = new Set();
+  const activeWorkspaceIds = new Set();
   const knownRowsById = new Map(
     allExisting
       .filter((row) => typeof row?.taskId === 'string' && row.taskId !== '')
@@ -448,9 +714,11 @@ export async function runOrphanCleanup(deps, body) {
   for (const row of allExisting) {
     const facts = extractTaskFacts(row, sessionByTask.get(row.taskId));
     if (facts.sessionId !== null) activeSessionIds.add(facts.sessionId);
+    if (facts.workspaceId !== null) activeWorkspaceIds.add(facts.workspaceId);
   }
   const reservedOrphan = collectReservedContinuationRefs(allExisting, knownRowsById, sessionByTask, deps?.engine);
   for (const sid of reservedOrphan.sessionIds) activeSessionIds.add(sid);
+  for (const wid of reservedOrphan.workspaceIds) activeWorkspaceIds.add(wid);
 
   const orphanRows = sessionRows.filter(
     (row) => typeof row?.taskId === 'string' && !existingTaskIds.has(row.taskId) && !reservedOrphan.upstreamTaskIds.has(row.taskId),
@@ -458,7 +726,10 @@ export async function runOrphanCleanup(deps, body) {
   const orphanTaskIds = orphanRows.map((row) => row.taskId);
 
   const archivedSessionIds = [];
+  const serverArchivedSessionIds = [];
   const archivedSet = new Set();
+  const candidateWorkspaceIds = [];
+  const candidateWorkspaceSet = new Set();
 
   for (const row of orphanRows) {
     const facts = extractTaskFacts(null, row);
@@ -466,9 +737,26 @@ export async function runOrphanCleanup(deps, body) {
       if (!activeSessionIds.has(facts.sessionId) && !archivedSet.has(facts.sessionId)) {
         archivedSet.add(facts.sessionId);
         archivedSessionIds.push(facts.sessionId);
-        await tryArchiveHostSession(deps, facts.sessionId);
+        if (await tryArchiveHostSession(deps, facts.sessionId)) {
+          serverArchivedSessionIds.push(facts.sessionId);
+        }
       }
     }
+    if (options.archiveSessions && facts.workspaceId !== null && !activeWorkspaceIds.has(facts.workspaceId) && !candidateWorkspaceSet.has(facts.workspaceId)) {
+      candidateWorkspaceSet.add(facts.workspaceId);
+      candidateWorkspaceIds.push(facts.workspaceId);
+    }
+  }
+
+  let removedWorkspaceIds = [];
+  if (options.archiveSessions) {
+    const wsCleanup = await cleanupEmptyDispatchedWorkspaces(deps, {
+      candidateWorkspaceIds,
+      activeWorkspaceIds,
+      archivedSessionIds: serverArchivedSessionIds,
+      sweepOwnedEmpty: true,
+    });
+    removedWorkspaceIds = wsCleanup.removedWorkspaceIds;
   }
 
   if (options.archiveSessions && orphanTaskIds.length > 0) {
@@ -485,6 +773,9 @@ export async function runOrphanCleanup(deps, body) {
     orphanSessionsForgotten: options.archiveSessions ? orphanTaskIds.length : 0,
     cleaned: {
       archivedSessionIds,
+      removedWorkspaceIds,
+      ...(options.archiveSessions ? { sweepOwnedEmpty: true, activeWorkspaceIds: [...activeWorkspaceIds] } : {}),
+      ...(candidateWorkspaceIds.length > 0 ? { candidateWorkspaceIds } : {}),
     },
     retained: {
       sourceFiles: true,

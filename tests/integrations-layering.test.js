@@ -70,7 +70,9 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   assert.match(agy, /条款外重大风险按角色区分处理/u);
   assert.match(agy, /记为非阻塞备注直接 `accepted`/u);
   assert.match(agy, /snapshot.+diff\.candidate\.digest.+覆盖指定检查/u);
-  assert.match(agy, /仅在缺少有效凭证时，才在执行工作区补跑/u);
+  assert.match(agy, /禁止用执行目录读取或测试旧候选/u);
+  assert.match(agy, /promotion\.applied === true/u);
+  assert.match(agy, /仅共享模式缺少有效凭证时，在核实归属的执行工作区补跑/u);
 
   // Security & persistence redlines (R1, R2, R3)
   assert.match(codex, /through the dsh-delegate MCP server \(delegate_\* tools\)/u);
@@ -154,13 +156,15 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
   const localVerifySection = entry.split('## LOCAL VERIFICATION')[1].replace(/\s+/gu, ' ');
   assert.match(
     localVerifySection,
-    /Verified edits already live directly in the shared workspace \(`sourcePath`\) without committing; report `executionWorkspacePath` and the saved review receipt\./u,
+    /Shared edits are in place without committing\. For isolated delivery also require `promotion\.applied === true`/u,
   );
   assert.match(
     localVerifySection,
     /Read the reference before moving leftover task-created scratch files and running `reverify`\./u,
   );
   assert.doesNotMatch(localVerifySection, /sourceSync/u);
+  assert.match(localVerifySection, /Never inspect or test a reusable slot/u);
+  assert.match(localVerifySection, /includeDiff: true/u);
   const p0Section = entry.split('## P0: COMMANDER-OWNED PLANNING AND WORK PACKETS')[1].split('\n## ')[0].replace(/\s+/gu, ' ');
   assert.match(p0Section, /Batch read-only inspection of key entry files, specs and existing contracts into 1–2 combined reads/u);
   assert.match(p0Section, /Boundary readiness before dispatch/u);

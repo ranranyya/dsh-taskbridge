@@ -112,7 +112,7 @@ export function resolveWorkerSandboxMode(settings, projectPath) {
 
 /**
  * Resolve the effective workspace isolation mode for a source repository root.
- * Precedence: per-project `isolation` → per-project `worker.isolation` → global `worker.isolation` → default (`isolated`).
+ * Precedence: project `isolation` → global `worker.isolation` → default (`isolated`).
  * @param {object | null | undefined} settings - validated settings snapshot.
  * @param {string | null | undefined} projectPath - source repository root.
  * @returns {'isolated' | 'shared'} effective isolation mode.
@@ -123,7 +123,11 @@ export function resolveWorkerIsolation(settings, projectPath) {
   }
   const project = projectPath == null ? null
     : projectOverrideIndex(settings.projectOverrides).get(projectKey(projectPath).key);
-  const mode = project?.isolation ?? project?.worker?.isolation ?? settings.worker?.isolation ?? DEFAULT_ISOLATION;
+  return isolationForProject(settings, project);
+}
+
+function isolationForProject(settings, project) {
+  const mode = project?.isolation ?? settings.worker?.isolation ?? DEFAULT_ISOLATION;
   return mode === 'isolated' ? 'isolated' : 'shared';
 }
 
@@ -191,7 +195,6 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
     applied.push('project:worker');
   }
   if (projectBlock?.isolation !== undefined) {
-    worker = mergeWorker(worker, { isolation: projectBlock.isolation });
     applied.push('project:isolation');
   }
   if (projectBlock?.sandboxMode !== undefined) applied.push('project:sandboxMode');
@@ -228,7 +231,7 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
       // honours), and that number is what the engine applies.
       executionTimeoutSeconds: normalizedOverrides.timeoutSeconds ?? null,
       maxParallelism: worker.maxParallelism,
-      isolation: worker.isolation,
+      isolation: isolationForProject(settings, projectBlock),
       sandboxMode: projectBlock?.sandboxMode ?? settings.execution?.sandboxMode ?? DEFAULT_WORKER_SANDBOX_MODE,
       // Explicit placeholder for the native provider route. In this stage the
       // route id is the profile id; the wire protocol and endpoint stay
@@ -276,7 +279,7 @@ function mergeWorker(base, patch) {
   // GLOBAL stored value as `worker.timeoutSeconds` (read-only, for readers of the
   // document) and the actual budget as `worker.executionTimeoutSeconds`, which only
   // an explicit per-job override can set.
-  for (const key of ['providerId', 'model', 'reasoningEffort', 'isolation', 'maxParallelism']) {
+  for (const key of ['providerId', 'model', 'reasoningEffort', 'maxParallelism']) {
     if (patch[key] !== undefined) next[key] = patch[key];
   }
   return next;

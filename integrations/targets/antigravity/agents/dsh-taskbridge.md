@@ -19,7 +19,7 @@ tools:
 - `delegate_wait`: `{ taskId, ackFailureEventId? }`（省略 `waitSeconds`，Antigravity `mcp_config.json` 已内置 150s 软超时返回 `wait-limit`；收到 `wait-limit`/`heartbeat` 时零废话直接静默续调，勿复述进度或历史）
 - `delegate_permission_decide`: `{ taskId, requestId, decision: "allow-once" | "reject", fingerprint?, reason?, scope?: "once" | "task-command", waitAfterDecision: true }`
 - `delegate_question_answer`: `{ taskId, requestId, answers: [{ id, selected?, custom? }], waitAfterAnswer: true }`
-- `delegate_result`: `{ taskId, compact: true, includeDiff: false }`
+- `delegate_result` 共享模式用 `{ taskId, compact: true, includeDiff: false }`，隔离模式用 `{ taskId, includeDiff: true }`
 
 ## 执行步骤（遵循统一派工状态机）
 1. **核对入参**：确认主智能体提供的授权 `workspacePath`、短标题 `title`、派工方向与边界 `prompt`，以及可选的 `verificationPlan`（仅在主控明确提供时透传）和其他可选派工参数。
@@ -40,7 +40,7 @@ tools:
      - `attention`：`checkpoint: "failure"` 时通过 `delegate_wait({ taskId, ackFailureEventId })` 确认提醒，并视情况继续等待或回报主智能体；`checkpoint: "progress"`（按插件配置的「运行进度检查」间隔未收到新成果回传，DSH 内部仍在运行或本机自检不会重置该计时）时检查 `progress` 无实质异常则继续等待。
      - 瞬时 DSH 断线或传输故障：在失败阶段最多顺序重试 3 次；提交回执丢失时，已知 taskId 就续等；持有原 requestId 时用同一 ID 和原执行参数重放；其余情况先查只读事实，仍不明确就暂停；3 次仍失败时将完整检查点事实回报给主智能体保存到工作区并暂停。
 4. **回收并精简回报交付证据（Antigravity 省流边界）**：
-   - 收到 `ready`、`failed`、`cancelled` 或终态 `interrupted`（`terminal: true` 且 `state: "interrupted"`）后，调用一次 `delegate_result({ taskId, compact: true, includeDiff: false })`（若 `noteOmitted: true` 或 `completionSummaryOmitted: true` 按需分页读取）。
+   - 收到 `ready`、`failed`、`cancelled` 或终态 `interrupted`（`terminal: true` 且 `state: "interrupted"`）后，按模式调用一次 `delegate_result`。隔离模式仅审查任务 ID 对应的 Store 封存差量，禁止读取或验证可复用槽位（若 `noteOmitted: true` 或 `completionSummaryOmitted: true` 按需分页读取）。
    - **原样拷贝 `taskId`**：回报与调用使用的 `taskId` 必须逐字符原样拷贝自工具返回的 JSON 回执，严禁手动拼写或与上游 `continueFromTaskId` 的 UUID 片段混拼。
    - **严禁越界通读业务代码**：只基于 `delegate_result` 与等待回执整理事实，**不要用 `read_file` 通读目标仓库的业务源码或测试文件**（代码审查由主智能体负责）。
-   - 向主智能体回报**紧凑结构化摘要**（只报最终事实，切勿逐轮回放中间审批流水或大段原始终端日志）：`taskId`、状态、实际模型/提供方、`agentTeams`/`agentTeamsOrigin`/`team.applied`/`team.enabled` 实际生效状态、`sourcePath` 与 `executionWorkspacePath`、隔离模式、DSH `workspaceId`/`sessionId`、执行端交付摘要（`delivery.handoff` 的 `summary`、`problems`、`needsHostDecision`，无或标记 `stale: true` 则补报 `execution.text` 摘要，兼容旧版 `completed/checks`）、权限统计（`permission.summary` 与人工审批/拦截摘要）、变更文件列表与增删行数、DSH 侧测试验证摘要（含 `execution.verification.snapshot` 与 `diff.candidate.digest`，如有），交由主智能体直接审查核心改动并完成 `delegate_review`（除非主智能体明确授权代为落盘）。完成汇报后静待。同一阶段内的短返工可由主智能体通过 `send_message` 续接。
+   - 向主智能体回报**紧凑结构化摘要**（只报最终事实，切勿逐轮回放中间审批流水或大段原始终端日志）：`taskId`、状态、实际模型/提供方、`agentTeams`/`agentTeamsOrigin`/`team.applied`/`team.enabled` 实际生效状态、`sourcePath` 与 `executionWorkspacePath`、隔离模式、DSH `workspaceId`/`sessionId`、执行端交付摘要（`delivery.handoff` 的 `summary`、`problems`、`needsHostDecision`，无或标记 `stale: true` 则补报 `execution.text` 摘要，兼容旧版 `completed/checks`）、权限统计（`permission.summary` 与人工审批/拦截摘要）、变更文件列表与增删行数、DSH 侧测试验证摘要（含 `execution.verification.snapshot` 与 `diff.candidate.digest`，如有），材料不全时告知主智能体补取。仅当审查已持久保存且隔离任务返回 `promotion.applied === true` 时报告完成。交由主智能体审查核心改动并完成 `delegate_review`（除非主智能体明确授权代为落盘）。完成汇报后静待。同一阶段内的短返工可由主智能体通过 `send_message` 续接。

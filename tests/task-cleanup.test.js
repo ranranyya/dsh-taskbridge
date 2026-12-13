@@ -450,4 +450,20 @@ test('the orphan sweep is described from its counts, and an empty sweep says so'
   assert.match(forgottenOnly, /清理 2 条残留会话映射/u);
   assert.match(forgottenOnly, /已完成残留清理/u);
   assert.doesNotMatch(forgottenOnly, /未发现残留/u);
+
+  const workspacesOnly = describeOrphanCleanupOutcome({
+    orphanSessionsForgotten: 0,
+    cleaned: { archivedSessionIds: [], removedWorkspaceIds: ['ws-tb-empty'] },
+  });
+  assert.match(workspacesOnly, /移除 1 个已清空的派工工作区分组/u);
+  assert.match(workspacesOnly, /主项目源文件与共享工作区均未删除/u);
+
+  const cleanupWithWorkspaces = describeCleanupOutcome({
+    chains: 1,
+    deletedTaskIds: ['a'],
+    retained: { sessions: false, workspaces: true, sourceFiles: true, plans: true },
+    cleaned: { archivedSessionIds: ['s1'], removedWorkspaceIds: ['ws-tb-empty'], removedPlanNodeIds: [] },
+  });
+  assert.match(cleanupWithWorkspaces, /归档 1 个派工对话、移除 1 个已清空的派工工作区分组/u);
+  assert.match(cleanupWithWorkspaces, /主项目源文件与共享工作区均未删除/u);
 });

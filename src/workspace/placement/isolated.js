@@ -19,12 +19,15 @@ import {
   locateRepoDir,
   readStoreRef,
   runGitRaw,
+  withStoreAccess,
   writeStoreRef,
 } from './store.js';
 import { parsePorcelainPathsZ, snapshotWorkingTree } from './tree-snapshot.js';
 import { SlotPool } from './slots.js';
 import { buildStoreReviewDiff } from './review-diff.js';
-import { parseMergeTreeZ, promoteCandidate, readPromotionTx, readPromotionTxSync } from './promote.js';
+import {
+  APPLY_PATCH_ARGS, buildVerifiedPatch, parseMergeTreeZ, promoteCandidate, readPromotionTx, readPromotionTxSync,
+} from './promote.js';
 import {
   computeSlotLockDigests,
   copyCarryPathsToSlot,
@@ -52,6 +55,7 @@ export class IsolatedPlacement {
     this.deps = deps;
     this.locks = deps.locks ?? null;
     this.slotPool = deps.slotPool instanceof SlotPool ? deps.slotPool : new SlotPool();
+    if (this.locks) this.slotPool.locks = this.locks;
   }
 
   /**
@@ -110,6 +114,23 @@ export class IsolatedPlacement {
     };
   }
 
+  // Journal each validated destination before copying, including for drift
+  // verification. A failed batch must not leak ignored files to the next job.
+  async copySlotFiles(sourcePath, slotPath, paths, repoDir, slotId) {
+    let started = false;
+    try {
+      return await copyCarryPathsToSlot(sourcePath, slotPath, paths, {
+        beforeWrite: async (pending) => {
+          await this.slotPool.recordCarriedPaths(repoDir, slotId, pending);
+          started = true;
+        },
+      });
+    } catch (error) {
+      if (started) await this.slotPool.rollbackCarryCopy(repoDir, slotId);
+      throw error;
+    }
+  }
+
   /**
    * Prepare carried files and evaluate/run D3 environment setup on a leased slot.
    * @param {object} storeInfo
@@ -120,8 +141,7 @@ export class IsolatedPlacement {
    */
   async prepareCarryAndEnvironment(storeInfo, slotId, slotPath, cfg, options = {}) {
     const carryList = normalizeCarryPathsStrict(options.carryPaths ?? cfg.carryPaths ?? []);
-    const carried = await copyCarryPathsToSlot(storeInfo.sourcePath, slotPath, carryList);
-    await this.slotPool.recordCarriedPaths(storeInfo.repoDir, slotId, carried.copiedPaths);
+    const carried = await this.copySlotFiles(storeInfo.sourcePath, slotPath, carryList, storeInfo.repoDir, slotId);
 
     const slotEntry = await this.slotPool.getSlot(storeInfo.repoDir, slotId);
     const currentLockDigests = await computeSlotLockDigests(slotPath);
@@ -187,6 +207,12 @@ export class IsolatedPlacement {
    * @returns {Promise<{ executionPath: string, facts: object, storeInfo: object }>}
    */
   async prepare(task, options = {}) {
+    const source = options.sourcePath ?? task.sourcePath;
+    const work = () => this.prepareInStore(task, options);
+    return source && !recordedPathIsMasked(source) ? withStoreAccess(source, false, work) : work();
+  }
+
+  async prepareInStore(task, options = {}) {
     const signal = options.signal;
     const cfg = await this.resolveOptions(task);
     const storeInfo = await ensureStore(task.sourcePath, {
@@ -201,6 +227,7 @@ export class IsolatedPlacement {
     const leased = await this.slotPool.leaseSlot(storeInfo, leaseOwner, {
       maxSlots: cfg.maxSlots,
       preferredSlotId: options.preferredSlotId ?? null,
+      processReaper: options.processReaper ?? cfg.processReaper,
       signal,
     });
 
@@ -259,6 +286,7 @@ export class IsolatedPlacement {
         snapshotSkipped: baseSnap.snapshotSkipped,
         carriedTouched: [],
         carryPaths: envAndCarry.carryPaths,
+        reverifyOnSourceDrift: cfg.reverifyOnSourceDrift,
         carriedDigests: envAndCarry.carriedDigests,
         envSetupRequired: envAndCarry.envSetupRequired,
         envSetupReason: envAndCarry.envSetupReason,
@@ -352,8 +380,10 @@ export class IsolatedPlacement {
       unsupportedPaths: [],
       snapshotSkipped: [],
       carriedTouched: [],
+      carryPaths: runPlacement.carryPaths ?? cfg.carryPaths,
+      reverifyOnSourceDrift: runPlacement.reverifyOnSourceDrift ?? cfg.reverifyOnSourceDrift,
       carriedDigests: runPlacement.carriedDigests ? { ...runPlacement.carriedDigests } : {},
-      boundaryViolations: [],
+      boundaryViolations: runPlacement.boundaryViolations ?? [],
       boundaryWarnings: [],
       promotion: null,
     };
@@ -380,8 +410,15 @@ export class IsolatedPlacement {
     });
     const storePath = repoDir ? join(repoDir, 'store.git') : null;
     const promo = parentPlacement?.promotion ?? null;
+    if (promo?.state === 'conflict' && promo.resumable === false) {
+      throw new PlacementError(PLACEMENT_CODES.promotionConflict, 'resolve the landing collision in the source and retry acceptance', { resumable: false });
+    }
     const conflictingPaths = Array.isArray(promo?.conflictingPaths) ? [...promo.conflictingPaths] : [];
     if (promo?.state === 'conflict' && typeof promo.conflictO === 'string' && /^[0-9a-f]{40}$/u.test(promo.conflictO)) {
+      const pinned = storePath && await readStoreRef(storePath, 'refs/taskbridge/conflict/' + parentTaskId, { signal: context.signal });
+      if (pinned !== promo.conflictO) {
+        throw new PlacementError(PLACEMENT_CODES.promotionBaseLost, 'conflict base missing or superseded, retry review', { resumable: false });
+      }
       return { conflictBase: promo.conflictO, conflictingPaths, storePath };
     }
     if (storePath && typeof parentTaskId === 'string' && parentTaskId !== '') {
@@ -407,6 +444,15 @@ export class IsolatedPlacement {
    * @returns {Promise<{ executionPath: string, facts: object, storeInfo: object }>}
    */
   async resume(task, parentFacts, options = {}) {
+    const source = options.sourcePath ?? task.sourcePath;
+    const work = () => this.resumeInStore(task, parentFacts, options);
+    return source && !recordedPathIsMasked(source) ? withStoreAccess(source, false, work) : work();
+  }
+
+  async resumeInStore(task, parentFacts, options = {}) {
+    if (!parentFacts?.candidateCommit) {
+      throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'parent has no sealed candidate, submit a new task', {});
+    }
     const signal = options.signal;
     const cfg = await this.resolveOptions(task);
     const storeInfo = await ensureStore(task.sourcePath, {
@@ -422,6 +468,7 @@ export class IsolatedPlacement {
     const leased = await this.slotPool.leaseSlot(storeInfo, leaseOwner, {
       maxSlots: cfg.maxSlots,
       preferredSlotId,
+      processReaper: options.processReaper ?? cfg.processReaper,
       signal,
     });
 
@@ -502,26 +549,11 @@ export class IsolatedPlacement {
               {},
             );
           }
-          const diffRes = await runGitRaw(
-            [
-              '--git-dir', storeInfo.storePath,
-              '-c', 'core.quotepath=false',
-              'diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv',
-              conflictBase, mergedTreeSha,
-            ],
-            { binary: true, env: mergeEnv, signal },
-          );
-          if (diffRes.code !== 0) {
-            throw new PlacementError(
-              PLACEMENT_CODES.promotionFailed,
-              'failed to generate conflict continuation overlay patch',
-              { exitCode: diffRes.code, stderr: String(diffRes.stderr ?? '').trim().slice(0, 300) },
-            );
-          }
-          if (Buffer.isBuffer(diffRes.stdout) && diffRes.stdout.length > 0) {
+          const patch = await buildVerifiedPatch(storeInfo.storePath, conflictBase, mergedTreeSha, tempObjDir, signal);
+          if (patch.length > 0) {
             const applyRes = await runGitRaw(
-              ['-C', leased.slotPath, 'apply', '--binary', '--whitespace=nowarn'],
-              { stdin: diffRes.stdout, signal },
+              ['-C', leased.slotPath, ...APPLY_PATCH_ARGS],
+              { stdin: patch, signal },
             );
             if (applyRes.code !== 0) {
               throw new PlacementError(
@@ -627,6 +659,7 @@ export class IsolatedPlacement {
         snapshotSkipped: [],
         carriedTouched: [],
         carryPaths: envAndCarry.carryPaths,
+        reverifyOnSourceDrift: cfg.reverifyOnSourceDrift,
         carriedDigests,
         envSetupRequired: envAndCarry.envSetupRequired,
         envSetupReason: envAndCarry.envSetupReason,
@@ -634,7 +667,7 @@ export class IsolatedPlacement {
         envSetupNote: envAndCarry.envSetupNote,
         changedLockFiles: envAndCarry.changedLockFiles,
         pendingLockDigests: envAndCarry.pendingLockDigests,
-        boundaryViolations: [],
+        boundaryViolations: parentFacts?.boundaryViolations ?? [],
         boundaryWarnings: [],
         ...(conflictContext ? { conflictContext } : {}),
         promotion: null,
@@ -677,6 +710,12 @@ export class IsolatedPlacement {
    * }>}
    */
   async seal(task, options = {}) {
+    const source = options.sourcePath ?? task.sourcePath;
+    const work = () => this.sealInStore(task, options);
+    return source && !recordedPathIsMasked(source) ? withStoreAccess(source, false, work) : work();
+  }
+
+  async sealInStore(task, options = {}) {
     const signal = options.signal;
     const placement = task?.placement;
     if (!placement || placement.mode !== 'isolated' || !placement.storePath || !placement.base) {
@@ -717,6 +756,7 @@ export class IsolatedPlacement {
     const snap = await snapshotWorkingTree(slotPath, placement.storePath, {
       baseCommit: placement.base,
       kind: 'candidate',
+      contentSnapshot: options.contentSnapshot,
       id: task.taskId,
       extraPaths,
       carryPaths: [...new Set(mergedCarry)],
@@ -742,6 +782,7 @@ export class IsolatedPlacement {
     }
 
     placement.candidateCommit = snap.commit;
+    placement.candidateDigest = options.contentSnapshot?.digest ?? null;
     placement.sensitiveTouched = snap.sensitiveTouched;
     placement.carriedTouched = snap.carriedTouched;
     placement.snapshotSkipped = snap.snapshotSkipped;
@@ -749,6 +790,7 @@ export class IsolatedPlacement {
 
     return {
       candidateCommit: snap.commit,
+      candidateDigest: options.contentSnapshot?.digest ?? null,
       sensitiveTouched: snap.sensitiveTouched,
       carriedTouched: snap.carriedTouched,
       snapshotSkipped: snap.snapshotSkipped,
@@ -763,6 +805,12 @@ export class IsolatedPlacement {
    * @returns {Promise<object>}
    */
   async buildReviewDiff(record, options = {}) {
+    const source = options.sourcePath ?? record.sourcePath;
+    const work = () => this.buildReviewDiffInStore(record, options);
+    return source && !recordedPathIsMasked(source) ? withStoreAccess(source, false, work) : work();
+  }
+
+  async buildReviewDiffInStore(record, options = {}) {
     const placement = record?.placement;
     const base = options.base ?? placement?.base;
     const candidateCommit = options.candidateCommit ?? placement?.candidateCommit;
@@ -797,6 +845,12 @@ export class IsolatedPlacement {
    * @returns {Promise<{ promotion: object, finalizeCleanup: () => Promise<void> }>}
    */
   async promote(record, options = {}) {
+    const source = options.sourcePath ?? record.sourcePath;
+    const work = () => this.promoteInStore(record, options);
+    return source && !recordedPathIsMasked(source) ? withStoreAccess(source, false, work) : work();
+  }
+
+  async promoteInStore(record, options = {}) {
     const placement = record?.placement;
     if (!placement || placement.mode !== 'isolated') {
       return { promotion: null, finalizeCleanup: async () => {} };
@@ -816,22 +870,12 @@ export class IsolatedPlacement {
     }
     const storePath = join(repoDir, 'store.git');
 
-    let sourceLease = null;
-    if (this.locks) {
-      try {
-        sourceLease = this.locks.acquire(sourcePath, { taskId: record.taskId, explicitRelease: true });
-      } catch (error) {
-        if (error instanceof WorkspaceError && error.code === LOCK_CODES.busy) {
-          throw error;
-        }
-        throw error;
-      }
-    }
-
-    const carryList = normalizeCarryPathsStrict(options.carryPaths ?? cfg.carryPaths ?? placement.carryPaths ?? []);
+    const carryList = options.recoveryOnly ? []
+      : normalizeCarryPathsStrict(options.carryPaths ?? placement.carryPaths ?? cfg.carryPaths ?? []);
+    const sourceLease = this.locks?.acquire(sourcePath, { taskId: record.taskId, explicitRelease: true });
     const reverifyOnSourceDrift = options.reverifyOnSourceDrift !== undefined
       ? options.reverifyOnSourceDrift === true
-      : cfg.reverifyOnSourceDrift === true;
+      : (placement.reverifyOnSourceDrift ?? cfg.reverifyOnSourceDrift) === true;
     const runVerificationPlan = typeof options.runVerificationPlan === 'function' ? options.runVerificationPlan : null;
 
     const reverifyMergedTree = reverifyOnSourceDrift && runVerificationPlan
@@ -873,6 +917,7 @@ export class IsolatedPlacement {
             leasedReverify = await this.slotPool.leaseSlot(storeInfoStub, reverifyOwner, {
               maxSlots: cfg.maxSlots,
               preferredSlotId: placement.slotId ?? null,
+              processReaper: options.processReaper ?? cfg.processReaper,
               signal: revSignal,
             });
             await this.slotPool.resetSlotToCommit(storeInfoStub, leasedReverify.slotId, mergedCommitSha, {
@@ -901,9 +946,10 @@ export class IsolatedPlacement {
             workDir = tempCloneDir;
           }
           if (activeCarry.length > 0) {
-            const carried = await copyCarryPathsToSlot(sourcePath, workDir, activeCarry);
             if (leasedReverify) {
-              await this.slotPool.recordCarriedPaths(activeRepoDir, leasedReverify.slotId, carried.copiedPaths);
+              await this.copySlotFiles(sourcePath, workDir, activeCarry, activeRepoDir, leasedReverify.slotId);
+            } else {
+              await copyCarryPathsToSlot(sourcePath, workDir, activeCarry);
             }
           }
           const verification = await runVerificationPlan(workDir, { signal: revSignal });
@@ -932,6 +978,7 @@ export class IsolatedPlacement {
         repoDir,
         placement,
         carryPaths: carryList,
+        recoveryOnly: options.recoveryOnly,
         limits: cfg.limits,
         signal: options.signal,
         onTransactionState: options.onTransactionState,

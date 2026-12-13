@@ -25,8 +25,11 @@ import {
   readFile,
   readlink,
   realpath,
+  rename,
   rm,
+  rmdir,
   stat,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -39,6 +42,7 @@ import {
   PlacementError,
   deleteStoreRef,
   formatAlternatesLine,
+  repoKeyBaseFor,
   hasTreeObject,
   resolveSourceGitDirs,
   resolveTreeSha,
@@ -65,6 +69,38 @@ const LFS_POINTER_MAX_BYTES = 1024;
 const PROMOTE_BACKUP_DIR = 'promote-backup';
 const TX_FILE = 'tx.json';
 const MANIFEST_FILE = 'manifest.json';
+
+export const APPLY_PATCH_ARGS = Object.freeze(['apply', '-p1', '--binary', '--whitespace=nowarn']);
+
+// Exercise Git's actual patch parser in a disposable index. Equality with the
+// audited tree checks every path, addition, deletion, mode and blob, including
+// binary data and quoted paths. Neither the slot nor source index is opened.
+export async function buildVerifiedPatch(storePath, origin, tree, tempObjDir, signal) {
+  const env = { GIT_OBJECT_DIRECTORY: tempObjDir, GIT_INDEX_FILE: join(tempObjDir, 'patch.index') };
+  const git = async (args, options = {}) => {
+    const res = await runGitRaw(['--git-dir', storePath, '-c', 'core.splitIndex=false', ...args], {
+      env, signal, ...options,
+    });
+    if (res.code !== 0) {
+      throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'cannot generate or verify isolated patch', {
+        command: args[0], exitCode: res.code, stderr: res.stderr.trim().slice(0, 300),
+      });
+    }
+    return res.stdout;
+  };
+  const patch = await git([
+    'diff', '--binary', '--full-index', '--default-prefix', '--no-ext-diff',
+    '--no-textconv', '--no-color', '--no-renames', '--no-relative', origin, tree, '--',
+  ], { binary: true });
+  await git(['read-tree', origin]);
+  if (patch.length) await git([...APPLY_PATCH_ARGS, '--cached'], { stdin: patch });
+  if ((await git(['write-tree'])).trim() !== tree) {
+    throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'isolated patch does not reproduce the audited tree', {
+      reason: 'patch-tree-mismatch',
+    });
+  }
+  return patch;
+}
 
 /**
  * Backup directory for one task's promotion transaction.
@@ -109,10 +145,11 @@ export async function readPromotionTx(repoDir, taskId) {
   try {
     const raw = await readFile(join(promotionBackupDir(repoDir, taskId), TX_FILE), 'utf8');
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
+    if (['pending', 'applying', 'applied', 'needs-attention'].includes(parsed?.state)) return parsed;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
   }
+  return { state: 'needs-attention', taskId, intent: 'accepted', reason: 'unreadable-transaction' };
 }
 
 /**
@@ -288,14 +325,15 @@ export async function measureDiskFingerprint(rootReal, relPath, useFileMode) {
   }
   if (info.isFile()) {
     const bytes = await readFile(absPath);
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    if (useFileMode) {
-      const mode = (info.mode & 0o111) !== 0 ? '100755' : '100644';
-      return { type: 'file', mode, sha256 };
-    }
-    return { type: 'file', sha256 };
+    return fileFingerprint(bytes, info.mode, useFileMode);
   }
   return { type: 'other' };
+}
+
+function fileFingerprint(bytes, mode, useFileMode) {
+  const fp = { type: 'file', sha256: createHash('sha256').update(bytes).digest('hex') };
+  if (useFileMode) fp.mode = (mode & 0o111) !== 0 ? '100755' : '100644';
+  return fp;
 }
 
 /**
@@ -424,7 +462,7 @@ async function detectWorkingTreeCollisions(sourceReal, addedPaths, deletedSet) {
  * @param {string[]} paths - target paths in `O..M`.
  * @param {object} gitConfig - `{ autocrlf, eol, useFileMode, attributesFile }`.
  * @param {object} [options] - `{ signal }`.
- * @returns {Promise<{ drifted: boolean, driftedPaths: string[] }>}
+ * @returns {Promise<{ drifted: boolean, driftedPaths: string[], fingerprints: Record<string, object> }>}
  */
 async function verifySourceMatchesOrigin(sourceReal, storePath, originCommit, paths, gitConfig, options = {}) {
   const oEntries = await readCommitTreeMap(storePath, originCommit, { signal: options.signal });
@@ -433,10 +471,12 @@ async function verifySourceMatchesOrigin(sourceReal, storePath, originCommit, pa
   const attrMap = await queryLineEndingAttributes(sourceReal, trackedPaths, { signal: options.signal });
 
   const driftedPaths = [];
+  const fingerprints = Object.create(null);
   for (const relPath of paths) {
     const oEntry = oEntries.get(relPath);
     const safety = await inspectPathSafely(sourceReal, relPath);
     if (!oEntry) {
+      fingerprints[relPath] = { type: 'absent' };
       if (!safety.safe || !safety.missing) {
         driftedPaths.push(relPath);
       }
@@ -458,6 +498,7 @@ async function verifySourceMatchesOrigin(sourceReal, storePath, originCommit, pa
     });
     const absPath = join(sourceReal, ...relPath.split('/'));
     const bytes = await readFile(absPath);
+    fingerprints[relPath] = fileFingerprint(bytes, safety.leafStat.mode, gitConfig.useFileMode);
     const actualSha = await hashWorkingTreeBytes(sourceReal, storePath, relPath, bytes, {
       useNoFilters,
       autocrlf: gitConfig.autocrlf,
@@ -470,7 +511,7 @@ async function verifySourceMatchesOrigin(sourceReal, storePath, originCommit, pa
       driftedPaths.push(relPath);
     }
   }
-  return { drifted: driftedPaths.length > 0, driftedPaths };
+  return { drifted: driftedPaths.length > 0, driftedPaths, fingerprints };
 }
 
 /**
@@ -481,12 +522,12 @@ async function verifySourceMatchesOrigin(sourceReal, storePath, originCommit, pa
  * @param {string} sourceReal - canonical source repo root.
  * @param {string[]} paths - target paths in `O..M`.
  * @param {Buffer} patchBuffer - binary patch `O..M`.
- * @param {Record<string, object>} preDiskDigests - pre-apply disk fingerprints.
+ * @param {object} backup - verified backup files and pre-apply disk fingerprints.
  * @param {object} gitConfig - `{ autocrlf, eol, useFileMode, attributesFile }`.
  * @param {object} [options] - `{ signal }`.
  * @returns {Promise<Record<string, object>>}
  */
-async function computeExpectedPostDiskDigests(sourceReal, paths, patchBuffer, preDiskDigests, gitConfig, options = {}) {
+async function computeExpectedPostDiskDigests(sourceReal, paths, patchBuffer, backup, gitConfig, options = {}) {
   const sandboxDir = join(tmpdir(), `tb-post-fp-${process.pid}-${randomBytes(8).toString('hex')}`);
   await mkdir(sandboxDir, { recursive: true });
   try {
@@ -537,10 +578,10 @@ async function computeExpectedPostDiskDigests(sourceReal, paths, patchBuffer, pr
 
     // 3. Seed sandbox with exact pre-apply working-tree bytes (and POSIX mode).
     for (const relPath of paths) {
-      const pre = preDiskDigests[relPath];
+      const pre = backup.preDiskDigests[relPath];
       if (!pre || pre.type === 'absent') continue;
       if (pre.type === 'file') {
-        const srcAbs = join(sourceReal, ...relPath.split('/'));
+        const srcAbs = join(backup.filesDir, backup.manifest[relPath].backupFile);
         const dstAbs = join(sandboxDir, ...relPath.split('/'));
         await mkdir(dirname(dstAbs), { recursive: true });
         await copyFile(srcAbs, dstAbs);
@@ -559,7 +600,7 @@ async function computeExpectedPostDiskDigests(sourceReal, paths, patchBuffer, pr
       ...(gitConfig.attributesFile !== null && gitConfig.attributesFile !== undefined
         ? ['-c', `core.attributesFile=${gitConfig.attributesFile}`]
         : []),
-      'apply',
+      ...APPLY_PATCH_ARGS,
     ];
     const applyRes = await runGitRaw(applyArgs, { stdin: patchBuffer, signal: options.signal });
     if (applyRes.code !== 0) {
@@ -571,7 +612,7 @@ async function computeExpectedPostDiskDigests(sourceReal, paths, patchBuffer, pr
 
     // 5. Measure resulting disk fingerprints in sandbox.
     const sandboxReal = await realpath(sandboxDir);
-    const expected = {};
+    const expected = Object.create(null);
     for (const relPath of paths) {
       expected[relPath] = await measureDiskFingerprint(sandboxReal, relPath, gitConfig.useFileMode);
     }
@@ -587,32 +628,35 @@ async function computeExpectedPostDiskDigests(sourceReal, paths, patchBuffer, pr
  * @param {string} backupDir - `<repoDir>/promote-backup/<taskId>`.
  * @param {string[]} paths - target paths.
  * @param {boolean} useFileMode - POSIX mode flag.
- * @returns {Promise<{ preDiskDigests: Record<string, object>, manifest: Record<string, object> }>}
+ * @returns {Promise<{ preDiskDigests: Record<string, object>, manifest: Record<string, object>, filesDir: string }>}
  */
 async function backupSourcePaths(sourceReal, backupDir, paths, useFileMode) {
   const filesDir = join(backupDir, 'files');
   await mkdir(filesDir, { recursive: true });
-  const preDiskDigests = {};
-  const manifest = {};
+  const preDiskDigests = Object.create(null);
+  const manifest = Object.create(null);
 
   for (let i = 0; i < paths.length; i += 1) {
     const relPath = paths[i];
-    const fp = await measureDiskFingerprint(sourceReal, relPath, useFileMode);
-    preDiskDigests[relPath] = fp;
-    if (fp.type === 'file') {
+    const check = await inspectPathSafely(sourceReal, relPath);
+    if (check.safe && check.leafStat?.isFile()) {
       const backupName = `${i}.bin`;
       const srcAbs = join(sourceReal, ...relPath.split('/'));
-      await copyFile(srcAbs, join(filesDir, backupName));
+      const bytes = await readFile(srcAbs);
+      const fp = fileFingerprint(bytes, check.leafStat.mode, useFileMode);
+      preDiskDigests[relPath] = fp;
+      await writeFile(join(filesDir, backupName), bytes, { mode: 0o600 });
       manifest[relPath] = { existed: true, type: 'file', mode: fp.mode ?? null, backupFile: backupName };
-    } else if (fp.type === 'absent') {
+    } else if (check.safe && check.missing) {
+      preDiskDigests[relPath] = { type: 'absent' };
       manifest[relPath] = { existed: false, type: 'absent', backupFile: null };
     } else {
-      manifest[relPath] = { existed: true, type: fp.type, backupFile: null };
+      throw new PlacementError(PLACEMENT_CODES.promotionRetry, 'source path changed before backup', { path: relPath });
     }
   }
 
   await writeFileAtomic(join(backupDir, MANIFEST_FILE), `${JSON.stringify(manifest, null, 2)}\n`);
-  return { preDiskDigests, manifest };
+  return { preDiskDigests, manifest, filesDir };
 }
 
 /**
@@ -625,9 +669,7 @@ async function pruneEmptyParents(sourceReal, relPath) {
   let cur = dirname(join(sourceReal, ...relPath.split('/')));
   while (cur !== sourceReal && isInside(sourceReal, cur)) {
     try {
-      const entries = await readdir(cur);
-      if (entries.length > 0) break;
-      await rm(cur, { recursive: false });
+      await rmdir(cur);
       cur = dirname(cur);
     } catch {
       break;
@@ -635,39 +677,65 @@ async function pruneEmptyParents(sourceReal, relPath) {
   }
 }
 
-/**
- * Restore a single path from backup back to its `preDiskDigests` state.
- * @param {string} sourceReal - canonical source repo root.
- * @param {string} backupDir - `<repoDir>/promote-backup/<taskId>`.
- * @param {object} manifest - backup manifest map.
- * @param {string} relPath - repo-relative path.
- * @param {boolean} useFileMode - POSIX mode flag.
- * @returns {Promise<boolean>} true if restored, false if backup was unavailable.
- */
-async function restoreSinglePathFromBackup(sourceReal, backupDir, manifest, relPath, useFileMode) {
+// An unsafe path or a failed read cannot prove either transaction state.
+async function transactionFingerprint(root, path, useFileMode) {
+  try {
+    if (path.includes('\\') || !(await inspectPathSafely(root, path, { requireDirectoryAncestors: true })).safe) return null;
+    return await measureDiskFingerprint(root, path, useFileMode);
+  } catch {
+    return null;
+  }
+}
+
+async function changedDiskPaths(root, paths, expected, useFileMode) {
+  const changed = [];
+  for (const path of paths) {
+    const actual = await transactionFingerprint(root, path, useFileMode);
+    if (!fingerprintsEqual(actual, expected[path], useFileMode)) changed.push(path);
+  }
+  return changed;
+}
+
+// Recheck immediately before each destructive operation. The initial recovery
+// scan can be arbitrarily old by the time a given path is restored.
+async function restoreSinglePathFromBackup(sourceReal, backupDir, manifest, relPath, useFileMode, tx) {
   const entry = manifest?.[relPath];
+  const pre = tx.preDiskDigests?.[relPath];
+  const post = tx.expectedPostDiskDigests?.[relPath];
+  if (!entry || !pre || !post || entry.type !== pre.type) return false;
   const targetAbs = join(sourceReal, ...relPath.split('/'));
-  if (!entry) return false;
-  if (!entry.existed) {
-    await rm(targetAbs, { recursive: true, force: true });
+  const matches = async (fp) => fingerprintsEqual(await transactionFingerprint(sourceReal, relPath, useFileMode), fp, useFileMode);
+  if (pre.type === 'absent' && entry.existed === false) {
+    if (post.type !== 'file' || !(await matches(post))) return false;
+    await unlink(targetAbs);
     await pruneEmptyParents(sourceReal, relPath);
-    return true;
+    return await matches(pre);
   }
-  if (entry.type === 'file' && entry.backupFile) {
-    const srcBackup = join(backupDir, 'files', entry.backupFile);
-    try {
-      await stat(srcBackup);
-    } catch {
-      return false;
-    }
+  if (pre.type !== 'file' || entry.existed !== true || !/^\d+\.bin$/u.test(entry.backupFile)
+    || (useFileMode && pre.mode !== entry.mode) || !['file', 'absent'].includes(post.type)) return false;
+  const backupPath = 'files/' + entry.backupFile;
+  const check = await inspectPathSafely(backupDir, backupPath);
+  if (!check.safe || !check.leafStat?.isFile()) return false;
+  const bytes = await readFile(join(backupDir, backupPath));
+  if (createHash('sha256').update(bytes).digest('hex') !== pre.sha256) return false;
+  if (!(await matches(post))) return false;
+  const mode = pre.mode === '100755' ? 0o755 : 0o644;
+  if (post.type === 'absent') {
+    // A concurrent creator wins even after the last check.
     await mkdir(dirname(targetAbs), { recursive: true });
-    await copyFile(srcBackup, targetAbs);
-    if (useFileMode && entry.mode) {
-      await chmod(targetAbs, entry.mode === '100755' ? 0o755 : 0o644).catch(() => {});
+    if (!(await matches(post))) return false;
+    await writeFile(targetAbs, bytes, { flag: 'wx', mode });
+  } else {
+    const tmp = join(dirname(targetAbs), '.tb-restore-' + randomBytes(12).toString('hex'));
+    try {
+      await writeFile(tmp, bytes, { flag: 'wx', mode });
+      if (!(await matches(post))) return false;
+      await rename(tmp, targetAbs);
+    } finally {
+      await unlink(tmp).catch(() => {});
     }
-    return true;
   }
-  return false;
+  return await matches(pre);
 }
 
 /**
@@ -691,13 +759,14 @@ async function safeRollbackFromBackup(sourceReal, backupDir, tx, useFileMode) {
   for (const relPath of tx.paths ?? []) {
     const pre = tx.preDiskDigests?.[relPath];
     const post = tx.expectedPostDiskDigests?.[relPath];
-    const cur = await measureDiskFingerprint(sourceReal, relPath, useFileMode);
+    const cur = await transactionFingerprint(sourceReal, relPath, useFileMode);
 
     if (fingerprintsEqual(cur, pre, useFileMode)) {
       continue;
     }
     if (fingerprintsEqual(cur, post, useFileMode)) {
-      const ok = await restoreSinglePathFromBackup(sourceReal, backupDir, manifest, relPath, useFileMode);
+      const ok = await restoreSinglePathFromBackup(sourceReal, backupDir, manifest, relPath, useFileMode, tx)
+        .catch(() => false);
       if (ok) {
         restoredAny = true;
       } else {
@@ -736,6 +805,7 @@ function publicPromotionResult(tx, overrides = {}) {
     ...((overrides.preservedUserPaths ?? tx.preservedUserPaths ?? []).length > 0
       ? { preservedUserPaths: (overrides.preservedUserPaths ?? tx.preservedUserPaths).slice(0, MAX_REPORTED_PATHS) }
       : {}),
+    ...(tx.state === 'conflict' ? { resumable: tx.resumable === true } : {}),
     ...(tx.conflictO ? { conflictO: tx.conflictO } : {}),
     ...(tx.O ? { O: tx.O } : {}),
     ...(tx.M ? { M: tx.M } : {}),
@@ -771,7 +841,7 @@ function buildCleanupFn(storePath, backupDir, taskId) {
  * @param {object} input - `{
  *   taskId, sourcePath, storePath, repoDir, placement,
  *   carryPaths?, limits?, signal?,
- *   onTransactionState?, beforeApply?, applyPatch?, afterOriginSnapshot?,
+ *   onTransactionState?, beforeApply?, applyPatch?, afterOriginSnapshot?, beforeRecoveryRestore?,
  * }`.
  * @returns {Promise<{ promotion: object, finalizeCleanup: () => Promise<void> }>}
  */
@@ -797,6 +867,7 @@ export async function promoteCandidate(input) {
   const refConflict = `refs/taskbridge/conflict/${taskId}`;
 
   const persistTx = async (tx) => {
+    tx.sourceDigest = createHash('sha256').update(sourceReal).digest('hex');
     await writeFileAtomic(txPath, `${JSON.stringify(tx, null, 2)}\n`);
     await onTransactionState?.(structuredClone(tx));
   };
@@ -807,6 +878,15 @@ export async function promoteCandidate(input) {
 
   // ---- Step 0: Transaction recovery & idempotent replay --------------------
   const existingTx = (await readPromotionTx(repoDir, taskId)) ?? placement?.promotion ?? null;
+  // test1 transactions predate sourceDigest. Require the pre-existing Store ownership marker.
+  const legacySource = existingTx && !existingTx.sourceDigest
+    && (await readFile(join(repoDir, 'source-digest.txt'), 'utf8').catch(() => '')).trim() === repoKeyBaseFor(sourceReal).digest;
+  if (['applied', 'applying', 'needs-attention'].includes(existingTx?.state)
+    && (existingTx.taskId !== taskId || existingTx.intent !== 'accepted' || existingTx.base !== placement.base
+      || existingTx.T !== placement.candidateCommit
+      || (!legacySource && existingTx.sourceDigest !== createHash('sha256').update(sourceReal).digest('hex')))) {
+    throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'promotion transaction identity mismatch, inspect backup', {});
+  }
   if (existingTx?.state === 'applied') {
     return {
       promotion: publicPromotionResult(existingTx),
@@ -832,7 +912,7 @@ export async function promoteCandidate(input) {
     const thirdState = [];
 
     for (const relPath of recoveryPaths) {
-      const cur = await measureDiskFingerprint(sourceReal, relPath, gitConfig.useFileMode);
+      const cur = await transactionFingerprint(sourceReal, relPath, gitConfig.useFileMode);
       const isPre = fingerprintsEqual(cur, preMap[relPath], gitConfig.useFileMode);
       const isPost = fingerprintsEqual(cur, postMap[relPath], gitConfig.useFileMode);
       if (!isPre && !isPost) {
@@ -883,14 +963,10 @@ export async function promoteCandidate(input) {
 
     // Recovery Case ③: Mixed pre & expectedPost (zero third-state) -> safely restore postOnly paths to pre.
     if (postOnly.length > 0) {
-      const manifest = await readFile(join(backupDir, MANIFEST_FILE), 'utf8')
-        .then((raw) => JSON.parse(raw))
-        .catch(() => null);
-      const unrecoverable = [];
-      for (const relPath of postOnly) {
-        const ok = await restoreSinglePathFromBackup(sourceReal, backupDir, manifest, relPath, gitConfig.useFileMode);
-        if (!ok) unrecoverable.push(relPath);
-      }
+      await input.beforeRecoveryRestore?.();
+      const { preservedUserPaths: unrecoverable } = await safeRollbackFromBackup(
+        sourceReal, backupDir, { ...existingTx, paths: postOnly }, gitConfig.useFileMode,
+      );
       if (unrecoverable.length > 0) {
         const nextTx = {
           ...existingTx,
@@ -904,7 +980,7 @@ export async function promoteCandidate(input) {
         const pub = publicPromotionResult(nextTx, { applied: false, reason: 'needs-attention' });
         throw new PlacementError(
           PLACEMENT_CODES.promotionFailed,
-          'crash recovery could not restore partial apply because backup files are missing',
+          'crash recovery preserved changed paths or could not verify a backup',
           { promotion: pub, preservedUserPaths: unrecoverable },
         );
       }
@@ -919,6 +995,8 @@ export async function promoteCandidate(input) {
     };
     await persistTx(pendingTx);
   }
+
+  if (input.recoveryOnly) return null;
 
   // ---- Step 1: Verify Store object integrity (`base^{tree}` & `T^{tree}`) ---
   const baseCommit = placement?.base ?? null;
@@ -989,7 +1067,7 @@ export async function promoteCandidate(input) {
       rolledBack: false,
       appliedAt: Date.now(),
     };
-    await onTransactionState?.(structuredClone(emptyTx));
+    await persistTx(emptyTx);
     return {
       promotion: publicPromotionResult(emptyTx),
       finalizeCleanup: buildCleanupFn(storePath, backupDir, taskId),
@@ -1024,6 +1102,7 @@ export async function promoteCandidate(input) {
     const tempObjDir = join(tmpdir(), `tb-merge-${process.pid}-${randomBytes(8).toString('hex')}`);
     let mergedTreeSha = null;
     let deltaOM = null;
+    let patchBuffer;
     try {
       await mkdir(join(tempObjDir, 'info'), { recursive: true });
       await writeFile(
@@ -1057,6 +1136,7 @@ export async function promoteCandidate(input) {
           reason: 'conflict',
           base: baseCommit,
           T: candidateCommit,
+          resumable: true,
           conflictO: originCommit,
           changedFiles: [],
           conflictingPaths: parsed.conflictingPaths.slice(0, MAX_REPORTED_PATHS),
@@ -1071,6 +1151,7 @@ export async function promoteCandidate(input) {
           PLACEMENT_CODES.promotionConflict,
           'three-way merge conflict while promoting isolated changes; source repository left untouched',
           {
+            resumable: true,
             promotion: publicPromotionResult(conflictPromo),
             conflictingPaths: conflictPromo.conflictingPaths,
             conflictO: originCommit,
@@ -1138,7 +1219,7 @@ export async function promoteCandidate(input) {
           rolledBack: false,
           appliedAt: Date.now(),
         };
-        await onTransactionState?.(structuredClone(presentTx));
+        await persistTx(presentTx);
         return {
           promotion: publicPromotionResult(presentTx),
           finalizeCleanup: buildCleanupFn(storePath, backupDir, taskId),
@@ -1163,6 +1244,12 @@ export async function promoteCandidate(input) {
         );
       }
 
+      try {
+        patchBuffer = await buildVerifiedPatch(storePath, originCommit, mergedTreeSha, tempObjDir, signal);
+      } catch (error) {
+        await deleteStoreRef(storePath, refO, { signal });
+        throw error;
+      }
       // All O..M checks passed: migrate verified objects into permanent Store & pin M with temp ref.
       await migrateLooseObjectsToStore(tempObjDir, storePath);
       await writeStoreRef(storePath, refM, mergedTreeSha, { signal });
@@ -1175,6 +1262,7 @@ export async function promoteCandidate(input) {
       && sourceChangedSinceSnapshot
       && typeof input.reverifyMergedTree === 'function') {
       const reverify = await input.reverifyMergedTree({
+        // Authorization failures must release transient references too.
         mergedTree: mergedTreeSha,
         baseCommit,
         originCommit,
@@ -1184,6 +1272,10 @@ export async function promoteCandidate(input) {
         sourcePath: sourceReal,
         carryPaths,
         signal,
+      }).catch(async (error) => {
+        await deleteStoreRef(storePath, refO);
+        await deleteStoreRef(storePath, refM);
+        throw error;
       });
       if (!reverify || reverify.passed !== true) {
         await deleteStoreRef(storePath, refO, { signal });
@@ -1219,20 +1311,7 @@ export async function promoteCandidate(input) {
       }
     }
 
-    // Step 7: Build binary patch O..M, check deterministic collisions, verify pre-apply drift, apply --check.
-    const patchRes = await runGitRaw(
-      ['--git-dir', storePath, '-c', 'core.quotepath=false', 'diff', '--binary', '--full-index', originCommit, mergedTreeSha],
-      { binary: true, signal },
-    );
-    if (patchRes.code !== 0) {
-      await deleteStoreRef(storePath, refO, { signal });
-      await deleteStoreRef(storePath, refM, { signal });
-      throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'failed to generate O..M binary patch', {
-        exitCode: patchRes.code,
-        stderr: patchRes.stderr.trim().slice(0, 300),
-      });
-    }
-    const patchBuffer = Buffer.isBuffer(patchRes.stdout) ? patchRes.stdout : Buffer.from(String(patchRes.stdout), 'utf8');
+    // Step 7: Check deterministic collisions and pre-apply drift for the verified O..M patch.
     const paths = deltaOM.changedPaths;
     const deletedSet = new Set(deltaOM.deletedPaths);
 
@@ -1253,10 +1332,14 @@ export async function promoteCandidate(input) {
         alreadyPresent: false,
         rolledBack: false,
       };
+      collisionPromo.resumable = false;
+      await deleteStoreRef(storePath, refConflict, { signal });
+      await onTransactionState?.(structuredClone(collisionPromo));
       throw new PlacementError(
         PLACEMENT_CODES.promotionConflict,
         'target path already exists in source working directory (e.g. ignored file or empty directory)',
         {
+          resumable: false,
           promotion: publicPromotionResult(collisionPromo),
           conflictingPaths: collisionPromo.conflictingPaths,
           cause: 'existing-untracked-or-ignored-path',
@@ -1279,7 +1362,7 @@ export async function promoteCandidate(input) {
     }
 
     // 7c. `git -C S apply --check` (distinguish deterministic failure vs real concurrent edit, E35).
-    const checkRes = await runGitRaw(['-C', sourceReal, 'apply', '--check'], { stdin: patchBuffer, signal });
+    const checkRes = await runGitRaw(['-C', sourceReal, ...APPLY_PATCH_ARGS, '--check'], { stdin: patchBuffer, signal });
     if (checkRes.code !== 0) {
       const retrySnap = await snapshotWorkingTree(sourceReal, storePath, {
         kind: 'origin',
@@ -1305,10 +1388,14 @@ export async function promoteCandidate(input) {
           alreadyPresent: false,
           rolledBack: false,
         };
+        detPromo.resumable = false;
+        await deleteStoreRef(storePath, refConflict, { signal });
+        await onTransactionState?.(structuredClone(detPromo));
         throw new PlacementError(
           PLACEMENT_CODES.promotionConflict,
           'patch cannot be applied cleanly to source working tree',
           {
+            resumable: false,
             promotion: publicPromotionResult(detPromo),
             conflictingPaths: detPromo.conflictingPaths,
             stderr: checkRes.stderr.trim().slice(0, 300),
@@ -1324,12 +1411,18 @@ export async function promoteCandidate(input) {
     }
 
     // 7d. Backup target paths & project full-attribute-chain post-apply disk fingerprints.
-    const { preDiskDigests } = await backupSourcePaths(sourceReal, backupDir, paths, currentGitConfig.useFileMode);
+    const backup = await backupSourcePaths(sourceReal, backupDir, paths, currentGitConfig.useFileMode);
+    const { preDiskDigests } = backup;
+    if (paths.some((path) => !fingerprintsEqual(preDiskDigests[path], drift.fingerprints[path], currentGitConfig.useFileMode))) {
+      await buildCleanupFn(storePath, backupDir, taskId)();
+      if (attempt === 0) continue;
+      throw new PlacementError(PLACEMENT_CODES.promotionRetry, 'source changed during backup', {});
+    }
     const expectedPostDiskDigests = await computeExpectedPostDiskDigests(
       sourceReal,
       paths,
       patchBuffer,
-      preDiskDigests,
+      backup,
       currentGitConfig,
       { signal },
     );
@@ -1364,6 +1457,16 @@ export async function promoteCandidate(input) {
       await beforeApply(structuredClone(applyingTx));
     }
 
+    // The backup and projection can take much longer than the actual apply.
+    // A late save invalidates the transaction before it can touch the source.
+    const lateDrift = await changedDiskPaths(sourceReal, paths, preDiskDigests, currentGitConfig.useFileMode);
+    if (lateDrift.length) {
+      await persistTx({ ...applyingTx, state: 'pending', reason: 'source-changed-during-promote' });
+      await buildCleanupFn(storePath, backupDir, taskId)();
+      if (attempt === 0) continue;
+      throw new PlacementError(PLACEMENT_CODES.promotionRetry, 'source changed before apply', { driftedPaths: lateDrift });
+    }
+
     // Step 9: Apply patch strictly to working tree (NO `--index`, never touches `S/.git`).
     let applyFailed = false;
     let applyStderr = '';
@@ -1371,7 +1474,7 @@ export async function promoteCandidate(input) {
       if (typeof applyPatch === 'function') {
         await applyPatch({ sourcePath: sourceReal, patchBuffer, tx: structuredClone(applyingTx), signal });
       } else {
-        const applyRes = await runGitRaw(['-C', sourceReal, 'apply'], { stdin: patchBuffer, signal });
+        const applyRes = await runGitRaw(['-C', sourceReal, ...APPLY_PATCH_ARGS], { stdin: patchBuffer, signal });
         if (applyRes.code !== 0) {
           applyFailed = true;
           applyStderr = applyRes.stderr.trim().slice(0, 300);
@@ -1429,6 +1532,16 @@ export async function promoteCandidate(input) {
           stderr: applyStderr,
         },
       );
+    }
+
+    // Git exit status alone cannot attest to the actual working-tree bytes.
+    const mismatched = await changedDiskPaths(sourceReal, paths, expectedPostDiskDigests, currentGitConfig.useFileMode);
+    if (mismatched.length > 0) {
+      const tx = { ...applyingTx, state: 'needs-attention', reason: 'needs-attention', preservedUserPaths: mismatched };
+      await persistTx(tx);
+      throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'post-apply fingerprints differ from the verified patch', {
+        promotion: publicPromotionResult(tx), preservedUserPaths: mismatched,
+      });
     }
 
     // Step 10: Mark applied atomically (`tx.json` + task/history mirror).

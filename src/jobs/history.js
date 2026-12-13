@@ -1011,6 +1011,10 @@ function worktreeView(value) {
 }
 
 /** @returns {object | null} bounded isolated-placement metadata (never dropped on fit). */
+function storedVerificationPlan(value) {
+  try { return normalizeVerificationPlan(value); } catch { return null; }
+}
+
 function placementView(value, ctx) {
   if (!isPlainObject(value)) return null;
   const mode = knownValue(value.mode, ['isolated', 'shared']);
@@ -1034,12 +1038,15 @@ function placementView(value, ctx) {
     sourceHead: label(value.sourceHead),
     sourceBaselineDigest: label(value.sourceBaselineDigest),
     candidateCommit: label(value.candidateCommit),
+    ...(hexDigest(value.candidateDigest) ? { candidateDigest: value.candidateDigest } : {}),
+    ...(hexDigest(value.registeredPlanDigest) ? { registeredPlanDigest: value.registeredPlanDigest } : {}),
+    ...(typeof value.reverifyOnSourceDrift === 'boolean' ? { reverifyOnSourceDrift: value.reverifyOnSourceDrift } : {}),
     sensitiveTouched: pathList(value.sensitiveTouched, ctx, 'placement.sensitiveTouched'),
     unsupportedPaths: pathList(value.unsupportedPaths, ctx, 'placement.unsupportedPaths'),
     snapshotSkipped: pathList(value.snapshotSkipped, ctx, 'placement.snapshotSkipped'),
     carriedTouched: pathList(value.carriedTouched, ctx, 'placement.carriedTouched'),
     ...(carriedDigests ? { carriedDigests } : {}),
-    ...(Array.isArray(value.carryPaths) && value.carryPaths.length > 0
+    ...(Array.isArray(value.carryPaths)
       ? { carryPaths: pathList(value.carryPaths, ctx, 'placement.carryPaths').slice(0, 64) }
       : {}),
     ...(knownValue(value.envSetupStatus, ['ready', 'running-setup-command', 'worker-managed'])
@@ -1049,15 +1056,7 @@ function placementView(value, ctx) {
     ...(label(value.envSetupNote) ? { envSetupNote: label(value.envSetupNote) } : {}),
     ...(Array.isArray(value.verificationPlan) && value.verificationPlan.length > 0
       ? {
-        verificationPlan: value.verificationPlan
-          .filter((item) => isPlainObject(item) && Array.isArray(item.argv) && item.argv.length > 0)
-          .slice(0, 16)
-          .map((item) => ({
-            argv: item.argv.filter((a) => typeof a === 'string').slice(0, 64),
-            cwd: typeof item.cwd === 'string' ? item.cwd.slice(0, MAX_PATH_CHARS) : '.',
-            ...(Number.isInteger(item.minPassed) ? { minPassed: item.minPassed } : {}),
-            ...(Number.isInteger(item.maxSkipped) ? { maxSkipped: item.maxSkipped } : {}),
-          })),
+        verificationPlan: storedVerificationPlan(value.verificationPlan),
       }
       : {}),
     ...(Array.isArray(value.boundaryViolations) && value.boundaryViolations.length > 0
@@ -1091,6 +1090,7 @@ function boundaryListView(value) {
     out.push({
       severity,
       kind,
+      ...(label(item.taskId) ? { taskId: label(item.taskId) } : {}),
       ...(label(item.area) ? { area: label(item.area) } : {}),
       ...(label(item.tool) ? { tool: label(item.tool) } : {}),
       ...(label(item.target) ? { target: label(item.target) } : {}),
@@ -1133,6 +1133,7 @@ function promotionView(value, ctx) {
     ...(label(value.O) === null ? {} : { O: label(value.O) }),
     ...(label(value.M) === null ? {} : { M: label(value.M) }),
     ...(label(value.T) === null ? {} : { T: label(value.T) }),
+    ...(typeof value.resumable === 'boolean' ? { resumable: value.resumable } : {}),
     ...(label(value.conflictO) === null ? {} : { conflictO: label(value.conflictO) }),
     ...(Array.isArray(value.paths) ? { paths: pathList(value.paths, ctx, 'placement.promotion.paths') } : {}),
     ...(Array.isArray(value.changedFiles)
@@ -1218,8 +1219,8 @@ function diffView(value, ctx) {
     patchBytes: count(value.patchBytes),
     capturedAt: time(value.capturedAt),
     error: errorView(value.error, ctx),
-    ...(isPlainObject(value.candidate) && hexDigest(value.candidate.digest) ? {
-      candidate: { digest: hexDigest(value.candidate.digest), syncDigest: hexDigest(value.candidate.syncDigest) },
+    ...(isPlainObject(value.candidate) && (hexDigest(value.candidate.digest) || label(value.candidate.commit)) ? {
+      candidate: { ...(label(value.candidate.commit) ? { commit: label(value.candidate.commit) } : {}), digest: hexDigest(value.candidate.digest), syncDigest: hexDigest(value.candidate.syncDigest) },
     } : {}),
     ...Object.fromEntries(['incremental', 'cumulative'].flatMap((kind) => {
       const evidence = value[kind];

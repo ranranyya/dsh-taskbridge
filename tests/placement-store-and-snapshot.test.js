@@ -423,6 +423,9 @@ test('T-LINKED-WT: linked worktree source repo resolves shared objects dir and c
     // Confirm linkedWt/.git is a file (`gitdir: ...`), not a directory.
     const dotGitText = await readFile(join(linkedWt, '.git'), 'utf8');
     assert.match(dotGitText, /^gitdir:/mu);
+    const unsafe = join(mainRepo, '.git', 'must-not-create');
+    await assert.rejects(ensureStore(linkedWt, { configuredSlotRoot: unsafe }), /overlap/u);
+    await assert.rejects(readFile(unsafe), cause => cause.code === 'ENOENT');
 
     const placement = new IsolatedPlacement({
       locks: new WorkspaceLocks(),

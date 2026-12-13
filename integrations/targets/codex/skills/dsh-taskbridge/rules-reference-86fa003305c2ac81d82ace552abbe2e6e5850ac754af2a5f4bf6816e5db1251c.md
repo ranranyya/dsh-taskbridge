@@ -6,9 +6,7 @@ Read the complete section for the current decision.
 
 - For a multi-stage goal, define cross-packet interface contracts upfront, record the breakdown
   with `delegate_plan` (`action: "create"`) before dispatching subtasks, and link each subtask via
-  `planNodeId` (or `parentNodeId`) on `delegate_submit`. Because TaskBridge runs directly in the
-  shared workspace (serialized per workspace), an `accepted` upstream subtask's edits are already
-  in place — submit the next dependent subtask directly against the same authorized `workspacePath`
+  `planNodeId` (or `parentNodeId`) on `delegate_submit`. Once upstream acceptance is durable and isolated promotion has succeeded, submit the next dependent subtask directly against the same authorized `workspacePath`
   (without `continueFromTaskId`) so it starts a fresh DSH Session on top of those changes. Advance
   to the next ready packet after `accepted` (and call `delegate_plan` `action: "review"` after
   required subtasks pass); on `changes-requested`, freeze dependent downstream packets until fixed
@@ -56,8 +54,8 @@ Read the complete section for the current decision.
   `true` OR an explicit `false` stops BEFORE the prompt; report the refusal without retrying a
   different value. An implicit off default reports `applied: false` (NOT "off"). Do not
   describe that run as "teams turned off". One outer task = one concurrency slot.
-- Task threads: every submission starts a NEW DSH task conversation in the shared workspace by
-  default (same-workspace runs serialize exclusively). Pass `continueFromTaskId` ONLY when this
+- Task threads: every submission starts a NEW DSH task conversation in the selected workspace by
+  default (shared runs serialize exclusively). Pass `continueFromTaskId` ONLY when this
   submission is a follow-up to that same task (use the latest prior task id with the original
   source `workspacePath`; the plugin reuses the parent session internally). Omit
   `continueFromTaskId` entirely for an unrelated task or a new downstream stage. If a
@@ -194,13 +192,13 @@ Read the complete section for the current decision.
 - **Isolated promotion & boundary refusals (`JOB_PROMOTION_*` / `JOB_BOUNDARY_VIOLATION`)**: on
   `delegate_review(accepted)` for an `isolated` delivery, TaskBridge promotes the sealed candidate
   to the source working tree via three-way merge. Handle refusals by code without editing locally:
-  `JOB_PROMOTION_CONFLICT` (zero writes; `conflictO` pinned) → follow up via `continueFromTaskId`
-  using `conflictingPaths` or hand to user; `JOB_PROMOTION_RETRY` (source concurrently edited after
+  `JOB_PROMOTION_CONFLICT` → only with `resumable: true` and pinned `conflictO`, follow up via `continueFromTaskId`
+  using `conflictingPaths`. Otherwise report a landing collision for manual resolution; `JOB_PROMOTION_RETRY` (source concurrently edited after
   1 auto-retry, zero writes) → retry review later; `JOB_PROMOTION_SENSITIVE` → reject or ask user;
   `JOB_PROMOTION_UNSUPPORTED` (submodule/symlink/LFS) → report for manual handling or `shared` mode;
   `JOB_PROMOTION_BASE_LOST` → re-dispatch; `JOB_PROMOTION_REVERIFY_FAILED` → follow up to fix;
   `JOB_PROMOTION_FAILED` (including `needs-attention` / `rollbackIncomplete` with `preservedUserPaths`)
-  → retry or report listed paths for manual inspection; `JOB_BOUNDARY_VIOLATION` (worker touched
+  → preserve the listed paths for manual inspection; `JOB_BOUNDARY_VIOLATION` (worker touched
   source/store) → reject by default, or pass `acknowledgeBoundaryViolation: true` only after explicit
   human confirmation.
 

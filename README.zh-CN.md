@@ -5,7 +5,7 @@
 <h1 align="center">DSH TaskBridge</h1>
 
 <p align="center">
-  <strong>让 Codex 与 Antigravity 专注架构规划和验收，由 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> 直接在授权的 Git 检出目录写代码和跑测试。</strong>
+  <strong>让 Codex 与 Antigravity 专注架构规划和验收，由 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> 在选定的工作区写代码和跑测试。</strong>
 </p>
 
 <p align="center">
@@ -38,13 +38,13 @@
 在 **Codex** 或 **Antigravity** 中正常阅读代码、设计接口契约并做最终审查，把大量样板代码编写和反复跑测试排错的工作交给本机 **DeepSeek Harness（DSH）** 执行（Claude Code / Claude Desktop 计划于 `2.0` 上线）：
 
 - **大幅降低宿主端模型开销**：在基于 `croner`、`Sphinx` 等真实开源项目的 7 项端到端测试中，**Antigravity** 端主模型费用降低 **75.52%**（\$19.37 → \$4.74，7 题均分 99.71），**Codex** 端降低 **65.32%**（\$7.99 → \$2.77，7 题均分 99.06）；在跨数十个文件的大型特性开发上，宿主费用节省超过 **83%**。
-- **直接在原 Git 仓库安全协作**：任务直接在授权的 Git 仓库根目录运行（同一仓库内自动排队互斥，不同仓库可并行），遇到未提交改动会先提示确认；默认开启完整执行权限以顺畅运行项目构建与测试，任务结束自动恢复默认限制。
+- **两种工作区模式**　可选隔离执行、审查后并入，或共享工作区串行直改。
 - **后台静默长等，交付有据可查**：单次调用最长静默等待 60 分钟、全程零轮询；交付时自动汇总实际运行的测试命令、通过数与文件快照摘要，由宿主模型核验通过后再正式签收。
 
-> **当前正式版 `1.9.6`**：全面转向**原 Git 仓库直接协作模式**（移除旧版工作树拷贝与手动同步流程），默认开启 **Worker 完整执行权限（支持全局切换与按项目单独配置）**，新增 **Antigravity 命令行后台零 Token 静默等待**、**交付结果自动校验**与**多阶段连续托管运行**，并支持从 `1.9.5` 自动无感升级。详见 [1.9.6 更新说明](docs/releases/1.9.6.zh.md) 与 [1.9.5 更新说明](docs/releases/1.9.5.zh.md)。
+> **当前正式版 `1.9.7`**：面向 `1.9.6` 的稳定性补丁版——对齐前端与后端的提供方 ID 校验规则（修复 1–2 位短 ID 如 `ao` 或含特殊字符的 DSH 原生接口无法保存），强化顶部未保存告警与失效接口徽标，在归档派工对话或清理残留时自动安全移除已清空的 `TaskBridge · ` 侧栏工作区分组（不触碰磁盘文件与用户自有工作区），修复 Antigravity 基准工作流沙箱 `__file__` 路径解析，并补齐 `1.9.6` 正式版模板哈希支持无感升级。详见 [1.9.7 更新说明](docs/releases/1.9.7.zh.md) 与 [1.9.6 更新说明](docs/releases/1.9.6.zh.md)。
 
 <p align="center">
-  <img src="./docs/assets/taskbridge-workflow.zh.png" width="100%" alt="DSH TaskBridge 四层协同架构：顶层宿主适配层、共享派工指挥内核、有界 MCP 协议与 DSH 共享工作区执行与验证引擎" />
+  <img src="./docs/assets/taskbridge-workflow.zh.png" width="100%" alt="DSH TaskBridge 四层协同架构：顶层宿主适配层、共享派工指挥内核、有界 MCP 协议与 DSH 工作区执行与验证引擎" />
 </p>
 
 ---
@@ -59,7 +59,7 @@
 dsh-taskbridge
 ```
 
-> 若区域镜像尚未同步最新版，可切换 npm 官方源，或从 [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases) 下载 `dsh-taskbridge-1.9.6.tgz` 本地安装。本机 MCP 连接需要 Node.js 24+，插件集成安装器会自动解析可用 Node 运行时（绝不会误写桌面端可执行文件 `DeepSeek Harness.exe`）。
+> 若区域镜像尚未同步最新版，可切换 npm 官方源，或从 [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases) 下载 `dsh-taskbridge-1.9.7.tgz` 本地安装。本机 MCP 连接需要 Node.js 24+，插件集成安装器会自动解析可用 Node 运行时（绝不会误写桌面端可执行文件 `DeepSeek Harness.exe`）。
 
 ### 2. 配好执行模型与权限
 
@@ -78,7 +78,7 @@ dsh-taskbridge
 
 > 请使用 dsh-taskbridge 检查本机委派开关状态，并对当前仓库做一次只读预检，不要提交执行任务。
 
-- **预期秒级回执。** 只读调用返回 `enabled: true`、已配置的 `provider` / `model` / `effort` 和 `isolation: "shared"`。`reason` 会区分 `PREFLIGHT_CLEAN_REPOSITORY` 与 `PREFLIGHT_DIRTY_REPOSITORY`。
+- **预期秒级回执。** 只读调用返回 `enabled: true`、已配置的 `provider` / `model` / `effort`，可用仓库按设置返回 `isolation: "isolated"` 或 `isolation: "shared"`。`reason` 会区分 `PREFLIGHT_CLEAN_REPOSITORY` 与 `PREFLIGHT_DIRTY_REPOSITORY`。
 - **60 秒极小试跑（可选）。** 试派一个微任务，例如用 TaskBridge 让 DSH 补一条边界单测并汇报测试结果。
   - **查看进度。** 在 DSH 侧栏打开项目工作区，或从插件的 **任务记录** 页签查看阶段、耗时、Token 和审查状态。
   - **交付回执。** 宿主收到 `reason: "ready"`（`state: "awaiting-host-review"`）后，在授权目录内核验改动和测试，再用 `delegate_review` 记录结论。
@@ -111,7 +111,7 @@ dsh-taskbridge
   - **Antigravity 端（自包含插件 + 只读 CLI 零耗等待）**：主控直接调用 MCP 预检与派工，再通过插件托管的只读 `bin/wait.cmd`（Windows）/ `bin/wait.sh`（macOS/Linux）后台异步等待（单次最长 3600s、**0 辅助等待 Token**，彻底规避 MCP 180 秒硬超时；无终端权限时自动回退 150s 软超时 Flash 子智能体，托管多阶段任务可按需开启 `taskbridge-review.py` Flash 预审）。
 - **L2 架构师式派工，杜绝代写与洁癖返工**：双端共享单一真源派工内核——**按承载力合理拆包（`delegate_plan`）+ 指明架构骨架、导出契约与范围红线（严禁宿主在提示词中代写逐行实现代码或伪代码）+ 务实独立审查（基于派工前锁定的可执行验收清单合并一轮返工，拒绝超纲探针空耗）**。
 - **L3 紧凑有界 MCP 协议**：支持预检与提交一键合并、单行紧凑 JSON 载荷、省略补丁的紧凑结果（`compact: true, includeDiff: false`）与轻量签收回执（`receiptOnly: true`）。
-- **L4 共享工作区引擎、验证门禁与多阶段托管**：内置结构化交付报告（`submit_delivery_report`）、精准测试观测（排除 OS Temp 临时诊断、阻断管道遮蔽退出码、提示具体过期套件）、候选快照摘要防漂移校验、`start-run` 多阶段串行托管与 `continueFromTaskId` 原会话续修。
+- **L4 工作区引擎、验证门禁与多阶段托管**：内置结构化交付报告（`submit_delivery_report`）、精准测试观测（排除 OS Temp 临时诊断、阻断管道遮蔽退出码、提示具体过期套件）、候选快照摘要防漂移校验、`start-run` 多阶段串行托管与 `continueFromTaskId` 原会话续修。
 
 ---
 
@@ -169,7 +169,7 @@ dsh-taskbridge
 | --- | --- |
 | **宿主端一键集成与无感升级** | 设置页分别提供 Codex（原生技能 `skills/dsh-taskbridge/SKILL.md` + 按需附页 + MCP，自动安全退役未修改的旧版 `.toml` 子智能体）和 Antigravity（自包含插件包 + Skill + 等待/控制 CLI + 预审工作流 + 子智能体 + MCP）的安装、更新、仅修复 MCP 与卸载入口，按内容哈希完整保护用户自定义修改。 |
 | **复用 DSH 已有 API、模型与思考强度** | 直接选用 DSH 已启用的接口、执行模型与思考强度；API 密钥全程留在 DSH 内，不导出、不回显。 |
-| **纯共享工作区串行直改** | 直接在授权 Git 仓库根目录执行并保留项目原生工作区名称；同一根目录严格串行排他，不同检出目录可并行。 |
+| **工作区模式** | 隔离槽位复用依赖环境，签收后并入。共享模式直接串行修改源仓。 |
 | **默认完全权限与三态项目覆盖** | 新任务默认采用 `danger-full-access`（退出自动恢复 `workspace-write`），支持 Desktop 全局切换与按 Git 根目录三态覆盖（继承 / 工作区写入 / 完全权限）；工作区写入模式内置零依赖确定性策略门禁与哈希绑定 `task-command` 复用。 |
 | **验证门禁、结构化交接与多阶段托管** | 支持 `submit_delivery_report` 结构化交接、`verificationPlan` 与候选快照摘要防漂移校验、DSH Desktop 人工确认本机验证（`verify-on-host`）、`start-run` 2–12 阶段串行托管与可选阶段预审。 |
 | **分级静默监控与联动清理** | 普通任务无默认总执行时长上限；默认开始运行满 10 分钟本机只读自检一次、连续 40 分钟未回传新成果时提醒宿主端检查、连续同类工具失败（默认 3 次）带 `eventId` 去重提醒；任务记录支持跳转原生会话或按链清理。 |
@@ -185,9 +185,13 @@ dsh-taskbridge
 
 新任务默认采用 `danger-full-access`（运行期须绑定原生 `ask` 审批桥，任务结束自动恢复 `workspace-write`），顺畅支持原生构建、子进程与完整测试套件；Desktop 执行设置可切换全局模式并按 Git 根目录配置三态覆盖（继承 / 工作区写入 / 完全权限），续接与多阶段托管严格服从授权上限。详见 [Worker 会话权限](docs/worker-permissions.md)。
 
-### 共享工作区
+### 工作区模式
 
-派工需要指定至少有一次提交的 Git 检出根目录。组合预检（`autoPreflight: true`）遇到脏仓会返回 `submitted: false` 与改动路径清单，宿主查看并确认可以原地执行后再显式提交。终审 `accepted` 只记录验收结论，不会自动创建 Git 提交。详见 [共享工作区契约](docs/workspace-contract.md) 与 [为什么 1.9.6 弃用 Worktree 隔离及沙箱说明](docs/worktree-and-sandbox.md)。
+两种模式均要求授权目录为至少有一次提交的 Git 检出根目录，可在全局或项目设置中选择。默认 `isolated` 需要 `danger-full-access`，支持的脏仓可以直接派工。插件在独立 Store 中保存快照，Worker 在可复用的槽位内执行。执行期间插件不改写源仓工作树及 Git 元数据。完全权限 Worker 仍可能越界，独立目录不提供操作系统级限制。
+
+按任务 ID 审查封存差量，禁止将已复用槽位当成候选。签收时三方合并写入源工作树，不暂存、不提交。仅在 `promotion.applied === true`、`reviewPersistence.state === "saved"` 和 `reviewPersistence.durable === true` 同时成立时报告成功。仅 `resumable: true` 的冲突可续接。遇到 `needs-attention` 保留现场，已写回但未确认落盘时重试同一签收。
+
+`shared` 在源仓串行直改，适用于 `workspace-write`。组合预检遇到脏仓会返回 `submitted: false`，确认后再显式提交。该模式签收只记录结论。
 
 ### 静默等待与分级监控
 
@@ -233,8 +237,8 @@ dsh-taskbridge
 ## 更多文档
 
 - [参与贡献与本地开发指南](CONTRIBUTING.md) · [跨宿主 7 题基准测试使用说明](benchmarks/README.md) · [为什么 1.9.6 弃用 Worktree 隔离及沙箱说明](docs/worktree-and-sandbox.md)
-- [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
-- [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md) · [共享工作区契约](docs/workspace-contract.md) · [会话放置与续接](docs/conversation-placement.md)
+- [1.9.7 更新说明](docs/releases/1.9.7.zh.md) · [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
+- [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md) · [工作区契约](docs/workspace-contract.md) · [会话放置与续接](docs/conversation-placement.md)
 - [运行时兼容性](docs/runtime-compatibility.md) · [插件发现与更新](docs/plugin-market.md) · [旧名称迁移](docs/taskbridge-upgrade.md)
 
 遇到问题或有功能建议，欢迎到 [GitHub Issues](https://github.com/ranranyya/dsh-taskbridge/issues) 反馈（附上插件版本、复现步骤与脱敏日志，注意不要泄露 API 密钥）。
@@ -279,7 +283,7 @@ Desktop 侧的包操作只能交给应用完成——不要在 Desktop 的正式
 
    ```bash
    npm pack
-   #    → dsh-taskbridge-1.9.6.tgz
+   #    → dsh-taskbridge-1.9.7.tgz
    ```
 
 2. 使用本地包时，通过 **添加插件**入口选择下载或生成的 `.tgz`（或本仓库目录）完成安装。
@@ -293,7 +297,7 @@ Desktop 侧的包操作只能交给应用完成——不要在 Desktop 的正式
 
 ```bash
 # 装进一个 profile（例：web）
-dsh plugin --profile web add ./dsh-taskbridge-1.9.6.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-1.9.7.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # 启动（首次启动会自动把插件 bundle 追加到 dsh.profile.bundles）
 dsh --profile web
@@ -306,7 +310,7 @@ dsh --profile web
 ### 说明与注意
 
 - **不要装进你正在用的正式 profile 做试验。** 建议先用一次性 profile：
-  `dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.6.tgz`，再把
+  `dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.7.tgz`，再把
   `DSH_HOME` 指向临时目录做隔离验证。该命令同样只用于 CLI profile。
 - 该包声明了 `@deepseek-ai/dsh-*` 的 peer，若你的包管理器默认自动安装 peer，
   安装过程会尝试解析这些版本。可显式关闭：`npm_config_auto_install_peers=false`
@@ -412,6 +416,7 @@ dsh --profile web
 
 - **省略**：永远新开一条 DSH 会话。同一目录之前跑过多少任务都不影响，旧设置里残留的
   `conversation.mode: "reuse"` 也不会让新提交接续任何旧对话。
+- **切换模式后续接**　原共享任务需显式选择 `shared`，否则请新建任务。原隔离槽位被复用后，续接从 Store 恢复父候选。只有 `resumable: true` 的冲突可续接解决。
 - **填写**：声明本次提交是某个先前任务的跟进，必须续接**那一条**任务会话（同 Workspace、同
   Session）。只用于属于同一任务的修改、纠正或重试；无关任务一律省略，不要"为了保留上下文"
   随手复用 id。
@@ -434,18 +439,18 @@ dsh --profile web
   `local-mcp` 并和其他连接一样**精确比对**；它既不等于"null"，也不代表"所有远程连接"。
   没有经过验证的连接身份的请求不能证明自己拥有任何一个持久化父任务，因此被拒绝，而不会被
   当成"任意归属"放行。
-- 续接仍使用父任务的原始 `workspacePath`。托管运行的下一阶段会校验共享工作区中的前序候选。
+- 续接仍使用父任务的原始 `workspacePath`。托管运行的下一阶段会校验前序封存候选或共享工作树。
 - **MCP 单次往返压缩（1.9.0 新增）**：`delegate_submit` 支持可选控制参数 `autoPreflight: true` 与 `wait: true`（在单次调用内完成预检、提交与首段长等待；若提交成功但后续等待中断，仍完整返回 `submitted: true`、`taskId`、`submitReceipt` 与 `waitError` 防止重复提交）；`delegate_result` 支持 `includeDiff: false` 省略重复大段补丁正文。
 
 **派工前预检（`delegate_preflight`）**只读检查授权路径是否为有提交记录的 Git 检出根目录，并返回未提交改动的事实。
 
 | 工作区事实 | `isolation` | `reason` |
 |---|---|---|
-| 干净仓库根目录 | `shared` | `PREFLIGHT_CLEAN_REPOSITORY` |
-| 有未提交改动 | `shared` | `PREFLIGHT_DIRTY_REPOSITORY` |
+| 干净仓库根目录 | `isolated` 或 `shared` | `PREFLIGHT_CLEAN_REPOSITORY` |
+| 有未提交改动 | `isolated` 或 `shared` | `PREFLIGHT_DIRTY_REPOSITORY` |
 | Git 不可用、不是仓库根目录或没有提交 | `block` | 对应的 `PREFLIGHT_*` 原因码 |
 
-组合调用遇到脏仓先返回 `submitted: false`。宿主检查 `changedPaths` 和 `sensitivePaths`，确认能原地执行后省略 `autoPreflight` 再提交。
+隔离模式允许在受支持的脏仓上直接派工。共享模式组合调用遇到脏仓先返回 `submitted: false`。宿主检查 `changedPaths` 和 `sensitivePaths`，确认能原地执行后省略 `autoPreflight` 再提交。
 ### 6.1 Codex 集成（设置页一键安装）
 
 Codex 支持一键安装集成。**「Codex 集成」**分页提供一个明确的按钮动作：点击一次即可完成
@@ -713,7 +718,7 @@ Codex 托管规则（1.1.0–1.8.x 为子智能体文件，1.9.0 起升级为原
 # 不要在 Desktop 的正式 profile 下执行下面的 CLI 命令。
 
 # CLI web profile 的升级：换成本地新包或（将来）新版本
-dsh plugin --profile web add ./dsh-taskbridge-1.9.6.tgz
+dsh plugin --profile web add ./dsh-taskbridge-1.9.7.tgz
 
 # 导出：界面里"导出非敏感配置"按钮，或用只读 API
 #   GET /api/dsh-delegate/settings

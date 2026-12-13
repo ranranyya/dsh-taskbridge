@@ -686,7 +686,6 @@ export function validateWorkerSettings(value, providers) {
     LIMITS.maxParallelismMin,
     LIMITS.maxParallelismMax,
   );
-  // Normalize legacy worker settings to the shared execution mode.
   const isolation = validateIsolation(source.isolation, 'WORKER_ISOLATION_INVALID', 'worker.isolation');
   return {
     providerId: selection.providerId,
@@ -911,7 +910,12 @@ export function validateProjectOverride(value, providers) {
     throw new ConfigError('PROJECT_OVERRIDE_INVALID', 'project override must be an object', {});
   }
   const out = {};
-  if (value.worker !== undefined && value.worker !== null) out.worker = validateWorkerSettings(value.worker, providers);
+  if (value.worker !== undefined && value.worker !== null) {
+    // 1.9.x serialized an implicit shared mode here. Only the project block
+    // owns this setting, including on imports and already-migrated documents.
+    out.worker = validateWorkerSettings(value.worker, providers);
+    delete out.worker.isolation;
+  }
   if (value.isolation !== undefined && value.isolation !== null && value.isolation !== '') {
     out.isolation = validateIsolation(value.isolation, 'PROJECT_OVERRIDE_INVALID', 'isolation');
   }

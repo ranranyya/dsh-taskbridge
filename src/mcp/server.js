@@ -306,7 +306,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_submit',
     title: 'Submit delegated task',
-    description: 'Submit to DSH for an authorized source repository (runs directly in the shared workspace with an exclusive write lock). A NEW task conversation is the default; use continueFromTaskId for a follow-up. '
+    description: 'Submit an authorized source repository (isolated slot or exclusive shared workspace). NEW task conversation by default. For a follow-up use continueFromTaskId. '
       + 'Replay requestId after a lost receipt. On waitError with a taskId, call delegate_wait.',
     // It creates work, so it is not a read; it is not destructive of anything the
     // operator already has, and repeating it creates ANOTHER task (never idempotent).
@@ -351,7 +351,7 @@ export const TOOLS = Object.freeze([
         },
         autoPreflight: {
           type: 'boolean',
-          description: 'Run preflight before submit. A dirty checkout returns its preflight facts without starting a task (default false).',
+          description: 'Preflight first (default false). Dirty confirmation only for shared.',
         },
         wait: {
           type: 'boolean',
@@ -392,7 +392,7 @@ export const TOOLS = Object.freeze([
     title: 'Read task result',
     description: 'Read task snapshot, diff, evidence, and review ({ ok, task }). '
       + 'Truncated fields set noteOmitted/completionSummaryOmitted; page via reviewNoteOffset or completionSummaryOffset separately (never combine both; *Limit requires its *Offset). '
-      + 'Call once after delegate_wait ends (set includeDiff: false when reviewing locally); use delegate_wait while running and delegate_review for acceptance.',
+      + 'After delegate_wait, inspect isolated Store diff (includeDiff: true), never a reused slot. Then delegate_review.',
     // A read of a stored task: no work is created, changed or cancelled.
     annotations: Object.freeze({
       title: 'Read task result',
@@ -429,7 +429,7 @@ export const TOOLS = Object.freeze([
         },
         includeDiff: {
           type: 'boolean',
-          description: 'Include patchText (default true; false when reviewing locally).',
+          description: 'Include patchText (default true, omit only for local shared review).',
         },
         compact: {
           type: 'boolean',
@@ -616,7 +616,7 @@ export const TOOLS = Object.freeze([
     name: 'delegate_review',
     title: 'Record the host review of a delivered task',
     description: 'Record final host review ("accepted" or "changes-requested" + note) on a delivered task. '
-      + 'receiptOnly: true returns only taskId and reviewPersistence. '
+      + 'Isolated acceptance may reverify and merge into source. Require promotion.applied and saved durable review. receiptOnly returns taskId, reviewPersistence and any promotion. Resume only resumable conflicts. '
       + 'Use after delegate_result; use delegate_permission_decide mid-run.',
     annotations: Object.freeze({
       title: 'Record the host review of a delivered task',
@@ -664,7 +664,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_plan',
     title: 'Manage multi-level task plan tree',
-    description: 'Create, read, update or review durable plan nodes. Use "start-run" with run to authorize an ordered shared-workspace plan once.',
+    description: 'Create, read, update or review durable plan nodes. Use "start-run" with run to authorize an ordered plan in the effective isolation mode once.',
     annotations: Object.freeze({
       title: 'Manage multi-level task plan tree',
       readOnlyHint: false,
@@ -754,8 +754,8 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_preflight',
     title: 'Inspect workspace before dispatch',
-    description: 'Inspect a directory with read-only Git checks before dispatch (works when delegation is disabled), returning { ok, isolation, reason, facts }: "shared" (valid repository root, clean or dirty — changedFiles reported in facts) or "block" (non-root, non-repo, or no commits). '
-      + 'Use before delegate_submit; use delegate_status for switch posture.',
+    description: 'Read-only Git preflight, even when disabled. Returns {ok, isolation, reason, facts}: isolated (dirty allowed, full access), shared (confirm dirty) or block. '
+      + 'Use before delegate_submit.',
     // A read-only measurement of a directory: nothing is created or changed.
     annotations: Object.freeze({
       title: 'Inspect workspace before dispatch',
@@ -3405,7 +3405,7 @@ export function createMcpServer(options) {
             instructions:
               'DSH TaskBridge MCP. For delegate_submit, workspacePath must be an authorized source repository '
               + '(invalid paths are refused); delegate_preflight is a separate read-only check. '
-              + 'Tasks run directly in the shared workspace (serialized per workspace); each submit starts a new '
+              + 'Check isolation. Review the sealed Store diff for isolated tasks before accepting promotion. Shared tasks edit in place. Each submit starts a new '
               + 'task conversation unless continueFromTaskId reuses the parent session. NO default total execution timeout; '
               + 'surfaces question/permission stops and completionSummary.',
           });

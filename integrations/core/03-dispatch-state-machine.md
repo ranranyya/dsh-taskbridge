@@ -17,7 +17,7 @@
      verified preflight facts for a same-chain `continueFromTaskId` continuation and never repeat
      `delegate_status` / `delegate_preflight` on the same source repo unless the source changed or
      the engine reports a mismatch.
-   - `isolation: "isolated"` (2.0 default): clean AND dirty repositories return `ok: true` and
+   - `isolation: "isolated"` (2.0 default): supported clean AND dirty repositories return `ok: true` and
      auto-submit directly (`autoPreflight: true` passes without dirty-repo confirmation); TaskBridge
      runs in an isolated slot and three-way promotes accepted edits back to the source working tree
      on `delegate_review(accepted)` without touching `S/.git`.
@@ -53,8 +53,8 @@
      `true` OR an explicit `false` stops BEFORE the prompt; report the refusal without retrying a
      different value. An implicit off default reports `applied: false` (NOT "off"). Do not
      describe that run as "teams turned off". One outer task = one concurrency slot.
-   - Task threads: every submission starts a NEW DSH task conversation in the shared workspace by
-     default (same-workspace runs serialize exclusively). Pass `continueFromTaskId` ONLY when this
+   - Task threads: every submission starts a NEW DSH task conversation in the selected workspace by
+     default (shared runs serialize exclusively). Pass `continueFromTaskId` ONLY when this
      submission is a follow-up to that same task (use the latest prior task id with the original
      source `workspacePath`; the plugin reuses the parent session internally). Omit
      `continueFromTaskId` entirely for an unrelated task or a new downstream stage. If a
@@ -164,7 +164,7 @@
    - `JOB_VERIFICATION_COUNT_MISMATCH`: compare the observed counts and registered limits with the
      requested suite. Resolve the check plan before assigning code changes or advancing a dependent packet.
    - `ready`: execution finished — this is not acceptance. Call `delegate_result` ONCE
-     (`compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
+     (isolated: `includeDiff: true`, shared: `compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
    - `failed` / `cancelled`: call `delegate_result` ONCE and report. For a transient DSH outage
      or transport failure, make up to 3 sequential retries on the failing stage: for an unconfirmed
      submission, wait on a known taskId. If the original submission carried a requestId,
@@ -199,7 +199,7 @@ diagnosis).
 1. **检查与预检（每个新任务链首轮执行；同链 `continueFromTaskId` 续接可直接沿用已验证事实）**：
    - 调用 `delegate_status` 确认本机调用开关已开启；若开关关闭或前置能力缺失，直接向用户说明原因并暂停，不要自行开启开关。
    - 调用 `delegate_preflight({ workspacePath })`（常规单仓新任务也可在 `delegate_submit` 直接传 `autoPreflight: true` 合并预检与提交）：
-     - 返回 `isolation: "isolated"`（2.0 默认隔离工作区模式）：无论干净仓还是脏仓均返回 `ok: true` 且 `autoPreflight: true` 直接放行（无需脏仓确认）；Worker 在隔离槽位执行，审查通过调用 `delegate_review(accepted)` 时三方合并写回源仓工作树（不触碰源仓 Git 索引）。
+     - 返回 `isolation: "isolated"`（2.0 默认隔离工作区模式）：兼容性与权限通过后干净仓和脏仓均返回 `ok: true` 且 `autoPreflight: true` 直接放行（无需脏仓确认）；Worker 在隔离槽位执行，审查通过调用 `delegate_review(accepted)` 时三方合并写回源仓工作树（不触碰源仓 Git 索引）。
      - 返回 `isolation: "shared"` 且 `reason: "PREFLIGHT_CLEAN_REPOSITORY"`：仓库干净，直接提交（省略 `overrides`）。
      - 脏仓确认流程（**仅在 `isolation: "shared"` 模式下出现**，`reason: "PREFLIGHT_DIRTY_REPOSITORY"`）：组合调用会返回 `submitted: false`。检查 `facts.changedPaths` / `facts.sensitivePaths`，有需要时用独立预检补足路径信息；确认原地执行安全后直接提交，省略 `autoPreflight` 和 `overrides`，并要求 Worker 保留无关改动；风险或归属不明确时先向用户确认。
      - 其他 `block` 原因（如 `PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS`）：停止并向用户报告原因码（不要擅自在本地接管编码）。
@@ -209,8 +209,8 @@ diagnosis).
    - 普通单包默认省略 `verificationPlan`（由 Worker 自检、主控交付后验收并落盘 `delegate_review`）；仅在明确要求交付后机器门禁，或使用 `delegate_plan` 的 `start-run` 托管阶段时（普通计划树仍可独立使用），才附上 `verificationPlan`（每项登记准确的 `argv`、仓库相对 `cwd` 和适用的 `minPassed` 或 `maxSkipped`，由执行器在交付后运行）。
    - `agentTeams`：仅在用户明确为本次派工指定开启或关闭时传 `true`/`false`，否则省略以沿用插件默认或原任务链选择。若宿主不支持团队协作，显式传 `true` 或 `false` 均会被直接拒绝，须原样回报拒派原因，切勿改传另一值重试；默认关闭且未生效时报告 `applied: false`（切勿表述为已显式关闭团队）。
    - **单包优先与 `start-run` 门槛**：单包能交付就走单包；只有确实需要分阶段且依赖、范围和验收条件都能在启动前全部冻结确定时，才使用 `delegate_plan` 的 `start-run`（依赖前包调查、产品决策或交付证据来定义下一步的任务，按原身份逐包续接；阶段数本身不构成启用理由）。职责划分：登记的机器检查负责客观回归门禁，可选中间阶段预审只核对已冻结的阶段验收条款（每逻辑阶段最多一次条款内自动返工，条款外硬风险一律转主控），主控始终负责独立终审并通过 `delegate_review` 落盘（遵循第 5 节务实验收标准）。
-   - **区分新任务、下游子包与返工**：独立工作包或承接上游已通过改动的下游子包均不传 `continueFromTaskId`（在共享工作区内开启全新 DSH 会话，同工作区串行互斥）；同一任务审查后的返工修正必须传最新 `continueFromTaskId` 与原授权 `workspacePath`（复用原会话）。满足上述门槛的多阶段任务可走托管任务链，中间包凭机器验收（及可选中间预审）推进，整链完成后由主控终审。
-   - **核对派工回执**：从 `delegate_submit` 与首个可操作 `delegate_wait` / `delegate_result` 回执（切勿为此轮询运行中任务）核对来源仓库、实际执行目录（`executionWorkspacePath`）、共享模式（`isolation: "shared"`）、DSH 工作区与会话归属（续接须确认沿用原会话），以及实际生效的 `agentTeams` / `agentTeamsOrigin` / `team.applied` / `team.enabled`；发现归属不符立即暂停后续依赖派工并回报。
+   - **区分新任务、下游子包与返工**：独立工作包或承接上游已通过改动的下游子包均不传 `continueFromTaskId`（在预检指定的模式下开启全新 DSH 会话）；同一任务审查后的返工修正必须传最新 `continueFromTaskId` 与原授权 `workspacePath`（复用原会话）。满足上述门槛的多阶段任务可走托管任务链，中间包凭机器验收（及可选中间预审）推进，整链完成后由主控终审。
+   - **核对派工回执**：从 `delegate_submit` 与首个可操作 `delegate_wait` / `delegate_result` 回执（切勿为此轮询运行中任务）核对来源仓库、实际执行目录（`executionWorkspacePath`）、实际模式（`isolation: "isolated"` 或 `isolation: "shared"`）、DSH 工作区与会话归属（续接须确认沿用原会话），以及实际生效的 `agentTeams` / `agentTeamsOrigin` / `team.applied` / `team.enabled`；发现归属不符立即暂停后续依赖派工并回报。
 3. **静默等待与事件响应**：
    - **默认主路（只读 CLI 后台零 Token 等待）**：调用 `run_command` 挂后台运行插件托管的 `wait.cmd`（Windows）/ `wait.sh`（macOS/Linux）传入 `<taskId>`（`WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 2700`），并立即结束当前回合等待退出唤醒；仅当无 `run_command` 权限或走纯 MCP 兜底时，才循环调用 `delegate_wait({ taskId })`（省略 `waitSeconds`；Antigravity 插件 `mcp_config.json` 已默认配置 150 秒软超时返回 `wait-limit`，落在 180 秒宿主工具上限内）。等待期间保持静默，不循环轮询 `delegate_result` 或 `delegate_status`，不自行修改目标代码（单写者红线）。
    - 按返回 `reason` 响应：

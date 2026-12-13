@@ -1,6 +1,16 @@
 # 为什么 1.9.6 弃用 Git Worktree 隔离及 DSH 原生沙箱限制说明
 
-> **给协作者与贡献者的架构备忘（ADR）**：在 DSH 底层原生沙箱解决下述兼容性问题之前，**请勿将执行引擎改回 `git worktree --detach` + 散装补丁同步（`sync-source`）方案**。若未来（`2.0+`）重启同仓并行隔离，请遵循文末的「命名分支 + 自动提交 + 标准 Git 合并」路线。
+> **给协作者与贡献者的架构备忘（ADR）**：在 DSH 底层原生沙箱解决下述兼容性问题之前，**请勿将执行引擎改回 `git worktree --detach` + 散装补丁同步（`sync-source`）方案**。2.0 采用下节的独立 Store 与槽位方案。文末 5.2 保留 1.9.6 当时的备选设计，供历史对照。
+
+## 2.0 执行决策
+
+两种模式均要求授权目录为至少有一次提交的 Git 检出根目录，可在全局或项目设置中选择。默认 `isolated` 需要 `danger-full-access`，支持的脏仓可以直接派工。插件在独立 Store 中保存快照，Worker 在可复用的槽位内执行。执行期间插件不改写源仓工作树及 Git 元数据。完全权限 Worker 仍可能越界，独立目录不提供操作系统级限制。
+
+按任务 ID 审查封存差量，禁止将已复用槽位当成候选。签收时三方合并写入源工作树，不暂存、不提交。仅在 `promotion.applied === true`、`reviewPersistence.state === "saved"` 和 `reviewPersistence.durable === true` 同时成立时报告成功。仅 `resumable: true` 的冲突可续接。遇到 `needs-attention` 保留现场，已写回但未确认落盘时重试同一签收。
+
+`shared` 在源仓串行直改，适用于 `workspace-write`。组合预检遇到脏仓会返回 `submitted: false`，确认后再显式提交。该模式签收只记录结论。
+
+独立裸仓和槽位通过 alternates 读取源仓对象。主仓不创建额外 worktree、分支或提交。下文记录旧方案的取舍。
 
 ---
 
@@ -97,7 +107,7 @@ git fetch origin tag archive-1.9.6-worktree-20261202
 git show archive-1.9.6-worktree-20261202:src/workspace/worktrees.js
 ```
 
-### 5.2 未来重启并行隔离模式的前置条件与设计方向
+### 5.2 历史备选方案（已由本文开头的 2.0 执行决策取代）
 
 若后续版本（如 `2.0+`）考虑重新引入同仓并行隔离，须满足以下前提与设计转型：
 1. **上游前置条件**：DSH 原生沙箱已修复管道子进程（`stdio: 'pipe'`）、CPython `0o700` 受限令牌兼容及跨链接工作树 `.git` 元数据访问，或仅在显式授权的适当权限模式下运行；

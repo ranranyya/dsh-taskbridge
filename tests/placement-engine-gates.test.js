@@ -247,6 +247,7 @@ test('T-GATES (d+e): two-layer lock decoupling in awaitingHostVerification preve
       connectionId: 'conn-locks',
       workspacePath: h.repoPath,
       prompt: 'Edit app.js',
+      verificationPlan: [{ argv: ['node', '--test', 'smoke.test.js'] }],
     });
     const settled = await h.waitForSettled(started.taskId);
     assert.equal(settled.state, TASK_STATES.awaitingHostReview);
@@ -441,6 +442,13 @@ test('T-GATES (f): K6 tx.json intent lock across write failure + idempotent retr
       'disk tx.json with intent=accepted must block changes-requested even when history lacks promotion',
     );
 
+    // T-TX-REPLAY: even a verified candidate may have a changed slot after successful application.
+    await writeRepoFile(settled.executionWorkspacePath, 'src/service.js', 'slot has drifted');
+    const isolated = h.engine.placementFor('isolated');
+    const originalCheck = isolated.checkSlotInPlace;
+    const oldPlacementFor = h.engine.placementFor.bind(h.engine);
+    h.engine.placementFor = mode => mode === 'isolated' ? isolated : oldPlacementFor(mode);
+    isolated.checkSlotInPlace = () => { throw new Error('applied replay must skip mutable slot'); };
     // Retrying `accepted` replays Step 0 idempotently, writes history, and cleans up promote-backup.
     const retried = await h.engine.recordHostReview({
       taskId: settled.taskId,
@@ -449,6 +457,7 @@ test('T-GATES (f): K6 tx.json intent lock across write failure + idempotent retr
       note: 'Retry after EIO',
     });
     assert.equal(retried.hostAcceptance?.accepted, true);
+    isolated.checkSlotInPlace = originalCheck;
     assert.equal(retried.promotion?.applied, true);
     assert.equal(retried.promotion?.state, 'applied');
     assert.equal(await readPromotionTx(repoDir1, settled.taskId), null, 'tx.json cleaned up after durable write');

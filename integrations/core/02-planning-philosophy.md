@@ -34,9 +34,7 @@
    Before adding a whitespace check, run `git ls-files --eol`; in CRLF repos use `git -c core.whitespace=cr-at-eol diff --check` and keep existing line endings and Git config.
 3. For a multi-stage goal, define cross-packet interface contracts upfront, record the breakdown
    with `delegate_plan` (`action: "create"`) before dispatching subtasks, and link each subtask via
-   `planNodeId` (or `parentNodeId`) on `delegate_submit`. Because TaskBridge runs directly in the
-   shared workspace (serialized per workspace), an `accepted` upstream subtask's edits are already
-   in place — submit the next dependent subtask directly against the same authorized `workspacePath`
+   `planNodeId` (or `parentNodeId`) on `delegate_submit`. Once upstream acceptance is durable and isolated promotion has succeeded, submit the next dependent subtask directly against the same authorized `workspacePath`
    (without `continueFromTaskId`) so it starts a fresh DSH Session on top of those changes. Advance
    to the next ready packet after `accepted` (and call `delegate_plan` `action: "review"` after
    required subtasks pass); on `changes-requested`, freeze dependent downstream packets until fixed
@@ -73,7 +71,7 @@
 ## 2. 派工前准备（拆大任务 + 指方向防跑偏）
 1. **大任务先拆包（按执行端承载力动态切分，拒绝过碎切包）**：
    - **能单包稳吃就不碎切**：只要目标在单一内聚上下文内、执行端（DSH）单次能高把握写完并一次性跑通验证（无论涉及几个文件），直接 **1 个工作包**提交，无需调用 `delegate_plan`，减少多轮调度往返开销。
-   - **跨层易超载或跨仓可并行才拆细（手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包；托管 start-run 单独采用 2–12 阶段）**：当任务跨多个子系统/分层、一锅端塞给执行端容易顾头不顾尾引发连环报错，或存在多个独立仓库可并行加速时，指挥端须**先统一画好总图纸（首轮仅通读总架构、跨包共享契约并盘点完整缺口/受影响文件清单交给执行端防漏改，各子模块详细规范在派发对应子包前按需读取，避免首轮一次性撑大上下文）**，再调用 `delegate_plan`（`action: "create"`；批量传 `nodes` 时勿同传顶层 `title`/`goalDescription`，节点内 `parentKey` 与 `parentNodeId` 二选一）按**“每个子包都能独立跑通一组轻量定向验证闭环”**的边界拆解（中间阶段不强求编写大量易过期的过渡测试或反复跑全仓回归，把全量回归与端到端构建测试集中在最终收官包统一闭环），按依赖顺序通过 `planNodeId`（或 `parentNodeId`）关联并派发；由于 TaskBridge 直接在共享工作区串行互斥执行，上游子包通过审查后改动已直接落在工作区内，下游子包直接用同一授权 `workspacePath` 提交即可开启全新 DSH 会话承接前序改动；全部必选子任务通过审查后，调用 `delegate_plan`（`action: "review"`）记录总目标结论。
+   - **跨层易超载或跨仓可并行才拆细（手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包；托管 start-run 单独采用 2–12 阶段）**：当任务跨多个子系统/分层、一锅端塞给执行端容易顾头不顾尾引发连环报错，或存在多个独立仓库可并行加速时，指挥端须**先统一画好总图纸（首轮仅通读总架构、跨包共享契约并盘点完整缺口/受影响文件清单交给执行端防漏改，各子模块详细规范在派发对应子包前按需读取，避免首轮一次性撑大上下文）**，再调用 `delegate_plan`（`action: "create"`；批量传 `nodes` 时勿同传顶层 `title`/`goalDescription`，节点内 `parentKey` 与 `parentNodeId` 二选一）按**“每个子包都能独立跑通一组轻量定向验证闭环”**的边界拆解（中间阶段不强求编写大量易过期的过渡测试或反复跑全仓回归，把全量回归与端到端构建测试集中在最终收官包统一闭环），按依赖顺序通过 `planNodeId`（或 `parentNodeId`）关联并派发；上游签收已持久化且隔离任务已成功写回后，下游子包直接用同一授权 `workspacePath` 提交即可开启全新 DSH 会话承接前序改动；全部必选子任务通过审查后，调用 `delegate_plan`（`action: "review"`）记录总目标结论。
 2. **指明方向与边界（Tech Lead 边界就绪核实），不代写实现细节**：用 **1–3 轮并行只读工具**快速完成入口、规范与边界核实（严禁在派工前写多轮脚本全仓扫源码或替执行端做细节排错，但必须先把真实边界摸清再发单）：
    - **直接依赖看实不看名**：核实目标文件直接导入的同模块支撑文件/导出当前是完整可用还是空壳缺口（严禁仅凭符号搜索看到类名就假定已实现），据此把真实允许改动清单提前写准；
    - **验收命令自洽红线与派工前锁定清单**：用户指定的回归测试原样列入；宿主自行额外补充的仓库既有测试，**必须确认契合范围且精确到具体文件/用例**，严禁把未经核实健康度的整个测试目录写进硬性必过命令（未核实的旧套件仅可标为参考，遇范围外基线缺口严禁越界补修）。**派工前把可阻断签收的验收条件固定成可执行清单**（每项写明测试命令或操作步骤、预期结果与通过标准），高风险不变量若需阻断签收必须对应具体检查项，**后续审查沿用同一份清单**；

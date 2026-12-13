@@ -152,6 +152,8 @@ export function compactManagedRun(run) {
     ...(typeof run.endedAt === 'number' ? { endedAt: run.endedAt } : {}),
     ...(typeof run.updatedAt === 'number' ? { updatedAt: run.updatedAt } : {}),
     ...(typeof run.finalReviewRecordedAt === 'number' ? { finalReviewRecordedAt: run.finalReviewRecordedAt } : {}),
+    ...(run.finalReviewTaskId ? { finalReviewTaskId: run.finalReviewTaskId, finalReviewCandidate: run.finalReviewCandidate } : {}),
+    ...(run.placement?.boundaryViolations?.length ? { boundaryViolations: run.placement.boundaryViolations } : {}),
     ...(typeof run.finalReviewDecision === 'string' ? { finalReviewDecision: run.finalReviewDecision } : {}),
     compacted: true,
   };

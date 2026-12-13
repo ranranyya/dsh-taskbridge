@@ -1,5 +1,9 @@
 # Antigravity integration contract
 
+The default `isolated` mode requires `danger-full-access`. TaskBridge snapshots the authorized Git root, including supported uncommitted changes, into a separate Store. Workers use reusable slots. The plugin leaves the source worktree and Git metadata untouched during execution. A full-access worker is not OS-confined. Review the sealed Store diff by task ID, never a reused slot. Acceptance three-way merges into the source worktree without staging or committing. Confirm `promotion.applied === true`, `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` before reporting success. Resume conflicts only with `resumable: true`. Preserve files on `needs-attention`. A failed receipt after application requires retrying the same acceptance.
+
+Choose `shared` globally or per project for direct serialized edits, including restricted `workspace-write` sessions. Combined preflight requires confirmation of existing changes in shared mode. Review records a decision there. Use an initialized checkout root with at least one commit in either mode.
+
 Permission events report the standing Worker sandbox and native request source. Native Auto Review denials and unknown sources use one-call review. See [Worker permissions](worker-permissions.md).
 
 The Antigravity integration was introduced in 1.8.0. In 1.9.6 it uses the shared Git
@@ -59,7 +63,7 @@ For v2 managed runs (`reviewPolicy: { final?: "off" | "advisory", reviewerReadyI
 ## 4. First-time MCP tool authorization in Antigravity
 
 - Antigravity gates newly installed external MCP tools by default, so the first delegated task prompts for approval on each `delegate_*` call (`delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_review`, etc.).
-- Operators can choose **Always Allow** (or add Permission Grants for `dsh-taskbridge_dsh-taskbridge` in Antigravity Settings) to avoid repeated prompts during routine dispatches. The **Allow local MCP calls to DSH delegation** switch still controls TaskBridge admission. Workers execute in the authorized checkout under the DSH sandbox.
+- Operators can choose **Always Allow** (or add Permission Grants for `dsh-taskbridge_dsh-taskbridge` in Antigravity Settings) to avoid repeated prompts during routine dispatches. The **Allow local MCP calls to DSH delegation** switch still controls TaskBridge admission. Workers execute in a leased slot for `isolated` tasks or directly in the authorized checkout for `shared` tasks.
 
 ## 5. Layered rule maintenance (source repository)
 

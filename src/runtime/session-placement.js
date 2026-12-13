@@ -300,7 +300,21 @@ export function continuationOf(value) {
   return trimmed === '' ? null : trimmed;
 }
 
-const WORKSPACE_TITLE_PREFIX = 'TaskBridge · ';
+export const WORKSPACE_TITLE_PREFIX = 'TaskBridge · ';
+const ISOLATED_WORKSPACE_TITLE_SUFFIX = ' · 隔离区';
+
+/**
+ * Whether a DSH Workspace display title identifies a TaskBridge-created Workspace group
+ * (as opposed to an operator's pre-existing Workspace).
+ * @param {unknown} title - DSH Workspace display title.
+ * @returns {boolean} true only for TaskBridge-managed Workspace titles.
+ */
+export function isManagedWorkspaceTitle(title) {
+  if (typeof title !== 'string') return false;
+  const trimmed = title.trim();
+  if (trimmed === '') return false;
+  return trimmed.startsWith(WORKSPACE_TITLE_PREFIX) || trimmed.endsWith(ISOLATED_WORKSPACE_TITLE_SUFFIX);
+}
 
 /**
  * Derive a TaskBridge-prefixed display name for a newly created DSH Workspace.

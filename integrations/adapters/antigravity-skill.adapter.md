@@ -8,7 +8,7 @@ description: >-
 
 # DSH TaskBridge 指挥端调用规范
 
-DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API 提供方、执行模型、思考强度、共享工作区串行互斥与 DSH 原生会话放置均由 DSH 插件内部管理。
+DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API 提供方、执行模型、思考强度、执行模式与槽位租约与 DSH 原生会话放置均由 DSH 插件内部管理。
 你作为**顶层指挥官**，负责理解需求、拆分子任务、指明工作方向与边界、处理运行中的权限/提问决策，并在交付后务实审查验收；不要代写具体实现代码，也不要自行改写正在由 DSH 执行的目标代码。
 
 {{CORE:01-activation-and-redlines:antigravity}}
@@ -21,7 +21,7 @@ DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API
      - `delegate_status`: `{}`
      - `delegate_preflight`: `{ workspacePath }`
      - `delegate_submit`: `{ workspacePath, title, prompt, verificationPlan?, requestId?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（普通单包默认省略 `verificationPlan`，仅在明确要求交付后机器门禁时填写。**切勿传 `wait: true`**，立即取得 `taskId` 与回执）
-     - `delegate_result`: `{ taskId, compact: true, includeDiff: false }`（出现 `detailsOmitted` 时，缺哪项再按需查询）
+     - `delegate_result` 共享模式用 `{ taskId, compact: true, includeDiff: false }`，隔离模式用 `{ taskId, includeDiff: true }`（出现 `detailsOmitted` 时，缺哪项再按需查询）
      - `delegate_permission_decide`: `{ taskId, requestId, decision: "allow-once" | "reject", fingerprint?, reason?, scope?: "once" | "task-command", waitAfterDecision: false }`（批完后立即再挂后台 CLI wait）
      - `delegate_question_answer`: `{ taskId, requestId, answers: [{ id, selected?, custom? }], waitAfterAnswer: false }`（答完后立即再挂后台 CLI wait）
      - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true }`

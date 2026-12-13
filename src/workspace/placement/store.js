@@ -430,6 +430,19 @@ export async function probeSourceRepoSupport(sourcePath) {
     };
   }
 
+  const [format, merge, diff] = await Promise.all([
+    runGitRaw(['-C', sourcePath, 'rev-parse', '--show-object-format']),
+    runGitRaw(['-C', sourcePath, 'merge-tree', '-h']),
+    runGitRaw(['-C', sourcePath, 'diff', '--default-prefix', '--no-ext-diff', '--no-textconv', '--no-index', '--', join(dirs.gitDir, 'HEAD'), join(dirs.gitDir, 'HEAD')]),
+  ]);
+  if (format.code !== 0 || format.stdout.trim() !== 'sha1') {
+    return { supported: false, reason: 'unsupported-object-format', code: PLACEMENT_CODES.slotUnavailable,
+      message: 'isolated mode requires a SHA-1 repository and Git with --show-object-format' };
+  }
+  if (diff.code !== 0 || !/--(?:\[no-\])?merge-base/u.test(merge.stdout + merge.stderr)) {
+    return { supported: false, reason: 'git-capability', code: PLACEMENT_CODES.slotUnavailable,
+      message: 'isolated mode requires git merge-tree --merge-base and git diff --default-prefix' };
+  }
   return { supported: true, reason: null };
 }
 
@@ -447,6 +460,11 @@ export async function resolveRealPathAllowMissing(targetPath) {
       const real = await realpath(current);
       return tail.length === 0 ? real : join(real, ...tail.reverse());
     } catch {
+      const entry = await lstat(current).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (entry) throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'unresolved slot root ancestor', {});
       const parent = dirname(current);
       if (parent === current) {
         return tail.length === 0 ? current : join(current, ...tail.reverse());
@@ -474,7 +492,10 @@ export async function assertSlotRootSeparated(slotRoot, sourcePath) {
     resolveRealPathAllowMissing(slotRoot),
     resolveRealPathAllowMissing(sourcePath),
   ]);
-  if (isInside(sourceReal, slotRootReal) || isInside(slotRootReal, sourceReal)) {
+  const dirs = await resolveSourceGitDirs(sourceReal);
+  const protectedPaths = dirs ? await Promise.all([sourceReal, resolveRealPathAllowMissing(dirs.gitDir),
+    resolveRealPathAllowMissing(dirs.gitCommonDir), resolveRealPathAllowMissing(join(dirs.gitCommonDir, 'objects'))]) : [sourceReal];
+  if (protectedPaths.some((path) => isInside(path, slotRootReal) || isInside(slotRootReal, path))) {
     throw new PlacementError(
       PLACEMENT_CODES.slotUnavailable,
       'slotRoot and source repository must not overlap or contain each other',
@@ -547,6 +568,7 @@ export async function resolveSlotRoot(sourcePath, options = {}) {
     if (driveMatch) {
       const candidate = `${driveMatch[1].toUpperCase()}:\\.dsh-taskbridge\\slots`;
       const probe = typeof options.probeWritable === 'function' ? options.probeWritable : defaultProbeWritable;
+      await assertSlotRootSeparated(candidate, sourcePath);
       if (await probe(candidate)) {
         return { slotRoot: candidate, usedFallback: false };
       }
@@ -598,20 +620,14 @@ export async function resolveRepoDirectory(slotRoot, sourcePath, options = {}) {
       continue;
     } catch (error) {
       if (error?.code !== 'ENOENT') {
-        // Corrupt or unreadable slots.json: only reuse if directory has no store claiming another repo.
-        try {
-          await stat(join(candidateDir, 'store.git'));
-          continue;
-        } catch {
-          return { repoKey: candidateKey, repoDir: candidateDir, sourcePathDigest: digest };
-        }
+        continue;
       }
       // No slots.json yet; check if an unowned store.git already exists for another repo.
       try {
         await stat(join(candidateDir, 'store.git'));
         // Check marker file if present.
         const marker = await readFile(join(candidateDir, 'source-digest.txt'), 'utf8').catch(() => '');
-        if (marker.trim() === '' || marker.trim() === digest) {
+        if (marker.trim() === digest) {
           return { repoKey: candidateKey, repoDir: candidateDir, sourcePathDigest: digest };
         }
         continue;
@@ -717,6 +733,23 @@ function serializeStoreInit(key, fn) {
   return run;
 }
 
+// Reads and slot operations may overlap. GC and destructive maintenance require exclusive access.
+const storesInUse = new Map();
+export async function withStoreAccess(source, exclusive, fn) {
+  const key = pathDigest(await realpath(source));
+  const count = storesInUse.get(key) ?? 0;
+  if (count < 0 || (exclusive && count)) {
+    throw new PlacementError('ISOLATION_STORE_IN_USE', 'isolated Store operation in progress', {});
+  }
+  storesInUse.set(key, exclusive ? -1 : count + 1);
+  try { return await fn(); }
+  finally {
+    const left = storesInUse.get(key) - 1;
+    if (left > 0) storesInUse.set(key, left);
+    else storesInUse.delete(key);
+  }
+}
+
 export async function ensureStore(sourcePath, options = {}) {
   const sourceReal = await realpath(resolve(sourcePath)).catch(() => {
     throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'source repository directory is unavailable', {});
@@ -744,6 +777,11 @@ async function ensureStoreSerialized(sourceReal, options = {}) {
   // 3. Allocate short repoKey (handling prefix collision) and resolve actual source objects dir.
   const { repoKey, repoDir, sourcePathDigest } = await resolveRepoDirectory(slotRootReal, sourceReal, options);
   const storePath = join(repoDir, 'store.git');
+  for (const target of [repoDir, storePath, join(storePath, 'objects', 'info')]) {
+    if (await resolveRealPathAllowMissing(target) !== target) {
+      throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'Store must not cross filesystem links', {});
+    }
+  }
   const sourceObjectsDir = await resolveSourceObjectsDir(sourceReal, { signal: options.signal });
 
   await mkdir(repoDir, { recursive: true });
@@ -758,7 +796,7 @@ async function ensureStoreSerialized(sourceReal, options = {}) {
   }
   if (!initialized) {
     await mkdir(storePath, { recursive: true });
-    const initRes = await runGitRaw(['init', '--bare', storePath], { signal: options.signal });
+    const initRes = await runGitRaw(['init', '--bare', '--object-format=sha1', storePath], { signal: options.signal });
     if (initRes.code !== 0) {
       throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'failed to initialize bare placement store', {
         exitCode: initRes.code,

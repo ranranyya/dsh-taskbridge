@@ -23,7 +23,7 @@ import {
 import { readStoreRef } from '../src/workspace/placement/store.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import { createRealEngineHarness } from './helpers/placement-engine.js';
-import { cleanupDirs, initRealRepo, makeTempDir, pathExists, writeRepoFile } from './helpers/placement-git.js';
+import { cleanupDirs, git, initRealRepo, makeTempDir, pathExists, writeRepoFile } from './helpers/placement-git.js';
 
 async function postJson(baseUrl, path, body) {
   const res = await fetch(`${baseUrl}${path}`, {
@@ -50,6 +50,7 @@ test('T-CONFLICT-RESUME: conflict continuation checks out conflictO, overlays Wo
       if (round === 1) {
         await writeRepoFile(cwd, 'shared.js', 'line1\nline2-worker\nline3\nline4\n');
         await writeRepoFile(cwd, 'worker-only.js', 'export const w = 2;\n');
+        await writeRepoFile(cwd, 'src/nested/new.js', 'worker addition\n');
         return 'round 1 edited shared.js and worker-only.js';
       }
       // Round 2: conflict continuation slot MUST already contain:
@@ -58,6 +59,8 @@ test('T-CONFLICT-RESUME: conflict continuation checks out conflictO, overlays Wo
       //  - worker-only.js non-conflicting change from round 1
       //  - shared.js conflict markers from three-way merge
       observedSlotOnRound2 = {
+        nested: await readFile(join(cwd, 'src/nested/new.js'), 'utf8'),
+        misplaced: await pathExists(join(cwd, 'nested/new.js')),
         userOnlyExists: await pathExists(join(cwd, 'user-only.txt')),
         userOnlyText: await readFile(join(cwd, 'user-only.txt'), 'utf8').catch(() => null),
         userEditText: await readFile(join(cwd, 'user-edit.txt'), 'utf8').catch(() => null),
@@ -98,6 +101,8 @@ test('T-CONFLICT-RESUME: conflict continuation checks out conflictO, overlays Wo
         && err.details.conflictingPaths.includes('shared.js'),
     );
     const conflictO = await readStoreRef(s1.placement.storePath, `refs/taskbridge/conflict/${s1.taskId}`);
+    // T-PREFIX: the conflict overlay also has to override the user's diff defaults.
+    await git(s1.placement.storePath, ['config', 'diff.noprefix', 'true']);
     assert.match(conflictO ?? '', /^[0-9a-f]{40}$/u, 'conflict ref must pin conflictO');
     assert.equal(await readFile(join(h.repoPath, 'shared.js'), 'utf8'), 'line1\nline2-user\nline3\nline4\n');
     assert.equal(await readFile(join(h.repoPath, 'worker-only.js'), 'utf8'), 'export const w = 1;\n');
@@ -116,6 +121,8 @@ test('T-CONFLICT-RESUME: conflict continuation checks out conflictO, overlays Wo
     assert.equal(observedSlotOnRound2.userOnlyText, 'brand new user file MUST survive\n');
     assert.equal(observedSlotOnRound2.userEditText, 'user-v2-concurrent\n');
     assert.equal(observedSlotOnRound2.workerOnlyText, 'export const w = 2;\n', 'Worker non-conflicting edit must be carried over');
+    assert.equal(observedSlotOnRound2.nested, 'worker addition\n');
+    assert.equal(observedSlotOnRound2.misplaced, false);
     assert.match(observedSlotOnRound2.sharedText, /<<<<<<<[\s\S]*=======[\s\S]*>>>>>>>/u, 'conflicting file must have 3-way conflict markers');
 
     // Verify new task base is anchored to conflictO and review diff does NOT touch user-only.txt.

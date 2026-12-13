@@ -2,9 +2,11 @@
 
 Permission events report the standing Worker sandbox and native request source. Native Auto Review denials and unknown sources use one-call review. See [Worker permissions](worker-permissions.md).
 
-In 1.9.6, execution uses the authorized Git checkout directly. `delegate_preflight` reports `shared` for a usable root and `block` for an unusable path. Combined submission returns `submitted: false` for a dirty checkout. Review its changed paths before submitting without `autoPreflight`. See the [1.9.6 release notes](releases/1.9.6.zh.md).
+The default `isolated` mode requires `danger-full-access`. TaskBridge snapshots the authorized Git root, including supported uncommitted changes, into a separate Store. Workers use reusable slots. The plugin leaves the source worktree and Git metadata untouched during execution. A full-access worker is not OS-confined. Review the sealed Store diff by task ID, never a reused slot. Acceptance three-way merges into the source worktree without staging or committing. Confirm `promotion.applied === true`, `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` before reporting success. Resume conflicts only with `resumable: true`. Preserve files on `needs-attention`. A failed receipt after application requires retrying the same acceptance.
 
-Status: implemented in 1.9.6 (retaining the 1.9.0 native skill migration from legacy subagent `agents/dsh-taskbridge.toml` to `skills/dsh-taskbridge/SKILL.md`, with safe automatic retirement of untouched 0.1.6–1.8.x legacy subagents and automatic refresh of untouched 1.9.0–1.9.5 skills; Antigravity integration is documented in `docs/antigravity-integration.md`, and Claude Code / Claude Desktop integration is planned for 2.0).
+Choose `shared` globally or per project for direct serialized edits, including restricted `workspace-write` sessions. Combined preflight requires confirmation of existing changes in shared mode. Review records a decision there. Use an initialized checkout root with at least one commit in either mode.
+
+Status: implemented in 1.9.7 (retaining the 1.9.0 native skill migration from legacy subagent `agents/dsh-taskbridge.toml` to `skills/dsh-taskbridge/SKILL.md`, with safe automatic retirement of untouched 0.1.6–1.8.x legacy subagents and automatic refresh of untouched 1.9.0–1.9.6 skills; Antigravity integration is documented in `docs/antigravity-integration.md`, and Claude Code / Claude Desktop integration is planned for 2.0).
 
 The 1.7.0 release also makes future managed upgrades self-recognising: the two exact
 companions this machine really held (`1.6.1` in both terminator spellings and the local
@@ -595,7 +597,7 @@ successful diagnosis.
 ```jsonc
 {
   "codexHome": "…",
-  "packageVersion": "1.9.6",
+  "packageVersion": "1.9.7",
   "boundary": {
     "blocked": false, "link": null, "unknown": false,
     "home": "directory", "skills": "directory", "skillDir": "directory", "agents": "directory"
@@ -666,11 +668,11 @@ does not authorize execution.
 | access | loopback transport fence. Preflight is available with the local delegation switch off |
 
 The answer is `{ ok, readOnly, workspacePath, isolation, reason, facts, guidance,
-checkedAt }` with `isolation` set to `shared` or `block` and `reason` a stable
+checkedAt }` with `isolation` set to `isolated`, `shared` or `block` and `reason` a stable
 `PREFLIGHT_*` code. See the [workspace contract](workspace-contract.md#35-preflightworkspacedeps-request--the-pre-admission-check)
 for the decision table and Git reads.
 
-With a dirty repository, the combined `delegate_submit({ autoPreflight: true, … })`
+With a dirty shared repository, the combined `delegate_submit({ autoPreflight: true, … })`
 returns `submitted: false`. Review `facts.changedPaths` and `facts.sensitivePaths`.
 If in-place execution can preserve unrelated edits, submit without `autoPreflight`.
 If the combined receipt limits those details, call `delegate_preflight` directly.
@@ -680,7 +682,7 @@ If the combined receipt limits those details, call `delegate_preflight` directly
 ## 5. Skill ownership & historical legacy TOML identities
 
 From `1.9.0`, the active shipped file is the Markdown skill `$CODEX_HOME/skills/dsh-taskbridge/SKILL.md`
-(with `<!-- dsh-taskbridge-version: 1.9.6 -->` and its content-addressed `rules-reference-<sha256>.md`).
+(with `<!-- dsh-taskbridge-version: 1.9.7 -->` and its content-addressed `rules-reference-<sha256>.md`).
 Earlier `0.1.6`–`1.8.x` releases shipped a custom-agent TOML file:
 
 ```toml
@@ -864,7 +866,7 @@ one fails the build:
    report the bounded refusal. Leave the switch as set and use only the authorized
    TaskBridge execution path.
 6. **Use the preflight result.** `PREFLIGHT_CLEAN_REPOSITORY` permits submission
-   directly. For `PREFLIGHT_DIRTY_REPOSITORY`, inspect existing edits and submit
+   directly. Isolated mode also allows supported dirty checkouts. For shared `PREFLIGHT_DIRTY_REPOSITORY`, inspect existing edits and submit
    without `autoPreflight` only if in-place work can preserve them. Pause if
    ownership, overlap or risk is unclear. If `isolation` is `block`, report the
    `PREFLIGHT_*` reason and stop.
@@ -1058,7 +1060,7 @@ plugin never claimed `@dsh-taskbridge` picker support across all Codex builds. A
 | no candidate can be proved | status: `mcp.node = null`, `nodeResolved: false`, `ready: false`; install/repair refuse `MCP_EXECUTABLE_UNRESOLVED`; `config.toml` byte-identical; agent file still installed |
 | no candidate can be proved, an owned entry already points at a stale command | left as written (nothing is guessed); the note names the environment variable to set |
 | DSH has no execution plane (public bind) | unchanged by this feature; delegation still refuses |
-| the agent is asked to dispatch into a dirty repository | `delegate_preflight` answers `shared` / `PREFLIGHT_DIRTY_REPOSITORY`. The coordinator reviews the listed paths before submitting without `autoPreflight` |
+| the agent is asked to dispatch into a dirty repository | `PREFLIGHT_DIRTY_REPOSITORY` allows combined submission in `isolated` mode. For `shared`, review the listed paths before submitting without `autoPreflight` |
 | the agent is asked to dispatch into a non-repository or commit-less directory | `block` with the matching `PREFLIGHT_*` code; the agent stops and reports it rather than submitting |
 | the workspace path is relative, missing or a file | `block` / `PREFLIGHT_WORKSPACE_INVALID` or `PREFLIGHT_NOT_A_DIRECTORY`; nothing is resolved against the process cwd |
 | `delegate_preflight` is called while the switch is off | answered normally: it authorizes nothing, and that is when a coordinator needs it most |
