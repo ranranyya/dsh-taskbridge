@@ -173,6 +173,10 @@ export async function runWaitCli(argv, deps = {}) {
   try {
     config = deps.config ?? readWaitConfig(deps.env ?? process.env);
   } catch (error) {
+    const details = error?.details !== null && typeof error?.details === 'object' && !Array.isArray(error.details)
+      && Object.keys(error.details).length > 0
+      ? error.details
+      : undefined;
     return {
       exitCode: EXIT.refused,
       output: {
@@ -180,6 +184,7 @@ export async function runWaitCli(argv, deps = {}) {
         error: {
           code: typeof error?.code === 'string' ? error.code : 'MCP_CONFIG_INVALID',
           message: String(error?.message ?? 'invalid wait CLI configuration'),
+          ...(details === undefined ? {} : { details }),
         },
       },
     };
@@ -210,6 +215,28 @@ export async function runWaitCli(argv, deps = {}) {
       sleep: deps.sleep,
       ...(parsed.ackFailureEventId !== null ? { ackFailureEventId: parsed.ackFailureEventId } : {}),
     });
+    if (answer?.error !== undefined) {
+      const ackFact = answer.failureAck ?? answer.error?.failureAck;
+      const errDetails = answer.error?.details !== null
+        && typeof answer.error?.details === 'object'
+        && !Array.isArray(answer.error?.details)
+        ? answer.error.details
+        : undefined;
+      const mergedDetails = ackFact !== null && ackFact !== undefined
+        ? { ...(errDetails ?? {}), failureAck: ackFact }
+        : errDetails;
+      return {
+        exitCode: EXIT.refused,
+        output: {
+          ok: false,
+          error: {
+            code: typeof answer.error?.code === 'string' ? answer.error.code : 'MCP_CALL_FAILED',
+            message: String(answer.error?.message ?? 'the delegated wait failed'),
+            ...(mergedDetails !== undefined && Object.keys(mergedDetails).length > 0 ? { details: mergedDetails } : {}),
+          },
+        },
+      };
+    }
     const bounded = boundedJson({ ok: true, ...answer });
     return {
       exitCode: bounded.isError ? EXIT.refused : EXIT.ok,
@@ -218,8 +245,12 @@ export async function runWaitCli(argv, deps = {}) {
   } catch (error) {
     const code = typeof error?.code === 'string' ? error.code : 'MCP_CALL_FAILED';
     const message = String(error?.message ?? 'the delegated wait failed');
-    const ack = error?.failureAck ?? (error?.details && typeof error.details === 'object' ? error.details.failureAck : undefined);
-    const details = ack !== undefined ? { failureAck: ack } : undefined;
+    const rawDetails = error?.details !== null && typeof error?.details === 'object' && !Array.isArray(error.details)
+      ? error.details
+      : undefined;
+    const ack = error?.failureAck ?? rawDetails?.failureAck;
+    const merged = ack !== undefined ? { ...(rawDetails ?? {}), failureAck: ack } : rawDetails;
+    const details = merged !== undefined && Object.keys(merged).length > 0 ? merged : undefined;
     return {
       exitCode: EXIT.refused,
       output: {

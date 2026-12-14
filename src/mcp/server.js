@@ -3006,8 +3006,16 @@ export function createMcpServer(options) {
       // `result.error.failureAck` are still honoured, so the host learns from the
       // refusal whether its acknowledgment landed instead of guessing.
       const ackFact = result.failureAck ?? result.error?.failureAck;
-      if (ackFact !== null && ackFact !== undefined) {
-        throw new McpError(result.error.code, result.error.message, { details: { failureAck: ackFact } });
+      const errorDetails = result.error?.details !== null
+        && typeof result.error?.details === 'object'
+        && !Array.isArray(result.error?.details)
+        ? result.error.details
+        : undefined;
+      const combinedDetails = ackFact !== null && ackFact !== undefined
+        ? { ...(errorDetails ?? {}), failureAck: ackFact }
+        : errorDetails;
+      if (combinedDetails !== undefined && Object.keys(combinedDetails).length > 0) {
+        throw new McpError(result.error.code, result.error.message, { details: combinedDetails });
       }
       throw new McpError(result.error.code, result.error.message);
     }

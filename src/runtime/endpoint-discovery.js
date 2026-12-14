@@ -37,9 +37,38 @@ export function resolveDefaultEndpointDiscoveryPath(env = process.env, homeDirec
   return join(resolve(dshHome), 'data', 'dsh-delegate', ENDPOINT_DISCOVERY_FILE);
 }
 
-export async function publishRuntimeEndpoint({ filePath, host, port, processId = process.pid, now = new Date() }) {
+export function isProcessRunning(processId) {
+  if (!Number.isSafeInteger(processId) || processId < 1) return null;
+  try {
+    process.kill(processId, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ESRCH') return false;
+    if (error?.code === 'EPERM') return true;
+    return null;
+  }
+}
+
+export async function publishRuntimeEndpoint({
+  filePath,
+  host,
+  port,
+  protocol = 'http:',
+  processId = process.pid,
+  now = new Date(),
+}) {
   if (host !== '127.0.0.1') {
-    throw new EndpointDiscoveryError('MCP_ENDPOINT_BIND_UNSUPPORTED', 'the DSH endpoint must bind to 127.0.0.1');
+    throw new EndpointDiscoveryError(
+      'MCP_ENDPOINT_BIND_UNSUPPORTED',
+      'the DSH endpoint must bind to 127.0.0.1; non-loopback listener bindings are unsupported for the local execution plane',
+    );
+  }
+  const normalizedProtocol = protocol === undefined ? 'http:' : protocol;
+  if (normalizedProtocol !== 'http:') {
+    throw new EndpointDiscoveryError(
+      'MCP_ENDPOINT_PROTOCOL_UNSUPPORTED',
+      'HTTPS auto-discovery is unsupported for the local DSH execution endpoint; configure plain loopback HTTP on 127.0.0.1 without disabling TLS certificate verification',
+    );
   }
   if (!Number.isInteger(port) || port < 1 || port > 65_535) {
     throw new EndpointDiscoveryError('MCP_ENDPOINT_INVALID', 'the DSH endpoint port is invalid');
@@ -50,6 +79,7 @@ export async function publishRuntimeEndpoint({ filePath, host, port, processId =
 
   const record = {
     schemaVersion: ENDPOINT_DISCOVERY_SCHEMA,
+    protocol: 'http:',
     host,
     port,
     processId,
@@ -106,9 +136,22 @@ async function readDiscoveryRecord(filePath) {
     throw new EndpointDiscoveryError('MCP_ENDPOINT_INVALID', 'the DSH endpoint discovery file is malformed');
   }
   if (record === null || typeof record !== 'object' || Array.isArray(record)
-    || record.schemaVersion !== ENDPOINT_DISCOVERY_SCHEMA
-    || record.host !== '127.0.0.1'
-    || !Number.isInteger(record.port) || record.port < 1 || record.port > 65_535
+    || record.schemaVersion !== ENDPOINT_DISCOVERY_SCHEMA) {
+    throw new EndpointDiscoveryError('MCP_ENDPOINT_INVALID', 'the DSH endpoint discovery record is invalid');
+  }
+  if (record.protocol !== undefined && record.protocol !== 'http:') {
+    throw new EndpointDiscoveryError(
+      'MCP_ENDPOINT_PROTOCOL_UNSUPPORTED',
+      'the DSH endpoint discovery record declares an unsupported non-HTTP protocol; HTTPS auto-discovery is unsupported for the local execution plane',
+    );
+  }
+  if (record.host !== '127.0.0.1') {
+    throw new EndpointDiscoveryError(
+      'MCP_ENDPOINT_INVALID',
+      'the DSH endpoint discovery record names a non-loopback host; only 127.0.0.1 loopback bindings are supported',
+    );
+  }
+  if (!Number.isInteger(record.port) || record.port < 1 || record.port > 65_535
     || !Number.isSafeInteger(record.processId) || record.processId < 1
     || typeof record.instanceId !== 'string' || record.instanceId.length < 16 || record.instanceId.length > 100
     || typeof record.updatedAt !== 'string' || !Number.isFinite(Date.parse(record.updatedAt))) {

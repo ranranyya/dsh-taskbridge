@@ -188,9 +188,10 @@ async function applyWithRealRuntime(options = {}) {
     webServer: {
       host: '127.0.0.1',
       port: 3210,
+      ...(options.webServer ?? {}),
       register(route) {
         webRegistrations.push(route);
-        return () => {};
+        return options.webServer?.register?.(route) ?? (() => {});
       },
     },
     connection: {
@@ -754,4 +755,109 @@ test('a re-activation after a hot update stamps the Codex agent with the version
   assert.match(entrySource, /reportedVersion\(\{ refresh: true \}\)/u,
     'each activation forces one manifest re-read');
   void readdirSync;
+});
+
+test('real HTTP webserver default-auth simulation: anonymous execution route succeeds while omitted auth returns 401 and HTTPS suppresses misleading HTTP discovery', async () => {
+  const { createServer } = await import('node:http');
+  const { existsSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { cleanup } = await import('./helpers/fakes.js');
+  const { createExecutionClient } = await import('../bin/dsh-delegate-mcp.js');
+  const { createMcpServer } = await import('../src/mcp/server.js');
+  const { ENDPOINT_DISCOVERY_FILE } = await import('../src/runtime/endpoint-discovery.js');
+
+  let activeRoute = null;
+  let handlerHits = 0;
+  const server = createServer(async (req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    if (!activeRoute || !pathname.startsWith(activeRoute.path)) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    // Mirrors @deepseek-ai/dsh-host-webserver 0.3.x default auth gate (`auth !== 'anonymous'`).
+    if (activeRoute.auth !== 'anonymous') {
+      res.writeHead(401, { 'Cache-Control': 'no-store' });
+      res.end('unauthorized');
+      return;
+    }
+    handlerHits += 1;
+    await activeRoute.handler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+
+  const { directory, webRegistrations, published } = await applyWithRealRuntime({
+    webServer: { host: '127.0.0.1', port },
+  });
+  const httpsRun = await applyWithRealRuntime({
+    webServer: { host: '127.0.0.1', port, protocol: 'https:' },
+  });
+
+  try {
+    assert.equal(httpsRun.published.deps.describeRuntime().protocol, 'https:');
+    assert.equal(
+      existsSync(join(httpsRun.directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE)),
+      false,
+      'an HTTPS listener must not publish a misleading plain-HTTP runtime-endpoint.json',
+    );
+
+    const registered = webRegistrations.find((r) => r.path === '/dsh-delegate/x');
+    assert.ok(registered);
+    assert.equal(registered.auth, 'anonymous');
+
+    const discoveryFile = join(directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE);
+    const client = createExecutionClient({ baseUrl: null, discoveryFile, timeoutMs: 5_000 });
+    const mcp = createMcpServer({ callExecution: client });
+    await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+
+    // 1. Simulate 1.9.7 route registration (omitted `auth`) against the same 0.3.x auth gate:
+    activeRoute = { ...registered, auth: undefined };
+    const legacyStatus = await mcp.handle({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'delegate_status', arguments: {} },
+    });
+    assert.equal(legacyStatus.result.isError, true);
+    const legacyBody = JSON.parse(legacyStatus.result.content[0].text);
+    assert.equal(legacyBody.error.code, 'MCP_HARNESS_MALFORMED');
+    assert.equal(legacyBody.error.details.httpStatus, 401);
+    assert.equal(legacyBody.error.details.reason, 'execution-route-auth-rejected');
+    assert.match(legacyBody.error.error ?? legacyBody.error.message, /do not paste DSH browser cookies/iu);
+    assert.equal(handlerHits, 0, '401 gate rejects before the execution handler runs');
+
+    // 2. Activate the real 1.9.8 registration (`auth: 'anonymous'`):
+    activeRoute = registered;
+    const fixedStatus = await mcp.handle({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'delegate_status', arguments: {} },
+    });
+    assert.equal(Boolean(fixedStatus.result.isError), false);
+    const statusBody = JSON.parse(fixedStatus.result.content[0].text);
+    assert.equal(statusBody.ok, true);
+    assert.equal(statusBody.delegation.authorized, false);
+    assert.equal(handlerHits, 1);
+
+    // 3. Switch-off gate still rejects new submissions with DELEGATION_DISABLED and creates 0 active jobs:
+    const disabledSubmit = await mcp.handle({
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'delegate_submit',
+        arguments: { workspacePath: directory, prompt: 'must be blocked while switch is off', wait: false },
+      },
+    });
+    assert.equal(disabledSubmit.result.isError, true);
+    const disabledBody = JSON.parse(disabledSubmit.result.content[0].text);
+    assert.equal(disabledBody.error.code, 'DELEGATION_DISABLED');
+    assert.equal(published.engine.tasks.size, 0, 'switch-off refusal must not create any task');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await cleanup(httpsRun.directory);
+    await cleanup(directory);
+  }
 });

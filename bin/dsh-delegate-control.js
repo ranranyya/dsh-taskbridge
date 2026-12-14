@@ -333,9 +333,18 @@ export async function runControl(argv, deps = {}) {
     const message = typeof error?.message === 'string'
       ? error.message.slice(0, MAX_FIELD_CHARS)
       : 'the control channel could not be configured';
+    const details = error?.details !== null && typeof error?.details === 'object' && !Array.isArray(error.details)
+      && Object.keys(error.details).length > 0
+      ? error.details
+      : undefined;
     return {
       exitCode: EXIT.refused,
-      output: { ok: false, action: parsed.action, taskId: parsed.taskId, error: { code, message } },
+      output: {
+        ok: false,
+        action: parsed.action,
+        taskId: parsed.taskId,
+        error: { code, message, ...(details === undefined ? {} : { details }) },
+      },
     };
   }
   // The single bound of this command. It starts here — after the command line and the
@@ -441,7 +450,7 @@ export async function runControl(argv, deps = {}) {
     // the stable code instead of a stack trace, and no message is invented here. An
     // exhausted budget is its own code, so an operator can tell "too slow" from
     // "refused".
-    const expired = budget.signal.aborted === true;
+    const expired = budget.signal.aborted === true || error?.code === 'MCP_REQUEST_TIMEOUT';
     const code = expired ? 'CONTROL_TIMEOUT' : (typeof error?.code === 'string' ? error.code : 'CONTROL_CALL_FAILED');
     const message = expired
       ? `the control command did not answer within ${budgetMs} ms`
