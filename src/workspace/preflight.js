@@ -18,6 +18,8 @@
 //   clean                                             → shared (PREFLIGHT_CLEAN_REPOSITORY)
 //   dirty                                             → shared (PREFLIGHT_DIRTY_REPOSITORY, facts reported)
 
+import { lstat } from 'node:fs/promises';
+import { join } from 'node:path';
 import { AUDIT_CODES, AUDIT_LIMITS, createGitRunner, probeRepository, readStatus } from './audit.js';
 import { LOCK_CODES, WorkspaceError, resolveWorkspacePath } from './locks.js';
 import { probeSourceRepoSupport } from './placement/store.js';
@@ -300,7 +302,15 @@ export async function preflightWorkspace(deps = {}, request = {}) {
     });
   }
 
-  return checkoutPreflight(workspacePath, facts.head, status, now, targetIsolation);
+  const result = checkoutPreflight(workspacePath, facts.head, status, now, targetIsolation);
+  // A gitfile can be a linked worktree or a submodule. Never infer the
+  // user's intended destination from its common Git directory.
+  if ((await lstat(join(workspacePath, '.git')).catch(() => null))?.isFile()) {
+    result.facts.gitFile = true;
+    result.facts.writeTarget = workspacePath;
+    result.guidance = 'Linked checkout: confirm the exact SOURCE before dispatch. ' + result.guidance;
+  }
+  return result;
 }
 
 /** Project the status of a resolved, committed checkout. */

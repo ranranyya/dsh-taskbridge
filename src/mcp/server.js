@@ -427,13 +427,15 @@ export const TOOLS = Object.freeze([
           maximum: MAX_COMPLETION_SUMMARY_PAGE_CHARS,
           description: `Page size (1..${MAX_COMPLETION_SUMMARY_PAGE_CHARS}).`,
         },
+        patchPage: { type: 'integer', minimum: 0, maximum: 100000, description: 'Sealed diff, start at 0.' },
+        patchDigest: { type: 'string', description: 'Required with nextPage.' },
         includeDiff: {
           type: 'boolean',
           description: 'Include patchText (default true, omit only for local shared review).',
         },
         compact: {
           type: 'boolean',
-          description: 'Compact summary without verbose permission evidence/activity (default false; implies includeDiff: false unless includeDiff: true).',
+          description: 'Omit verbose evidence and patch unless includeDiff.',
         },
       },
       required: ['taskId'],
@@ -1064,6 +1066,12 @@ function validateArgs(tool, args) {
     throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_wait requires exactly one taskId or runId');
   }
   if (tool.name === 'delegate_result') {
+    if (out.patchPage !== undefined || out.patchDigest !== undefined) {
+      if (out.patchPage === undefined || out.reviewNoteOffset !== undefined || out.completionSummaryOffset !== undefined
+        || (out.patchPage > 0 && !/^[0-9a-f]{64}$/u.test(out.patchDigest))) {
+        throw new McpError('MCP_ARGUMENTS_INVALID', 'Use a separate patchPage read. Supply patchDigest from page zero.');
+      }
+    }
     if (out.reviewNoteLimit !== undefined && out.reviewNoteOffset === undefined) {
       throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_result.reviewNoteLimit requires reviewNoteOffset');
     }

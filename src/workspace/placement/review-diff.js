@@ -5,6 +5,7 @@
 // `base..candidateCommit` (never from the mutable slot working tree) and
 // enforces `AUDIT_LIMITS` bounds, redaction, and sensitive-path withholding.
 
+import { createHash } from 'node:crypto';
 import { isSensitivePath, redactText } from '../../config/redact.js';
 import { AUDIT_LIMITS, parseNumstatZ } from '../audit.js';
 import { PLACEMENT_CODES, PlacementError, runGitRaw } from './store.js';
@@ -149,6 +150,7 @@ export async function buildStoreReviewDiff(storePath, baseCommit, candidateCommi
     changes = parseNumstatZ(numstatRes.stdout);
   }
 
+  let page = null;
   let patchText = '';
   let patchTruncated = false;
   const incompleteReasons = new Set();
@@ -176,7 +178,23 @@ export async function buildStoreReviewDiff(storePath, baseCommit, candidateCommi
     }
     const redacted = redactText(String(patchRes.stdout ?? '').trim());
     const payload = Buffer.from(redacted, 'utf8');
-    if (payload.byteLength <= AUDIT_LIMITS.patchBytes) {
+    if (meta.patchPage !== undefined) {
+      // Redact BEFORE paging so splitting a secret across pages cannot evade redaction.
+      // Bound even worst-case JSON escaping, without breaking UTF-16 surrogate pairs.
+      const patchDigest = createHash('sha256').update(baseCommit).update(candidateCommit).update(payload).digest('hex');
+      const size = 3000;
+      const start = meta.patchPage * size;
+      let index = 0;
+      let text = '';
+      let more = false;
+      for (const ch of redacted) {
+        if (index >= start + size) { more = true; break; }
+        if (index++ >= start) text += ch;
+      }
+      page = { patchDigest, patchPage: meta.patchPage, patchText: text,
+        nextPage: more
+          ? meta.patchPage + 1 : null };
+    } else if (payload.byteLength <= AUDIT_LIMITS.patchBytes) {
       patchText = redacted;
     } else {
       const slice = payload.subarray(0, AUDIT_LIMITS.patchBytes).toString('utf8').replace(/\uFFFD$/u, '');
@@ -194,6 +212,7 @@ export async function buildStoreReviewDiff(storePath, baseCommit, candidateCommi
 
   const patchIncompleteReasons = [...incompleteReasons];
   return {
+    ...(page ? { page } : {}),
     head: baseCommit,
     baseHead: baseCommit,
     candidateCommit,

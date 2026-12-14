@@ -1,5 +1,16 @@
 # Runtime compatibility
 
+## 2.0 test builds on DSH 0.3.0
+
+The local MCP endpoint runs on a separate authenticated loopback port. The
+settings UI stays on the DSH connection service. Status reports the detected
+Desktop build when available and live approval and sandbox capabilities.
+The optional native read approval setting sends only verified absolute-path
+single-file read/grep requests to the next DSH answerer, with a 60 s ceiling.
+A denied or missing answer never escalates to an automatic grant. Shell calls,
+sensitive paths, relative paths and privilege escalations retain the host policy.
+
+
 Build 1.9.7 retains the loading policy introduced in 1.4.2: **no DSH version whitelist**: it omits `engines.dsh`, declares
 host-provided `@deepseek-ai/dsh-*` peers as `*`, and publishes no DSH engine range
 in the custom plugin index. The plugin uses runtime capability checks rather than

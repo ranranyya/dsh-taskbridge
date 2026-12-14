@@ -417,6 +417,10 @@ export class SettingsService {
   }
 
   /** The approval bridge checks the last saved choice for each native request. */
+  get nativeReadApproval() {
+    return this.cached?.execution?.nativeReadApproval === true;
+  }
+
   get autoApproveFullAccess() {
     return this.cached?.execution?.autoApproveFullAccess === true;
   }
@@ -543,6 +547,8 @@ export class SettingsService {
         ...(previous.isolationMigratedAt === undefined ? {} : { isolationMigratedAt: previous.isolationMigratedAt }),
         ...(previous.isolationMigration === undefined ? {} : { isolationMigration: structuredClone(previous.isolationMigration) }),
       };
+      if (previous.execution.nativeReadApproval === undefined) delete next.execution.nativeReadApproval;
+      else next.execution.nativeReadApproval = previous.execution.nativeReadApproval;
       return await this.persistWithinQueue(next, previous);
     });
   }

@@ -111,3 +111,10 @@ DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API
      - **若当前包通过（`accepted`）**：共享模式下改动已直接留在共享工作区（不自动 `git commit`）；若为隔离工作区模式，签收时会自动三方合并写回源仓工作树（同样不自动 `git commit`），并在回执返回 `promotion`。两种模式均须确认 `reviewPersistence.state === "saved"` 且 `reviewPersistence.durable === true`，隔离模式另须确认 `promotion.applied === true` 后再提交下游或直接结案汇报；有下游包时取得新 `taskId` 后挂后台等待。
      - **隔离写回与越界拒签处理（`JOB_PROMOTION_*` / `JOB_BOUNDARY_VIOLATION`）**：遇 `JOB_PROMOTION_CONFLICT`，仅 `resumable: true` 且固定 `conflictO` 时按 `conflictingPaths` 用 `continueFromTaskId` 续接，其他落盘冲突交用户处理后重试签收；遇 `JOB_PROMOTION_RETRY` 稍后重试签收；遇 `JOB_PROMOTION_SENSITIVE` 驳回或人工确认；遇 `JOB_PROMOTION_UNSUPPORTED`（子模块/符号链接/LFS）告知用户手动处理或对该项目改用 `shared`；遇 `JOB_PROMOTION_BASE_LOST` 重新派工；遇 `JOB_PROMOTION_REVERIFY_FAILED` 续接修复；遇 `JOB_PROMOTION_FAILED`（含 `needs-attention` / `rollbackIncomplete` 与 `preservedUserPaths`）保留现场并按列出路径交人工检查；遇 `JOB_BOUNDARY_VIOLATION`（Worker 越界触碰源仓/Store）默认驳回，仅在人工确认安全后带 `acknowledgeBoundaryViolation: true` 签收。
      - **若当前包需返工（`changes-requested`）**：**立即冻结所有依赖该包的后续子包**（绝不推进尚未通过验收的下游任务）；基于单次验收测试输出与核心改动文件快速汇总失败用例名、报错栈要点、违约点与契约预期，在同回合发出 `delegate_review(..., decision: "changes-requested", note, receiptOnly: true)` 并以 **`continueFromTaskId: taskId` + 原授权 `workspacePath`（及同一 `planNodeId`）** 发起合并返工的 `delegate_submit`（若走纯 MCP 子智能体兜底，仅同阶段短返工可 `send_message` 复用，长等待后新建干净子智能体）；**严禁主智能体在自身高上下文会话中连续运行 `python -c` / `node -e` 交互探针替 Worker 单步调试内部逻辑**（把报错与预期交回 DSH 自主定位修复，并明确要求已通过的接口与测试不得退化）；待当前包返工复验拿到 `accepted` 后才可解锁推进下游子包（若同一难点经 1–2 轮返工仍原地打转，再拆细或向用户汇报）。
+
+The host reads the source, fixes scope, dependencies and acceptance criteria before dispatch,
+then reviews evidence and decides whether to merge. DSH implements, runs checks and repairs
+within that packet. Escalate scope, product, interface and architectural decisions to the host.
+Never dispatch a second copy after a timeout. Resume the same taskId or runId.
+For long isolated diffs use delegate_result with patchPage: 0, then nextPage with the same
+patchDigest until nextPage is null. Missing or withheld evidence requires independent review.

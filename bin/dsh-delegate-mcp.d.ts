@@ -17,6 +17,9 @@ export interface McpConfig {
   baseUrl: string | null;
   /** Absolute path to the DSH plugin's runtime endpoint discovery record. */
   discoveryFile: string;
+  /** Managed host family for schema 2 discovery. Legacy commands default to Codex. */
+  hostType?: 'codex' | 'antigravity' | 'claude-code';
+  defaultWaitSeconds?: number;
   /** Per-call bound in milliseconds. */
   timeoutMs: number;
 }

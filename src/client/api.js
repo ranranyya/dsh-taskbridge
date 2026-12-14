@@ -113,6 +113,7 @@ export const ROUTES = Object.freeze({
   connectivity: `${USER_PLANE_PREFIX}/connectivity`,
   // One path, two methods: `GET` diagnoses, `POST` performs one explicit action.
   codex: `${USER_PLANE_PREFIX}/codex`,
+  claudeCode: USER_PLANE_PREFIX + '/claude-code',
   antigravity: `${USER_PLANE_PREFIX}/antigravity`,
   isolationSlots: `${USER_PLANE_PREFIX}/isolation/slots`,
   isolationDeleteSlot: `${USER_PLANE_PREFIX}/isolation/slots/delete`,
@@ -409,6 +410,10 @@ export function createApi(options = {}) {
      */
     async runCodexAction(action) {
       return await request('POST', ROUTES.codex, { action });
+    },
+    async claudeCode(action) {
+      return action === 'status' ? request('GET', ROUTES.claudeCode)
+        : request('POST', ROUTES.claudeCode, { action });
     },
     /** Diagnose the Antigravity plugin integration. Read-only on the host. */
     async getAntigravityStatus() {
@@ -831,6 +836,7 @@ export function executionOf(source) {
     agentTeamsDefault: value.agentTeamsDefault === undefined
       ? AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS
       : value.agentTeamsDefault,
+    ...(value.nativeReadApproval === undefined ? {} : { nativeReadApproval: value.nativeReadApproval }),
     autoApproveFullAccess: value.autoApproveFullAccess === undefined
       ? DEFAULT_AUTO_APPROVE_FULL_ACCESS
       : value.autoApproveFullAccess,
@@ -2399,6 +2405,9 @@ export function describeError(error) {
     CODEX_HOME_INVALID: 'Codex 配置目录路径不合法（必须为绝对路径）。',
     CODEX_ACTION_INVALID: '不支持的 Codex 集成操作。',
     CODEX_CONFIG_UNSUPPORTED: 'Codex 配置文件存在冲突或不受支持的格式，插件未改动。',
+    CLAUDE_CONFIG_INVALID: 'Claude Code 的配置格式不正确，已保留原文件。',
+    CLAUDE_CONFIG_CHANGED: 'Claude Code 正在更新配置。请刷新后重试。',
+    CLAUDE_PATH_CONFLICT: 'Claude Code 的配置或技能路径存在链接、冲突或超出大小限制。',
     ANTIGRAVITY_INTEGRATION_UNAVAILABLE: '当前宿主未提供 Antigravity 集成接口。',
     ANTIGRAVITY_HOME_INVALID: 'Antigravity 配置目录路径不合法（必须为绝对路径）。',
     ANTIGRAVITY_HOME_UNUSABLE: 'Antigravity 配置目录不可用（非普通目录或链接无法解析）。',
@@ -3492,6 +3501,22 @@ export function createStore(options = {}) {
       });
     },
 
+    async claudeCode(action = 'status') {
+      if (!api.claudeCode || state.loading?.claudeCode) return;
+      return track('claudeCode', async () => {
+        try {
+          const body = await api.claudeCode(action);
+          const preserved = body.refused?.map(item => item.target).join(', ');
+          patch({ claudeCode: body.claudeCode, claudeError: null });
+          if (action !== 'status') notify(preserved ? 'error' : 'success',
+            preserved ? '已保留用户定制项 ' + preserved : 'Claude Code 集成已处理，请在新会话中确认。');
+          return body;
+        } catch (error) {
+          patch({ claudeCode: null, claudeError: describeError(error) });
+        }
+      });
+    },
+
     /** Read the Antigravity integration status. Strictly read-only. */
     async refreshAntigravityStatus() {
       if (typeof api.getAntigravityStatus !== 'function') {
@@ -3628,6 +3653,10 @@ export function createStore(options = {}) {
       async setSandboxMode(sandboxMode) {
         if (!WORKER_SANDBOX_MODES.includes(sandboxMode)) return { ok: false };
         return await saveExecutionPatch({ sandboxMode }, '全局 Worker 沙箱权限已保存。');
+      },
+      async setNativeReadApproval(enabled) {
+        if (typeof enabled !== 'boolean') return { ok: false };
+        return await saveExecutionPatch({ nativeReadApproval: enabled }, 'DSH 只读审批设置已保存。');
       },
       async setAutoApproveFullAccess(enabled) {
         if (typeof enabled !== 'boolean') return { ok: false };
@@ -4062,6 +4091,7 @@ export function createStore(options = {}) {
         // files is an explicit operator action, not a side effect of opening a page.
         void store.refreshCodexStatus();
         void store.refreshAntigravityStatus();
+        void store.claudeCode();
         void store.loadCatalog();
         if (typeof api.getIsolationSlots === 'function') void store.loadIsolationSlots();
       })().finally(() => {

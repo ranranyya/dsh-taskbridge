@@ -37,3 +37,5 @@ most five. TaskBridge advances verified stages directly in the shared workspace.
 `delegate_wait({ runId })` on the same direct chain, handle any permission/question/blocking event
 by its `taskId`, then resume waiting on the same `runId`. Final `ready` is the one delivery for
 independent host review via `delegate_result` and `delegate_review` on the final `taskId`.
+
+{{CORE:03-dispatch-state-machine:host-contract}}

@@ -245,3 +245,12 @@ diagnosis).
      - `attention`：`checkpoint: "failure"` 时通过 `delegate_wait({ taskId, ackFailureEventId })` 确认提醒，并视情况继续等待或回报主智能体；`checkpoint: "progress"`（按插件配置的「运行进度检查」间隔未收到新成果回传，DSH 内部仍在运行或本机自检不会重置该计时）时检查 `progress` 无实质异常则继续等待。
      - 瞬时 DSH 断线或传输故障：在失败阶段最多顺序重试 3 次；提交回执丢失时，已知 taskId 就续等；持有原 requestId 时用同一 ID 和原执行参数重放；其余情况先查只读事实，仍不明确就暂停；3 次仍失败时将完整检查点事实回报给主智能体保存到工作区并暂停。
 <!-- @endblock -->
+
+<!-- @block: host-contract -->
+The host reads the source, fixes scope, dependencies and acceptance criteria before dispatch,
+then reviews evidence and decides whether to merge. DSH implements, runs checks and repairs
+within that packet. Escalate scope, product, interface and architectural decisions to the host.
+Never dispatch a second copy after a timeout. Resume the same taskId or runId.
+For long isolated diffs use delegate_result with patchPage: 0, then nextPage with the same
+patchDigest until nextPage is null. Missing or withheld evidence requires independent review.
+<!-- @endblock -->

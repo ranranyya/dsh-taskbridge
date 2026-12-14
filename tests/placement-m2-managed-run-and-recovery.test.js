@@ -5,6 +5,7 @@
 //   retaining intact awaitingHostVerification lease, rejecting broken slot, releasing orphan leases,
 //   and K7 historical review (both with and without `candidate`, with redacted paths).
 
+import { managedLeaseOwner, VERIFIED_OWNER } from '../src/jobs/execution-control.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, rm } from 'node:fs/promises';
@@ -111,7 +112,7 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
     // Dirty source S BEFORE starting the managed run (must NOT trigger false baseline drift on dirty repo!).
     await writeRepoFile(h.repoPath, 'pre-dirty.txt', 'user-preexisting-dirty-edit\n');
 
-    const owner = 'local-mcp';
+    const owner = 'local-mcp:claude-code';
     const { nodes } = await plans.create({
       connectionId: owner,
       workspacePath: h.repoPath,
@@ -147,7 +148,7 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
 
     // RunCoordinator MUST still hold the run-level SlotPool occupancy lease across stages!
     assert.equal(
-      await h.engine.slotPool.isSlotLeasedBy(repoDir, atPre1.placement.slotId, runId),
+      await h.engine.slotPool.isSlotLeasedBy(repoDir, atPre1.placement.slotId, managedLeaseOwner(owner, runId)),
       true,
       'coordinator must hold runId slot occupancy lease during multi-stage run',
     );
@@ -210,7 +211,7 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
     assert.equal(new Set(observedCwds).size, 1, 'all managed stages and rework must reuse one slot');
     // Terminal `ready` state releases the run-level slot occupancy lease!
     assert.equal(
-      await h.engine.slotPool.isSlotLeasedBy(repoDir, readyRun.placement.slotId, runId),
+      await h.engine.slotPool.isSlotLeasedBy(repoDir, readyRun.placement.slotId, managedLeaseOwner(owner, runId)),
       false,
       'run-level slot occupancy lease must be released once run reaches terminal ready',
     );
@@ -250,6 +251,7 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
 
     // Host resolves final conflict via continueFromTaskId on readyRun.taskId.
     const fixTask = await h.engine.start({
+      [VERIFIED_OWNER]: owner,
       workspacePath: h.repoPath,
       prompt: 'Resolve final conflict in s3.js',
       continueFromTaskId: readyRun.taskId,
@@ -273,6 +275,7 @@ test('K10 managed 3-stage run on dirty repo: single slot lease, prereview rework
     for (const round of [2, 3]) {
       const parent = fixSettled.taskId;
       const next = await h.engine.start({
+        [VERIFIED_OWNER]: owner,
         workspacePath: h.repoPath, prompt: 'repair final ' + round, continueFromTaskId: parent,
       });
       fixSettled = await h.waitForSettled(next.taskId);

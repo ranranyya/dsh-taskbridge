@@ -61,10 +61,8 @@
 // What this module does NOT claim, in either direction:
 //
 //  * It is **not process authentication** against arbitrary code running as the
-//    same OS user. The execution plane's switch mode deliberately uses one shared
-//    `local-mcp` identity and issues no user-managed token, so any local process
-//    may present itself as that commander. The switch is an operator control, not a
-//    per-process security boundary, and this module does not pretend otherwise.
+//    same OS user. Each host uses a scoped credential. Processes running
+//    as that account can access those files. The switch remains mandatory.
 //  * The worker's inability to answer its own request is a **tool-surface
 //    restriction**, not a security boundary: `delegate_permission_decide` is an MCP
 //    tool and is not part of the native worker's preset tool surface, so the
@@ -85,6 +83,7 @@
 // with no bridge, no request and no decision: an interrupted request is history
 // only and is never replayed into a new call.
 
+import { nativeReadTarget } from './native-reads.js';
 import { createHash } from 'node:crypto';
 import { FULL_WORKER_SANDBOX_MODE, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 import {
@@ -713,6 +712,7 @@ export class PermissionBridge {
     this.onPending = typeof options.onPending === 'function' ? options.onPending : null;
     this.onSettled = typeof options.onSettled === 'function' ? options.onSettled : null;
     this.onBlocked = typeof options.onBlocked === 'function' ? options.onBlocked : null;
+    this.nativeReadApproval = typeof options.nativeReadApproval === 'function' ? options.nativeReadApproval : () => false;
     this.autoApproveFullAccess = typeof options.autoApproveFullAccess === 'function' ? options.autoApproveFullAccess : null;
     this.standingSandboxMode = options.standingSandboxMode === FULL_WORKER_SANDBOX_MODE
       ? FULL_WORKER_SANDBOX_MODE : WORKSPACE_WRITE_SANDBOX_MODE;
@@ -948,7 +948,7 @@ export class PermissionBridge {
    * @param {object} request - `{ agent, toolName, callId?, reason?, signal? }`.
    * @returns {Promise<string>} one of {@link APPROVAL_OUTCOMES}.
    */
-  async answer(request) {
+  async answer(request, next) {
     if (this.armed !== true || this.disposed === true) return 'unavailable';
     if (!this.owns(request)) return 'unavailable';
     if (this.pending !== null || this.resolvingLocalPolicy) {
@@ -973,6 +973,10 @@ export class PermissionBridge {
       return this.rejectLocally(pending, { code: 'POLICY_UNVERIFIABLE_OPERATION',
         reason: 'Request one complete, verifiable workspace operation.' });
     }
+    if (typeof next === 'function' && this.nativeReadApproval() && this.reverifyOperation(pending) === null) {
+      const target = nativeReadTarget(this.workspacePath, pending);
+      if (target !== null) return await this.askNative(pending, target, next, signal);
+    }
     let localOutcome = this.tryLocalPolicyResolution(pending, signal);
     if (localOutcome instanceof Promise) {
       this.resolvingLocalPolicy = true;
@@ -988,6 +992,36 @@ export class PermissionBridge {
     }
     this.localRefusal = null;
     return await this.waitForDecision(pending, signal);
+  }
+
+  async askNative(pending, target, next, signal) {
+    // Keep a single answerer. A native denial, timeout or shutdown is final.
+    this.resolvingLocalPolicy = true;
+    let timer;
+    const cancel = () => this.cancelNative?.();
+    try {
+      const stopped = new Promise(resolve => {
+        this.cancelNative = () => resolve('cancelled');
+        timer = setTimeout(() => resolve('rejected'), Math.min(this.timeoutMs, 60000));
+        signal?.addEventListener('abort', cancel, { once: true });
+      });
+      const response = Promise.resolve().then(() => this.disposed || signal?.aborted || !this.cancelNative ? 'cancelled' : next())
+        .catch(() => 'unavailable');
+      let outcome = await Promise.race([response, stopped]);
+      if (this.disposed || signal?.aborted) outcome = 'cancelled';
+      if (outcome === 'allowed-once' && (!this.nativeReadApproval() || this.now() >= pending.deadlineAt
+        || this.reverifyOperation(pending) !== null || nativeReadTarget(this.workspacePath, pending) !== target)) {
+        outcome = 'rejected';
+      }
+      if (!APPROVAL_OUTCOMES.includes(outcome)) outcome = 'unavailable';
+      this.settle(pending, PERMISSION_STATES.decided, outcome, { decidedBy: 'dsh-native-read' });
+      return outcome;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', cancel);
+      this.cancelNative = null;
+      this.resolvingLocalPolicy = false;
+    }
   }
 
   /**
@@ -1770,6 +1804,7 @@ export class PermissionBridge {
    * @returns {boolean} true when a pending request was settled.
    */
   stop(state = PERMISSION_STATES.cancelled, reason = PERMISSION_REASONS.stop) {
+    this.cancelNative?.();
     const outcome = state === PERMISSION_STATES.unavailable ? 'unavailable' : 'cancelled';
     const pending = this.pending;
     if (pending === null) {

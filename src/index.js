@@ -29,7 +29,7 @@
 // `cannot set property "…" without provide` in Cordis, and provide/effect is what
 // makes the face disappear again on unload.
 
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -56,6 +56,7 @@ import { createExecutionHandler, EXECUTION_PREFIX } from './http/execution-plane
 import { wrapUserPlaneRoutes } from './http/user-plane.js';
 import { diagnostic } from './runtime/agent-runner.js';
 import { SessionStore, liveControllerAccessor } from './runtime/session-placement.js';
+import { listenForHosts } from './runtime/host-transport.js';
 import { ENDPOINT_DISCOVERY_FILE, publishRuntimeEndpoint } from './runtime/endpoint-discovery.js';
 import {
   REVIEWER_AUTH_FILE,
@@ -64,6 +65,7 @@ import {
 } from './runtime/run-reviewer-capabilities.js';
 import { RunCoordinator } from './jobs/run-coordinator.js';
 import { resolveCodexActionSeam } from './codex/seam.js';
+import { createClaudeCodeIntegration } from './claude-code/installer.js';
 import { resolveAntigravityActionSeam } from './antigravity/seam.js';
 import { configureDelegatedSession, policyServicesOf } from './runtime/sandbox.js';
 import { PermissionBridge, PERMISSION_DEFAULT_TIMEOUT_MS } from './runtime/permissions.js';
@@ -233,6 +235,7 @@ export async function apply(ctx, config = {}) {
       // always has a place to keep the original bytes.
       backupDir: join(dataDir, 'codex-config-backup'),
     }),
+    claudeCode: createClaudeCodeIntegration({ discoveryFile }),
     antigravity: resolveAntigravityActionSeam({
       version: pluginVersion,
       discoveryFile,
@@ -251,6 +254,7 @@ export async function apply(ctx, config = {}) {
     // plugin must never install an `ask` it cannot answer.
     permissionBridge: createPermissionBridgeFactory({
       getApprovalService: () => readOptionalApprovalService(ctx),
+      nativeReadApproval: () => settings.nativeReadApproval,
       autoApproveFullAccess: () => settings.autoApproveFullAccess,
       logger,
     }),
@@ -381,7 +385,18 @@ export async function apply(ctx, config = {}) {
   deps.reviewerCapabilities = new RunReviewerCapabilities();
   deps.runCoordinator = new RunCoordinator(deps);
   await deps.runCoordinator.recover();
+  const desktopVersion = await readFile(join(process.resourcesPath ?? join(process.execPath, '..', 'resources'),
+    'runtime', 'primary-runtime', 'runtime.json'), 'utf8')
+    .then(text => JSON.parse(text).desktopVersion).catch(() => null);
+  let hostPort = null;
   deps.describeRuntime = () => ({
+    hostPort,
+    desktopVersion: typeof desktopVersion === 'string' && /^\d+\.\d+\.\d+[a-z0-9.-]*$/iu.test(desktopVersion)
+      ? desktopVersion : null,
+    hostTransport: 'authenticated-loopback',
+    hostIntegrations: ['codex', 'antigravity', 'claude-code'],
+    approvalAvailable: readOptionalApprovalService(ctx) !== null,
+    sandboxPolicyAvailable: typeof policyServicesOf(ctx).sandboxPolicy?.resolve === 'function',
     plugin: name,
     version: pluginVersion,
     schemaVersion: SCHEMA_VERSION,
@@ -421,19 +436,17 @@ export async function apply(ctx, config = {}) {
       ...deps,
       getBindHost: () => ctx.webServer?.host ?? null,
     });
-    const dispose = ctx.webServer.register({
-      kind: 'prefix',
-      path: EXECUTION_PREFIX,
-      handler: (req, res) => handler(req, res),
-    });
-    ctx.effect(() => dispose);
+    let listener;
     try {
+      listener = await listenForHosts(discoveryFile, handler);
       const endpointLease = await publishRuntimeEndpoint({
-        filePath: discoveryFile,
-        host: ctx.webServer?.host,
-        port: ctx.webServer?.port,
+        filePath: discoveryFile, host: '127.0.0.1', port: listener.port,
+        privateInstance: listener.instanceId,
       });
-      ctx.effect(() => () => endpointLease.dispose());
+      hostPort = listener.port;
+      ctx.effect(() => async () => {
+        try { await endpointLease.dispose(); } finally { await listener.dispose(); }
+      });
       deps.reviewerCapabilities.setInstanceId(endpointLease.instanceId);
       try {
         const reviewerAuthLease = await publishReviewerAuth({
@@ -446,6 +459,8 @@ export async function apply(ctx, config = {}) {
         logger?.warn?.(`dsh-delegate: could not publish local reviewer handshake auth (${diagnostic(error?.message, 200)})`);
       }
     } catch (error) {
+      await listener?.dispose();
+      hostPort = null;
       logger?.warn?.(`dsh-delegate: could not publish MCP endpoint discovery (${diagnostic(error?.message, 200)})`);
     }
   } else {
@@ -634,6 +649,7 @@ function createPermissionBridgeFactory(options) {
         workspacePath: request?.workspacePath ?? null,
         standingSandboxMode: request?.standingSandboxMode,
         snapshotInputs: request?.snapshotInputs,
+        nativeReadApproval: options?.nativeReadApproval,
         autoApproveFullAccess: options?.autoApproveFullAccess,
         timeoutMs: PERMISSION_DEFAULT_TIMEOUT_MS,
         // BOTH halves of redaction: the scalar patterns AND the key-aware predicate.

@@ -801,7 +801,7 @@ export function validateExecutionSettings(value) {
       field: 'execution',
     });
   }
-  const supported = ['agentTeamsDefault', 'autoApproveFullAccess', 'sandboxMode'];
+  const supported = ['agentTeamsDefault', 'autoApproveFullAccess', 'sandboxMode', 'nativeReadApproval'];
   for (const key of Object.keys(block)) {
     if (!supported.includes(key)) {
       throw new ConfigError('EXECUTION_SETTINGS_INVALID', `execution setting ${key} is not supported`, {
@@ -823,6 +823,9 @@ export function validateExecutionSettings(value) {
       'EXECUTION_SETTINGS_INVALID',
       'execution.agentTeamsDefault',
     ),
+    ...(block.nativeReadApproval === undefined ? {} : {
+      nativeReadApproval: requireBool(block.nativeReadApproval, 'EXECUTION_SETTINGS_INVALID', 'execution.nativeReadApproval'),
+    }),
     autoApproveFullAccess: requireBool(
       block.autoApproveFullAccess === undefined ? DEFAULT_AUTO_APPROVE_FULL_ACCESS : block.autoApproveFullAccess,
       'EXECUTION_SETTINGS_INVALID',

@@ -288,7 +288,7 @@ test('apply wires only the record entry: no workspace-region view and no managed
 });
 
 test('production permission bridge reads the saved approval setting for requests on an active task', async (t) => {
-  const { Session, SessionId } = await import('@deepseek-ai/dsh-session');
+  const { Session, SessionId } = await import('./helpers/native-session.js');
   const { cleanup } = await import('./helpers/fakes.js');
   const handle = await applyWithRealRuntime({ approval: { request() {} } });
   t.after(() => cleanup(handle.directory));
@@ -403,13 +403,17 @@ test('the plugin publishes its active loopback port for the standalone MCP clien
   const { cleanup } = await import('./helpers/fakes.js');
   const { ENDPOINT_DISCOVERY_FILE, readRuntimeEndpoint } = await import('../src/runtime/endpoint-discovery.js');
   const { join } = await import('node:path');
-  const { directory } = await applyWithRealRuntime();
+  const { directory, effects } = await applyWithRealRuntime();
   try {
     const endpoint = await readRuntimeEndpoint(join(directory, 'dsh-delegate', ENDPOINT_DISCOVERY_FILE));
     assert.equal(endpoint.host, '127.0.0.1');
-    assert.equal(endpoint.port, 3210);
+    assert.ok(endpoint.port > 0);
+    assert.equal(endpoint.authenticated, true);
+    const refused = await fetch(endpoint.baseUrl + '/dsh-delegate/x/status');
+    assert.equal(refused.status, 401);
     assert.equal(endpoint.processId, process.pid);
   } finally {
+    for (const dispose of effects.reverse()) await dispose();
     await cleanup(directory);
   }
 });

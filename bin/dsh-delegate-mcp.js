@@ -7,6 +7,7 @@
 // holds no state, opens no port, and writes nothing to stdout except protocol messages — a stray
 // `console.log` here would corrupt the stream, so diagnostics go to stderr.
 //
+//   DSH_DELEGATE_HOST           codex (legacy default), antigravity, or claude-code
 //   DSH_DELEGATE_BASE_URL       optional fixed endpoint override
 //   DSH_DELEGATE_DISCOVERY_FILE optional discovery-file override
 
@@ -22,7 +23,7 @@ import {
   MAX_WAIT_SECONDS,
   McpError,
 } from '../src/mcp/server.js';
-import { readRuntimeEndpoint, resolveEndpointDiscoveryPath } from '../src/runtime/endpoint-discovery.js';
+import { localAuthorization, readRuntimeEndpoint, resolveEndpointDiscoveryPath } from '../src/runtime/endpoint-discovery.js';
 
 /**
  * Read the endpoint configuration for the local DSH instance.
@@ -56,6 +57,7 @@ export function readConfig(env) {
   return {
     baseUrl,
     discoveryFile: resolveEndpointDiscoveryPath(env),
+    ...(env.DSH_DELEGATE_HOST ? { hostType: env.DSH_DELEGATE_HOST } : {}),
     timeoutMs,
     defaultWaitSeconds,
   };
@@ -193,7 +195,10 @@ export function createExecutionClient(config, options = {}) {
         return await attemptOnce(entry, payload, callerSignal, config);
       } catch (error) {
         const delay = delays[attempt];
-        const retry = error?.code === 'MCP_HARNESS_UNREACHABLE'
+        // A restart can remove the old key between discovery and its read.
+        // Only bounded observation calls may retry. Never replay mutations.
+        const retry = (error?.code === 'MCP_HARNESS_UNREACHABLE'
+          || (!config.baseUrl && ['MCP_HOST_AUTH_UNAVAILABLE', 'MCP_HOST_AUTH_REQUIRED', 'MCP_ENDPOINT_NOT_FOUND'].includes(error?.code)))
           && typeof delay === 'number'
           && spent + delay <= ENDPOINT_RETRY_BUDGET_MS
           && callerSignal?.aborted !== true;
@@ -216,7 +221,11 @@ export function createExecutionClient(config, options = {}) {
   async function attemptOnce(entry, payload, callerSignal, configValue) {
     const method = entry.method;
     const path = `${EXECUTION_PREFIX}${entry.path}`;
-    const baseUrl = configValue.baseUrl ?? (await readRuntimeEndpoint(configValue.discoveryFile)).baseUrl;
+    const endpoint = configValue.baseUrl == null ? await readRuntimeEndpoint(configValue.discoveryFile) : null;
+    const baseUrl = configValue.baseUrl ?? endpoint.baseUrl;
+    const authorization = endpoint?.authenticated
+      ? await localAuthorization(configValue.discoveryFile, endpoint, configValue.hostType)
+      : null;
     const timeout = AbortSignal.timeout(configValue.timeoutMs);
     // `AbortSignal.any` is absent on a host that is older than the runtimes this
     // package supports; the timeout alone then applies, which is the behaviour
@@ -229,7 +238,9 @@ export function createExecutionClient(config, options = {}) {
       const doFetch = fetchImpl ?? fetch;
       response = await doFetch(`${baseUrl}${path}`, {
         method,
+        redirect: 'error',
         headers: {
+          ...(authorization ? { authorization } : {}),
           accept: 'application/json',
           ...(method === 'POST' ? { 'content-type': 'application/json' } : {}),
         },

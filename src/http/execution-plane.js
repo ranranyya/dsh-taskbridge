@@ -1,6 +1,7 @@
 // The local execution plane applies the transport fence to each MCP request.
 // Operations that start or resume delegated work also check the DSH settings switch.
 
+import { VERIFIED_OWNER } from '../jobs/execution-control.js';
 import { fenceExternalConnection } from '../auth/fence.js';
 import { classifyError, HttpError, readJsonBody, sendJson } from '../http/respond.js';
 import { canAutoSubmit, preflightWorkspace } from '../workspace/preflight.js';
@@ -91,7 +92,7 @@ export function createExecutionHandler(deps) {
     ['POST /workspace/preflight', preflight],
   ]);
 
-  return async function handleExecution(req, res) {
+  return async function handleExecution(req, res, { connection: authenticatedHost } = {}) {
     try {
       const fence = fenceExternalConnection(req);
       if (fence.ok !== true) {
@@ -144,7 +145,7 @@ export function createExecutionHandler(deps) {
         });
         return;
       }
-      const connection = { connectionId: 'local-mcp', label: 'Local MCP' };
+      const connection = authenticatedHost ?? { connectionId: 'local-mcp', label: 'Local MCP' };
 
       await handler({ req, res, url, connection, deps });
     } catch (error) {
@@ -186,6 +187,7 @@ async function status({ res, connection, deps }) {
   sendJson(res, 200, {
     ok: true,
     connection: { connectionId: connection.connectionId, label: connection.label },
+    ...(deps.describeRuntime && { runtime: deps.describeRuntime() }),
     grants: [], // Compatibility with older status consumers.
     delegation: deps.engine.posture(),
     ...(workerRoute ? { workerRoute } : {}),
@@ -256,7 +258,7 @@ async function submitTask({ req, res, connection, deps }) {
   }
   async function start(request) {
     try {
-      const task = await deps.engine.start({ ...request, ...executionFields });
+      const task = await deps.engine.start({ ...request, ...executionFields, [VERIFIED_OWNER]: connection.connectionId });
       const notices = Array.isArray(task?.notices) && task.notices.length > 0 ? task.notices : null;
       sendJson(res, 202, {
         ok: true,
@@ -374,6 +376,17 @@ async function getTask({ req, res, connection, deps }) {
   const body = await readJsonBody(req);
   if (typeof body.taskId !== 'string') {
     throw new HttpError(400, 'TASK_ID_REQUIRED', 'taskId is required');
+  }
+  if (body.patchPage !== undefined || body.patchDigest !== undefined) {
+    const { patchPage, patchDigest } = body;
+    if (!Number.isSafeInteger(patchPage) || patchPage < 0 || patchPage > 100000
+      || ((patchPage > 0 || patchDigest !== undefined)
+        && (typeof patchDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(patchDigest)))) {
+      throw new HttpError(400, 'PATCH_PAGE_INVALID', 'Use page 0 first, then pass patchDigest on each subsequent page.');
+    }
+    const page = await deps.engine.sealedPatchPage(body.taskId, connection.connectionId, patchPage, patchDigest);
+    sendJson(res, 200, { ok: true, ...page });
+    return;
   }
   // The live map first (unchanged, synchronous), then the durable record of a finished
   // task this connection owns. A restored row is evidence only: it is never re-executable.

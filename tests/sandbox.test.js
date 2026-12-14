@@ -18,8 +18,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { Session, SessionId } from '@deepseek-ai/dsh-session';
-import { ApprovalService } from '@deepseek-ai/dsh-user-approval';
+import { Session, SessionId } from './helpers/native-session.js';
 
 import {
   DELEGATE_APPROVAL_POLICY,
@@ -335,7 +334,7 @@ test('the installed approval service rejects an escalation immediately under nev
   // A waterfall that would be reached by any interactive ask. Under `never` it
   // must never be consulted — that is exactly what "no approval wait" means.
   ctx.waterfall = () => { throw new Error('the approval answerer waterfall must not be reached under never'); };
-  const approval = new ApprovalService(ctx, { policy: 'ask' });
+  const { approval } = await nativePolicyServices({ ctx });
   const session = nativeSession('session-approval-1');
   assert.equal(approval.effectivePolicy(session), 'ask', 'the deployment default is interactive');
 

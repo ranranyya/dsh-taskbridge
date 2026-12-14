@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH TaskBridge",
-    "description": "让 Codex 和 Antigravity 专注架构规划与代码验收，将繁重的编码与测试交给 DeepSeek Harness（复用 DSH 已配置的模型与思考强度）在目标 Git 仓库内串行执行：支持静默长等免轮询、按项目配置权限、交付自动校验与多阶段连续开发，实测可节省 65%–75% 的宿主端模型费用（Claude Code 计划于 2.0 支持）。",
+    "description": "让 Codex、Antigravity 或 Claude Code 负责规划与审查，由 DeepSeek Harness 执行编码和测试。支持隔离工作区、审查后并入、共享工作区、分级审批和多阶段任务。",
     "detail": "docs/INTRODUCTION.zh.md"
   }
 }

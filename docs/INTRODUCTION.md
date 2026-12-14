@@ -2,7 +2,7 @@
 
 **Let Codex and Antigravity focus on architecture planning and code review while DeepSeek Harness (DSH) handles heavy coding and testing directly in your Git repository.**
 
-> **Release `1.9.6` · One-click integration for Codex and Antigravity. Claude Code / Claude Desktop support is planned for `2.0`.**
+> **Release `1.9.6` · One-click integration for Codex and Antigravity. Claude Code is available in the 2.0 test build.**
 >
 > `1.9.6` streamlines execution around **direct shared-repository collaboration** (removing legacy worktree copy/sync overhead), defaults Workers to **full access with global and per-project permission controls**, adds **zero-token CLI background waiting for Antigravity**, introduces **verified delivery handoffs**, and supports **multi-stage managed runs**. See [1.9.6 Release Notes (ZH)](releases/1.9.6.zh.md).
 
@@ -135,11 +135,11 @@ Make tiny few-line fixes (like G3) directly in the host. Delegate multi-file fea
 | --- | --- | --- |
 | **Codex** | Supported | One-click native skill (`SKILL.md` + reference appendix) + MCP (auto-retires untouched legacy subagents) |
 | **Antigravity** | Supported | One-click self-contained plugin (Skill + Wait/Control CLI + Review Workflow + Subagent + MCP) |
-| **Claude Code / Claude Desktop** | Planned (`2.0`) | Shares the same layered dispatch core and MCP surface; see [Claude roadmap](claude-code.md) |
+| **Claude Code** | 2.0 test build | Shares the same layered dispatch core and MCP surface; see [Claude Code integration](claude-code.md) |
 
 ## Documentation & Feedback
 
-- [1.9.6 Release Notes (ZH)](releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md) · [Changelog](../CHANGELOG.md) · [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude roadmap](claude-code.md)
+- [1.9.6 Release Notes (ZH)](releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md) · [Changelog](../CHANGELOG.md) · [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude Code integration](claude-code.md)
 - [Worker permissions](worker-permissions.md) · [Silent waiting](silent-wait.md) · [Shared workspace contract](workspace-contract.md) · [Conversation placement](conversation-placement.md)
 - [Runtime compatibility](runtime-compatibility.md) · [Plugin market](plugin-market.md) · [Legacy migration](taskbridge-upgrade.md)
 

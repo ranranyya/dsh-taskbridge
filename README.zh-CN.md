@@ -35,7 +35,7 @@
 
 <br />
 
-在 **Codex** 或 **Antigravity** 中正常阅读代码、设计接口契约并做最终审查，把大量样板代码编写和反复跑测试排错的工作交给本机 **DeepSeek Harness（DSH）** 执行（Claude Code / Claude Desktop 计划于 `2.0` 上线）：
+在 **Codex** 或 **Antigravity** 中正常阅读代码、设计接口契约并做最终审查，把大量样板代码编写和反复跑测试排错的工作交给本机 **DeepSeek Harness（DSH）** 执行（2.0 测试版新增 Claude Code）：
 
 - **大幅降低宿主端模型开销**：在基于 `croner`、`Sphinx` 等真实开源项目的 7 项端到端测试中，**Antigravity** 端主模型费用降低 **75.52%**（\$19.37 → \$4.74，7 题均分 99.71），**Codex** 端降低 **65.32%**（\$7.99 → \$2.77，7 题均分 99.06）；在跨数十个文件的大型特性开发上，宿主费用节省超过 **83%**。
 - **两种工作区模式**　可选隔离执行、审查后并入，或共享工作区串行直改。
@@ -232,12 +232,12 @@ dsh-taskbridge
 | --- | --- | --- |
 | **Codex** | 已支持（原生技能） | 一键安装原生技能（`skills/dsh-taskbridge/SKILL.md` + 规则附页）+ MCP 配置（自动安全退役旧版未修改子智能体） |
 | **Antigravity** | 已支持 | 一键安装独立插件包（`plugins/dsh-taskbridge/`，含 Skill + 只读等待/控制 CLI + 预审工作流 + 子智能体 + MCP） |
-| **Claude Code / Claude Desktop** | 计划中（预计 `2.0`） | 复用同一套分层派工内核与标准 MCP 服务接口，规划见 [Claude 接入规划](docs/claude-code.md) |
+| **Claude Code** | 2.0 测试版 | 复用同一套分层派工内核与标准 MCP 服务接口，规划见 [Claude Code 接入](docs/claude-code.md) |
 
 ## 更多文档
 
 - [参与贡献与本地开发指南](CONTRIBUTING.md) · [跨宿主 7 题基准测试使用说明](benchmarks/README.md) · [为什么 1.9.6 弃用 Worktree 隔离及沙箱说明](docs/worktree-and-sandbox.md)
-- [1.9.7 更新说明](docs/releases/1.9.7.zh.md) · [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 接入规划](docs/claude-code.md)
+- [1.9.7 更新说明](docs/releases/1.9.7.zh.md) · [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [1.9.5 更新说明](docs/releases/1.9.5.zh.md) · [1.9.4 更新说明](docs/releases/1.9.4.zh.md) · [1.9.3 更新说明](docs/releases/1.9.3.zh.md) · [1.9.2 更新说明](docs/releases/1.9.2.zh.md) · [1.9.1 更新说明](docs/releases/1.9.1.zh.md) · [1.9.0 更新说明](docs/releases/1.9.0.zh.md) · [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude Code 接入](docs/claude-code.md)
 - [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md) · [工作区契约](docs/workspace-contract.md) · [会话放置与续接](docs/conversation-placement.md)
 - [运行时兼容性](docs/runtime-compatibility.md) · [插件发现与更新](docs/plugin-market.md) · [旧名称迁移](docs/taskbridge-upgrade.md)
 
@@ -767,7 +767,7 @@ dsh plugin --profile web remove dsh-taskbridge
 - **交付与验收分开**：执行交付后等待宿主审查，由宿主端明确写回结论，
   任务页才显示“审查通过”或“需要修正”。
 - **Codex 集成的限制**：
-  - 当前已支持 Codex 与 Antigravity 接入；Claude Code 与 Claude Desktop 接入预计在 2.0 上线。
+  - 当前已支持 Codex 与 Antigravity 接入；2.0 测试版支持 Claude Code，Claude Desktop 延后。
   - 1.9.0 起 Codex 改为托管原生技能 `skills/dsh-taskbridge/SKILL.md` 及同目录规则附页 `rules-reference-<sha256>.md`（支持通过 `$dsh-taskbridge` 或明确文字指派激活，单链直调 `delegate_wait`）与 `config.toml` 里的 `mcp_servers.dsh-delegate` 一项；安装或更新后须新开 Codex 会话或重启 Codex 载入。
   - 自动安全退役未经用户修改的旧版子智能体 `agents/dsh-taskbridge.toml` 与 `agents/dsh-delegate.toml`；不修改 Codex 的其他设置，不删除用户自己编辑过的旧子智能体或自定义同名技能。所有权按内容哈希证明：MCP 条目必须有本插件的托管标记注释，技能/旧子智能体文件必须与当前模板、已登记历史版本或本机所有权记录**逐字节相同**（仅兼容 CRLF/LF 行尾拼写差异），否则一律视为你的文件并拒绝改动。
   - 只做结构化的**最小行区间**编辑（不重排、不重写整个 `config.toml`，保留 CRLF 行尾）；遇到无法定位的 TOML 语法时整体拒绝写入，而不是猜测。

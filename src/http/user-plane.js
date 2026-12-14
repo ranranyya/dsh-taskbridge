@@ -58,16 +58,8 @@ import { fallbackSlotRoot, windowsDriveSlotRoot } from '../workspace/placement/s
  */
 export const USER_PLANE_PREFIX = '/api/dsh-delegate';
 
-/**
- * The ONE connection identity a switch-mode dispatch is recorded under.
- *
- * `src/jobs/engine.js` stamps exactly this string on every task admitted in
- * switch mode (`task.connectionId = 'local-mcp'`), so a planning node created
- * from the operator page must carry the same owner or it could never be the
- * parent of — or appear beside — a dispatched task. It is a FIXED value, never
- * read from a request: the page cannot choose whose plan it writes, and a body
- * field that tries to name another connection is refused rather than ignored.
- */
+// Legacy owner for plan nodes created directly from the settings page.
+// Task operations resolve the owner from server state, never from request JSON.
 export const USER_PLANE_PLAN_CONNECTION_ID = 'local-mcp';
 
 /** Body mode every user-plane route declares. Only `buffered`/`streaming` exist. */
@@ -583,7 +575,8 @@ export function userPlaneRoutes(deps) {
           throw new HttpError(400, 'HOST_VERIFICATION_INVALID', 'taskId and the approved candidate digest are required');
         }
         const result = await deps.engine.verifyOnHost({
-          taskId, candidate, connectionId: USER_PLANE_PLAN_CONNECTION_ID, signal: request.signal,
+          taskId, candidate, signal: request.signal,
+          connectionId: await deps.engine.operatorTaskOwner?.(taskId) ?? USER_PLANE_PLAN_CONNECTION_ID,
         });
         return jsonResponse(200, { ok: true, ...result });
       },
@@ -597,7 +590,8 @@ export function userPlaneRoutes(deps) {
         if (!deps.runCoordinator || typeof deps.runCoordinator.hostPrereview !== 'function') {
           throw new HttpError(503, 'JOB_RUN_UNAVAILABLE', 'managed runs are unavailable');
         }
-        const result = await deps.runCoordinator.hostPrereview(USER_PLANE_PLAN_CONNECTION_ID, {
+        const owner = await deps.engine.operatorTaskOwner?.(body.taskId) ?? USER_PLANE_PLAN_CONNECTION_ID;
+        const result = await deps.runCoordinator.hostPrereview(owner, {
           ...body,
           operatorSource: 'desktop-operator',
           auditLabel: 'desktop-operator',
@@ -842,6 +836,28 @@ export function userPlaneRoutes(deps) {
           refused: outcome.refused.map((entry) => entry.code),
         });
         return jsonResponse(200, { ok: true, ...outcome });
+      },
+    },
+
+    {
+      path: USER_PLANE_PREFIX + '/claude-code',
+      methods: ['GET', 'POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const method = String(request.method ?? 'GET').toUpperCase();
+        if (!['GET', 'POST'].includes(method)) return methodRefusal(request, ['GET', 'POST']);
+        const action = method === 'GET' ? 'status' : (await readJsonRequest(request)).action;
+        if (method === 'POST' && !['install', 'repair', 'remove'].includes(action)) {
+          throw new HttpError(400, 'CLAUDE_ACTION_INVALID', 'Select install, repair or remove.');
+        }
+        if (!deps.claudeCode) throw new HttpError(503, 'CLAUDE_UNAVAILABLE', 'Claude Code integration unavailable.');
+        try {
+          const outcome = await deps.claudeCode.run(action);
+          return jsonResponse(200, { ok: true, ...redactDeep(outcome) });
+        } catch (error) {
+          const code = /^CLAUDE_[A-Z_]+$/u.test(error?.code) ? error.code : 'CLAUDE_INTEGRATION_FAILED';
+          throw new HttpError(409, code, 'Claude Code configuration unavailable or changed. Refresh the integration.');
+        }
       },
     },
 

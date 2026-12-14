@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstat, readFile, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { writeFileAtomic } from '../config/store.js';
 
@@ -37,7 +37,7 @@ export function resolveDefaultEndpointDiscoveryPath(env = process.env, homeDirec
   return join(resolve(dshHome), 'data', 'dsh-delegate', ENDPOINT_DISCOVERY_FILE);
 }
 
-export async function publishRuntimeEndpoint({ filePath, host, port, processId = process.pid, now = new Date() }) {
+export async function publishRuntimeEndpoint({ filePath, host, port, privateInstance, processId = process.pid, now = new Date() }) {
   if (host !== '127.0.0.1') {
     throw new EndpointDiscoveryError('MCP_ENDPOINT_BIND_UNSUPPORTED', 'the DSH endpoint must bind to 127.0.0.1');
   }
@@ -49,11 +49,11 @@ export async function publishRuntimeEndpoint({ filePath, host, port, processId =
   }
 
   const record = {
-    schemaVersion: ENDPOINT_DISCOVERY_SCHEMA,
+    schemaVersion: privateInstance ? 2 : ENDPOINT_DISCOVERY_SCHEMA,
     host,
     port,
     processId,
-    instanceId: randomUUID(),
+    instanceId: privateInstance ?? randomUUID(),
     updatedAt: now.toISOString(),
   };
   await writeFileAtomic(filePath, `${JSON.stringify(record)}\n`);
@@ -73,6 +73,7 @@ export async function publishRuntimeEndpoint({ filePath, host, port, processId =
 export async function readRuntimeEndpoint(filePath) {
   const record = await readDiscoveryRecord(filePath);
   return Object.freeze({
+    ...(record.schemaVersion === 2 ? { authenticated: true } : {}),
     baseUrl: `http://${record.host}:${record.port}`,
     host: record.host,
     port: record.port,
@@ -106,7 +107,8 @@ async function readDiscoveryRecord(filePath) {
     throw new EndpointDiscoveryError('MCP_ENDPOINT_INVALID', 'the DSH endpoint discovery file is malformed');
   }
   if (record === null || typeof record !== 'object' || Array.isArray(record)
-    || record.schemaVersion !== ENDPOINT_DISCOVERY_SCHEMA
+    || ![ENDPOINT_DISCOVERY_SCHEMA, 2].includes(record.schemaVersion)
+    || (record.schemaVersion === 2 && !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(record.instanceId))
     || record.host !== '127.0.0.1'
     || !Number.isInteger(record.port) || record.port < 1 || record.port > 65_535
     || !Number.isSafeInteger(record.processId) || record.processId < 1
@@ -115,4 +117,23 @@ async function readDiscoveryRecord(filePath) {
     throw new EndpointDiscoveryError('MCP_ENDPOINT_INVALID', 'the DSH endpoint discovery record is invalid');
   }
   return record;
+}
+
+// No credentials in discovery, status, tool output, errors or external URL overrides.
+export async function localAuthorization(filePath, endpoint, host = 'codex') {
+  if (!['codex', 'antigravity', 'claude-code'].includes(host)) {
+    throw new EndpointDiscoveryError('MCP_HOST_INVALID', 'unsupported local host integration');
+  }
+  const dir = join(dirname(filePath), 'host-' + endpoint.instanceId);
+  const path = join(dir, host);
+  try {
+    const meta = await lstat(path);
+    if (!(await lstat(dir)).isDirectory() || !meta.isFile() || meta.size > 128
+      || (process.platform !== 'win32' && (meta.mode & 0o077) !== 0)) throw new Error();
+    const [port, key] = (await readFile(path, 'utf8')).split(':');
+    if (port !== String(endpoint.port) || !/^[0-9a-f]{64}$/u.test(key)) throw new Error();
+    return 'Bearer ' + key;
+  } catch {
+    throw new EndpointDiscoveryError('MCP_HOST_AUTH_UNAVAILABLE', 'Refresh the local TaskBridge connection.');
+  }
 }

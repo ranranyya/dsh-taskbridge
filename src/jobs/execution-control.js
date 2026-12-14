@@ -18,6 +18,14 @@ export function executionIdentity(...parts) {
   return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
+// Internal only. JSON requests cannot name this key. Preserve historical
+// Codex lease names while separating identical run IDs on other hosts.
+export const VERIFIED_OWNER = Symbol('verified host owner');
+export function managedLeaseOwner(owner, runId) {
+  if (!runId || !owner || owner === 'local-mcp') return runId;
+  return 'host-' + executionIdentity(owner, runId);
+}
+
 export function isLegacyNeedsHostRun(run) {
   return Boolean(
     run && typeof run === 'object'

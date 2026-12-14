@@ -1441,10 +1441,10 @@ test('delegate_result keeps its own schema and behaviour beside the new tool', a
   ]);
   const result = listed.result.tools.find((tool) => tool.name === 'delegate_result');
   // The result read keeps its own closed schema; the only additions are the OPTIONAL
-  // paged readers of the review note (R5) and completion summary (N154-01), so a plain
+  // paged readers of the review note, completion summary and sealed patch, so a plain
   // `{ taskId }` call is unchanged.
   assert.deepEqual(Object.keys(result.inputSchema.properties), [
-    'taskId', 'reviewNoteOffset', 'reviewNoteLimit', 'completionSummaryOffset', 'completionSummaryLimit', 'includeDiff', 'compact',
+    'taskId', 'reviewNoteOffset', 'reviewNoteLimit', 'completionSummaryOffset', 'completionSummaryLimit', 'patchPage', 'patchDigest', 'includeDiff', 'compact',
   ]);
   assert.deepEqual(result.inputSchema.required, ['taskId']);
   assert.equal(result.inputSchema.additionalProperties, false);

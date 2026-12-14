@@ -1557,6 +1557,13 @@ function ExecutionPanel({ store, snapshot }) {
       <IsolationSettingsCard store={store} snapshot={snapshot} />
       <AgentTeamsCard store={store} snapshot={snapshot} />
       <div className="dshdg-card">
+        <label className="dshdg-row">
+          <input type="checkbox" checked={executionOf(snapshot.settings).nativeReadApproval === true}
+            disabled={snapshot.loading.save === true || snapshot.loading.execution === true}
+            onChange={(event) => void store.executionSettings.setNativeReadApproval(event.target.checked)} />
+          由 DSH 审批工作区内的单文件读取与搜索
+        </label>
+        <p className="dshdg-hint">默认关闭。仅转交能核实的普通文件绝对路径，DSH 无应答或超时将拒绝。提权、越界和敏感路径仍由原策略处理。</p>
         <label className="dshdg-row" htmlFor="dshdg-auto-approve-full-access">
           <input
             id="dshdg-auto-approve-full-access"
@@ -1916,6 +1923,10 @@ function TaskDetail({ store, task }) {
   return (
     <div className="dshdg-item">
       <div className="dshdg-item-head">
+        {task.connectionId && <span className="dshdg-hint">{({
+          'local-mcp': 'Codex / 旧版', 'local-mcp:antigravity': 'Antigravity',
+          'local-mcp:claude-code': 'Claude Code',
+        })[task.connectionId] ?? '本地'}</span>}
         <strong>{task.title || task.taskId}</strong>
         <Badge tone={badgeTone}>
           {outcome.label}
@@ -3583,13 +3594,48 @@ function AntigravityPanel({ store, snapshot }) {
 // Root page
 // ---------------------------------------------------------------------------
 
-/** Tab definitions: authorization is not a tab — it renders above all five. */
+function ClaudeCodePanel({ store, snapshot }) {
+  const status = snapshot.claudeCode;
+  const busy = snapshot.loading?.claudeCode;
+  const labels = { current: '已就绪', missing: '未安装', 'managed-outdated': '可更新', custom: '用户定制，保留原样' };
+  return (
+    <section className="dshdg-card" aria-labelledby="dshdg-claude-code-title">
+      <div className="dshdg-row">
+        <h3 id="dshdg-claude-code-title">Claude Code 集成</h3>
+        <span className="dshdg-spacer" />
+        <button type="button" disabled={busy} onClick={() => void store.claudeCode()}>刷新状态</button>
+      </div>
+      {snapshot.status?.runtime && <p className="dshdg-hint">
+        DSH {snapshot.status.runtime.desktopVersion ?? '版本未知'} · 本机通道{snapshot.status.runtime.hostPort ? '已启动' : '未启动'}
+        {' · '}原生审批{snapshot.status.runtime.approvalAvailable ? '服务可用' : '服务不可用'}
+      </p>}
+      <p>为本机 Claude Code 安装个人技能和 MCP 服务。项目配置、全局派工开关和其他服务保持原样。</p>
+      {snapshot.claudeError && <p role="alert">{snapshot.claudeError}</p>}
+      {status && <>
+        <div className="dshdg-list">
+          <p>Skill · {labels[status.skillState]} <code>{status.skill}</code></p>
+          <p>MCP · {labels[status.mcpState]} <code>{status.config}</code></p>
+        </div>
+        <div className="dshdg-row">
+          {[['install', '安装 / 更新 Claude Code'], ['repair', '仅修复 MCP 配置'], ['remove', '移除托管项']].map(([action, text]) =>
+            <button key={action} type="button" disabled={busy}
+              className={action === 'install' ? 'dshdg-primary' : action === 'remove' ? 'dshdg-danger' : ''}
+              onClick={() => void store.claudeCode(action)}>{text}</button>)}
+        </div>
+      </>}
+      <p className="dshdg-hint">新开本地 Claude Code 会话，通过 /mcp 检查 dsh-delegate，使用 /dsh-taskbridge 派工。若启用 Git Worktree，请先确认并入目标。</p>
+    </section>
+  );
+}
+
+/** Tab definitions: authorization is not a tab — it renders above the host tabs. */
 const TABS = Object.freeze([
   { key: 'providers', label: '接口管理' },
   { key: 'execution', label: '执行设置' },
   { key: 'tasks', label: '任务记录' },
   { key: 'codex', label: 'Codex 集成' },
   { key: 'antigravity', label: 'Antigravity 集成' },
+  { key: 'claudeCode', label: 'Claude Code 集成' },
 ]);
 
 /**
@@ -3683,6 +3729,7 @@ export function DelegateConfigPage(props) {
           </SessionNavigation.Provider>
         ) : null}
         {tab === 'codex' ? <CodexPanel store={store} snapshot={snapshot} /> : null}
+        {tab === 'claudeCode' ? <ClaudeCodePanel store={store} snapshot={snapshot} /> : null}
         {tab === 'antigravity' ? <AntigravityPanel store={store} snapshot={snapshot} /> : null}
       </div>
 

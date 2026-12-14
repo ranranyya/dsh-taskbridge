@@ -13,7 +13,7 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Read this entry in full. Open [the reference](rules-reference-86fa003305c2ac81d82ace552abbe2e6e5850ac754af2a5f4bf6816e5db1251c.md) BEFORE acting on
+Read this entry in full. Open [the reference](rules-reference-54489c9d51ea3e5d501737e49314f8774d8e5dc2f6acda2dcc6e9bd5d750ea78.md) BEFORE acting on
 multi-stage or `start-run` planning, a dirty source, an explicit teams choice, task continuation,
 scratch-file cleanup, `permission`, `question`, `attention`, `failed`, `cancelled`, `interrupted`,
 client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
@@ -146,7 +146,7 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
   (isolated: `includeDiff: true`, shared: `compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
 - `permission` / `question` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
   receipt recovery (`waitError` / `confirmation: "unknown"`): **open and read the complete matching
-  section in [the reference](rules-reference-86fa003305c2ac81d82ace552abbe2e6e5850ac754af2a5f4bf6816e5db1251c.md) BEFORE calling the tool** (the reference carries the exact
+  section in [the reference](rules-reference-54489c9d51ea3e5d501737e49314f8774d8e5dc2f6acda2dcc6e9bd5d750ea78.md) BEFORE calling the tool** (the reference carries the exact
   `delegate_permission_decide` / `delegate_question_answer` templates, `fingerprint` / `waitAfter*`
   rules, and recovery steps). Use its control section for an explicit stop/inspect request during a
   blocking wait.

@@ -7,13 +7,21 @@ run resumes with `DELEGATION_DISABLED`, and the engine requests cancellation of
 live tasks. Status, preflight, result reads, delivery review recording and
 cancellation remain available. The DSH UI updates this switch through the
 authenticated user plane (`POST /api/dsh-delegate/delegation`); MCP has no
-switch, credential or settings write tool and needs no issued connection token.
+switch, credential or settings write tool.
 
-The execution plane (`/dsh-delegate/x/*`) is registered only on loopback
-(`127.0.0.1`) under a fixed local caller identity (`local-mcp`). While the
-switch is ON, any local process that can reach that loopback port may submit a
-task, so this setting is not per-process authentication or a same-user security
-boundary.
+TaskBridge publishes a private 127.0.0.1 listener on an ephemeral port, separate
+from DSH browser authentication. Schema 2 discovery contains no bearer. The
+stdio client and wait/control commands select an instance-bound credential in
+a private sibling directory (owner ACL on Windows, 0700 directory and 0600
+files on POSIX). Fixed URL overrides never receive these credentials. Restart
+old clients after upgrading. Use the managed entries or set
+`DSH_DELEGATE_HOST` to `codex`, `antigravity` or `claude-code` for manual
+commands. Codex retains the historical `local-mcp` namespace including older
+tasks whose host cannot be reconstructed. Current Antigravity and Claude Code
+tasks have separate owners. Sessions of the same host share that owner.
+Processes with the same OS account can read these files. The switch and
+workspace checks remain mandatory. Configuration and operator actions still
+use authenticated DSH routes.
 
 ## Per-call execution decisions (`POST /tasks/permission` and `POST /tasks/question`)
 
@@ -24,7 +32,7 @@ worker:
 
 - both are gated by the switch exactly like a submission and are refused with
   `DELEGATION_DISABLED` while the switch is OFF;
-- the caller identity is always the plane's fixed local identity (`local-mcp`),
+- the caller identity comes from the verified host credential,
   never a `connectionId` supplied in the request body;
 - a request can only settle a task owned by that identity. Any foreign-owned,
   ownerless or unknown task id is answered with the same `JOB_TASK_NOT_FOUND`

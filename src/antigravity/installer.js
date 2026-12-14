@@ -399,6 +399,7 @@ function desiredMcpConfig(options = {}) {
     discoveryFile = resolveEndpointDiscoveryPath(env, options.homeDirectory);
   }
   const mcpEnv = {
+    DSH_DELEGATE_HOST: 'antigravity',
     [DEFAULT_WAIT_SECONDS_ENV_VAR]: String(ANTIGRAVITY_DEFAULT_WAIT_SECONDS),
     ...(discoveryFile === null ? {} : { [DISCOVERY_ENV_VAR]: discoveryFile }),
   };
@@ -443,6 +444,7 @@ export function renderWaitWrapper({ node, waitScript, discoveryFile = null, plat
       '@echo off',
       'setlocal DisableDelayedExpansion',
       `rem ${WAIT_WRAPPER_MARKER}`,
+      'set "DSH_DELEGATE_HOST=antigravity"',
     ];
     if (safeDiscovery !== null) {
       lines.push(`set "${DISCOVERY_ENV_VAR}=${safeDiscovery}"`);
@@ -458,6 +460,7 @@ export function renderWaitWrapper({ node, waitScript, discoveryFile = null, plat
   const lines = [
     '#!/bin/sh',
     `# ${WAIT_WRAPPER_MARKER}`,
+    'export DSH_DELEGATE_HOST=antigravity',
   ];
   if (safeDiscovery !== null) {
     lines.push(`export ${DISCOVERY_ENV_VAR}=${safeDiscovery}`);
@@ -490,6 +493,9 @@ function desiredWaitWrapperConfig(desiredMcp, platform = process.platform) {
 
 function managedWaitWrapperTarget(contents) {
   const lines = normalizeLf(contents).trimEnd().split('\n');
+  // Accept only the exact new fixed host line or the previous managed layout.
+  if (lines[0] === '@echo off' && lines[3] === 'set "DSH_DELEGATE_HOST=antigravity"') lines.splice(3, 1);
+  if (lines[0] === '#!/bin/sh' && lines[2] === 'export DSH_DELEGATE_HOST=antigravity') lines.splice(2, 1);
   // Strict Windows .cmd managed layout (exact line count and structure; any extra line is user-customized)
   if (lines[0] === '@echo off') {
     if (lines.length !== 5 && lines.length !== 6) return null;
@@ -604,6 +610,7 @@ export function renderControlWrapper({ node, controlScript, discoveryFile = null
       '@echo off',
       'setlocal DisableDelayedExpansion',
       `rem ${WAIT_WRAPPER_MARKER}`,
+      'set "DSH_DELEGATE_HOST=antigravity"',
       'set "DSH_DELEGATE_BASE_URL="',
     ];
     if (safeDiscovery !== null) {
@@ -620,6 +627,7 @@ export function renderControlWrapper({ node, controlScript, discoveryFile = null
   const lines = [
     '#!/bin/sh',
     `# ${WAIT_WRAPPER_MARKER}`,
+    'export DSH_DELEGATE_HOST=antigravity',
     'unset DSH_DELEGATE_BASE_URL',
   ];
   if (safeDiscovery !== null) {
@@ -653,6 +661,9 @@ function desiredControlWrapperConfig(desiredMcp, platform = process.platform) {
 
 function managedControlWrapperTarget(contents) {
   const lines = normalizeLf(contents).trimEnd().split('\n');
+  // Accept only the exact new fixed host line or the previous managed layout.
+  if (lines[0] === '@echo off' && lines[3] === 'set "DSH_DELEGATE_HOST=antigravity"') lines.splice(3, 1);
+  if (lines[0] === '#!/bin/sh' && lines[2] === 'export DSH_DELEGATE_HOST=antigravity') lines.splice(2, 1);
   if (lines[0] === '@echo off') {
     if (lines.length !== 6 && lines.length !== 7) return null;
     if (lines[1] !== 'setlocal DisableDelayedExpansion'
@@ -756,7 +767,7 @@ async function classifyControlWrapper({ controlPath, desired, recordedDigest }) 
   };
 }
 
-const MANAGED_MCP_ENV_KEYS = new Set([DISCOVERY_ENV_VAR, DEFAULT_WAIT_SECONDS_ENV_VAR]);
+const MANAGED_MCP_ENV_KEYS = new Set([DISCOVERY_ENV_VAR, DEFAULT_WAIT_SECONDS_ENV_VAR, 'DSH_DELEGATE_HOST']);
 
 function sameMcpEnv(actualEnv, desiredEnv) {
   const a = actualEnv === undefined ? null : actualEnv;

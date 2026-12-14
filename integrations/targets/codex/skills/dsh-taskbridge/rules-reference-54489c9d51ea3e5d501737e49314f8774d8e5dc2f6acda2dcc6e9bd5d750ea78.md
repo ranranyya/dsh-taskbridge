@@ -223,3 +223,10 @@ most five. TaskBridge advances verified stages directly in the shared workspace.
 `delegate_wait({ runId })` on the same direct chain, handle any permission/question/blocking event
 by its `taskId`, then resume waiting on the same `runId`. Final `ready` is the one delivery for
 independent host review via `delegate_result` and `delegate_review` on the final `taskId`.
+
+The host reads the source, fixes scope, dependencies and acceptance criteria before dispatch,
+then reviews evidence and decides whether to merge. DSH implements, runs checks and repairs
+within that packet. Escalate scope, product, interface and architectural decisions to the host.
+Never dispatch a second copy after a timeout. Resume the same taskId or runId.
+For long isolated diffs use delegate_result with patchPage: 0, then nextPage with the same
+patchDigest until nextPage is null. Missing or withheld evidence requires independent review.

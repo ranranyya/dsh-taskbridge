@@ -1338,7 +1338,7 @@ export async function driveAgent(deps, request) {
         deadline?.pause();
         let outcome;
         try {
-          outcome = await bridge.answer(request);
+          outcome = await bridge.answer(request, next);
         } finally {
           // Resume on EVERY exit — answered, cancelled, disposed, thrown — so no path
           // can leave the run paused and therefore unable to time out at all.

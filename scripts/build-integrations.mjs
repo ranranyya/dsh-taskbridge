@@ -36,6 +36,11 @@ export const INTEGRATION_TARGETS = Object.freeze([
     output: `${CODEX_SKILL_DIR}/SKILL.md`,
   }),
   Object.freeze({
+    id: 'claude-code-skill',
+    adapter: 'integrations/adapters/claude-code-skill.adapter.md',
+    output: 'integrations/targets/claude-code/skills/dsh-taskbridge/SKILL.md',
+  }),
+  Object.freeze({
     id: 'antigravity-skill',
     adapter: 'integrations/adapters/antigravity-skill.adapter.md',
     output: 'integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md',

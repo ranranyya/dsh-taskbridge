@@ -56,6 +56,13 @@ export async function nativePolicyServices(services = {}) {
     import('@deepseek-ai/cordis'),
   ]);
   const ctx = services.ctx ?? new Context();
+  const { Service } = await import('@deepseek-ai/cordis');
+  const needsInit = typeof SandboxPolicyService.prototype[Service.init] === 'function'
+    && !(await import('@deepseek-ai/dsh-session')).Session;
+  if (needsInit) {
+    const { SessionDataService } = await import('@deepseek-ai/dsh-session-data');
+    new SessionDataService(ctx);
+  }
   const registry = services.sandboxProjections ?? new projections.SessionProjectionRegistry(ctx);
   const sandboxPolicy = new SandboxPolicyService(
     ctx,
@@ -65,6 +72,10 @@ export async function nativePolicyServices(services = {}) {
     { mode: 'read-only', workspaceRoot: process.cwd() },
   );
   const approval = new ApprovalService(ctx, { policy: 'ask' });
+  if (needsInit) {
+    await sandboxPolicy[Service.init]();
+    await approval[Service.init]();
+  }
   return {
     // `sessionProjections` is attached because it is the registry the sandbox
     // service folds through, not a service the plugin itself consumes.

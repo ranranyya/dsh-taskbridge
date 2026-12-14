@@ -5,7 +5,7 @@ import { normalizeVerificationPlan, validateVerificationPlanPolicy } from '../ru
 import { resolveWorkspacePath } from '../workspace/locks.js';
 import { recordedDirectoryIs } from './continuation-identity.js';
 import {
-  executionIdentity,
+  executionIdentity, managedLeaseOwner, VERIFIED_OWNER,
   isLegacyNeedsHostRun,
   migrateLegacyNeedsHostRun,
   validExecutionId,
@@ -773,7 +773,7 @@ export class RunCoordinator {
         if (repoDir) extraRepoDirs.push(repoDir);
       }
       if (['running', 'paused', 'needs-prereview', 'needs-host-prereview', 'needs-verification'].includes(run?.status)) {
-        activeRunIds.add(run.runId);
+        activeRunIds.add(managedLeaseOwner(run.owner, run.runId));
       } else if (run?.placement?.mode === 'isolated') {
         await this.releaseRunPlacement(run);
       }
@@ -799,7 +799,7 @@ export class RunCoordinator {
   async releaseRunPlacement(run) {
     if (!run || run.placement?.mode !== 'isolated') return;
     if (typeof this.engine.releaseManagedRunSlot === 'function') {
-      await this.engine.releaseManagedRunSlot(run.placement, run.runId, run.workspace).catch(() => {});
+      await this.engine.releaseManagedRunSlot(run.placement, managedLeaseOwner(run.owner, run.runId), run.workspace).catch(() => {});
     }
   }
 
@@ -849,9 +849,9 @@ export class RunCoordinator {
           const isIsolatedRun = run.isolation === 'isolated' || run.placement?.mode === 'isolated';
           const managedPlacementHint = isIsolatedRun
             ? (run.placement?.mode === 'isolated'
-              ? { ...run.placement, leaseOwner: run.runId, isFirstStage: false }
+              ? { ...run.placement, leaseOwner: managedLeaseOwner(run.owner, run.runId), isFirstStage: false }
               : {
-                leaseOwner: run.runId, isFirstStage: true,
+                leaseOwner: managedLeaseOwner(run.owner, run.runId), isFirstStage: true,
                 takeLease: async (taskId, placement) => {
                   await this.control.update((state) => {
                     const current = state.runs[key];
@@ -866,6 +866,7 @@ export class RunCoordinator {
               })
             : undefined;
           const submitted = await this.engine.start({
+            [VERIFIED_OWNER]: run.owner,
             [MANAGED_RUN_MARKER]: true,
             [MANAGED_RUN_SANDBOX_CEILING]: run.sandboxCeiling,
             ...(managedPlacementHint ? { [MANAGED_RUN_PLACEMENT]: managedPlacementHint } : {}),

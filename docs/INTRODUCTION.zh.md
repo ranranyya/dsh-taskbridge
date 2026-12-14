@@ -2,7 +2,7 @@
 
 **让 Codex 与 Antigravity 专注架构规划和代码把关，把繁重的编码与测试交给 DeepSeek Harness（DSH）在原仓库内完成。**
 
-> **当前正式版 `1.9.6` · 原生支持 Codex 与 Antigravity 一键集成；Claude Code / Claude Desktop 计划于 `2.0` 支持。**
+> **当前正式版 `1.9.6` · 原生支持 Codex 与 Antigravity 一键集成；2.0 测试版新增 Claude Code。**
 >
 > `1.9.6` 全面转向**原 Git 仓库直接协作模式**（移除旧版工作树拷贝与手动同步流程），默认开启 **Worker 完整执行权限（支持全局切换与按项目单独配置）**，新增 **Antigravity 命令行后台零 Token 静默等待**、**交付结果自动校验**与**多阶段连续托管运行**。详见 [1.9.6 更新说明](releases/1.9.6.zh.md)。
 
@@ -135,11 +135,11 @@ dsh-taskbridge
 | --- | --- | --- |
 | **Codex** | 已支持 | 一键安装原生技能（`SKILL.md` + 规则附页）+ MCP 配置（自动清理未修改的旧版子智能体） |
 | **Antigravity** | 已支持 | 一键安装独立插件包（含 Skill、后台等待/控制脚本、预审工作流、子智能体与 MCP） |
-| **Claude Code / Claude Desktop** | 计划中（预计 `2.0`） | 复用同一套分层派工内核与标准 MCP 接口，详见 [Claude 接入规划](claude-code.md) |
+| **Claude Code** | 2.0 测试版 | 复用同一套分层派工内核与标准 MCP 接口，详见 [Claude Code 接入](claude-code.md) |
 
 ## 更多文档与反馈
 
-- [1.9.6 更新说明](releases/1.9.6.zh.md) · [1.9.5 更新说明](releases/1.9.5.zh.md) · [更新日志](../CHANGELOG.md) · [Codex 集成契约](codex-integration.md) · [Antigravity 集成契约](antigravity-integration.md) · [Claude 接入规划](claude-code.md)
+- [1.9.6 更新说明](releases/1.9.6.zh.md) · [1.9.5 更新说明](releases/1.9.5.zh.md) · [更新日志](../CHANGELOG.md) · [Codex 集成契约](codex-integration.md) · [Antigravity 集成契约](antigravity-integration.md) · [Claude Code 接入](claude-code.md)
 - [Worker 会话权限](worker-permissions.md) · [静默等待说明](silent-wait.md) · [共享工作区契约](workspace-contract.md) · [会话放置与续接](conversation-placement.md)
 - [运行时兼容性](runtime-compatibility.md) · [插件发现与更新](plugin-market.md) · [旧名称迁移](taskbridge-upgrade.md)
 

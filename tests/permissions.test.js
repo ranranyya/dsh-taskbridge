@@ -23,8 +23,7 @@ import assert from 'node:assert/strict';
 import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { Session, SessionId } from '@deepseek-ai/dsh-session';
-import { ApprovalService } from '@deepseek-ai/dsh-user-approval';
+import { Session, SessionId } from './helpers/native-session.js';
 import { Context } from '@deepseek-ai/cordis';
 
 import {
@@ -215,7 +214,7 @@ test('an armed bridge gets `ask`; every other run keeps the deterministic `never
 
 test('allow-once resumes the same native call exactly once and the next escalation asks again', async () => {
   const ctx = new Context();
-  const approval = new ApprovalService(ctx, { policy: 'ask' });
+  const { approval } = await nativePolicyServices({ ctx });
   const session = nativeSession('session-allow');
   const agent = { id: 'session-allow', session };
   const settled = [];
@@ -317,7 +316,7 @@ test('allow-once resumes the same native call exactly once and the next escalati
 
 test('reject keeps the call denied and grants nothing', async () => {
   const ctx = new Context();
-  const approval = new ApprovalService(ctx, { policy: 'ask' });
+  const { approval } = await nativePolicyServices({ ctx });
   const session = nativeSession('session-reject');
   const agent = { id: 'session-reject', session };
   const bridge = new PermissionBridge({ taskId: 'task-reject' });
@@ -1045,7 +1044,7 @@ test('a disposed bridge answers `unavailable` and can never be decided afterward
 
 test('only the requesting Agent is answered; a foreign request falls through untouched', async () => {
   const ctx = new Context();
-  const approval = new ApprovalService(ctx, { policy: 'ask' });
+  const { approval } = await nativePolicyServices({ ctx });
   const mine = nativeSession('session-mine');
   const mineAgent = { id: 'session-mine', session: mine };
   const bridge = new PermissionBridge({ taskId: 'task-mine' });
@@ -1078,9 +1077,17 @@ test('only the requesting Agent is answered; a foreign request falls through unt
  * @param {object} [options] - `callId`, `args`, `sessionId`, `turnOpen`.
  * @returns {object} `{ ctx, approval, session, agent, bridge, ask, dispose }`.
  */
+// 0.3 can serve events from SessionData, independently of the old .log array.
+// Inject a substitution at the exact public seam consulted by the bridge.
+function substituteCall(session, seq, replacement) {
+  const original = session.eventAt.bind(session);
+  session.eventAt = offset => offset === seq ? replacement : original(offset);
+  assert.equal(session.eventAt(seq), replacement);
+}
+
 async function liveFixture(options = {}) {
   const ctx = new Context();
-  const approval = new ApprovalService(ctx, { policy: 'ask' });
+  const { approval } = await nativePolicyServices({ ctx });
   const sessionId = options.sessionId ?? 'session-r2';
   const session = nativeSession(sessionId);
   const agent = { id: sessionId, session };
@@ -1127,7 +1134,7 @@ test('R1: mutating the recorded tool/call arguments after the request is made re
     assert.ok(event !== undefined, 'the fixture must expose the committed call offset');
     const mutated = JSON.parse(JSON.stringify(event.data));
     mutated.arguments = JSON.stringify({ file_path: 'src/a.js', content: 'MUTATED' });
-    f.session.log[seq] = Object.freeze({ ...event, data: mutated });
+    substituteCall(f.session, seq, Object.freeze({ ...event, data: mutated }));
 
     assert.throws(
       () => f.bridge.decide({ requestId: pending.requestId, decision: 'allow-once', fingerprint: pending.fingerprint }),
@@ -1350,7 +1357,7 @@ test('R4: owns() requires the exact bound Agent and rejects a missing or foreign
 
 test('R4: an integration request that arrives without an agent is refused, not answered', async () => {
   const ctx = new Context();
-  const approval = new ApprovalService(ctx, { policy: 'ask' });
+  const { approval } = await nativePolicyServices({ ctx });
   const session = nativeSession('session-null-agent');
   const agent = { id: 'session-null-agent', session };
   const bridge = new PermissionBridge({ taskId: 'task-null-agent' });
@@ -1379,7 +1386,7 @@ test('R5: the bridge does not claim a process boundary it cannot provide', async
   // The doc must state the limitation explicitly rather than claim isolation.
   assert.match(source, /not process authentication/u);
   assert.match(source, /same OS user/u);
-  assert.match(source, /shared[\s\S]{0,40}local-mcp|one shared/u);
+  assert.match(source, /scoped credential[\s\S]{0,100}access those files/u);
   // And it must describe the worker restriction as a TOOL-SURFACE fact, not as a
   // hard boundary against arbitrary same-user code.
   assert.match(source, /tool-surface/u);
@@ -1504,7 +1511,7 @@ test('R6: a bridged run whose wait outlives the budget still completes, and the 
 
 test('R8: a delegated request reaches the bridge BEFORE a pre-existing answerer can claim it', async () => {
   const ctx = new Context();
-  const approval = new ApprovalService(ctx, { policy: 'ask' });
+  const { approval } = await nativePolicyServices({ ctx });
   const session = nativeSession('session-ordering');
   const agent = { id: 'session-ordering', session };
   const reached = [];
@@ -1543,7 +1550,7 @@ test('R8: a delegated request reaches the bridge BEFORE a pre-existing answerer 
 
 test('R8: an ordinary session still reaches its own UI answerer unchanged', async () => {
   const ctx = new Context();
-  const approval = new ApprovalService(ctx, { policy: 'ask' });
+  const { approval } = await nativePolicyServices({ ctx });
   const ordinary = nativeSession('session-ordinary');
   const ordinaryAgent = { id: 'session-ordinary', session: ordinary };
   const reached = [];
@@ -2153,7 +2160,7 @@ test('A: a closed turn, a reopened turn, a replaced Session and a stripped recor
     const event = f.session.eventAt(seq);
     const data = JSON.parse(JSON.stringify(event.data));
     delete data.name;
-    f.session.log[seq] = Object.freeze({ ...event, data });
+    substituteCall(f.session, seq, Object.freeze({ ...event, data }));
   });
   assert.equal(stripped.refusal, PERMISSION_REASONS.callChanged, 'a missing tool name is never "unchanged"');
 
@@ -2162,7 +2169,7 @@ test('A: a closed turn, a reopened turn, a replaced Session and a stripped recor
     const event = f.session.eventAt(seq);
     const data = JSON.parse(JSON.stringify(event.data));
     data.step = 99;
-    f.session.log[seq] = Object.freeze({ ...event, data });
+    substituteCall(f.session, seq, Object.freeze({ ...event, data }));
   });
   assert.equal(wrongStep.refusal, PERMISSION_REASONS.callChanged);
 
@@ -2685,4 +2692,33 @@ test('E: a pending checkpoint stored for a LIVE task is normalized to interrupte
   } finally {
     await cleanup(dir);
   }
+});
+
+test('test4: opt-in DSH single-file answer is bound to the live call and cancelled on shutdown', async t => {
+  const fs = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const root = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'tb-native-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const file = join(root, 'readme.md');
+  await fs.writeFile(file, 'hello');
+  const session = nativeSession('read-only-approval', root);
+  const agent = { id: 'read-only-approval', session };
+  const bridge = new PermissionBridge({ taskId: 'native-read', workspacePath: root, nativeReadApproval: () => true });
+  t.after(() => bridge.dispose());
+  bridge.arm(agent);
+  openTurn(session);
+  const ask = (callId, next) => {
+    appendToolCall(session, { name: 'read', callId, arguments: { file_path: file } });
+    return bridge.answer({ agent, toolName: 'read', callId }, next);
+  };
+  assert.equal(await ask('read-1', () => 'allowed-once'), 'allowed-once');
+  assert.equal(await ask('read-2', () => 'rejected'), 'rejected');
+  assert.equal(await ask('read-3', () => { throw new Error('unavailable'); }), 'unavailable');
+  assert.equal(await ask('read-4', async () => {
+    await fs.writeFile(file, 'changed'); return 'allowed-once';
+  }), 'rejected');
+  const stopped = ask('read-5', () => new Promise(() => {}));
+  bridge.dispose();
+  assert.equal(await stopped, 'cancelled');
 });

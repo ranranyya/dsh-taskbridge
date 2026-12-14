@@ -58,3 +58,5 @@ DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API
 {{CORE:03-dispatch-state-machine:antigravity}}
 
 {{CORE:04-pragmatic-review:antigravity}}
+
+{{CORE:03-dispatch-state-machine:host-contract}}

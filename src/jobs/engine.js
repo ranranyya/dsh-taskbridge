@@ -91,7 +91,7 @@ import {
   reviewNoteOverflow,
 } from './review-note.js';
 import { TASK_DESCRIPTION_FIELDS, canonicalTaskDescription } from './task-descriptions.js';
-import { executionIdentity, REQUEST_RETENTION_MS, validExecutionId } from './execution-control.js';
+import { executionIdentity, managedLeaseOwner, VERIFIED_OWNER, REQUEST_RETENTION_MS, validExecutionId } from './execution-control.js';
 import { deferProviderProbe, isProviderBlocked } from '../runtime/provider-failure.js';
 import { captureBaselineConfigSnapshot } from '../runtime/permission-policy.js';
 import {
@@ -514,7 +514,7 @@ export class JobEngine {
   async start(request) {
     const requestId = request?.requestId;
     const runId = request?.runId;
-    const owner = 'local-mcp';
+    const owner = request?.[VERIFIED_OWNER] ?? 'local-mcp';
     if (runId !== undefined && !validExecutionId(runId)
       || requestId !== undefined && !validExecutionId(requestId)) {
       throw new JobError('JOB_REQUEST_ID_INVALID', 'requestId and runId must be bounded execution identifiers');
@@ -919,7 +919,7 @@ export class JobEngine {
       });
     }
 
-    const owner = 'local-mcp';
+    const owner = request?.[VERIFIED_OWNER] ?? 'local-mcp';
     if (request?.runId !== undefined) await this.assertRunActive(owner, request.runId);
     if (typeof request?.prepareSubmission === 'function') request = await request.prepareSubmission(request);
     if (this.executionControl !== null && continueFromTaskId === ''
@@ -1743,7 +1743,7 @@ export class JobEngine {
     if (task.native.started === true && task.native.settled !== true) {
       if (task.placement?.mode === 'isolated') {
         await this.slotPool.markStopUnconfirmed(dirname(task.placement.slotPath), task.placement.slotId,
-          task.slotLeaseOwner ?? task.runId);
+          task.slotLeaseOwner ?? managedLeaseOwner(task.connectionId, task.runId));
         this.retryAfterNativeStop(task);
       }
       task.cleanupError = {
@@ -2244,7 +2244,7 @@ export class JobEngine {
     if (!runPlacement || runPlacement.mode !== 'isolated' || !leaseOwner) return;
     let confirmed = false;
     for (const task of this.tasks.values()) {
-      if (task.runId !== leaseOwner || task.placement?.slotPath !== runPlacement.slotPath) continue;
+      if (managedLeaseOwner(task.connectionId, task.runId) !== leaseOwner || task.placement?.slotPath !== runPlacement.slotPath) continue;
       if (task.native.started && !task.native.settled) {
         task.pendingRunRelease = { placement: runPlacement, owner: leaseOwner, source: sourcePath };
         this.retryAfterNativeStop(task);
@@ -4724,6 +4724,21 @@ export class JobEngine {
     return { row, path, snapshot };
   }
 
+  async sealedPatchPage(taskId, owner, patchPage, patchDigest) {
+    const row = await this.storedTaskRow(taskId, owner);
+    if (!row) throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection');
+    if (row.isolation !== 'isolated') throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'isolated task required');
+    this.assertSealedBinding(row);
+    const diff = await this.placementFor('isolated').buildReviewDiff(row, { patchPage });
+    if (!diff.page || (patchDigest !== undefined && patchDigest !== diff.page.patchDigest)) {
+      throw new JobError('JOB_CANDIDATE_DRIFT', 'sealed patch unavailable or changed');
+    }
+    if (patchPage > 0 && !diff.page.patchText) throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'page out of range');
+    return { taskId, ...diff.page, base: diff.baseHead, commit: diff.candidateCommit,
+      candidate: row.diff.candidate.digest, withheld: diff.sensitiveTouchedCount,
+      incompleteReasons: diff.patchIncompleteReasons ?? [] };
+  }
+
   async runReviewMaterial(taskId, owner, candidate) {
     const row = await this.storedTaskRow(taskId, owner);
     if (row?.execution?.verification?.status !== 'passed'
@@ -5240,6 +5255,10 @@ export class JobEngine {
 
   // Only the authenticated operator route may invoke this. The caller supplies an
   // identity for the approved snapshot. Commands and results come from the engine.
+  async operatorTaskOwner(taskId) {
+    return this.tasks.get(taskId)?.connectionId ?? (await this.history?.load())?.find(row => row.taskId === taskId)?.connectionId;
+  }
+
   async verifyOnHost(request) {
     return await this.#verifyPendingDelivery(request, 'host');
   }
@@ -5291,7 +5310,7 @@ export class JobEngine {
       // K7 (E33): verify SlotPool occupancy lease ownership before acquiring WorkspaceLocks path mutex.
       if (row.isolation === 'isolated') {
         this.assertSealedBinding(row);
-        const leaseOwner = row.placement?.conflictContext ? row.taskId : row.runId ?? row.taskId;
+        const leaseOwner = row.placement?.conflictContext ? row.taskId : managedLeaseOwner(row.connectionId, row.runId) ?? row.taskId;
         const ownsSlot = await this.placementFor('isolated').verifySlotLeaseOwner(row, leaseOwner, {
           sourcePath: placement.source ?? row.sourcePath,
           slotPath: path,
