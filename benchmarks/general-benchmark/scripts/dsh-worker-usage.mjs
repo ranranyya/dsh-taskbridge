@@ -102,11 +102,17 @@ export function collectDshWorkerUsage(trace, sessionRoot = join(
   'sessions',
 )) {
   const coverage = {
-    complete: false, source: 'dsh-native-session-v4',
+    complete: false,
+    status: 'unknown',
+    reason: null,
+    source: 'dsh-native-session-v4',
     rootSessionIds: [], countedSessionIds: [], missingSessionIds: [], missingTaskIds: [],
   };
   const subagents = [];
-  if (trace?.mode !== 'plugin' || !Array.isArray(trace.tasks)) return { coverage, subagents };
+  if (trace?.mode !== 'plugin' || !Array.isArray(trace.tasks)) {
+    coverage.reason = 'trace-unavailable';
+    return { coverage, subagents };
+  }
   const roots = new Map();
   const acceptedTasks = new Set(trace.accepted ?? []);
   for (const task of trace.tasks) {
@@ -165,5 +171,17 @@ export function collectDshWorkerUsage(trace, sessionRoot = join(
   }
   coverage.missingSessionIds = [...new Set(coverage.missingSessionIds)];
   coverage.complete = coverage.missingSessionIds.length === 0 && coverage.missingTaskIds.length === 0;
+  if (coverage.complete) {
+    coverage.status = 'complete';
+    coverage.reason = null;
+  } else if (coverage.countedSessionIds.length > 0) {
+    coverage.status = 'partial';
+    coverage.reason = 'native-jsonl-log-incomplete';
+  } else {
+    // When DSH stores sessions in SQLite instead of compressed JSONL files, do not
+    // touch the live SQLite database or report 0 tokens; mark usage explicitly unknown.
+    coverage.status = 'unknown';
+    coverage.reason = 'native-jsonl-log-unavailable';
+  }
   return { coverage, subagents };
 }
