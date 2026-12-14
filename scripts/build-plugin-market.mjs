@@ -32,7 +32,11 @@ export async function buildMarketSite({ commit, publishedAt, outputDir }) {
     plugins: [{
       name: manifest.name,
       title: { en: en.title, zh: zh.title },
-      description: { en: en.description, zh: zh.description },
+      // The catalog also answers which execution settings carry over from DSH.
+      description: {
+        en: en.description + ' Workers use the model and reasoning effort configured in DSH.',
+        zh: zh.description + '执行端沿用 DSH 中配置的模型与思考强度。',
+      },
       author: 'ranranyya',
       icon: 'icon.svg',
       homepage: `${repository}#readme`,
