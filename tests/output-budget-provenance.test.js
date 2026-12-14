@@ -19,6 +19,7 @@ import {
   fakeSessionController,
   fakeWorkspaceController,
 } from './helpers/fakes.js';
+import { redactDeep } from '../src/config/redact.js';
 import { collectDshWorkerUsage } from '../benchmarks/general-benchmark/scripts/dsh-worker-usage.mjs';
 
 function makeResolvedRunDeps({ onFollowup, persistedHeader = undefined }) {
@@ -134,6 +135,10 @@ test('P2-04 (T17): distinguishes requested vs effective budget across all 5 path
     });
     const resProviderDefault = await runAgent(hProviderDefault.deps, { prompt: 'work', cwd, selection });
     assert.equal(resProviderDefault.outputBudget.effectiveMaxTokens, 8192);
+    const redactedProviderDefault = redactDeep(resProviderDefault);
+    assert.equal(redactedProviderDefault.maxTokens, DEFAULT_MAX_TOKENS);
+    assert.equal(redactedProviderDefault.outputBudget.requestedMaxTokens, DEFAULT_MAX_TOKENS);
+    assert.equal(redactedProviderDefault.outputBudget.effectiveMaxTokens, 8192);
     assert.equal(resProviderDefault.outputBudget.confirmed, true);
     assert.equal(resProviderDefault.outputBudget.source, OUTPUT_BUDGET_SOURCES.providerDefault);
     assert.equal(resProviderDefault.outputBudget.requestReason, 'initial');
