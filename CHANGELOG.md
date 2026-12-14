@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9.8 — 适配 DSH 0.3.x 路由鉴权、原生续跑互斥、自指工具隔离、工作区清理回执与输出预算证据（2026-12-14）
+
+- **恢复 DSH `0.3.x` 本机执行接口并保留双通道围栏（感谢 [@QiLechan](https://github.com/QiLechan) · [PR #2](https://github.com/ranranyya/dsh-taskbridge/pull/2)）**：保留原提交 `8c4af81`，仅对本机执行前缀 `/dsh-delegate/x/*` 显式声明 `auth: 'anonymous'`，修复 DSH `0.3.x` `WebServer` 默认鉴权在进入插件处理器前返回纯文本 `401` 引发的 `MCP_HARNESS_MALFORMED`；完整保留回环地址、Host、Origin、Fetch Metadata、方法/路径、任务归属与本机总开关检查，设置页 `/api/dsh-delegate/*` 继续由 DSH 原生浏览器会话认证保护。
+- **统一传输与连接诊断，严守未确认写入语义**：在 MCP、`wait`、`control` 与端点发现中区分纯文本 `401` / `403` / `503`、端点进程过期、固定 URL 不可达、HTTPS 监听与非回环绑定（HTTPS 下不发布误导性的 `http://` 端点，绝不跳过证书校验或提示粘贴 DSH Cookie）；写请求超时、断线或回执损坏保留 `outcomeConfirmed: false` 且绝不自动重放；修复 `bin/dsh-delegate-wait.js` 异常时返回退出码 `0` 的缺陷。
+- **原生自动续跑互斥与反向导入 TaskBridge MCP 隔离**：新增 `src/runtime/native-resume-guard.js`，只读探测 `@deepseek-ai/dsh-session-auto-resume` 与被动会话状态（不唤醒休眠会话），同仓原会话活动或待恢复时拒绝重复启动（`JOB_NATIVE_SESSION_ACTIVE`），受影响中断记录无法核实静止状态时保守拒绝（`JOB_INTERRUPTED_STATE_UNKNOWN`）；新增 `src/runtime/self-mcp-guard.js`，在任务级隔离被反向导入 DSH 的 TaskBridge 宿主工具（覆盖改名、延迟加载与 Agent Teams 成员，保留正常第三方 MCP 与 `submit_delivery_report`），无法隔离时在发送提示前拒绝（`JOB_RECURSIVE_MCP_EXPOSED`），并在设置页与集成文档中补充告警指引。
+- **原生工作区快照解析、真实归档回执与已归档/阻塞会话保护**：新增 `src/runtime/workspace-snapshot.js` 正确解包 DSH `follow()` 的 `{ type: 'baseline' | 'replace', value }` 完整帧并兼容旧版直接快照；空分组清理要求可信插件创建归属记录（`ownedWorkspaceIds`）与受管标题双重满足并在删除前复核并发新增会话；会话归档优先调用 `archiveSession({ sessionId })`（不传 `stopActivity: true`，不把业务拒绝当作签名不兼容重调），按真实回执区分新增归档、已归档、缺失、待客户端处理与失败项，失败项保留映射与分组供「清理残留对话」重试；续接已归档会话在 `resolveAgent` 前即拒绝（`SESSION_CONTINUATION_ARCHIVED`），运行中遇到 `turn/end` `blocked` 单独归类为 `JOB_SESSION_BLOCKED` 且优先于空输出和交付补问。
+- **区分期望预算与实际生效预算、基准缺失标记与 `1.9.7` 无感升级**：保留 `execution.maxTokens` 兼容语义并新增 `execution.outputBudget` 按实际可观测 `request/header` 记录预算与来源（无证据时诚实标记 `unknown`，不伪装 `32768`、不从用量反推上限、不修改持久化请求头）；基准脚本 `dsh-worker-usage.mjs` 在缺失原生 JSONL 日志时显式标记 `status: "unknown"`；在 `src/codex/installer.js` 补登已公开发布 `1.9.7` 模板 LF/CRLF 精确 SHA-256 哈希。详见 [1.9.8 更新说明](docs/releases/1.9.8.zh.md)。
+
 ## 1.9.7 — 修复短/特殊字符提供方 ID 无法保存、强化未保存与失效接口提示、修复 Antigravity 基准工作流路径与 `1.9.6` 无感升级（2026-12-10）
 
 - **修复前端提供方 ID 预检拦截保存（对齐后端 `PROVIDER_ID_PATTERN`）**：`src/client/api.js` 中 `precheckDraft()` 原先仍使用旧版 3–40 位小写字母/数字/连字符正则，导致 DSH 中配置的 1–2 位短 ID（如 `ao`）或含大写字母、下划线、冒号等合法原生接口 ID 在桌面端选中后被前端本地预检静默拦截、无法落盘 `settings.json`。现已对齐后端 `validate.js` 规则（1–160 位字母/数字开头，允许 `. _ : @ / -`）。
