@@ -3856,7 +3856,7 @@ async function tryClientDeleteWorkspace(wsService, workspaceId) {
   return false;
 }
 
-async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleaned) {
+export async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleaned) {
   if (!cleaned || typeof cleaned !== 'object') return;
   let wsService = null;
   try {
@@ -3866,32 +3866,90 @@ async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleane
   }
   if (!wsService || typeof wsService !== 'object') return;
 
+  const readClientSnapshot = () => {
+    if (typeof wsService.list?.getSnapshot !== 'function') return null;
+    try {
+      const snap = wsService.list.getSnapshot();
+      if (!snap || snap.phase !== 'ready' || !Array.isArray(snap.items)) return null;
+      return snap;
+    } catch {
+      return null;
+    }
+  };
+
+  const preSnapshot = readClientSnapshot();
+  const preArchivedSet = new Set(Array.isArray(preSnapshot?.archivedSessionIds) ? preSnapshot.archivedSessionIds : []);
   const clientArchivedSet = new Set();
-  if (typeof wsService.archiveSession === 'function' && Array.isArray(cleaned.archivedSessionIds)) {
-    for (const sessionId of cleaned.archivedSessionIds) {
-      if (typeof sessionId === 'string' && sessionId !== '') {
-        try {
-          await wsService.archiveSession(sessionId);
-          clientArchivedSet.add(sessionId);
-        } catch {
-          // Best-effort client-side session archive.
+
+  // Only reconcile sessions the server explicitly left pending for the client.
+  // Never re-archive sessions that already succeeded or already failed on the server.
+  const hasExplicitPending = Array.isArray(cleaned.pendingArchiveSessionIds);
+  const pendingTargets = hasExplicitPending
+    ? cleaned.pendingArchiveSessionIds.filter((sid) => typeof sid === 'string' && sid.trim() !== '')
+    : (Array.isArray(cleaned.failedArchiveSessions) || Array.isArray(cleaned.alreadyArchivedSessionIds)
+      ? []
+      : (Array.isArray(cleaned.archivedSessionIds) ? cleaned.archivedSessionIds : []));
+
+  if (typeof wsService.archiveSession === 'function' && pendingTargets.length > 0) {
+    const remainingPending = [];
+    const ensureArray = (key) => {
+      if (!Array.isArray(cleaned[key])) cleaned[key] = [];
+      return cleaned[key];
+    };
+    for (const sessionId of pendingTargets) {
+      if (typeof sessionId !== 'string' || sessionId.trim() === '') continue;
+      if (hasExplicitPending && preArchivedSet.has(sessionId)) {
+        const already = ensureArray('alreadyArchivedSessionIds');
+        if (!already.includes(sessionId)) already.push(sessionId);
+        continue;
+      }
+      try {
+        // Browser-side `IWorkspaces.archiveSession(sessionId)` accepts a string.
+        await wsService.archiveSession(sessionId);
+        clientArchivedSet.add(sessionId);
+        if (hasExplicitPending) {
+          const archived = ensureArray('archivedSessionIds');
+          if (!archived.includes(sessionId)) archived.push(sessionId);
+        }
+      } catch (error) {
+        const code = typeof error?.code === 'string' ? error.code : null;
+        const msg = String(error?.message ?? error ?? '');
+        if (code === 'session/not-found' || /\bsession\/not-found\b/i.test(msg)) {
+          if (hasExplicitPending) {
+            const missing = ensureArray('missingSessionIds');
+            if (!missing.includes(sessionId)) missing.push(sessionId);
+          }
+        } else if (hasExplicitPending) {
+          const failed = ensureArray('failedArchiveSessions');
+          const reason = (code === 'workspace/session-active' || /\bworkspace\/sessions?-active\b/i.test(msg))
+            ? 'session-active'
+            : 'archive-failed';
+          failed.push({ sessionId, reason, code: code ?? 'ARCHIVE_FAILED', retryable: true });
+        } else {
+          remainingPending.push(sessionId);
         }
       }
     }
+    if (hasExplicitPending) {
+      cleaned.pendingArchiveSessionIds = remainingPending;
+    }
   }
+
+  // Avoid duplicate workspace deletion when the server already read the complete snapshot
+  // and client reconciliation did not newly archive any pending sessions.
+  if (cleaned.snapshotRead === true && clientArchivedSet.size === 0) return;
 
   const hasDeleteMethod = typeof wsService.deleteWorkspace === 'function'
     || typeof wsService.delete === 'function'
     || typeof wsService.removeWorkspace === 'function';
-  if (!hasDeleteMethod || typeof wsService.list?.getSnapshot !== 'function') return;
+  if (!hasDeleteMethod) return;
 
-  let snapshot = null;
-  try {
-    snapshot = wsService.list.getSnapshot();
-  } catch {
-    snapshot = null;
-  }
-  if (!snapshot || snapshot.phase !== 'ready' || !Array.isArray(snapshot.items)) return;
+  const snapshot = readClientSnapshot();
+  if (!snapshot) return;
+
+  // Require trusted plugin ownership proof from the host response; title prefix alone is never enough.
+  const trustedOwned = new Set(Array.isArray(cleaned.ownedWorkspaceIds) ? cleaned.ownedWorkspaceIds : []);
+  if (trustedOwned.size === 0) return;
 
   const alreadyRemoved = new Set(Array.isArray(cleaned.removedWorkspaceIds) ? cleaned.removedWorkspaceIds : []);
   const activeWorkspaces = new Set(Array.isArray(cleaned.activeWorkspaceIds) ? cleaned.activeWorkspaceIds : []);
@@ -3901,16 +3959,16 @@ async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleane
   const candidates = [];
   const seen = new Set();
   for (const wid of Array.isArray(cleaned.candidateWorkspaceIds) ? cleaned.candidateWorkspaceIds : []) {
-    if (typeof wid === 'string' && wid !== '' && !seen.has(wid)) {
+    if (typeof wid === 'string' && wid !== '' && trustedOwned.has(wid) && !seen.has(wid)) {
       seen.add(wid);
       candidates.push(wid);
     }
   }
   if (cleaned.sweepOwnedEmpty === true) {
-    for (const item of snapshot.items) {
-      if (item && typeof item.workspaceId === 'string' && isManagedWorkspaceTitleClient(item.title) && !seen.has(item.workspaceId)) {
-        seen.add(item.workspaceId);
-        candidates.push(item.workspaceId);
+    for (const wid of trustedOwned) {
+      if (typeof wid === 'string' && wid !== '' && !seen.has(wid)) {
+        seen.add(wid);
+        candidates.push(wid);
       }
     }
   }

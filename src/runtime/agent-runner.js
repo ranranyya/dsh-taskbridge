@@ -42,6 +42,13 @@ import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { diagnostic, redactText } from '../config/redact.js';
 import { FULL_WORKER_SANDBOX_MODE, LIMITS, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 import { placeSession, SessionPlacementError as SessionPlacementRefusal } from './session-placement.js';
+import {
+  NATIVE_RESUME_CODES,
+  inspectWorkspaceNativeActivity,
+  isLiveAgentBusy,
+} from './native-resume-guard.js';
+import { isolateRecursiveTaskBridgeTools } from './self-mcp-guard.js';
+import { readHostWorkspaceSnapshot } from './workspace-snapshot.js';
 import { configureDelegatedSession, policyServicesOf, SandboxPolicyError, SANDBOX_CODES } from './sandbox.js';
 import { PermissionError, PERMISSION_REASONS, isApprovalOutcome } from './permissions.js';
 import { buildDeliveryReportTool, parseWorkerHandoff } from '../jobs/delivery-report.js';
@@ -232,6 +239,22 @@ function describeModelSurface(model) {
 export const DEFAULT_MAX_TOKENS = 32768;
 
 /**
+ * Provenance of the effective output-token budget observed for a run (P2-04).
+ *
+ * `maxTokens` stays backward-compatible as the REQUESTED/desired budget; `outputBudget`
+ * separately reports what was actually observed on the wire/session without fabricating
+ * `32768` as confirmed on `sessionController`-resolved sessions or inferring limits from usage.
+ */
+export const OUTPUT_BUDGET_SOURCES = Object.freeze({
+  agentOptions: 'agent-options',
+  requestHeaderInitial: 'request-header-initial',
+  requestHeaderResume: 'request-header-resume',
+  requestHeaderOverride: 'request-header-override',
+  providerDefault: 'provider-default',
+  unknown: 'unknown',
+});
+
+/**
  * Hard bounds on a caller-supplied request budget.
  *
  * Below the minimum a reasoning model is starved into an apparent timeout; above
@@ -253,6 +276,7 @@ export const MAX_TOKENS_BOUNDS = Object.freeze({ min: 256, max: 262144 });
 const RUN_ERRORS = Object.freeze({
   emptyOutput: 'the agent produced no assistant text',
   budgetExhausted: 'the agent exhausted its output token budget without producing an answer',
+  sessionBlocked: 'the DSH session blocked execution before the turn could complete',
 });
 
 /**
@@ -677,11 +701,13 @@ export async function driveAgent(deps, request) {
     // The model request this run will actually make, known before creation so a
     // refusal happens before an agent exists.
     maxTokens: maxTokensFor(request.maxTokens),
+    observedRequestHeaders: [],
     usage: null,
     usageMessageIds: new Set(),
     fallbackUsage: null,
     usageIncomplete: false,
     turnEnd: null,
+    blockedInfo: null,
     error: null,
     providerFailure: null,
     agentId: null,
@@ -763,9 +789,51 @@ export async function driveAgent(deps, request) {
   let selectionContext = null;
   let releaseEffort = null;
   let releaseDeliveryTool = null;
+  let releaseToolIsolation = null;
   let resetWorkerPolicy = null;
   let policySession = null;
   let deliveryToolMounted = false;
+
+  const installSelfMcpIsolation = async (agentCtx, agent) => {
+    if (request.delegated !== true) return;
+    const isolation = await isolateRecursiveTaskBridgeTools({ agent, agentCtx, deps });
+    if (isolation.ok !== true) {
+      throw new RunError(isolation.code, isolation.message, isolation.details);
+    }
+    releaseToolIsolation = isolation.dispose;
+    state.toolIsolation = {
+      status: isolation.status,
+      servers: isolation.servers,
+      isolatedToolCount: isolation.isolatedTools.length,
+      ...(isolation.limitation ? { limitation: isolation.limitation } : {}),
+    };
+  };
+
+  const assertPreExecutionWorkspaceSafety = async (agent, stageLabel) => {
+    if (request.delegated !== true) return;
+    if (isLiveAgentBusy(agent)) {
+      throw new RunError(
+        NATIVE_RESUME_CODES.sessionActive,
+        `the target DSH session is already running or holding queued work (${stageLabel}); policy rewrite and prompt delivery were aborted`,
+        {
+          nativeStatus: 'running',
+          detectionSource: stageLabel,
+          recoveryAction: 'inspect-or-stop-original-dsh-session',
+        },
+      );
+    }
+    const workspaceToCheck = request.sourcePath ?? request.cwd ?? null;
+    if (typeof workspaceToCheck === 'string' && workspaceToCheck !== '') {
+      const activity = await inspectWorkspaceNativeActivity(deps, {
+        sourcePath: workspaceToCheck,
+        selfTaskId: request.taskId ?? null,
+        selfSessionId: agent?.session?.id ?? agent?.id ?? state.sessionId ?? null,
+      });
+      if (activity.ok !== true) {
+        throw new RunError(activity.code, activity.message, activity.details);
+      }
+    }
+  };
   try {
     // A cancellation that arrived before the factory was ever called must not
     // create an agent at all — creating one only to dispose it would still run
@@ -809,6 +877,8 @@ export async function driveAgent(deps, request) {
             await request.setup(agentCtx, agent);
           }
           if (request.delegated === true) {
+            await assertPreExecutionWorkspaceSafety(agent, 'before-policy-create');
+            await installSelfMcpIsolation(agentCtx, agent);
             applyDelegatedPolicy(agent, deps, request);
           }
           // The created path takes the same capability-based adapter as the
@@ -941,6 +1011,11 @@ export async function driveAgent(deps, request) {
         return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
       }
     }
+    await assertPreExecutionWorkspaceSafety(handle.agent, 'before-prompt');
+    if (state.abortRequested) {
+      await releaseHandle(state, handle);
+      return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
+    }
     handle.agent.followup(userMessage(prompt));
     await Promise.race([handle.agent.whenIdle(), aborted]);
 
@@ -983,6 +1058,25 @@ export async function driveAgent(deps, request) {
     const outcome = state.abortRequested
       ? (state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled)
       : deriveOutcome(state);
+
+    if (!state.abortRequested && state.turnEnd?.reason === 'blocked') {
+      const hostSnapshot = state.sessionId ? await readHostWorkspaceSnapshot(deps) : null;
+      const archived = hostSnapshot !== null && hostSnapshot.archivedSessionIds.has(state.sessionId);
+      const blockedDetail = typeof state.turnEnd?.detail === 'string' && state.turnEnd.detail !== ''
+        ? state.turnEnd.detail
+        : null;
+      state.blockedInfo = {
+        archived,
+        snapshotChecked: hostSnapshot !== null,
+        reason: blockedDetail,
+        recoveryAction: archived ? 'unarchive-original-session-in-dsh' : 'inspect-dsh-session-gate',
+      };
+      state.error = archived
+        ? 'the DSH session is archived and blocked execution; unarchive the original session in DSH Desktop and retry'
+        : (blockedDetail !== null
+          ? `the DSH session blocked execution (${blockedDetail})`
+          : RUN_ERRORS.sessionBlocked);
+    }
 
     let finalOutcome = outcome;
     if (outcome === RUN_OUTCOMES.completed && typeof request.verifyDelivery === 'function') {
@@ -1035,6 +1129,15 @@ export async function driveAgent(deps, request) {
       releaseDeliveryTool = null;
       try {
         removeTool();
+      } catch {
+        // Best effort; the agent scope cleans up on disposal.
+      }
+    }
+    if (releaseToolIsolation !== null) {
+      const removeIsolation = releaseToolIsolation;
+      releaseToolIsolation = null;
+      try {
+        removeIsolation();
       } catch {
         // Best effort; the agent scope cleans up on disposal.
       }
@@ -1101,6 +1204,8 @@ export async function driveAgent(deps, request) {
       await runRequest.setup(agentCtx, agent);
     }
     if (runRequest.delegated === true) {
+      await assertPreExecutionWorkspaceSafety(agent, 'before-policy-adopt');
+      await installSelfMcpIsolation(agentCtx, agent);
       applyDelegatedPolicy(agent, deps, runRequest);
     }
     // Recorded as a fact of the run, not inferred from the request: an operator
@@ -1473,6 +1578,15 @@ export async function driveAgent(deps, request) {
       target.handleDisposed = true;
     }
     resetWorkerPolicyOnExit();
+    if (releaseToolIsolation !== null) {
+      const removeIsolation = releaseToolIsolation;
+      releaseToolIsolation = null;
+      try {
+        removeIsolation();
+      } catch {
+        // Best effort cleanup before releasing handle.
+      }
+    }
     await flushSession(handle?.agent?.session);
     if (target.createdOwnAgent !== true || target.disposeOwned !== true) return;
     await disposeQuietly(handle);
@@ -1508,9 +1622,34 @@ export async function driveAgent(deps, request) {
   function collectEvent(event, target) {
     if (event === null || typeof event !== 'object') return;
     const type = event.type;
+    if (type === 'request/header') {
+      const header = event.data?.header ?? event.header ?? null;
+      const config = header?.config ?? null;
+      const adapterDefaults = header?.adapterDefaults ?? null;
+      const reason = typeof event.data?.reason === 'string'
+        ? event.data.reason
+        : (typeof event.reason === 'string' ? event.reason : null);
+      const observedMax = Number.isInteger(config?.maxTokens) && config.maxTokens > 0
+        ? config.maxTokens
+        : null;
+      target.observedRequestHeaders.push({
+        maxTokens: observedMax,
+        fromAdapterDefault: adapterDefaults?.maxTokens === true,
+        reason,
+      });
+      return;
+    }
     if (type === 'turn/end') {
       const reason = event.data?.reason ?? event.reason ?? null;
-      target.turnEnd = { reason: typeof reason === 'string' ? reason : (reason?.kind ?? 'unknown') };
+      const kind = typeof reason === 'string' ? reason : (reason?.kind ?? 'unknown');
+      const rawDetail = typeof reason === 'object' && reason !== null
+        ? (reason.message ?? reason.reason ?? reason.code ?? event.data?.message ?? null)
+        : (event.data?.message ?? null);
+      const detail = rawDetail !== null && rawDetail !== undefined ? diagnostic(rawDetail, 200) : null;
+      target.turnEnd = {
+        reason: kind,
+        ...(detail ? { detail } : {}),
+      };
       return;
     }
     if (type === 'assistant/message' || type === 'message') {
@@ -1607,7 +1746,10 @@ export async function driveAgent(deps, request) {
       // inherits its composition's configured model) — never a failed selection,
       // which refuses the run instead.
       selection: target.selection,
+      // Backward-compatible requested/desired output budget. See `outputBudget` for
+      // confirmed effective budget & provenance (never fabricated on resolved Desktop sessions).
       maxTokens: target.maxTokens?.value ?? null,
+      outputBudget: resolveOutputBudget(target, placement),
       // Where this run's conversation landed, or `null` for the unplaced path
       // (the review). Stated as its own fact so a caller can report the Workspace
       // group, whether the run started a new conversation or continued the task
@@ -1619,10 +1761,12 @@ export async function driveAgent(deps, request) {
         workspaceId: placement.workspaceId ?? null,
         workspacePath: placement.workspacePath ?? null,
         workspaceTitle: placement.workspaceTitle ?? null,
+        ...(typeof placement.workspaceCreated === 'boolean' ? { workspaceCreated: placement.workspaceCreated } : {}),
         sessionId: target.sessionId ?? placement.sessionId ?? null,
       },
       cancelCause: target.abortCause,
       error: target.error,
+      ...(target.blockedInfo ? { blockedInfo: target.blockedInfo } : {}),
       ...(target.verification === undefined ? {} : { verification: target.verification }),
       ...(target.providerFailure === null ? {} : { providerFailure: target.providerFailure }),
       aborted: target.abortRequested,
@@ -1630,6 +1774,7 @@ export async function driveAgent(deps, request) {
       // armed bridge is the answerer behind it. `null` for a run that never had a
       // delegated policy installed (the review, an ordinary session).
       approval: target.approval ?? null,
+      ...(target.toolIsolation ? { toolIsolation: target.toolIsolation } : {}),
       // The Agent Teams selection this run asked for and what actually happened.
       // `requested: null` means the caller made no choice (the run keeps whatever the
       // Session already had); `applied: true` is only claimed after the native service
@@ -1826,6 +1971,13 @@ export async function driveAgent(deps, request) {
   function deriveOutcome(target) {
     const reason = target.turnEnd?.reason;
     if (reason === 'aborted') return RUN_OUTCOMES.cancelled;
+    // P2-03: A native `blocked` turn ending (e.g. ArchivedSessionGate or another
+    // pre-step gate) is ALWAYS a failed turn, ahead of any partial text, empty-output
+    // classification, or delivery-report follow-up.
+    if (reason === 'blocked') {
+      target.error ??= RUN_ERRORS.sessionBlocked;
+      return RUN_OUTCOMES.failed;
+    }
     if (target.error !== null) return RUN_OUTCOMES.failed;
     if (target.text.length() > 0 || target.reasoningSeen || target.deliveryReport !== null) return RUN_OUTCOMES.completed;
     // No content and no error. The reason decides which kind of nothing this was;
@@ -2134,15 +2286,124 @@ function preserveWorkerEffort(agentCtx, agent, { provider, model, reasoningEffor
  */
 function maxTokensFor(requested) {
   const bounds = { min: MAX_TOKENS_BOUNDS.min, max: MAX_TOKENS_BOUNDS.max };
-  if (requested === undefined || requested === null) return { value: DEFAULT_MAX_TOKENS, refused: null };
+  if (requested === undefined || requested === null) {
+    return { value: DEFAULT_MAX_TOKENS, explicit: false, refused: null };
+  }
   if (typeof requested !== 'number' || !Number.isInteger(requested)) {
     // The type is reported, never the raw value: a bad budget may carry anything.
-    return { value: DEFAULT_MAX_TOKENS, refused: { ...bounds, reason: 'maxTokens must be an integer', requestedType: typeof requested } };
+    return {
+      value: DEFAULT_MAX_TOKENS,
+      explicit: true,
+      refused: { ...bounds, reason: 'maxTokens must be an integer', requestedType: typeof requested },
+    };
   }
   if (requested < bounds.min || requested > bounds.max) {
-    return { value: DEFAULT_MAX_TOKENS, refused: { ...bounds, reason: 'maxTokens is outside the supported range' } };
+    return {
+      value: DEFAULT_MAX_TOKENS,
+      explicit: true,
+      refused: { ...bounds, reason: 'maxTokens is outside the supported range' },
+    };
   }
-  return { value: requested, refused: null };
+  return { value: requested, explicit: true, refused: null };
+}
+
+/**
+ * Derive honest output-token budget evidence from actual observed request headers or
+ * direct `agents.create` options. Never infers limits from token usage, never mutates
+ * persisted session headers, and reports `unknown` when a resolved Desktop session did
+ * not expose request-header evidence.
+ * @param {object} target - run state.
+ * @param {object | null} placement - placement metadata.
+ * @returns {object} structured budget provenance.
+ */
+function resolveOutputBudget(target, placement) {
+  const requestedMaxTokens = target.maxTokens?.value ?? null;
+  const explicitRequest = target.maxTokens?.explicit === true;
+  const observed = Array.isArray(target.observedRequestHeaders) ? target.observedRequestHeaders : [];
+  const make = ({ effectiveMaxTokens, confirmed, source, requestReason }) => ({
+    requestedMaxTokens,
+    effectiveMaxTokens,
+    confirmed,
+    source,
+    requestReason,
+    matchesRequested: confirmed && requestedMaxTokens !== null
+      ? effectiveMaxTokens === requestedMaxTokens
+      : null,
+    explicitRequest,
+  });
+
+  if (observed.length > 0) {
+    const last = observed[observed.length - 1];
+    if (last.maxTokens === null) {
+      return make({
+        effectiveMaxTokens: null,
+        confirmed: false,
+        source: OUTPUT_BUDGET_SOURCES.unknown,
+        requestReason: last.reason,
+      });
+    }
+    const distinctObserved = new Set(observed.map((entry) => entry.maxTokens).filter((v) => v !== null));
+    const changedInRun = distinctObserved.size > 1;
+    let source = OUTPUT_BUDGET_SOURCES.requestHeaderInitial;
+    if (last.fromAdapterDefault === true) {
+      source = OUTPUT_BUDGET_SOURCES.providerDefault;
+    } else if (last.reason === 'change' || changedInRun) {
+      source = OUTPUT_BUDGET_SOURCES.requestHeaderOverride;
+    } else if (last.reason === 'resume' || placement?.kind === 'continuation') {
+      source = OUTPUT_BUDGET_SOURCES.requestHeaderResume;
+    }
+    return make({
+      effectiveMaxTokens: last.maxTokens,
+      confirmed: true,
+      source,
+      requestReason: last.reason,
+    });
+  }
+
+  // Passive read-only fallback on the native session's last logged request header when
+  // the turn actually completed/ended on a live handle. Never mutates the session.
+  if (target.handle !== null && target.turnEnd !== null
+    && typeof target.handle?.agent?.session?.requestHeader === 'function') {
+    let persisted = null;
+    try {
+      persisted = target.handle.agent.session.requestHeader();
+    } catch {
+      persisted = null;
+    }
+    const persistedMax = Number.isInteger(persisted?.config?.maxTokens) && persisted.config.maxTokens > 0
+      ? persisted.config.maxTokens
+      : null;
+    if (persistedMax !== null) {
+      const fromAdapterDefault = persisted?.adapterDefaults?.maxTokens === true;
+      const source = fromAdapterDefault
+        ? OUTPUT_BUDGET_SOURCES.providerDefault
+        : (placement?.kind === 'continuation'
+          ? OUTPUT_BUDGET_SOURCES.requestHeaderResume
+          : OUTPUT_BUDGET_SOURCES.requestHeaderInitial);
+      return make({
+        effectiveMaxTokens: persistedMax,
+        confirmed: true,
+        source,
+        requestReason: placement?.kind === 'continuation' ? 'resume' : null,
+      });
+    }
+  }
+
+  if (target.createdOwnAgent === true && requestedMaxTokens !== null) {
+    return make({
+      effectiveMaxTokens: requestedMaxTokens,
+      confirmed: true,
+      source: OUTPUT_BUDGET_SOURCES.agentOptions,
+      requestReason: null,
+    });
+  }
+
+  return make({
+    effectiveMaxTokens: null,
+    confirmed: false,
+    source: OUTPUT_BUDGET_SOURCES.unknown,
+    requestReason: null,
+  });
 }
 
 /**

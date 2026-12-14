@@ -2960,6 +2960,7 @@ function CodexPanel({ store, snapshot }) {
         {'安装后需要让 Codex 重新载入：新开会话或重启 Codex，才会读到新的原生技能和 MCP 条目。'
           + 'Codex 会话在明确指派时（例如 $dsh-taskbridge 或明确要求交给 DSH / TaskBridge）会按技能规则由当前会话直接调用 delegate_submit 与单链 delegate_wait（利用 tool_timeout_sec = 3660 静默长等，不再派生子智能体并做 wait_agent 短轮询）。'
           + '技能只在明确指派时派发任务，并在提交前先检查上面的本机调用开关；本页不会替你打开该开关。'
+          + '请勿在 DSH Desktop 的「连接器 / MCP 服务」里将 Codex 的 dsh-delegate（或任何指向本插件的 MCP 入口）反向导入并启用，否则执行端可能看到宿主派工工具。'
           + '同名的自定义技能文件或你手动改过的旧 agents/*.toml 都会被保留而不被覆盖或删除；没有本插件托管标记注释的同名 MCP 条目也视为你自己写的，不会被覆盖或删除。'}
       </p>
     </section>
@@ -3057,7 +3058,8 @@ function AntigravityPanel({ store, snapshot }) {
       <p className="dshdg-hint">
         {'安装后 Antigravity 会自动发现插件（或在重启 / 新开对话后加载新的 MCP 工具与技能）。'
           + '你可以在 Antigravity 对话中直接说明“用 TaskBridge 交给 DSH 执行”（自动按需加载技能），或输入 @ 选择 @[plugin:dsh-taskbridge] 触发派工：默认由主控直调 MCP 并挂只读 CLI 后台零 Token 等待（无终端权限时回退轻量后台子智能体，多阶段托管可按需启用预审工作流）。'
-          + '本页不会替你打开顶部的本机调用开关；被你手动编辑过的 SKILL.md、工作流、包装脚本、子智能体或 MCP 配置会被保留并报告，不会被覆盖或删除。'}
+          + '本页不会替你打开顶部的本机调用开关；请勿将本插件的 dsh-taskbridge / dsh-delegate MCP 入口再次导入 DSH Desktop 连接器。'
+          + '被你手动编辑过的 SKILL.md、工作流、包装脚本、子智能体或 MCP 配置会被保留并报告，不会被覆盖或删除。'}
       </p>
     </section>
   );

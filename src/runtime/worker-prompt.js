@@ -61,6 +61,7 @@ export function buildWorkerPrompt(input) {
   lines.push('- Do not commit, push, tag, or rewrite git history.');
   lines.push('- Do not read or print credentials, tokens, or .env contents.');
   lines.push('- Do not install packages or make external network requests unless the task explicitly requires it.');
+  lines.push('- Never invoke DSH TaskBridge / dsh-delegate host MCP tools (`delegate_*` or their `load_tools` loader) or `dsh-delegate-*` / `dsh-taskbridge-*` CLI commands to recursively dispatch, self-approve, or self-review.');
   lines.push('');
   lines.push('## Checks');
   lines.push('- Run the complete project-native tests, builds, or type checks required. Use targeted checks or scratch probes for failures. Never skip required tests or weaken assertions.');

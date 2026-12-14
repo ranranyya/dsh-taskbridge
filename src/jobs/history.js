@@ -1141,11 +1141,34 @@ function verificationChecksView(checks) {
   }));
 }
 
+function outputBudgetView(value) {
+  if (!isPlainObject(value)) return undefined;
+  const sources = [
+    'agent-options',
+    'request-header-initial',
+    'request-header-resume',
+    'request-header-override',
+    'provider-default',
+    'unknown',
+  ];
+  const reasons = ['initial', 'resume', 'change', 'series'];
+  return {
+    requestedMaxTokens: count(value.requestedMaxTokens),
+    effectiveMaxTokens: count(value.effectiveMaxTokens),
+    confirmed: value.confirmed === true,
+    source: knownValue(value.source, sources) ?? 'unknown',
+    requestReason: knownValue(value.requestReason, reasons),
+    matchesRequested: typeof value.matchesRequested === 'boolean' ? value.matchesRequested : null,
+    explicitRequest: value.explicitRequest === true,
+  };
+}
+
 function executionView(value, ctx) {
   if (!isPlainObject(value)) return null;
   const verification = verificationView(value.verification);
   const handoff = normalizeHandoffRecord(value.handoff);
   const observedFailures = normalizeObservedFailures(value.observedFailures);
+  const outputBudget = outputBudgetView(value.outputBudget);
   return {
     workspacePath: path(value.workspacePath),
     outcome: label(value.outcome),
@@ -1155,6 +1178,7 @@ function executionView(value, ctx) {
       : {}),
     ...(handoff === undefined ? {} : { handoff }),
     ...(observedFailures === undefined ? {} : { observedFailures }),
+    ...(outputBudget === undefined ? {} : { outputBudget }),
     reasoningOnly: value.reasoningOnly === true,
     textTruncated: value.textTruncated === true,
     usage: usageView(value.usage),

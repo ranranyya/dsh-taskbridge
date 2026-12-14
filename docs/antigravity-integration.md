@@ -24,7 +24,7 @@ plugins/dsh-taskbridge/
     └── control.cmd / control.sh    # Managed local control CLI wrapper (prereview/host-prereview/pause-run/resume-run)
 ```
 
-TaskBridge **never modifies** `~/.gemini/config/mcp_config.json` or `~/.gemini/config/config.json`. Enabling or disabling the `dsh-taskbridge` plugin inside Antigravity controls the entire bundle (MCP tools, Skill, Subagent, Workflow, and CLI wrappers) as one unit.
+TaskBridge **never modifies** `~/.gemini/config/mcp_config.json` or `~/.gemini/config/config.json`. Enabling or disabling the `dsh-taskbridge` plugin inside Antigravity controls the entire bundle (MCP tools, Skill, Subagent, Workflow, and CLI wrappers) as one unit. Do **not** import or enable TaskBridge's own MCP server (`dsh-taskbridge` / `dsh-delegate` / `bin/dsh-delegate-mcp.js`) inside DSH Desktop's Connectors / MCP Servers settings; host dispatch, approval, and review tools belong exclusively to the outer host (Codex / Antigravity).
 
 Actual managed control wrapper paths (replace the config root when `ANTIGRAVITY_CONFIG_DIR` or `GEMINI_CONFIG_DIR` is set):
 

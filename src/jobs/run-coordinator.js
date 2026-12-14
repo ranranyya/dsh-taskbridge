@@ -1120,6 +1120,11 @@ export class RunCoordinator {
     }
 
     const transition = await this.planResumeTransition(owner, currentRun, targetFrom, stored, latest.pause, latest.requests);
+    if (transition?.status === 'running'
+      && typeof currentRun?.workspace === 'string'
+      && typeof this.engine?.assertNoConflictingWorkspaceSession === 'function') {
+      await this.engine.assertNoConflictingWorkspaceSession(currentRun.workspace);
+    }
     const now = this.now();
     const outcome = await this.control.update((state) => {
       const p = state.pauses[key];

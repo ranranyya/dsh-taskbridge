@@ -59,6 +59,7 @@ import { CHECKPOINTS, TaskMonitor, isPublicReason, terminalReason } from './acti
 import { resolveRoute } from '../model/routing.js';
 import { PROVIDER_SET_CODES, managedProvidersOf } from '../model/providers.js';
 import { RUN_OUTCOMES, RunError, SessionPlacementRefusal, diagnostic, runAgent } from '../runtime/agent-runner.js';
+import { inspectWorkspaceNativeActivity } from '../runtime/native-resume-guard.js';
 import { PermissionBridge, PermissionError, PERMISSION_CODES } from '../runtime/permissions.js';
 import { QuestionBridge, QuestionError, QUESTION_CODES } from '../runtime/questions.js';
 import { rememberSession, SESSION_CODES } from '../runtime/session-placement.js';
@@ -139,6 +140,8 @@ export const JOB_CODES = Object.freeze({
   // of its own output budget. The task may still have produced a change, so the
   // budget is reported instead of being dressed up as a provider error.
   outputTruncated: 'JOB_OUTPUT_TRUNCATED',
+  // Native session gate blocked execution (e.g. archived session or another pre-step gate).
+  sessionBlocked: 'JOB_SESSION_BLOCKED',
   failed: 'JOB_FAILED',
   nativeNotStopped: 'JOB_NATIVE_NOT_STOPPED',
   historyFailed: 'JOB_HISTORY_FAILED',
@@ -1245,6 +1248,13 @@ export class JobEngine {
       this.armPreflightDeadline(task, this.preflightTimeoutMs);
     }
     this.assertLive(task, 'effective');
+    await this.guardPreflight(task, 'native-resume-precheck', () =>
+      this.assertNoConflictingWorkspaceSession(sourcePath, {
+        selfTaskId: task.taskId,
+        targetContinuationSessionId: task.continuationRecord?.sessionId ?? null,
+        targetContinuationTaskId: task.continueFromTaskId,
+      }));
+    this.assertLive(task, 'native-resume-precheck');
     // The slot claim and the count happen in one synchronous step, ordered by
     // admission sequence, so two concurrent starts cannot both take the slot.
     // From here the slot is held until {@link finalize} returns it, and finalize
@@ -1273,6 +1283,13 @@ export class JobEngine {
     // never collide.
     task.phase = 'source-lock';
     this.acquireSourceLock(task);
+    await this.guardPreflight(task, 'native-resume-locked', () =>
+      this.assertNoConflictingWorkspaceSession(task.sourcePath, {
+        selfTaskId: task.taskId,
+        targetContinuationSessionId: task.continuationRecord?.sessionId ?? null,
+        targetContinuationTaskId: task.continueFromTaskId,
+      }));
+    this.assertLive(task, 'native-resume-locked');
 
     // ---- 7. baseline in the workspace the run will actually mutate -----------
     task.phase = 'baseline';
@@ -1877,6 +1894,16 @@ export class JobEngine {
         throw new JobError(JOB_CODES.busy, error.message, { purpose: 'source', ...redactDeep(error.details ?? {}) });
       }
       throw error;
+    }
+  }
+
+  async assertNoConflictingWorkspaceSession(sourcePath, options = {}) {
+    const verdict = await inspectWorkspaceNativeActivity(this.deps, {
+      sourcePath,
+      ...options,
+    });
+    if (verdict.ok !== true) {
+      throw new JobError(verdict.code, verdict.message, redactDeep(verdict.details ?? {}));
     }
   }
 
@@ -3879,6 +3906,7 @@ export class JobEngine {
         // be answerable from the task record.
         selection: run.selection ?? null,
         maxTokens: run.maxTokens ?? null,
+        ...(run.outputBudget ? { outputBudget: run.outputBudget } : {}),
         // The approval stance this run installed and read back, plus whether an
         // armed bridge was the answerer behind it. Recorded per run so "did this
         // task ask, or did it reject without asking" is answerable from the record.
@@ -3887,6 +3915,7 @@ export class JobEngine {
         // service confirmed it on this run's Session. `null` for a task that made no
         // choice, so "not asked" and "asked but unapplied" stay distinguishable.
         team: run.team ?? null,
+        ...(run.toolIsolation ? { toolIsolation: run.toolIsolation } : {}),
         // Where the conversation landed. Reported per run so an operator can tell a
         // fresh session from a continued one, and which Workspace group it is in.
         conversation: run.conversation ?? null,
@@ -3963,8 +3992,30 @@ export class JobEngine {
         // message first would turn a settings change into a provider investigation.
         // A reasoning-only run never reaches this branch at all — the runner counts
         // reasoning as output, so it completes.
-        const budgetExhausted = run.turnEnd?.reason === 'max-tokens';
+        const sessionBlocked = run.turnEnd?.reason === 'blocked';
+        const budgetExhausted = !sessionBlocked && run.turnEnd?.reason === 'max-tokens';
         const reported = run.error !== null && run.error !== undefined;
+        if (sessionBlocked) {
+          const archived = run.blockedInfo?.archived === true;
+          task.error = {
+            code: JOB_CODES.sessionBlocked,
+            message: typeof run.error === 'string' && run.error !== ''
+              ? run.error
+              : (archived
+                ? 'the DSH session is archived and blocked execution; unarchive the original session in DSH Desktop and retry'
+                : 'the DSH session blocked execution before the turn could complete'),
+            details: {
+              turnEnd: run.turnEnd ?? null,
+              archived,
+              snapshotChecked: run.blockedInfo?.snapshotChecked === true,
+              ...(run.blockedInfo?.reason ? { reason: run.blockedInfo.reason } : {}),
+              recoveryAction: run.blockedInfo?.recoveryAction
+                ?? (archived ? 'unarchive-original-session-in-dsh' : 'inspect-dsh-session-gate'),
+            },
+          };
+          task.endedAt = Date.now();
+          return;
+        }
         const code = budgetExhausted
           ? JOB_CODES.outputTruncated
           : (reported ? JOB_CODES.executionFailed : JOB_CODES.noOutput);
@@ -5772,6 +5823,7 @@ export class JobEngine {
     try {
       const saved = await rememberSession(store, {
         workspaceId: placement.workspaceId,
+        ...(typeof placement.workspaceCreated === 'boolean' ? { workspaceCreated: placement.workspaceCreated } : {}),
         sessionId: placement.sessionId,
       }, {
         taskId: task.taskId,
@@ -5953,6 +6005,7 @@ export class JobEngine {
         // drives a resolved Agent, so `agents.create` options cannot be read.
         selection: task.execution.selection ?? null,
         maxTokens: task.execution.maxTokens ?? null,
+        ...(task.execution.outputBudget ? { outputBudget: task.execution.outputBudget } : {}),
         conversation: task.execution.conversation ?? null,
         ...(task.execution.verification === undefined ? {} : { verification: task.execution.verification }),
         ...(task.execution.handoff === undefined ? {} : { handoff: task.execution.handoff }),

@@ -50,6 +50,7 @@ import { dirname, join } from 'node:path';
 import { LEGACY_ISOLATION_MODES, SESSIONS_FILE } from '../config/defaults.js';
 import { diagnostic } from '../config/redact.js';
 import { continuationIdentityOf, pathDigest, isPathDigest, sameRecordedDirectory } from '../jobs/continuation-identity.js';
+import { readHostWorkspaceSnapshot } from './workspace-snapshot.js';
 
 /** Fields one stored row may carry. Anything else is dropped on the way in. */
 const RECORD_FIELDS = Object.freeze([
@@ -99,6 +100,8 @@ export const SESSION_CODES = Object.freeze({
   continuationPathMismatch: 'SESSION_CONTINUATION_PATH_MISMATCH',
   // The recorded Workspace belongs to another source repository.
   continuationWorkspaceMismatch: 'SESSION_CONTINUATION_WORKSPACE_MISMATCH',
+  // The recorded DSH Session is archived in DSH Desktop and would block execution.
+  continuationArchived: 'SESSION_CONTINUATION_ARCHIVED',
   // Continuation was requested and the controller cannot resolve a session at all.
   resumeUnavailable: 'SESSION_RESUME_UNAVAILABLE',
   // The session exists but could not be resolved to a drivable Agent.
@@ -672,6 +675,23 @@ async function continueTaskThread({ deps, sessions, workspace, parent, execPath,
     );
   }
 
+  // P2-03: Refuse continuing an archived DSH session BEFORE resolving/waking it.
+  // Never unarchive automatically or silently spawn a replacement session.
+  const hostSnapshot = await readHostWorkspaceSnapshot(deps);
+  if (hostSnapshot !== null && hostSnapshot.archivedSessionIds.has(sessionId)) {
+    throw new SessionPlacementError(
+      SESSION_CODES.continuationArchived,
+      'the DSH session recorded for the named task is archived; unarchive the original session in DSH Desktop before continuing this task thread',
+      {
+        continueFromTaskId: parentTaskId,
+        workspaceId: workspace.workspaceId,
+        archived: true,
+        reason: 'session archived',
+        recoveryAction: 'unarchive-original-session-in-dsh',
+      },
+    );
+  }
+
   const resolved = await resumeExistingSession({ sessions, workspace, sessionId, execPath, presetId, parentTaskId });
   return resolved;
 }
@@ -814,6 +834,7 @@ export class SessionStore {
     this.fs = options.fs ?? { readFile, writeFile, rename, mkdir, rm };
     this.logger = options.logger ?? null;
     this.records = null;
+    this.ownedWorkspaceIds = null;
     this.loading = null;
     this.queue = Promise.resolve();
     this.disposed = false;
@@ -825,6 +846,72 @@ export class SessionStore {
    */
   async list() {
     return (await this.ensureLoaded()).map((record) => ({ ...record }));
+  }
+
+  /**
+   * Read the trusted set of DSH Workspace ids created by TaskBridge.
+   * @returns {Promise<string[]>} workspace ids.
+   */
+  async listOwnedWorkspaceIds() {
+    await this.ensureLoaded();
+    return [...(this.ownedWorkspaceIds ?? [])];
+  }
+
+  /**
+   * Record one or more DSH Workspace ids as created/owned by TaskBridge.
+   * @param {Iterable<string>} workspaceIds - workspace ids to remember.
+   * @returns {Promise<string[]>} newly added workspace ids.
+   */
+  async rememberOwnedWorkspaces(workspaceIds) {
+    if (this.disposed) throw new Error('the session map has been disposed');
+    const incoming = [];
+    for (const id of Array.isArray(workspaceIds) || workspaceIds instanceof Set ? workspaceIds : []) {
+      const key = typeof id === 'string' ? id.trim() : '';
+      if (key !== '') incoming.push(key);
+    }
+    if (incoming.length === 0) return [];
+    return await this.enqueue(async () => {
+      const base = await this.ensureLoaded();
+      const nextOwned = new Set(this.ownedWorkspaceIds ?? []);
+      const added = [];
+      for (const id of incoming) {
+        if (!nextOwned.has(id)) {
+          nextOwned.add(id);
+          added.push(id);
+        }
+      }
+      if (added.length === 0) return [];
+      await this.writeDocument(base, nextOwned);
+      this.ownedWorkspaceIds = nextOwned;
+      return added;
+    });
+  }
+
+  /**
+   * Forget DSH Workspace ids after their empty managed groups have been unregistered.
+   * @param {Iterable<string>} workspaceIds - workspace ids to forget.
+   * @returns {Promise<string[]>} removed workspace ids.
+   */
+  async forgetOwnedWorkspaces(workspaceIds) {
+    if (this.disposed) throw new Error('the session map has been disposed');
+    const keys = new Set();
+    for (const id of Array.isArray(workspaceIds) || workspaceIds instanceof Set ? workspaceIds : []) {
+      const key = typeof id === 'string' ? id.trim() : '';
+      if (key !== '') keys.add(key);
+    }
+    if (keys.size === 0) return [];
+    return await this.enqueue(async () => {
+      const base = await this.ensureLoaded();
+      const nextOwned = new Set(this.ownedWorkspaceIds ?? []);
+      const removed = [];
+      for (const id of keys) {
+        if (nextOwned.delete(id)) removed.push(id);
+      }
+      if (removed.length === 0) return [];
+      await this.writeDocument(base, nextOwned);
+      this.ownedWorkspaceIds = nextOwned;
+      return removed;
+    });
   }
 
   /**
@@ -853,12 +940,16 @@ export class SessionStore {
   async put(entry) {
     if (this.disposed) throw new Error('the session map has been disposed');
     const record = projectSessionRecord(entry);
+    const ownsWorkspace = entry?.workspaceCreated !== false && record.workspaceId !== '';
     const run = this.enqueue(async () => {
       const base = await this.ensureLoaded();
       const next = base.filter((item) => item.taskId !== record.taskId);
       next.push(record);
-      await this.writeDocument(next);
+      const nextOwned = new Set(this.ownedWorkspaceIds ?? []);
+      if (ownsWorkspace) nextOwned.add(record.workspaceId);
+      await this.writeDocument(next, nextOwned);
       this.records = next;
+      this.ownedWorkspaceIds = nextOwned;
       return { ...record };
     });
     return await run;
@@ -959,10 +1050,12 @@ export class SessionStore {
     } catch (error) {
       if (error?.code === 'ENOENT') {
         this.records = [];
+        this.ownedWorkspaceIds = new Set();
         return this.records;
       }
       this.logger?.warn?.('dsh-delegate: the session map could not be read', diagnostic(error?.message ?? error, 200));
       this.records = [];
+      this.ownedWorkspaceIds = new Set();
       return this.records;
     }
     let parsed;
@@ -971,6 +1064,7 @@ export class SessionStore {
     } catch {
       this.logger?.warn?.('dsh-delegate: the session map is not valid JSON; starting from an empty map (the file was left as found)');
       this.records = [];
+      this.ownedWorkspaceIds = new Set();
       return this.records;
     }
     const stored = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
@@ -992,20 +1086,30 @@ export class SessionStore {
         this.logger?.warn?.('dsh-delegate: one session map row was unusable and was ignored');
       }
     }
+    const owned = new Set();
+    if (Array.isArray(parsed?.ownedWorkspaceIds)) {
+      for (const wid of parsed.ownedWorkspaceIds) {
+        if (typeof wid === 'string' && wid.trim() !== '') owned.add(wid.trim());
+      }
+    }
     this.records = records;
+    this.ownedWorkspaceIds = owned;
     return this.records;
   }
 
   /**
    * Replace the document atomically (temporary sibling, then rename).
    * @param {object[]} records - records to store.
+   * @param {Set<string>} [ownedSet] - TaskBridge-created Workspace ids.
    * @returns {Promise<void>} resolves after the rename.
    */
-  async writeDocument(records) {
+  async writeDocument(records, ownedSet = this.ownedWorkspaceIds) {
+    const owned = ownedSet instanceof Set ? [...ownedSet] : [];
     const content = `${JSON.stringify({
       schemaVersion: 2,
       updatedAt: new Date().toISOString(),
       sessions: records,
+      ...(owned.length > 0 ? { ownedWorkspaceIds: owned } : {}),
     }, null, 2)}\n`;
     const temp = `${this.path}.${process.pid}.${Date.now()}.tmp`;
     try {
@@ -1162,6 +1266,7 @@ async function rememberIdentity(store, placement, target, identity) {
     sourcePathDigest: identity.sourcePathDigest ?? (sourcePath === '' ? null : pathDigest(sourcePath)),
     executionPathDigest: identity.executionPathDigest ?? pathDigest(executionPath),
     workspaceId: typeof placement.workspaceId === 'string' ? placement.workspaceId : '',
+    workspaceCreated: placement.workspaceCreated === false ? false : true,
     sessionId,
     isolation: typeof target.isolation === 'string' ? target.isolation : null,
     // The chain's Agent Teams decision travels with the identity, so a follow-up in a
