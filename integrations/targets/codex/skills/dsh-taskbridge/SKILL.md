@@ -123,7 +123,7 @@ text(await tools.mcp__dsh_delegate__delegate_submit({
 ## WAIT & EVENTS (SINGLE DIRECT CHAIN IN THIS SESSION)
 **Direct single-chain wait — NO `spawn_agent` / `wait_agent` wrapper**. Omit `waitSeconds` (default 3600 seconds,
 Codex tool timeout 3660 seconds). A shorter wait is only for an explicitly requested one-off diagnostic.
-Never poll `delegate_status` or `delegate_result` during a wait.
+Never poll `delegate_status` or `delegate_result` during a wait — the cadence belongs to the tool, not to you.
 Resume an existing task with its `taskId`.
 
 ```js
