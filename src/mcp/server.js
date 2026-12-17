@@ -307,7 +307,7 @@ export const TOOLS = Object.freeze([
     name: 'delegate_submit',
     title: 'Submit delegated task',
     description: 'Submit an authorized source repository (isolated slot or exclusive shared workspace). NEW task conversation by default. For a follow-up use continueFromTaskId. '
-      + 'Replay requestId after a lost receipt. On waitError with a taskId, call delegate_wait.',
+      + 'Reconcile lost receipts before retry. On waitError with taskId use delegate_wait.',
     // It creates work, so it is not a read; it is not destructive of anything the
     // operator already has, and repeating it creates ANOTHER task (never idempotent).
     annotations: Object.freeze({
@@ -326,7 +326,7 @@ export const TOOLS = Object.freeze([
         },
         prompt: {
           type: 'string',
-          description: 'Scoped task brief, contracts, acceptance checks.',
+          description: 'Scope and acceptance checks.',
         },
         requestId: {
           type: 'string', minLength: 1, maxLength: 128,
@@ -351,7 +351,7 @@ export const TOOLS = Object.freeze([
         },
         checkoutConfirmation: {
           type: 'string',
-          description: 'For a linked checkout only, confirm the exact SOURCE then echo facts.checkoutConfirmation with autoPreflight off.',
+          description: 'Confirm linked SOURCE. Echo facts.checkoutConfirmation with autoPreflight off.',
         },
         autoPreflight: {
           type: 'boolean',
@@ -372,7 +372,7 @@ export const TOOLS = Object.freeze([
           maxLength: MAX_TASK_DESCRIPTION_CHARS,
           // The bound is counted in Unicode code points, not in UTF-16 units.
           codePointLength: true,
-          description: 'Optional goal (<=2000 cp).',
+          description: 'Goal, <=2000 cp.',
         },
         planNodeId: {
           type: 'string',
@@ -408,7 +408,7 @@ export const TOOLS = Object.freeze([
     inputSchema: Object.freeze({
       type: 'object',
       properties: {
-        taskId: { type: 'string', description: 'Task id.' },
+        taskId: { type: 'string' },
         reviewNoteOffset: {
           type: 'integer',
           minimum: 0,
@@ -472,7 +472,7 @@ export const TOOLS = Object.freeze([
     inputSchema: Object.freeze({
       type: 'object',
       properties: {
-        taskId: { type: 'string', description: 'Task id.' },
+        taskId: { type: 'string' },
         runId: { type: 'string', minLength: 1, maxLength: 128 },
         waitSeconds: {
           type: 'integer',
@@ -509,7 +509,7 @@ export const TOOLS = Object.freeze([
     inputSchema: Object.freeze({
       type: 'object',
       properties: {
-        taskId: { type: 'string', description: 'Task id.' },
+        taskId: { type: 'string' },
       },
       required: ['taskId'],
       additionalProperties: false,
@@ -534,7 +534,7 @@ export const TOOLS = Object.freeze([
     inputSchema: Object.freeze({
       type: 'object',
       properties: {
-        taskId: { type: 'string', description: 'Task id.' },
+        taskId: { type: 'string' },
         requestId: { type: 'string', description: 'Pending requestId.' },
         decision: {
           type: 'string',
@@ -582,7 +582,7 @@ export const TOOLS = Object.freeze([
     inputSchema: Object.freeze({
       type: 'object',
       properties: {
-        taskId: { type: 'string', description: 'Task id.' },
+        taskId: { type: 'string' },
         requestId: {
           type: 'string',
           description: 'Pending requestId.',
@@ -634,7 +634,7 @@ export const TOOLS = Object.freeze([
     inputSchema: Object.freeze({
       type: 'object',
       properties: {
-        taskId: { type: 'string', description: 'Task id.' },
+        taskId: { type: 'string' },
         decision: {
           type: 'string',
           enum: ['accepted', 'changes-requested'],
@@ -716,7 +716,7 @@ export const TOOLS = Object.freeze([
           type: 'string',
           maxLength: MAX_TASK_DESCRIPTION_CHARS,
           codePointLength: true,
-          description: 'Optional goal (<=2000 cp).',
+          description: 'Goal, <=2000 cp.',
         },
         decision: {
           type: 'string',
