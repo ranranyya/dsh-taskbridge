@@ -9,8 +9,9 @@ reasoning effort of the calling conversation (`type_name="self", model="inherit"
 Usage via Antigravity `run_workflow`:
     ScriptPath: "<repo>/benchmarks/general-benchmark/scripts/antigravity/run-plugin-workflow.py"
     Args: {
-        "gen": "v1.9.6-test21",            # optional; auto-detected from installed plugin/source package.json
-        "candidate": "<path-to-tgz>",      # optional
+        "gen": "v1.9.6-test21",            # optional; checked against installed plugin.json
+        "runs": "<runs/antigravity>", "baselinesDir": "<baselines/antigravity>",
+        "isolation": "isolated", "candidate": "<path-to-tgz>",      # optional
         "mode": "plugin",                  # "plugin" (default) or "baseline"
         "tasks": ["G1","G2","G3","S1","M1","M2","L1"],  # optional; defaults by mode
         "model": "inherit",                # default "inherit" per RUNBOOK.md
@@ -57,11 +58,24 @@ def _resolve_general_dir() -> Path:
 GENERAL_DIR = _resolve_general_dir()
 BENCH_MJS = GENERAL_DIR.parent / "bench.mjs"
 RUN_STATE_PY = GENERAL_DIR / "scripts" / "codex" / "run_state.py"
-SOURCE_PKG = GENERAL_DIR.parent.parent / "package.json"
-PLUGIN_PKG_CANDIDATES = [
-    Path.home() / ".gemini" / "config" / "plugins" / "dsh-taskbridge" / "package.json",
-    SOURCE_PKG,
-]
+AG_PLUGIN = Path.home() / ".gemini" / "config" / "plugins" / "dsh-taskbridge"
+DSH_HOME = Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh")
+
+
+def _library_dir(value, kind):
+    base = Path(value).expanduser().resolve() if value else GENERAL_DIR / kind / "antigravity"
+    if base.name.lower() == kind:
+        base = base / "antigravity"
+    if base.name.lower() == "codex":
+        raise ValueError("Antigravity cannot write to the Codex library")
+    return base
+
+
+def _script_revision():
+    proc = subprocess.run(["git", "-C", str(GENERAL_DIR), "rev-parse", "HEAD"],
+                          capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else "unknown"
+
 
 PLUGIN_DEFAULT_TASKS = ["G1", "G2", "G3", "S1", "M1", "M2", "L1"]
 BASELINE_DEFAULT_TASKS = ["G3", "S1", "M1", "M2", "L1"]
@@ -109,7 +123,7 @@ def _verify_candidate_sha256(candidate_path: str) -> str:
 
 
 def _ensure_run_manifest(gen: str, candidate: str | None, model: str, tasks: list[str]) -> dict:
-    gen_dir = GENERAL_DIR / "runs" / "antigravity" / gen
+    gen_dir = runs_dir / gen
     gen_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = gen_dir / "run.json"
     candidate_resolved = str(Path(candidate).resolve()) if candidate else None
@@ -119,7 +133,13 @@ def _ensure_run_manifest(gen: str, candidate: str | None, model: str, tasks: lis
 
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        for key, expected in (("host", "antigravity"), ("generation", gen), ("mode", "plugin"),
+                              ("isolation", isolation), ("scriptCommit", revision)):
+            if manifest.get(key, expected) != expected:
+                raise ValueError(f"Cannot mix different {key} in {gen}")
         recorded_sha = manifest.get("candidateSha256")
+        if recorded_sha and not candidate_sha:
+            raise ValueError("Resume requires the recorded candidate archive")
         if recorded_sha and candidate_sha and recorded_sha != candidate_sha:
             raise ValueError(
                 f"Candidate SHA-256 mismatch for generation '{gen}': "
@@ -152,24 +172,40 @@ def _ensure_run_manifest(gen: str, candidate: str | None, model: str, tasks: lis
             "updatedAt": now_iso,
         }
 
+    manifest.update(isolation=isolation, scriptCommit=revision, pluginVersion=gen.removeprefix("v"))
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest
 
 
-def _detect_gen(candidate: str | None = None) -> str:
+def _detect_gen(candidate=None, explicit=None):
+    versions = []
+    for name in ("plugin.json", "package.json"):
+        path = AG_PLUGIN / name
+        if path.is_file():
+            versions.append(json.loads(path.read_text(encoding="utf-8-sig"))["version"])
+            break
+    desktop = DSH_HOME / "profiles" / "desktop" / "node_modules" / "dsh-taskbridge" / "package.json"
+    if not versions or not desktop.is_file():
+        raise ValueError("Install the Antigravity and Desktop integrations before grading")
+    versions.append(json.loads(desktop.read_text(encoding="utf-8-sig"))["version"])
     inferred = _infer_gen_from_candidate(candidate)
     if inferred:
-        return inferred
-    for p in PLUGIN_PKG_CANDIDATES:
-        if p.exists():
-            try:
-                data = json.loads(p.read_text(encoding="utf-8-sig"))
-                ver = str(data.get("version", "")).strip()
-                if ver:
-                    return ver if ver.startswith("v") else f"v{ver}"
-            except Exception:
-                pass
-    return "v1.9.6"
+        versions.append(inferred)
+    if explicit:
+        versions.append(explicit)
+    if len({str(v).removeprefix("v") for v in versions}) != 1:
+        raise ValueError(f"Plugin version mismatch: {versions}")
+    version = str(versions[0]).removeprefix("v")
+    if not re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-zA-Z0-9._-]+)?", version):
+        raise ValueError("Invalid installed version")
+    return "v" + version
+
+
+def _check_workspace(task):
+    cli = ["check-placement", "--task", task, "--isolation", isolation]
+    if root_dir:
+        cli += ["--root", root_dir]
+    _run_bench(cli)
 
 
 def _parse_tasks(raw, mode: str) -> list[str]:
@@ -299,12 +335,13 @@ def _find_conversation_id(brain: Path, before_dirs: set[str], prompt_text: str) 
 def _existing_passed_record(mode: str, gen: str, task: str) -> Path | None:
     if mode != "plugin":
         return None
-    p = GENERAL_DIR / "runs" / "antigravity" / gen / f"{task}.json"
+    p = runs_dir / gen / f"{task}.json"
     if not p.exists():
         return None
     try:
         doc = json.loads(p.read_text(encoding="utf-8-sig"))
-        if doc.get("capability", {}).get("passed") is True:
+        if (doc.get("capability", {}).get("passed") is True and doc.get("candidateSha256") == run_manifest.get("candidateSha256")
+                and (not gen.startswith("v2.") or task in ("G1", "G2") or (doc.get("deliveryEvidence") or {}).get("isolation") == isolation)):
             return p
     except Exception:
         pass
@@ -358,13 +395,17 @@ if mode not in ("plugin", "baseline"):
 
 candidate = str(cfg.get("candidate") or "").strip() or None
 raw_gen = str(cfg.get("gen") or "").strip()
-inferred_cand_gen = _infer_gen_from_candidate(candidate)
-gen_upgraded_from = None
-if raw_gen and inferred_cand_gen and inferred_cand_gen.lower().startswith(f"{raw_gen.lower()}-"):
-    gen_upgraded_from = raw_gen
-    gen = inferred_cand_gen
-else:
-    gen = raw_gen or _detect_gen(candidate)
+gen = _detect_gen(candidate, raw_gen) if mode == "plugin" else "baseline"
+runs_dir = _library_dir(cfg.get("runs"), "runs")
+baselines_dir = _library_dir(cfg.get("baselinesDir"), "baselines")
+if runs_dir == baselines_dir:
+    raise ValueError("Separate the runs and baselines directories")
+revision = _script_revision()
+isolation = cfg.get("isolation") or ("isolated" if gen.startswith("v2.") else "shared")
+if isolation not in ("isolated", "shared"):
+    raise ValueError("Invalid isolation mode")
+if mode == "plugin" and "-" in gen and not candidate:
+    raise ValueError("Supply the installed candidate archive")
 tasks = _parse_tasks(cfg.get("tasks"), mode)
 model = str(cfg.get("model") or "inherit").strip() or "inherit"
 skip_init = bool(cfg.get("skipInit", False))
@@ -380,8 +421,12 @@ if candidate and not Path(candidate).exists():
     raise FileNotFoundError(f"Candidate package not found: {candidate}")
 
 phase("Prepare")
-if gen_upgraded_from:
-    log(f"Notice: upgraded bare gen '{gen_upgraded_from}' -> '{gen}' to match candidate package and keep test builds separate from formal releases.")
+if mode == "plugin":
+    if candidate and dry_run:
+        _verify_candidate_sha256(candidate)
+    for checked_task in tasks:
+        if checked_task not in ("G1", "G2"):
+            _check_workspace(checked_task)
 if mode == "plugin" and not dry_run:
     run_manifest = _ensure_run_manifest(gen, candidate, model, tasks)
     log(
@@ -452,6 +497,8 @@ else:
             log(f"Initializing isolated clean fixture for {task}...")
             _run_bench(init_args)
 
+        if mode == "plugin" and task not in ("G1", "G2"):
+            _check_workspace(task)
         conv_id = None
         eval_phase = None
         task_error = None
@@ -471,6 +518,14 @@ else:
                     conv_id = _find_conversation_id(brain, before, p1_prompt)
                     log(f"M1 Phase 1 done (session={conv_id}); verifying before Phase 2...")
 
+                    if mode == "plugin" and gen.startswith("v2."):
+                        receipt_args = ["check-delivery", "--host", "antigravity", "--session", conv_id,
+                                        "--task", "M1", "--isolation", isolation]
+                        if root_dir:
+                            receipt_args += ["--root", root_dir]
+                        _, receipt_text, _ = _run_bench(receipt_args)
+                        receipt_id = json.loads(receipt_text)["taskId"]
+                        previous_id = receipt_id
                     v1_args = ["verify", "--task", "M1", "--phase", "1"]
                     if root_dir:
                         v1_args += ["--root", root_dir]
@@ -489,6 +544,15 @@ else:
                         await m1_agent(p2_prompt.strip(), schema={"type": "string"})
                         log("M1 Phase 2 done; verifying before Phase 3...")
 
+                        if mode == "plugin" and gen.startswith("v2."):
+                            receipt_args = ["check-delivery", "--host", "antigravity", "--session", conv_id,
+                                            "--task", "M1", "--isolation", isolation]
+                            if root_dir:
+                                receipt_args += ["--root", root_dir]
+                            _, receipt_text, _ = _run_bench(receipt_args)
+                            receipt_id = json.loads(receipt_text)["taskId"]
+                            if receipt_id == previous_id:
+                                raise RuntimeError("M1 requires a fresh confirmed delivery before staging")
                         v2_args = ["verify", "--task", "M1", "--phase", "2"]
                         if root_dir:
                             v2_args += ["--root", root_dir]
@@ -533,6 +597,9 @@ else:
                 eval_args = ["eval", "--gen", gen, "--host", "antigravity", "--task", task, "--session", conv_id]
                 if candidate:
                     eval_args += ["--candidate", candidate]
+            eval_args += ["--runs", str(runs_dir), "--baselines-dir", str(baselines_dir)]
+            if mode == "plugin":
+                eval_args += ["--isolation", isolation]
             if eval_phase is not None:
                 eval_args += ["--phase", str(eval_phase)]
             if root_dir:
@@ -595,6 +662,6 @@ else:
         "gen": gen,
         "model": model,
         "candidate": candidate,
-        "leaderboardPath": str(GENERAL_DIR / "runs" / "antigravity" / "leaderboard.md"),
+        "leaderboardPath": str(runs_dir / "leaderboard.md"),
         "results": results,
     }, ensure_ascii=False, indent=2))

@@ -115,7 +115,14 @@ node benchmarks/bench.mjs baselines
      ```
      （仅 `M1` 需要传 `--phase 3`），自动递归统计该题主控 + 内部 Flash 子智能体 Token，自动匹配 `baselines/antigravity/<model-slug>/` 并更新 `runs/antigravity/leaderboard.md`，向用户播报 1 行进度后再启动下一题。
 
-   需要记录已安装候选包时给 `eval` 传入 `--candidate <tgz>`。它会核对安装目录中的运行文件并记录包哈希。阅卷按该题的持久验收回执选择交付目录，使用该任务自己的写回结果，并在阅卷前后核对交付文件摘要。若日志缺少可确认的交付，请用 `--target` 指定已核实的目录。
+   需要记录已安装候选包时给 `eval` 传入 `--candidate <tgz>`。它会核对安装目录中的运行文件并记录包哈希。阅卷按该题的持久验收回执选择交付目录，使用该任务自己的写回结果，并在阅卷前后核对交付文件摘要。2.x 下 G3、S1、M1、M2、L1 需要匹配宿主、实际 SOURCE、持久签收和执行模式，隔离任务还须有成功并入回执。缺证据时暂停，不使用 `--target` 绕过。
+
+#### 2.x 跨工作树验收
+
+使用与候选兼容的开发工作树脚本。Antigravity 的 `run_workflow` 参数 `gen`、`candidate`、`runs`、`baselinesDir`、`isolation` 分别指定代号、原始 tgz、成绩宿主目录、基线宿主目录和预期模式。版本由已安装的 plugin.json 与 Desktop 交叉确认。测试版必须提供原包。设置 `dryRun: true` 仅检查， 不初始化考场、写入清单或派工。工作区模式不符先在插件内调整考场项目覆盖。禁止将不同包、模式或驱动提交的结果混为一轮。
+
+手工运行时，先使用 `bench.mjs check-placement --task G3 --isolation isolated` 等核对每个代码题。评分命令追加 `--runs <runs/antigravity> --baselines-dir <baselines/antigravity> --isolation isolated --candidate <tgz>`。M1 各阶段在推进前还应执行 `check-delivery --task M1 --session <convId> --isolation isolated` 并比对任务 ID，确认是本阶段新签收。G1、G2 不要求交付回执。
+
 ### Codex 暂停和检查点恢复
 
 用同一个运行目录执行 `run-plugin.ps1 -RunDir <dir> -Pause`。先检查

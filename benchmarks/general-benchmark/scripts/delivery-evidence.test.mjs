@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { evaluateRun } from '../bench.mjs';
+import { checkPlacement, evaluateRun } from '../bench.mjs';
 import { detectDeliveryReceipt } from './session-locator.mjs';
 import { graderInputSnapshot, parseJunitXml } from './v3-fixtures.mjs';
 
@@ -140,4 +140,29 @@ test('2.0 promotion requires a durable accepted receipt and always grades SOURCE
     writeTranscript(log, [{ task }, { ...receipt, ...changes }]);
     assert.equal(detectDeliveryReceipt(log, null, sourcePath), null);
   }
+});
+
+test('test6 AG isolated G3 requires explicit host, SOURCE, durable promotion and matching placement', t => {
+  const root = tempDirectory(t);
+  const sourcePath = join(root, 'dirty-repo');
+  mkdirSync(sourcePath);
+  const log = join(root, 'transcript_full.jsonl');
+  const spec = { task: 'G3', targetPath: sourcePath };
+  const settings = { worker: { isolation: 'shared' } };
+  assert.throws(() => checkPlacement(spec, 'isolated', settings), /placement mismatch/u);
+  settings.projectOverrides = { [sourcePath]: { isolation: 'isolated' } };
+  assert.equal(checkPlacement(spec, 'isolated', settings).isolation, 'isolated');
+  const task = { taskId: 'iso', sourcePath, isolation: 'isolated', connectionId: 'local-mcp:antigravity' };
+  const reviewPersistence = { accepted: true, durable: true, state: 'saved' };
+  const receipt = { taskId: task.taskId, reviewPersistence, promotion: { applied: true } };
+  writeTranscript(log, [{ task }, receipt]);
+  assert.equal(detectDeliveryReceipt(log, root, sourcePath, 'isolated').taskId, task.taskId);
+  assert.equal(detectDeliveryReceipt(log, root, sourcePath, 'shared'), null);
+  for (const invalid of [{ connectionId: 'local-mcp' }, { sourcePath: root }, { isolation: 'shared' }]) {
+    writeTranscript(log, [{ task: { ...task, ...invalid } }, receipt]);
+    assert.equal(detectDeliveryReceipt(log, root, sourcePath, 'isolated'), null);
+  }
+  const args = { gen: 'v2.0.0-test5', task: 'G3', host: 'antigravity', commander: log, brainDir: root, root, runs: root };
+  assert.throws(() => evaluateRun(args), /No durable/u);
+  assert.throws(() => evaluateRun({ ...args, target: sourcePath }), /Cannot override/u);
 });

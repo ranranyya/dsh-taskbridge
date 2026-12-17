@@ -6,7 +6,7 @@
  *   - OpenAI Codex (`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-*-<threadId>.jsonl` or `codex-events.jsonl`)
  */
 
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { readTranscriptJsonl } from './transcript-adapter.mjs';
@@ -188,7 +188,7 @@ function executionReply(row, codexCalls) {
 }
 
 /** Resolve the latest durable review and its own delivery, including any writeback receipt. */
-export function detectDeliveryReceipt(commanderPath, brainDir = null, expectedSource = null) {
+export function detectDeliveryReceipt(commanderPath, brainDir = null, expectedSource = null, requiredMode = null) {
   const logs = new Set([resolve(commanderPath)]);
   const tasks = new Map();
   const reviews = [];
@@ -235,6 +235,21 @@ export function detectDeliveryReceipt(commanderPath, brainDir = null, expectedSo
   if (!review?.accepted) return null;
   const task = tasks.get(review.taskId);
   if (!task?.sourcePath) return null;
+  if (requiredMode) {
+    // test5 compact transcripts can omit ownership. Only recover missing facts
+    // from the local history row for this exact task and SOURCE.
+    if (!task.connectionId || !task.isolation) {
+      const file = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'data', 'dsh-delegate', 'history.json');
+      if (!existsSync(file)) return null;
+      const rows = JSON.parse(readFileSync(file, 'utf8')).jobs;
+      const row = rows.find(entry => entry.taskId === review.taskId);
+      if (!row?.sourcePath || resolve(row.sourcePath) !== resolve(task.sourcePath)) return null;
+      task.connectionId ??= row.connectionId;
+      task.isolation ??= row.isolation;
+    }
+    if (!task.connectionId || task.isolation !== requiredMode || !expected
+      || (requiredMode === 'isolated' && !review.promotion?.applied)) return null;
+  }
   if (task.connectionId && task.connectionId !== (brainDir ? 'local-mcp:antigravity' : 'local-mcp')) return null;
   const legacy = !review.promotion && !['isolated', 'shared'].includes(task.isolation) && review.legacy;
   const promoted = review.promotion?.applied === true;
@@ -243,7 +258,7 @@ export function detectDeliveryReceipt(commanderPath, brainDir = null, expectedSo
   if (task.isolation === 'shared' && (!shared || review.promotion)) return null;
   const path = legacy && !legacy.applied ? task.executionPath : task.sourcePath;
   if (typeof path !== 'string' || !isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) return null;
-  return { taskId: review.taskId, path: resolve(path), sourceSynced: promoted || legacy?.applied === true,
+  return { ...(requiredMode ? { isolation: task.isolation, connectionId: task.connectionId } : {}), taskId: review.taskId, path: resolve(path), sourceSynced: promoted || legacy?.applied === true,
     ...(/^[a-f0-9]{64}$/u.test(task.candidate ?? '') ? { candidate: task.candidate } : {}) };
 }
 

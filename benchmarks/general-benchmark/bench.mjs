@@ -19,7 +19,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeCodexBaselineReport } from './scripts/codex-baseline.mjs';
@@ -329,6 +329,27 @@ function benchmarkDigest(flag, path) {
   return digest;
 }
 
+export function checkPlacement(spec, expected, settings) {
+  const key = path => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+  const project = Object.entries(settings.projectOverrides ?? {}).find(([path]) => key(path) === key(spec.targetPath))?.[1];
+  const actual = project?.isolation ?? settings.worker?.isolation ?? 'isolated';
+  const sandbox = project?.sandboxMode ?? settings.execution?.sandboxMode ?? 'danger-full-access';
+  if (!['shared', 'isolated'].includes(expected) || actual !== expected
+    || (expected === 'isolated' && sandbox !== 'danger-full-access')) {
+    throw new Error('Benchmark placement mismatch for ' + spec.targetPath + ': expected ' + expected + ', found ' + actual + '/' + sandbox);
+  }
+  return { task: spec.task, isolation: actual, sandbox };
+}
+
+function confirmedDelivery(log, spec, mode) {
+  if (!['isolated', 'shared'].includes(mode)) throw new Error('Invalid benchmark isolation');
+  const result = detectDeliveryReceipt(log.commanderPath, log.brainDir, spec.targetPath, mode);
+  if (!result || realpathSync(result.path) !== realpathSync(spec.targetPath)) {
+    throw new Error('No durable matching SOURCE delivery for ' + spec.task);
+  }
+  return result;
+}
+
 export function evaluateRun(options = {}) {
   const generation = options.generation ?? options.gen;
   if (!generation || !options.task) {
@@ -354,12 +375,17 @@ export function evaluateRun(options = {}) {
   const candidateSha256 = recordedCandidate ?? suppliedCandidate;
   const candidateFile = manifest?.candidateFile
     ?? (options.candidate ? basename(resolve(options.candidate)) : null);
-  const delivery = !options.target && spec.autoDetectWorktree
+  const strict = host === 'antigravity' && /^v?2\./u.test(generation) && (spec.autoDetectWorktree || spec.task === 'G3');
+  const mode = options.isolation ?? manifest?.isolation ?? 'isolated';
+  if (strict && (manifest?.isolation && manifest.isolation !== mode || options.target || options.deliveryTaskId)) {
+    throw new Error('Cannot override TaskBridge delivery identity, mode or target');
+  }
+  const delivery = strict ? confirmedDelivery(resolvedLog, spec, mode) : !options.target && spec.autoDetectWorktree
     ? detectDeliveryReceipt(resolvedLog.commanderPath, resolvedLog.brainDir, spec.targetPath) : null;
   if (!options.target && spec.autoDetectWorktree && !delivery) {
     throw new Error('No review-confirmed delivery found for this source. Supply the verified delivery path with --target.');
   }
-  const pinDelivery = spec.autoDetectWorktree || options.deliverySnapshot !== undefined;
+  const pinDelivery = strict || spec.autoDetectWorktree || options.deliverySnapshot !== undefined;
   let deliveryDir = options.target ? resolve(options.target) : delivery?.path ?? spec.targetPath;
   if (pinDelivery) deliveryDir = realpathSync(deliveryDir);
   const gitSnapshot = options.deliverySnapshot !== undefined ? benchmarkDigest('--snapshot', deliveryDir) : null;
@@ -371,6 +397,7 @@ export function evaluateRun(options = {}) {
     ...(candidateSha256 ? { candidateSha256, benchmarkRunId: recordedCandidate ? manifest.runId ?? null : null } : {}),
     ...(candidateFile ? { candidateFile } : {}),
     ...(inputSnapshot ? { deliveryEvidence: {
+      ...(strict ? { isolation: mode, connectionId: delivery.connectionId } : {}),
       taskId: options.deliveryTaskId ?? delivery?.taskId ?? null,
       path: deliveryDir, snapshot: gitSnapshot ?? inputSnapshot,
       snapshotKind: gitSnapshot ? 'git' : 'grader-files',
@@ -616,6 +643,15 @@ function main(argv = process.argv.slice(2)) {
     return;
   }
 
+  if (sub === 'check-placement' || sub === 'check-delivery') {
+    const spec = getTaskSpec(flags.task, { root: flags.root, host: 'antigravity' });
+    const file = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'data', 'dsh-delegate', 'settings.json');
+    const result = sub === 'check-placement'
+      ? checkPlacement(spec, flags.isolation, JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/u, '')))
+      : confirmedDelivery(resolveSessionLog({ host: 'antigravity', session: flags.session }), spec, flags.isolation);
+    console.log(JSON.stringify(result));
+    return;
+  }
   if (sub === 'init') {
     const manifest = initFixtures({ root: flags.root, tasks: flags.tasks });
     console.log(JSON.stringify(manifest, null, 2));
@@ -702,6 +738,7 @@ function main(argv = process.argv.slice(2)) {
       target: flags.target,
       candidate: flags.candidate,
       deliverySnapshot: flags['delivery-snapshot'],
+      isolation: flags.isolation,
       deliveryTaskId: flags['delivery-task-id'],
       root: flags.root,
       runs: flags.runs,
