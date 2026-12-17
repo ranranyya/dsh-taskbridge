@@ -1205,7 +1205,7 @@ export class JobEngine {
           session: SESSION_CODES.continuationUnavailable,
         });
       }
-      if (task.continuationWorker && task.runId !== null) {
+      if (task.continuationWorker) {
         const { providerId, model, reasoningEffort } = task.continuationWorker;
         if (overrides.providerId && overrides.providerId !== providerId || overrides.model && overrides.model !== model) {
           throw this.continuationRefusal('a managed follow-up must keep its parent provider and model', {
@@ -1214,7 +1214,7 @@ export class JobEngine {
         }
         overrides.providerId = providerId;
         overrides.model = model;
-        overrides.reasoningEffort ??= reasoningEffort;
+        overrides.reasoningEffort = reasoningEffort ?? null;
       }
       const inheritedTeam = task.continuationTeam ?? teamFactsOf(
         task.continuationRecord.agentTeams, null, null,
@@ -1244,7 +1244,7 @@ export class JobEngine {
       // on the task below and handed to the runner, and the settings validator must
       // never see it.
       const { agentTeams: teamChoice, ...settingsOverrides } = overrides;
-      effective = resolveEffectiveConfig(settings, { projectPath: sourcePath, overrides: settingsOverrides });
+      effective = resolveEffectiveConfig(settings, { projectPath: sourcePath, overrides: settingsOverrides, continuationWorker: task.continuationWorker });
       // Frozen on the task so the view, the run and a later continuation all state the
       // SAME explicit decision. `null` = no choice applied, which the runner reports as
       // "no choice" rather than guessing one.
@@ -1330,7 +1330,8 @@ export class JobEngine {
     // the old one. The hold is released only by {@link finalize}, after the native
     // executor has confirmed it stopped.
     this.leaseProviders(task, settings);
-    task.routes = await this.guardPreflight(task, 'providers', () => this.ensureRoutes(settings));
+    task.routes = await this.guardPreflight(task, 'providers', () => this.ensureRoutes(
+      task.continuationWorker ? { ...settings, worker: effective.worker } : settings));
     this.assertLive(task, 'providers');
     const workerRouteId = this.routeFor(task.routes, effective.worker.providerId, 'worker');
     await this.guardPreflight(task, 'provider-block', () =>
@@ -4022,6 +4023,7 @@ export class JobEngine {
     const summary = typeof task.permission?.bridge?.summaryView === 'function'
       ? task.permission.bridge.summaryView()
       : (task.permission?.summary ?? {
+        readAllowed: 0,
         policyAllowed: 0,
         policyRejected: 0,
         taskCommandReused: 0,

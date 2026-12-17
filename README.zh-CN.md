@@ -49,7 +49,9 @@
 
 ---
 
-## 2.0.0-test5 本地候选版
+## 2.0.0-test6 本地候选版
+
+在「执行设置」按提供方搜索并选择模型，设置推理强度。保存后所有宿主的新派工统一使用该选择，已启动任务和续接保留原模型。模型不可用时请在 DSH 中检查配置。工作区内已核实的普通单文件读和搜索审批由插件在 DSH 内一次性应答，无需桌面点击。危险操作仍受项目策略约束。
 
 本分支使用独立的本机认证端口。通过 DSH Desktop 管理页安装候选包后，重载宿主 MCP。旧连接报 `MCP_ENDPOINT_INVALID` 时请重新启动宿主。使用 Git 文件的检出目录需明确确认写回目标。遇到回执丢失时先查询原任务，避免重复提交。参考[升级说明](docs/taskbridge-upgrade.md)和[验收流程](docs/ACCEPTANCE.md)。下列公开版下载与历史跑分仍对应各自版本。
 
@@ -67,14 +69,14 @@ dsh-taskbridge
 
 ### 2. 配好执行模型与权限
 
-1. 打开 **DSH TaskBridge 设置 → 接口管理**，从“DSH 已启用的接口”中勾选要复用的提供方。
-2. 切到 **执行设置**，选定执行提供方、执行模型、支持的思考强度与默认 Worker 权限档位（新任务默认完全权限，支持按项目路径独立覆盖）。
+1. 打开 **DSH TaskBridge → 执行设置**，在执行模型中搜索 DSH 已启用的模型。
+2. 选定执行模型、支持的思考强度与默认 Worker 权限档位（新任务默认完全权限，支持按项目路径独立覆盖）。
 3. 确认页面底部提示“已保存”或“所有修改已保存”。
 
 ### 3. 一键接入宿主端
 
-- **接入 Codex**：切到 **Codex 集成**，点击 **安装 / 更新 TaskBridge 技能**（写入原生技能 `skills/dsh-taskbridge/SKILL.md`、同目录规则附页与 `config.toml` MCP 条目，并自动清理未修改的旧 `agents/dsh-taskbridge.toml`）。重启或新开 Codex 会话后，输入 **`$dsh-taskbridge`** 唤起原生技能（替代早期版本的 `@` 子智能体写法），或直接在对话中说明“用 TaskBridge 交给 DSH 执行”。
-- **接入 Antigravity**：切到 **Antigravity 集成**，点击 **安装 / 更新 Antigravity 插件**。插件会写入独立的 `~/.gemini/config/plugins/dsh-taskbridge/`（内含 `SKILL.md`、只读后台等待与控制 CLI 包装、预审工作流、兜底子智能体和插件内 `mcp_config.json`，不碰全局配置）。启用后直接在对话中说明**“用 TaskBridge 把……交给 DSH 实现”**（会自动按需加载技能），或输入 **`@`** 选择插件（`@[plugin:dsh-taskbridge]`）即可派工；首次弹出 `delegate_*` 外部工具确认框时建议勾选 **Always Allow**。
+- **接入 Codex**：切到 **宿主集成 → Codex**，点击 **安装 / 更新 TaskBridge 技能**（写入原生技能 `skills/dsh-taskbridge/SKILL.md`、同目录规则附页与 `config.toml` MCP 条目，并自动清理未修改的旧 `agents/dsh-taskbridge.toml`）。重启或新开 Codex 会话后，输入 **`$dsh-taskbridge`** 唤起原生技能（替代早期版本的 `@` 子智能体写法），或直接在对话中说明“用 TaskBridge 交给 DSH 执行”。
+- **接入 Antigravity**：切到 **宿主集成 → Antigravity**，点击 **安装 / 更新 Antigravity 插件**。插件会写入独立的 `~/.gemini/config/plugins/dsh-taskbridge/`（内含 `SKILL.md`、只读后台等待与控制 CLI 包装、预审工作流、兜底子智能体和插件内 `mcp_config.json`，不碰全局配置）。启用后直接在对话中说明**“用 TaskBridge 把……交给 DSH 实现”**（会自动按需加载技能），或输入 **`@`** 选择插件（`@[plugin:dsh-taskbridge]`）即可派工；首次弹出 `delegate_*` 外部工具确认框时建议勾选 **Always Allow**。
 
 ### 4. 60 秒连通首检（确认已接通）
 
@@ -183,7 +185,7 @@ dsh-taskbridge
 
 ## 设置与机制
 
-设置页顶部是本机调用总开关，下方分为五个页签：**接口管理、执行设置、任务记录、Codex 集成、Antigravity 集成**。
+顶部保留本机调用总开关，下方有三个页签，分别为**执行设置、任务记录、宿主集成**。
 
 ### Worker 权限与安全边界
 
@@ -344,11 +346,11 @@ dsh --profile web
 移除。页面分区：
 
 1. **本机调用授权**——顶部单一开关。关闭后拒绝新提交并请求停止运行中的任务。
-2. **接口管理**——从 DSH 已启用的接口中选择；模型和推理强度由 DSH 当前目录同步。
+2. **执行模型**位于执行设置中，按提供方分组，直接使用 DSH 的模型和凭据。
 3. **执行设置**——包括提供方、执行模型、思考强度、全局默认 Worker 沙箱权限（默认完全权限）、工作区写入模式单次提权自动放行、最大并发、智能体协作、进度与静默监控以及按项目路径覆盖。
 4. **任务记录**——任务树与历史列表、日期筛选、完整审查意见、跳转原会话与按执行链联动清理。
-5. **Codex 集成**——一键安装 Codex 原生技能文件（`skills/dsh-taskbridge/SKILL.md` 及同目录规则附页 `rules-reference-<sha256>.md`）并登记 MCP 条目，同时安全退役未修改的旧版 `agents/dsh-taskbridge.toml`（见 6.1）；三种状态分开显示。
-6. **Antigravity 集成**——一键安装自包含插件包（`~/.gemini/config/plugins/dsh-taskbridge/`，含 `SKILL.md`、只读后台等待与控制包装 `bin/wait.*` / `bin/control.*`、托管预审工作流 `workflows/taskbridge-review.py`、兜底后台子智能体与插件内 `mcp_config.json`，详见 [`docs/antigravity-integration.md`](./docs/antigravity-integration.md)）。
+5. **宿主集成 → Codex**——一键安装 Codex 原生技能文件（`skills/dsh-taskbridge/SKILL.md` 及同目录规则附页 `rules-reference-<sha256>.md`）并登记 MCP 条目，同时安全退役未修改的旧版 `agents/dsh-taskbridge.toml`（见 6.1）；三种状态分开显示。
+6. **宿主集成 → Antigravity**——一键安装自包含插件包（`~/.gemini/config/plugins/dsh-taskbridge/`，含 `SKILL.md`、只读后台等待与控制包装 `bin/wait.*` / `bin/control.*`、托管预审工作流 `workflows/taskbridge-review.py`、兜底后台子智能体与插件内 `mcp_config.json`，详见 [`docs/antigravity-integration.md`](./docs/antigravity-integration.md)）。
 
 界面只负责切换本机调用能力和配置；任务由 MCP 宿主提交。
 

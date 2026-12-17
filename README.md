@@ -49,7 +49,9 @@ Stay inside **Codex** or **Antigravity** to inspect repositories, define module 
 
 ---
 
-## Local candidate 2.0.0-test5
+## Local candidate 2.0.0-test6
+
+Choose a model from the searchable DSH catalog in Execution Settings. All hosts use the saved choice for new tasks. Existing tasks and their continuations keep their selection. The TaskBridge answerer handles verified single-file read and search requests inside DSH without a Desktop prompt or a model call.
 
 Install the local tarball through DSH Desktop and reload the host MCP connection. Restart stale clients reporting `MCP_ENDPOINT_INVALID`. Each integration uses its own credential on a private loopback port. Confirm the exact linked checkout before submitting. Reconcile an uncertain write by task ID before retrying. See [upgrade notes](docs/taskbridge-upgrade.md) and [acceptance](docs/ACCEPTANCE.md). Published downloads and historical benchmarks below refer to their original releases.
 
@@ -67,14 +69,14 @@ dsh-taskbridge
 
 ### 2. Pick Your Worker Model & Permissions
 
-1. Open **Plugins → Installed plugins → dsh-taskbridge → API management** and enable an existing DSH provider.
-2. Switch to **Execution settings** and select the provider, worker model, reasoning effort, and default Worker sandbox mode (with optional per-project overrides).
+1. Open **Plugins → Installed plugins → dsh-taskbridge → Execution settings** and search the DSH model list.
+2. Select the worker model, reasoning effort, and default Worker sandbox mode (with optional per-project overrides).
 3. Confirm changes show as saved.
 
 ### 3. One-Click Host Integration
 
-- **Codex:** Open **Codex integration** and click **Install / update TaskBridge skill** (writes `skills/dsh-taskbridge/SKILL.md`, its rules reference appendix, and the `config.toml` MCP entry while safely retiring untouched legacy `agents/dsh-taskbridge.toml`). Start a new Codex session and invoke the native skill with **`$dsh-taskbridge`** (replacing legacy `@` subagent mentions) or ask in plain language to delegate the task to DSH / TaskBridge.
-- **Antigravity:** Open **Antigravity integration** and click **Install / update Antigravity plugin** (installed cleanly under `~/.gemini/config/plugins/dsh-taskbridge/` with Skill, read-only wait/control CLI wrappers, review workflow, fallback subagent, and plugin-scoped `mcp_config.json` without touching global configs). Simply ask in plain language (*"Use TaskBridge to have DSH implement..."* — Antigravity loads the skill automatically) or type **`@`** to mention the plugin (`@[plugin:dsh-taskbridge]`); select **Always Allow** on the first `delegate_*` prompt.
+- **Codex:** Open **Host integrations → Codex** and click **Install / update TaskBridge skill** (writes `skills/dsh-taskbridge/SKILL.md`, its rules reference appendix, and the `config.toml` MCP entry while safely retiring untouched legacy `agents/dsh-taskbridge.toml`). Start a new Codex session and invoke the native skill with **`$dsh-taskbridge`** (replacing legacy `@` subagent mentions) or ask in plain language to delegate the task to DSH / TaskBridge.
+- **Antigravity:** Open **Host integrations → Antigravity** and click **Install / update Antigravity plugin** (installed cleanly under `~/.gemini/config/plugins/dsh-taskbridge/` with Skill, read-only wait/control CLI wrappers, review workflow, fallback subagent, and plugin-scoped `mcp_config.json` without touching global configs). Simply ask in plain language (*"Use TaskBridge to have DSH implement..."* — Antigravity loads the skill automatically) or type **`@`** to mention the plugin (`@[plugin:dsh-taskbridge]`); select **Always Allow** on the first `delegate_*` prompt.
 
 ### 4. 60-Second Connectivity Check (Verify Your Setup)
 
@@ -171,7 +173,7 @@ We evaluated TaskBridge across 7 end-to-end tasks built on real open-source repo
 
 | Capability | What You Get |
 | --- | --- |
-| **One-click host integration & startup refresh** | Dedicated settings tabs for Codex and Antigravity to install, update, repair MCP only, or cleanly remove managed integrations (including automatic retirement of untouched legacy Codex `.toml` subagents) while preserving any user edits via SHA-256 content digests. |
+| **One-click host integration & startup refresh** | Host Integration cards for Codex, Antigravity and Claude Code to install, update, repair MCP only, or cleanly remove managed integrations (including automatic retirement of untouched legacy Codex `.toml` subagents) while preserving any user edits via SHA-256 content digests. |
 | **Reuse DSH APIs, models & effort** | Select providers, worker models, and reasoning effort already configured in DSH; API keys never leave DSH. |
 | **Workspace modes** | Review isolated candidates before merging or choose direct serialized edits. |
 | **Default full access & three-state overrides** | New tasks default to `danger-full-access` (restoring `workspace-write` on exit), with global and per-project three-state overrides plus a zero-dependency L3 deterministic permission gate and hash-pinned `task-command` reuse in `workspace-write` mode. |
@@ -270,7 +272,7 @@ dsh --profile web
 
 The configuration UI mounts at `plugins.bundle.config` under **Plugins → Installed plugins → dsh-taskbridge**:
 - **Local MCP delegation switch:** Off by default; never auto-enabled by installation or prompts. Closing the switch immediately blocks new submissions and requests cancellation of running tasks while keeping read-only status/result queries available.
-- **5 tabs:** API Management, Execution Settings, Task History, Codex Integration, and Antigravity Integration.
+- **3 tabs** — Execution Settings, Task History and Host Integrations.
 
 ### 4. MCP (`stdio`) Surface & Continuation Rules
 

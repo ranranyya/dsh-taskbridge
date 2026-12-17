@@ -836,7 +836,6 @@ export function executionOf(source) {
     agentTeamsDefault: value.agentTeamsDefault === undefined
       ? AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS
       : value.agentTeamsDefault,
-    ...(value.nativeReadApproval === undefined ? {} : { nativeReadApproval: value.nativeReadApproval }),
     autoApproveFullAccess: value.autoApproveFullAccess === undefined
       ? DEFAULT_AUTO_APPROVE_FULL_ACCESS
       : value.autoApproveFullAccess,
@@ -1277,7 +1276,7 @@ export function previewEffective(draft, projectPath = null) {
       if (block.worker !== undefined && block.worker !== null) {
         // Old project Worker exports carry an implicit mode. The project
         // selector below is the only override of the global isolation mode.
-        worker = { ...worker, ...block.worker, isolation: worker.isolation };
+        worker = { ...worker, maxParallelism: block.worker.maxParallelism ?? worker.maxParallelism };
         applied.push('项目覆盖：执行设置');
       }
       if (block.isolation !== undefined && block.isolation !== null && block.isolation !== '') {
@@ -3653,10 +3652,6 @@ export function createStore(options = {}) {
       async setSandboxMode(sandboxMode) {
         if (!WORKER_SANDBOX_MODES.includes(sandboxMode)) return { ok: false };
         return await saveExecutionPatch({ sandboxMode }, '全局 Worker 沙箱权限已保存。');
-      },
-      async setNativeReadApproval(enabled) {
-        if (typeof enabled !== 'boolean') return { ok: false };
-        return await saveExecutionPatch({ nativeReadApproval: enabled }, 'DSH 只读审批设置已保存。');
       },
       async setAutoApproveFullAccess(enabled) {
         if (typeof enabled !== 'boolean') return { ok: false };

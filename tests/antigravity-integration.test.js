@@ -304,7 +304,7 @@ test('client store and built bundle expose Antigravity integration tab and actio
   assert.deepEqual([...CLIENT_ANTIGRAVITY_ACTIONS], ['install', 'repair', 'remove']);
   assert.match(BUNDLE, /Antigravity 集成（插件包 \+ Skill \+ 子智能体 \+ MCP）/u);
   assert.match(BUNDLE, /安装 \/ 更新 Antigravity 插件/u);
-  assert.match(BUNDLE, /key:\s*"antigravity"/u);
+  assert.match(BUNDLE, /key:\s*"hosts"/u);
   assert.match(BUNDLE, /AntigravityPanel/u);
 
   const calls = [];

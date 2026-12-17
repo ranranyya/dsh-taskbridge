@@ -1557,6 +1557,7 @@ function permissionView(value, ctx) {
       .filter((entry) => entry !== null),
     ...(isPlainObject(value.summary) ? {
       summary: {
+        ...(value.summary.readAllowed === undefined ? {} : { readAllowed: count(value.summary.readAllowed) }),
         policyAllowed: count(value.summary.policyAllowed),
         policyRejected: count(value.summary.policyRejected),
         taskCommandReused: count(value.summary.taskCommandReused),

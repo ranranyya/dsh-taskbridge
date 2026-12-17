@@ -2694,7 +2694,7 @@ test('E: a pending checkpoint stored for a LIVE task is normalized to interrupte
   }
 });
 
-test('test4: opt-in DSH single-file answer is bound to the live call and cancelled on shutdown', async t => {
+test('test6: native file answers never prompt Desktop or the host and cannot be replayed', async t => {
   const fs = await import('node:fs/promises');
   const { join } = await import('node:path');
   const { tmpdir } = await import('node:os');
@@ -2704,21 +2704,25 @@ test('test4: opt-in DSH single-file answer is bound to the live call and cancell
   await fs.writeFile(file, 'hello');
   const session = nativeSession('read-only-approval', root);
   const agent = { id: 'read-only-approval', session };
-  const bridge = new PermissionBridge({ taskId: 'native-read', workspacePath: root, nativeReadApproval: () => true });
+  const bridge = new PermissionBridge({ taskId: 'native-read', workspacePath: root });
   t.after(() => bridge.dispose());
   bridge.arm(agent);
   openTurn(session);
-  const ask = (callId, next) => {
-    appendToolCall(session, { name: 'read', callId, arguments: { file_path: file } });
-    return bridge.answer({ agent, toolName: 'read', callId }, next);
+  let clicks = 0;
+  const ask = (callId, name = 'read', args = { file_path: file }, extra = {}) => {
+    appendToolCall(session, { name, callId, arguments: args });
+    return bridge.answer({ agent, toolName: name, callId, ...extra }, () => { clicks++; return 'allowed-once'; });
   };
-  assert.equal(await ask('read-1', () => 'allowed-once'), 'allowed-once');
-  assert.equal(await ask('read-2', () => 'rejected'), 'rejected');
-  assert.equal(await ask('read-3', () => { throw new Error('unavailable'); }), 'unavailable');
-  assert.equal(await ask('read-4', async () => {
-    await fs.writeFile(file, 'changed'); return 'allowed-once';
-  }), 'rejected');
-  const stopped = ask('read-5', () => new Promise(() => {}));
-  bridge.dispose();
-  assert.equal(await stopped, 'cancelled');
+  for (let i = 0; i < 100; i++) assert.equal(await ask('read-' + i), 'allowed-once');
+  assert.equal(await bridge.answer({ agent, toolName: 'read', callId: 'read-99' }), 'rejected');
+  assert.equal(await ask('grep-1', 'grep', { path: file, pattern: 'hello' }), 'allowed-once');
+  assert.equal(await ask('review', 'read', undefined, { reason: 'Auto review denied tool "read"' }), 'rejected');
+  await fs.writeFile(join(root, '.env'), 'private');
+  assert.equal(await ask('secret', 'read', { file_path: join(root, '.env') }), 'rejected');
+  assert.equal(await ask('unsafe', 'read', { file_path: file, other: 1 }), 'rejected');
+  assert.equal(await ask('cancel', 'read', undefined, { signal: AbortSignal.abort() }), 'cancelled');
+  assert.equal(clicks, 0);
+  assert.equal(bridge.summaryView().readAllowed, 101);
+  assert.equal(bridge.summaryView().commanderDecided, 0);
+  assert.equal(bridge.pending, null);
 });

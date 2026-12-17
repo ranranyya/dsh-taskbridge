@@ -99,14 +99,14 @@ dsh-taskbridge
 
 ### 2. 选择执行模型与权限
 
-1. 打开 **Plugins → Installed plugins → dsh-taskbridge**，在 **接口管理** 中勾选要使用的 DSH 接口。
+1. 打开 **DSH TaskBridge → 执行设置**，在执行模型中搜索 DSH 已启用的模型。
 2. 切换到 **执行设置**，选定接口、执行模型、思考强度与默认权限模式（也可按项目路径单独设置）。
 3. 页面会自动保存修改。
 
 ### 3. 一键接入宿主端
 
-- **接入 Codex**：在 **Codex 集成** 页签点击 **安装 / 更新 TaskBridge 技能**。自 `1.9.0` 升级为原生技能后，Codex 中通过 **`$dsh-taskbridge`** 唤起技能（不再是旧版子智能体的 `@`），或直接在对话中明确说明“用 TaskBridge 交给 DSH 执行”。
-- **接入 Antigravity**：在 **Antigravity 集成** 页签点击 **安装 / 更新 Antigravity 插件**（独立安装在 `~/.gemini/config/plugins/dsh-taskbridge/`，不改动全局配置）。启用插件后，直接在对话中说**“用 TaskBridge 把……交给 DSH 实现”**会自动按需激活技能，也可以输入 **`@`** 在菜单中选择插件（`@[plugin:dsh-taskbridge]`）；首次弹出外部工具确认框时建议勾选 **Always Allow**。
+- **接入 Codex**：在 **宿主集成 → Codex** 页签点击 **安装 / 更新 TaskBridge 技能**。自 `1.9.0` 升级为原生技能后，Codex 中通过 **`$dsh-taskbridge`** 唤起技能（不再是旧版子智能体的 `@`），或直接在对话中明确说明“用 TaskBridge 交给 DSH 执行”。
+- **接入 Antigravity**：在 **宿主集成 → Antigravity** 页签点击 **安装 / 更新 Antigravity 插件**（独立安装在 `~/.gemini/config/plugins/dsh-taskbridge/`，不改动全局配置）。启用插件后，直接在对话中说**“用 TaskBridge 把……交给 DSH 实现”**会自动按需激活技能，也可以输入 **`@`** 在菜单中选择插件（`@[plugin:dsh-taskbridge]`）；首次弹出外部工具确认框时建议勾选 **Always Allow**。
 
 ### 4. 60 秒连通检查与正式派工
 

@@ -297,6 +297,7 @@ test('the native provider selector lists only DSH-registered providers with decl
         id: 'deepseek-v4.1-flash',
         name: 'DeepSeek V4.1 Flash',
         efforts: ['high', 'max'],
+        defaultEffort: 'high',
         contextWindow: 128_000,
       }],
       error: null,

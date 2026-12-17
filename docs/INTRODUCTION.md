@@ -99,14 +99,14 @@ dsh-taskbridge
 
 ### 2. Configure the Worker Model & Permissions
 
-1. Open **Plugins → Installed plugins → dsh-taskbridge → API management** and enable a DSH provider.
+1. Open **Plugins → Installed plugins → dsh-taskbridge → Execution settings** and search the DSH model list.
 2. Open **Execution settings** and pick the provider, worker model, reasoning effort, and default Worker permission mode (with optional per-project overrides).
 3. Changes save automatically.
 
 ### 3. Connect Your Host
 
-- **Codex:** Open **Codex integration** and click **Install / update TaskBridge skill**. Start a new Codex session and invoke the native skill with **`$dsh-taskbridge`** (replacing legacy `@` subagent mentions) or simply ask in plain text to *"delegate this to DSH via TaskBridge"*.
-- **Antigravity:** Open **Antigravity integration** and click **Install / update Antigravity plugin** (installed cleanly under `~/.gemini/config/plugins/dsh-taskbridge/`). Once enabled, simply ask in plain language (*"Use TaskBridge to have DSH implement..."* — Antigravity activates the skill automatically) or type **`@`** to attach the plugin (`@[plugin:dsh-taskbridge]`); select **Always Allow** on the first `delegate_*` prompt.
+- **Codex:** Open **Host integrations → Codex** and click **Install / update TaskBridge skill**. Start a new Codex session and invoke the native skill with **`$dsh-taskbridge`** (replacing legacy `@` subagent mentions) or simply ask in plain text to *"delegate this to DSH via TaskBridge"*.
+- **Antigravity:** Open **Host integrations → Antigravity** and click **Install / update Antigravity plugin** (installed cleanly under `~/.gemini/config/plugins/dsh-taskbridge/`). Once enabled, simply ask in plain language (*"Use TaskBridge to have DSH implement..."* — Antigravity activates the skill automatically) or type **`@`** to attach the plugin (`@[plugin:dsh-taskbridge]`); select **Always Allow** on the first `delegate_*` prompt.
 
 ### 4. 60-Second Connectivity Check & Dispatch
 

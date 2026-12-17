@@ -83,7 +83,7 @@
 // with no bridge, no request and no decision: an interrupted request is history
 // only and is never replayed into a new call.
 
-import { nativeReadTarget } from './native-reads.js';
+import { isFileReadRequest, nativeReadTarget } from './native-reads.js';
 import { createHash } from 'node:crypto';
 import { FULL_WORKER_SANDBOX_MODE, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 import {
@@ -712,7 +712,7 @@ export class PermissionBridge {
     this.onPending = typeof options.onPending === 'function' ? options.onPending : null;
     this.onSettled = typeof options.onSettled === 'function' ? options.onSettled : null;
     this.onBlocked = typeof options.onBlocked === 'function' ? options.onBlocked : null;
-    this.nativeReadApproval = typeof options.nativeReadApproval === 'function' ? options.nativeReadApproval : () => false;
+    this.answeredReads = new Set();
     this.autoApproveFullAccess = typeof options.autoApproveFullAccess === 'function' ? options.autoApproveFullAccess : null;
     this.standingSandboxMode = options.standingSandboxMode === FULL_WORKER_SANDBOX_MODE
       ? FULL_WORKER_SANDBOX_MODE : WORKSPACE_WRITE_SANDBOX_MODE;
@@ -735,6 +735,7 @@ export class PermissionBridge {
     /** @type {Map<string, { commandSignature: string, pinnedFiles: Record<string, string | null>, remainingUses: number, grantedByRequestId: string, toolName: string }>} */
     this.taskCommandGrants = new Map();
     this.summary = {
+      readAllowed: 0,
       policyAllowed: 0,
       policyRejected: 0,
       taskCommandReused: 0,
@@ -973,9 +974,8 @@ export class PermissionBridge {
       return this.rejectLocally(pending, { code: 'POLICY_UNVERIFIABLE_OPERATION',
         reason: 'Request one complete, verifiable workspace operation.' });
     }
-    if (typeof next === 'function' && this.nativeReadApproval() && this.reverifyOperation(pending) === null) {
-      const target = nativeReadTarget(this.workspacePath, pending);
-      if (target !== null) return await this.askNative(pending, target, next, signal, request);
+    if (isFileReadRequest(this.workspacePath, pending)) {
+      return this.answerFileRead(pending, request);
     }
     let localOutcome = this.tryLocalPolicyResolution(pending, signal);
     if (localOutcome instanceof Promise) {
@@ -994,54 +994,31 @@ export class PermissionBridge {
     return await this.waitForDecision(pending, signal);
   }
 
-  async askNative(pending, target, next, signal, request) {
-    // The waterfall forwards the same request to next(). Forward a child
-    // signal only when the request allows it. Never abort the entire agent.
-    const child = new AbortController();
-    const descriptor = Object.getOwnPropertyDescriptor(request, 'signal');
-    const forward = (descriptor ? descriptor.writable === true : Object.isExtensible(request))
-      && (!signal || signal instanceof AbortSignal);
-    if (forward) request.signal = signal ? AbortSignal.any([signal, child.signal]) : child.signal;
-    // Keep a single answerer. A native denial, timeout or shutdown is final.
-    this.resolvingLocalPolicy = true;
-    let timer;
-    const cancel = () => this.cancelNative?.();
-    try {
-      const stopped = new Promise(resolve => {
-        this.cancelNative = () => resolve('cancelled');
-        timer = setTimeout(() => resolve('rejected'), Math.min(this.timeoutMs, 60000));
-        signal?.addEventListener('abort', cancel, { once: true });
-      });
-      const response = Promise.resolve().then(() => this.disposed || signal?.aborted || !this.cancelNative ? 'cancelled' : next())
-        .catch(() => 'unavailable');
-      let outcome = await Promise.race([response, stopped]);
-      if (this.disposed || signal?.aborted) outcome = 'cancelled';
-      if (outcome === 'allowed-once' && (!this.nativeReadApproval() || this.now() >= pending.deadlineAt
-        || this.reverifyOperation(pending) !== null || nativeReadTarget(this.workspacePath, pending) !== target)) {
-        outcome = 'rejected';
-      }
-      if (!APPROVAL_OUTCOMES.includes(outcome)) outcome = 'unavailable';
-      this.settle(pending, PERMISSION_STATES.decided, outcome, { decidedBy: 'dsh-native-read' });
-      return outcome;
-    } finally {
-      clearTimeout(timer);
-      if (forward) {
-        child.abort();
-        if (descriptor && Object.getOwnPropertyDescriptor(request, 'signal')?.writable) request.signal = signal;
-        else if (!descriptor && Object.getOwnPropertyDescriptor(request, 'signal')?.configurable) delete request.signal;
-      }
-      signal?.removeEventListener('abort', cancel);
-      this.cancelNative = null;
-      this.resolvingLocalPolicy = false;
+  // Answer inside the agent-scoped DSH waterfall. Neither Desktop nor
+  // the commander should receive a second question for the same call.
+  answerFileRead(pending, request) {
+    const key = pending.callSeq;
+    const target = nativeReadTarget(this.workspacePath, pending);
+    if (request.signal?.aborted || this.disposed || !this.armed) {
+      this.settle(pending, PERMISSION_STATES.cancelled, 'cancelled', { decidedBy: 'stop' });
+      return 'cancelled';
     }
+    const repeated = this.answeredReads.has(key);
+    this.answeredReads.add(key);
+    if (repeated || !target || !request.callId || request.callId !== pending.callId
+      || request.toolName !== pending.toolName || request.reason || request.displayReason
+      || this.now() >= pending.deadlineAt || this.reverifyOperation(pending) !== null
+      || nativeReadTarget(this.workspacePath, pending) !== target) {
+      return this.rejectLocally(pending, { code: 'POLICY_UNVERIFIABLE_READ',
+        reason: 'Cannot grant this read. Use a verified regular file inside the execution workspace.' });
+    }
+    this.summary.readAllowed += 1;
+    this.settle(pending, PERMISSION_STATES.decided, 'allowed-once', {
+      decidedBy: 'taskbridge-read', verified: { scope: 'once', callReread: true, argumentsComplete: true, turnOpen: true },
+    });
+    return 'allowed-once';
   }
 
-  /**
-   * Apply the local policy before reserving a commander review.
-   * @param {object} pending - freshly created pending record.
-   * @param {AbortSignal | undefined} signal - native request cancellation.
-   * @returns {Promise<string | null>} settled outcome, or `null` to escalate to the host.
-   */
   tryLocalPolicyResolution(pending, signal) {
     if (this.workspacePath === null) return null;
     const verdict = evaluatePermissionPolicy({
@@ -1816,7 +1793,6 @@ export class PermissionBridge {
    * @returns {boolean} true when a pending request was settled.
    */
   stop(state = PERMISSION_STATES.cancelled, reason = PERMISSION_REASONS.stop) {
-    this.cancelNative?.();
     const outcome = state === PERMISSION_STATES.unavailable ? 'unavailable' : 'cancelled';
     const pending = this.pending;
     if (pending === null) {

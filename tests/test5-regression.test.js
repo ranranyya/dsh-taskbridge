@@ -6,7 +6,6 @@ import { mkdtemp, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
 import { writeFileAtomic } from '../src/config/store.js';
 import { createClaudeCodeIntegration } from '../src/claude-code/installer.js';
 import { canAutoSubmit, checkoutConfirmation } from '../src/workspace/preflight.js';
-import { PermissionBridge } from '../src/runtime/permissions.js';
 import { publishRuntimeEndpoint, readRuntimeEndpoint } from '../src/runtime/endpoint-discovery.js';
 import { publishReviewerAuth, readReviewerAuth } from '../src/runtime/run-reviewer-capabilities.js';
 import { listenForHosts } from '../src/runtime/host-transport.js';
@@ -56,24 +55,6 @@ for (const race of [false, true]) {
     assert.equal(await readFile(config, 'utf8'), race ? '{"user":true}' : '{"keep":true}');
   });
 }
-
-test('native read deadline cancels a cooperative answerer and ignores a late allow', async () => {
-  const settled = [];
-  const request = { signal: new AbortController().signal };
-  const original = request.signal;
-  const bridge = { timeoutMs: 15, settle: (_, __, outcome) => settled.push(outcome) };
-  let forwarded, release;
-  const late = new Promise(resolve => { release = resolve; });
-  const result = await PermissionBridge.prototype.askNative.call(bridge, {}, null,
-    () => { forwarded = request.signal; return late; }, original, request);
-  assert.equal(result, 'rejected');
-  assert.equal(forwarded.aborted, true);
-  assert.equal(request.signal, original);
-  assert.equal(original.aborted, false);
-  release('allowed-once');
-  await late;
-  assert.deepEqual(settled, ['rejected']);
-});
 
 test('private fixed endpoint preserves host in wait/control and never sends a secret elsewhere', async t => {
   const { discoveryFile } = await temporary(t);

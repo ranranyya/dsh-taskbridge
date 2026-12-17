@@ -337,7 +337,7 @@ export const TOOLS = Object.freeze([
         title: { type: 'string', maxLength: 120, description: 'Short title for new Workspace.' },
         overrides: {
           type: 'object',
-          description: 'Optional model/effort/timeout overrides.',
+          description: 'Optional timeoutSeconds only.',
           additionalProperties: true,
         },
         agentTeams: {

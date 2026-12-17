@@ -262,7 +262,6 @@ export async function apply(ctx, config = {}) {
     // plugin must never install an `ask` it cannot answer.
     permissionBridge: createPermissionBridgeFactory({
       getApprovalService: () => readOptionalApprovalService(ctx),
-      nativeReadApproval: () => settings.nativeReadApproval,
       autoApproveFullAccess: () => settings.autoApproveFullAccess,
       logger,
     }),
@@ -320,13 +319,23 @@ export async function apply(ctx, config = {}) {
     const nativeProviders = nativeProvidersOf(providers);
     const customProviders = managedProvidersOf(providers);
     const registered = await ctx.llm.listProviders();
-    const available = new Set((Array.isArray(registered) ? registered : []).map((entry) => entry.id));
+    const available = new Set((Array.isArray(registered) ? registered : []).map((entry) => typeof entry === 'string' ? entry : entry.id));
     const routes = new Map();
     for (const provider of nativeProviders) {
       if (!available.has(provider.id)) {
+        if (provider.id !== snapshot.worker?.providerId) continue;
         const error = new Error(`native provider ${provider.id} is no longer registered with DSH`);
         error.code = 'NATIVE_PROVIDER_UNAVAILABLE';
         throw error;
+      }
+      if (provider.id === snapshot.worker?.providerId && snapshot.worker.model
+        && typeof ctx.llm.listModels === 'function') {
+        const models = await ctx.llm.listModels(provider.id);
+        if (!Array.isArray(models) || !models.some(model => (typeof model === 'string' ? model : model?.id) === snapshot.worker.model)) {
+          const error = new Error('Selected DSH model is unavailable. Choose an enabled execution model.');
+          error.code = 'NATIVE_MODEL_UNAVAILABLE';
+          throw error;
+        }
       }
       routes.set(provider.id, provider.id);
     }
@@ -658,7 +667,6 @@ function createPermissionBridgeFactory(options) {
         workspacePath: request?.workspacePath ?? null,
         standingSandboxMode: request?.standingSandboxMode,
         snapshotInputs: request?.snapshotInputs,
-        nativeReadApproval: options?.nativeReadApproval,
         autoApproveFullAccess: options?.autoApproveFullAccess,
         timeoutMs: PERMISSION_DEFAULT_TIMEOUT_MS,
         // BOTH halves of redaction: the scalar patterns AND the key-aware predicate.

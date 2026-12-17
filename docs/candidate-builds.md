@@ -7,7 +7,7 @@
 在包含本脚本的开发分支运行，输出路径指向源码仓之外的快照根目录。下例使用示例版本号，实际构建时选择下一可用编号。
 
 ```powershell
-npm run pack:candidate -- --version 2.0.0-test5 --ref HEAD --out ../snapshots --full
+npm run pack:candidate -- --version 2.0.0-test6 --ref HEAD --out ../snapshots --full
 ```
 
 - 省略 `--ref` 会使用 HEAD。若从其他工作目录调用，`--repo` 指定 Git 仓库，`--out` 和 `--verify` 相对当前进程目录解析。

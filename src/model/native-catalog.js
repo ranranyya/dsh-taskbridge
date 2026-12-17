@@ -54,6 +54,7 @@ export async function listNativeProviderCatalog(llm) {
           id: modelId,
           name: String(info.name ?? model.name ?? modelId).slice(0, 160),
           efforts: [...new Set(efforts)],
+          ...(efforts.includes(info.reasoning?.defaultEffort) ? { defaultEffort: info.reasoning.defaultEffort } : {}),
           contextWindow: Number.isInteger(info.context?.contextWindow) ? info.context.contextWindow : null,
         };
       } catch {

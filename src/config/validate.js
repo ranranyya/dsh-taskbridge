@@ -823,9 +823,7 @@ export function validateExecutionSettings(value) {
       'EXECUTION_SETTINGS_INVALID',
       'execution.agentTeamsDefault',
     ),
-    ...(block.nativeReadApproval === undefined ? {} : {
-      nativeReadApproval: requireBool(block.nativeReadApproval, 'EXECUTION_SETTINGS_INVALID', 'execution.nativeReadApproval'),
-    }),
+    // Read legacy nativeReadApproval but never persist or act on it.
     autoApproveFullAccess: requireBool(
       block.autoApproveFullAccess === undefined ? DEFAULT_AUTO_APPROVE_FULL_ACCESS : block.autoApproveFullAccess,
       'EXECUTION_SETTINGS_INVALID',
@@ -916,7 +914,10 @@ export function validateProjectOverride(value, providers) {
   if (value.worker !== undefined && value.worker !== null) {
     // 1.9.x serialized an implicit shared mode here. Only the project block
     // owns this setting, including on imports and already-migrated documents.
-    out.worker = validateWorkerSettings(value.worker, providers);
+    out.worker = Object.keys(value.worker).length === 1 && Object.hasOwn(value.worker, 'maxParallelism')
+      ? { maxParallelism: requireInt(value.worker.maxParallelism, 'WORKER_PARALLELISM_INVALID',
+        'project.worker.maxParallelism', LIMITS.maxParallelismMin, LIMITS.maxParallelismMax) }
+      : validateWorkerSettings(value.worker, providers);
     delete out.worker.isolation;
   }
   if (value.isolation !== undefined && value.isolation !== null && value.isolation !== '') {

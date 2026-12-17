@@ -2,7 +2,9 @@
 
 New Worker tasks default to DSH **danger-full-access**. In Desktop, set the global Worker sandbox to **Full access** or **Workspace write**, then choose an explicit mode or inheritance for each Git root. Admission freezes the task mode. Continuations and managed stages use the lower of current settings and the parent task or run ceiling. Records without a mode use the workspace-write ceiling.
 
-In workspace-write mode the bridge can automatically approve a verified native full-access escalation once per call, up to two times per task. Repeating the same operation on unchanged inputs requires review. Desktop can disable automatic approval independently. Native Auto Review denials and unknown request sources always use single-call human review.
+In workspace-write mode the bridge can automatically approve a verified native full-access escalation once per call, up to two times per task. Repeating the same operation on unchanged inputs requires review. Desktop can disable automatic approval independently. For shell escalation, native Auto Review denials and unknown request sources still require review.
+
+In test6 the delegated DSH approval listener answers ordinary, unprivileged single-file read and grep requests locally. It verifies the live call, absolute path, file identity, workspace boundary and sensitivity. Each decision covers one call only. Unverified reads, special prompts and Auto Review denials in this lane are rejected. Directory searches follow normal policy. There is no extra model request or UI prompt for this lane. This does not constrain calls DSH already permits without asking.
 
 Manual reviews remain limited to two requests per task. The bridge deduplicates manual reviews of the same native call and of operations previously left without approval when their tracked inputs match.
 

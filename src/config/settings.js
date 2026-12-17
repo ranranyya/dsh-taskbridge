@@ -184,14 +184,14 @@ export function resolveIsolationConfig(settings, projectPath = null) {
  * @param {object} options - `projectPath` and `overrides`.
  * @returns {object} frozen effective snapshot with its provenance.
  */
-export function resolveEffectiveConfig(settings, { projectPath = null, overrides = {} } = {}) {
+export function resolveEffectiveConfig(settings, { projectPath = null, overrides = {}, continuationWorker = null } = {}) {
   const applied = [];
   let worker = { ...settings.worker };
   const canonical = projectPath === null || projectPath === undefined ? null : projectKey(projectPath);
   const projectBlock = canonical === null ? undefined : projectOverrideIndex(settings.projectOverrides).get(canonical.key);
 
   if (projectBlock?.worker !== undefined) {
-    worker = mergeWorker(worker, projectBlock.worker);
+    worker = mergeWorker(worker, { maxParallelism: projectBlock.worker.maxParallelism });
     applied.push('project:worker');
   }
   if (projectBlock?.isolation !== undefined) {
@@ -212,6 +212,12 @@ export function resolveEffectiveConfig(settings, { projectPath = null, overrides
   // project block cannot leave a provider/model pair that global settings once
   // made legal and a later edit invalidated.
   const selection = validateSelection(worker, settings.providers, 'effective.worker');
+  // A preset, stored project block or MCP caller cannot silently route a
+  // new task through a different account. A continuation is bound by the engine.
+  const selected = continuationWorker ?? settings.worker;
+  if (['providerId', 'model', 'reasoningEffort'].some(key => (selection[key] ?? null) !== (selected[key] ?? null))) {
+    throw new ConfigError('SELECTION_OPERATOR_REQUIRED', 'Select the execution model and reasoning effort in TaskBridge settings', {});
+  }
   const isolationConfig = resolveIsolationConfig(settings, canonical?.display ?? null);
 
   return deepFreeze({
@@ -416,11 +422,6 @@ export class SettingsService {
     return await this.loading;
   }
 
-  /** The approval bridge checks the last saved choice for each native request. */
-  get nativeReadApproval() {
-    return this.cached?.execution?.nativeReadApproval === true;
-  }
-
   get autoApproveFullAccess() {
     return this.cached?.execution?.autoApproveFullAccess === true;
   }
@@ -547,8 +548,6 @@ export class SettingsService {
         ...(previous.isolationMigratedAt === undefined ? {} : { isolationMigratedAt: previous.isolationMigratedAt }),
         ...(previous.isolationMigration === undefined ? {} : { isolationMigration: structuredClone(previous.isolationMigration) }),
       };
-      if (previous.execution.nativeReadApproval === undefined) delete next.execution.nativeReadApproval;
-      else next.execution.nativeReadApproval = previous.execution.nativeReadApproval;
       return await this.persistWithinQueue(next, previous);
     });
   }

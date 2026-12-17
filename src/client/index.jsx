@@ -241,55 +241,76 @@ function IntegerField({ label, value, min, max, onChange, hint, disabled = false
   );
 }
 
-/**
- * Provider/model/effort selector triple.
- *
- * The effort list is derived from the *selected model's declared* capabilities,
- * never from a global list, so an unsupported combination cannot be produced by
- * the form in the first place. A model that declares no efforts shows only "不指定".
- * @param {object} props - `providers`, `value`, `onChange`, `idPrefix`, `modelCatalog`.
- * @returns {object} three fields.
- */
-function SelectionFields(props) {
-  const { providers, value, onChange, idPrefix } = props;
-  const provider = providers.find((entry) => entry.id === value.providerId) ?? null;
-  const models = provider === null ? [] : (provider.models ?? []);
-  const model = models.find((entry) => entry.id === value.model) ?? null;
-  const efforts = model === null ? [] : (model.efforts ?? []);
-  return (
+/** The DSH registry supplies choices. Persist only the selected native
+ * declaration alongside the worker so offline settings and legacy sessions
+ * remain readable. A refresh must never change the operator's choice. */
+function ModelPicker({ snapshot, store }) {
+  const [query, setQuery] = useState('');
+  const value = snapshot.draft.worker;
+  const idPrefix = 'dshdg-worker';
+  const legacy = snapshot.draft.providers.filter(p => p.source === 'custom');
+  const groups = [...(snapshot.nativeProvidersError ? [] : snapshot.nativeProviders ?? []).filter(p => !legacy.some(old => old.id === p.id)), ...legacy];
+  const provider = groups.find(p => p.id === value.providerId);
+  const model = provider?.models.find(m => m.id === value.model) ?? null;
+  const efforts = model?.efforts ?? [];
+  const busy = snapshot.loading?.nativeProviders === true;
+  const filter = query.trim().toLowerCase();
+  const key = (p, m) => JSON.stringify([p.id, m.id]);
+  const onChange = next => {
+    const selected = groups.find(p => p.id === next.providerId);
+    const declaration = selected?.models.find(m => m.id === next.model);
+    if (!declaration) return;
+    store.editDraft(draft => {
+      if (selected.source !== 'custom') {
+        let record = draft.providers.find(p => p.id === selected.id);
+        if (!record) {
+          record = { id: selected.id, source: 'native', protocol: null, baseUrl: null, credentialRef: null, models: [] };
+          draft.providers.push(record);
+        }
+        record.name = selected.name || selected.id;
+        const prior = record.models.find(m => m.id === declaration.id);
+        if (prior) {
+          // Historical presets may still require an old effort. Only live
+          // capabilities are offered here and verified at dispatch.
+          prior.efforts = [...new Set([...prior.efforts, ...declaration.efforts])];
+          prior.contextWindow = declaration.contextWindow;
+        } else record.models.push({ ...declaration, efforts: [...declaration.efforts] });
+      }
+      Object.assign(draft.worker, { providerId: next.providerId, model: next.model, reasoningEffort: next.reasoningEffort });
+    }, { immediate: true });
+  };
+  return <section className="dshdg-card">
+    <div className="dshdg-row">
+      <input type="search" aria-label="搜索执行模型" placeholder="搜索模型或提供方" value={query}
+        onInput={event => setQuery(event.currentTarget.value)} />
+      <button type="button" disabled={busy} onClick={() => void store.loadNativeProviders()}>{busy ? '刷新中…' : '刷新模型列表'}</button>
+    </div>
+    {snapshot.nativeProvidersError && <p role="alert">{snapshot.nativeProvidersError}</p>}
+    {!busy && !model && value.model && <p className="dshdg-fail" role="alert">
+      当前模型 {value.providerId} / {value.model} 不可用，请在 DSH 中启用或选择其他模型。
+    </p>}
+    {!busy && !groups.some(p => p.models.length) && <p>请先在 DSH 的模型设置中启用提供方和模型。</p>}
+    {model && value.reasoningEffort != null && !efforts.includes(value.reasoningEffort) &&
+      <p role="alert">当前模型已不支持原推理强度，请重新选择。</p>}
     <div className="dshdg-grid">
-      <Field label="提供方" htmlFor={`${idPrefix}-provider`}>
-        <select
-          id={`${idPrefix}-provider`}
-          value={value.providerId ?? ''}
-          onChange={(event) => {
-            onChange({ providerId: event.target.value === '' ? null : event.target.value, model: null, reasoningEffort: null });
-          }}
-        >
-          <option value="">（未选择）</option>
-          {providers.map((entry) => (
-            <option key={entry.id} value={entry.id}>{entry.name === '' ? entry.id : `${entry.name}（${entry.id}）`}</option>
-          ))}
-        </select>
-      </Field>
-      <Field label="模型" htmlFor={`${idPrefix}-model`}>
-        <select
-          id={`${idPrefix}-model`}
-          value={value.model ?? ''}
-          disabled={provider === null}
-          onChange={(event) => {
-            const nextModel = event.target.value === '' ? null : event.target.value;
-            const declared = (models.find((entry) => entry.id === nextModel)?.efforts ?? []);
-            const keep = value.reasoningEffort === null || declared.includes(value.reasoningEffort)
-              ? value.reasoningEffort
-              : null;
-            onChange({ providerId: value.providerId ?? null, model: nextModel, reasoningEffort: keep });
-          }}
-        >
-          <option value="">（未选择）</option>
-          {models.map((entry) => (
-            <option key={entry.id} value={entry.id}>{entry.id}</option>
-          ))}
+      <Field label="执行模型" htmlFor="dshdg-worker-model" hint="所有宿主的新任务使用此模型。已启动的任务及其续接沿用原选择。">
+        <select id="dshdg-worker-model" value={model ? key(provider, model) : ''} disabled={busy}
+          onChange={event => {
+            const [providerId, id] = JSON.parse(event.target.value);
+            const picked = groups.find(p => p.id === providerId)?.models.find(m => m.id === id);
+            if (!picked) return;
+            const effort = picked.efforts.includes(value.reasoningEffort) ? value.reasoningEffort
+              : (picked.defaultEffort ?? picked.efforts[0] ?? null);
+            onChange({ providerId, model: id, reasoningEffort: effort });
+            setQuery('');
+          }}>
+          <option value="" disabled>选择执行模型</option>
+          {groups.map(p => {
+            const rows = p.models.filter(m => m === model || [p.name, p.id, m.name, m.id].join(' ').toLowerCase().includes(filter));
+            return rows.length ? <optgroup key={p.id} label={p.name || p.id}>
+              {rows.map(m => <option key={m.id} value={key(p, m)}>{p.name || p.id} · {m.id}</option>)}
+            </optgroup> : null;
+          })}
         </select>
       </Field>
       <Field
@@ -314,7 +335,7 @@ function SelectionFields(props) {
         </select>
       </Field>
     </div>
-  );
+  </section>;
 }
 
 // ---------------------------------------------------------------------------
@@ -436,128 +457,6 @@ function AuthorizationPanel({ store, snapshot }) {
         <span className="dshdg-hint">{busy ? '正在更新…' : (enabled ? '关闭后会拒绝新任务并停止运行中的任务' : '关闭状态会拒绝所有委派请求')}</span>
       </div>
     </section>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// API management
-// ---------------------------------------------------------------------------
-
-/** @param {object} props @returns {object} the API management panel. */
-function ProvidersPanel({ store, snapshot }) {
-  const providers = snapshot.draft?.providers ?? [];
-  const selectedIds = new Set(providers.map((provider) => provider.id));
-  const available = (snapshot.nativeProviders ?? []).filter((provider) => !selectedIds.has(provider.id));
-  const [candidateId, setCandidateId] = useState('');
-  const nativeProviders = snapshot.nativeProviders ?? [];
-
-  function isUsed(id) {
-    const draft = snapshot.draft ?? {};
-    const selections = [draft.worker, ...(draft.presets ?? []).map((preset) => preset.worker)];
-    for (const block of Object.values(draft.projectOverrides ?? {})) {
-      selections.push(block?.worker);
-    }
-    return selections.some((selection) => selection?.providerId === id);
-  }
-
-  return (
-    <div className="dshdg-panel">
-      <div className="dshdg-row">
-        <Field label="DSH 已启用的接口" htmlFor="dshdg-native-provider">
-          <select id="dshdg-native-provider" value={candidateId} onChange={(event) => setCandidateId(event.target.value)}>
-            <option value="">（选择已有接口）</option>
-            {available.map((provider) => <option key={provider.id} value={provider.id}>{`${provider.name} (${provider.id})`}</option>)}
-          </select>
-        </Field>
-        <button
-          type="button"
-          className="dshdg-primary"
-          disabled={candidateId === ''}
-          onClick={() => {
-            const provider = nativeProviders.find((entry) => entry.id === candidateId);
-            if (provider === undefined) return;
-            store.editDraft((draft) => {
-              if (draft.providers.some((entry) => entry.id === provider.id)) return;
-              draft.providers.push({
-                id: provider.id,
-                name: provider.name,
-                source: 'native',
-                protocol: null,
-                baseUrl: null,
-                credentialRef: null,
-                models: (provider.models ?? []).map((model) => ({ ...model, efforts: [...(model.efforts ?? [])] })),
-              });
-            });
-            setCandidateId('');
-          }}
-        >
-          添加所选接口
-        </button>
-        <button type="button" disabled={snapshot.loading?.nativeProviders === true} onClick={() => { void store.loadNativeProviders(); }}>
-          {snapshot.loading?.nativeProviders === true ? '刷新中…' : '刷新接口列表'}
-        </button>
-      </div>
-      {snapshot.nativeProvidersError ? <p className="dshdg-fail">{snapshot.nativeProvidersError}</p> : null}
-      {nativeProviders.length === 0 ? <p className="dshdg-muted">DSH 当前没有可选的已启用接口。先在 DSH 的模型设置中配置并启用接口。</p> : null}
-      {providers.length === 0 ? <p className="dshdg-muted">尚未选择委派可用的接口。</p> : null}
-      {providers.map((provider) => {
-        const current = nativeProviders.find((entry) => entry.id === provider.id);
-        const legacy = provider.source !== 'native';
-        const missingNative = !legacy && current === undefined && snapshot.loading?.nativeProviders !== true && nativeProviders.length > 0;
-        const used = isUsed(provider.id);
-        return (
-          <div className="dshdg-item" key={provider.id}>
-            <div className="dshdg-item-head">
-              <strong>{provider.name}</strong>
-              <span className="dshdg-mono dshdg-faint">{provider.id}</span>
-              <Badge tone={legacy ? 'warn' : (missingNative ? 'warn' : 'on')}>
-                {legacy ? '旧版自定义接口' : (missingNative ? '已在 DSH 中停用或移除' : 'DSH 接口')}
-              </Badge>
-              <span className="dshdg-spacer" />
-              {current !== undefined && !legacy ? (
-                <button
-                  type="button"
-                  disabled={snapshot.loading?.nativeProviders === true || (current.models ?? []).length === 0}
-                  onClick={() => store.editDraft((draft) => {
-                    const target = draft.providers.find((entry) => entry.id === provider.id);
-                    if (target === undefined) return;
-                    target.name = current.name;
-                    target.models = current.models.map((model) => ({ ...model, efforts: [...(model.efforts ?? [])] }));
-                  })}
-                >
-                  同步模型
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="dshdg-danger"
-                disabled={used}
-                title={used ? '先将执行、审查和预设中的该接口改为其他接口' : undefined}
-                onClick={() => store.editDraft((draft) => { draft.providers = draft.providers.filter((entry) => entry.id !== provider.id); })}
-              >
-                移除
-              </button>
-            </div>
-            {legacy ? <p className="dshdg-hint">此接口来自旧版插件配置。新接口请从上方 DSH 列表选择。</p> : null}
-            {missingNative ? (
-              <p className="dshdg-fail">
-                该接口当前未在 DSH 中注册；请先在「执行设置」切换为其他接口后再移除，否则派工会因提供方不可用被拒绝。
-              </p>
-            ) : null}
-            {current?.error ? <p className="dshdg-fail">{current.error}</p> : null}
-            <div className="dshdg-list">
-              {(current?.models ?? provider.models ?? []).map((model) => (
-                <div className="dshdg-item-head" key={model.id}>
-                  <span className="dshdg-mono">{model.id}</span>
-                  <span className="dshdg-spacer" />
-                  <span className="dshdg-hint">{(model.efforts ?? []).map((effort) => EFFORT_LABELS[effort] ?? effort).join('、') || '未声明思考强度'}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        );
-      })}
-    </div>
   );
 }
 
@@ -696,7 +595,7 @@ function PresetsCard({ store, snapshot }) {
                   type="button"
                   onClick={() => {
                     store.editDraft((current) => {
-                      if (preset.worker !== null && preset.worker !== undefined) current.worker = { ...preset.worker };
+                      if (preset.worker !== null && preset.worker !== undefined) current.worker = { ...preset.worker, providerId: current.worker.providerId, model: current.worker.model, reasoningEffort: current.worker.reasoningEffort };
                     });
                   }}
                 >
@@ -810,7 +709,7 @@ function PresetsCard({ store, snapshot }) {
                     setOverrideSandboxMode(block.sandboxMode ?? '');
                     setOverrideSetupCommand(block.setupCommand ?? '');
                     const extra = {};
-                    if (block.worker !== undefined) extra.worker = block.worker;
+                    if (block.worker?.maxParallelism != null) extra.worker = { maxParallelism: block.worker.maxParallelism };
                     if (block.carryPaths !== undefined) extra.carryPaths = block.carryPaths;
                     if (block.maxSlotsPerRepo !== undefined) extra.maxSlotsPerRepo = block.maxSlotsPerRepo;
                     setOverrideJson(`${JSON.stringify(extra, null, 2)}\n`);
@@ -916,6 +815,10 @@ function PresetsCard({ store, snapshot }) {
             }
             if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
               setOverrideError('执行覆盖内容必须是 JSON 对象。');
+              return;
+            }
+            if (parsed.worker && ['providerId', 'model', 'reasoningEffort'].some(key => Object.hasOwn(parsed.worker, key))) {
+              setOverrideError('模型与推理强度统一在执行设置中选择。');
               return;
             }
             const allowedKeys = new Set(['worker', 'carryPaths', 'maxSlotsPerRepo']);
@@ -1432,7 +1335,6 @@ function IsolationSettingsCard({ store, snapshot }) {
 /** @param {object} props @returns {object} the execution settings panel. */
 function ExecutionPanel({ store, snapshot }) {
   const draft = snapshot.draft;
-  const providers = draft?.providers ?? [];
   const worker = draft?.worker ?? {};
   // There is no conversation-mode control any more: the policy is per submission
   // (new by default, continue only the task named by `continueFromTaskId`), so the
@@ -1448,20 +1350,12 @@ function ExecutionPanel({ store, snapshot }) {
   if (draft === null) return <p className="dshdg-faint">正在读取设置…</p>;
   return (
     <div className="dshdg-panel">
-      <SelectionFields
-        providers={providers}
-        idPrefix="dshdg-worker"
-        value={{ providerId: worker.providerId ?? null, model: worker.model ?? null, reasoningEffort: worker.reasoningEffort ?? null }}
-        onChange={(next) => {
-          // Provider / model / effort are SELECTS: each change is one discrete
-          // decision, so it is saved at once instead of waiting out the text debounce.
-          store.editDraft((current) => {
-            current.worker.providerId = next.providerId;
-            current.worker.model = next.model;
-            current.worker.reasoningEffort = next.reasoningEffort;
-          }, { immediate: true });
-        }}
-      />
+      <div className="dshdg-row">
+        <strong>全局工作区模式</strong>
+        <Badge tone={worker.isolation === 'shared' ? 'warn' : 'on'}>{ISOLATION_LABELS[worker.isolation ?? 'isolated']}</Badge>
+        <span className="dshdg-hint">项目单独设置的模式优先，派工前以实际项目预检为准。</span>
+      </div>
+      <ModelPicker store={store} snapshot={snapshot} />
       <div className="dshdg-grid">
         <IntegerField
           id="dshdg-worker-parallelism"
@@ -1558,13 +1452,6 @@ function ExecutionPanel({ store, snapshot }) {
       <IsolationSettingsCard store={store} snapshot={snapshot} />
       <AgentTeamsCard store={store} snapshot={snapshot} />
       <div className="dshdg-card">
-        <label className="dshdg-row">
-          <input type="checkbox" checked={executionOf(snapshot.settings).nativeReadApproval === true}
-            disabled={snapshot.loading.save === true || snapshot.loading.execution === true}
-            onChange={(event) => void store.executionSettings.setNativeReadApproval(event.target.checked)} />
-          由 DSH 审批工作区内的单文件读取与搜索
-        </label>
-        <p className="dshdg-hint">默认关闭。仅转交能核实的普通文件绝对路径，DSH 无应答或超时将拒绝。若旧审批仍显示，迟到的批准不会生效。提权、越界和敏感路径仍由原策略处理。</p>
         <label className="dshdg-row" htmlFor="dshdg-auto-approve-full-access">
           <input
             id="dshdg-auto-approve-full-access"
@@ -2075,6 +1962,9 @@ function TaskDetail({ store, task }) {
           <dd>{formatTime(pending.deadlineAt)}</dd>
         </dl>
       )}
+      {task.permission?.summary && <p className="dshdg-hint" title="只读规则在本地执行，不额外调用模型">
+        只读自动批准 {task.permission.summary.readAllowed ?? '—'} 次 · 本地拒绝 {task.permission.summary.policyRejected ?? '—'} 次 · 宿主决策 {task.permission.summary.commanderDecided ?? '—'} 次
+      </p>}
       {evidence.length === 0 ? null : (
         <>
           <h4>授权决定记录</h4>
@@ -2085,6 +1975,7 @@ function TaskDetail({ store, task }) {
                   + `${PERMISSION_STATE_LABELS[entry.state] ?? entry.state ?? '—'} · `
                   + `${PERMISSION_OUTCOME_LABELS[entry.outcome] ?? entry.outcome ?? '—'}`
                   + `${entry.decidedBy === 'commander' ? ` · ${PERMISSION_DECISION_LABELS[entry.outcome === 'allowed-once' ? 'allow-once' : 'reject'] ?? '宿主端'}` : ''}`
+                  + (entry.decidedBy === 'taskbridge-read' ? ' · 只读自动批准' : '')
                   + `${entry.decidedBy === 'policy-auto-full-access' ? ' · TaskBridge 自动放行' : ''}`}
               </li>
             ))}
@@ -3642,13 +3533,25 @@ function ClaudeCodePanel({ store, snapshot }) {
 }
 
 /** Tab definitions: authorization is not a tab — it renders above the host tabs. */
+function HostIntegrations({ snapshot, store }) {
+  const hosts = [
+    ['Codex', snapshot.codex, CodexPanel],
+    ['Antigravity', snapshot.antigravity, AntigravityPanel],
+    ['Claude Code', snapshot.claudeCode, ClaudeCodePanel],
+  ];
+  return <div className="dshdg-list">
+    <p className="dshdg-hint">配置状态仅表示本机安装检查结果。更新后请重载对应宿主的 MCP，并通过 delegate_status 确认连接。</p>
+    {hosts.map(([name, status, Panel]) => <details key={name} className="dshdg-card">
+      <summary><strong>{name}</strong> · {status == null ? '状态待检查' : status.ready ? '配置就绪' : '待安装或修复'}</summary>
+      <Panel store={store} snapshot={snapshot} />
+    </details>)}
+  </div>;
+}
+
 const TABS = Object.freeze([
-  { key: 'providers', label: '接口管理' },
   { key: 'execution', label: '执行设置' },
   { key: 'tasks', label: '任务记录' },
-  { key: 'codex', label: 'Codex 集成' },
-  { key: 'antigravity', label: 'Antigravity 集成' },
-  { key: 'claudeCode', label: 'Claude Code 集成' },
+  { key: 'hosts', label: '宿主集成' },
 ]);
 
 /**
@@ -3734,16 +3637,13 @@ export function DelegateConfigPage(props) {
         aria-labelledby={`dshdg-tab-${tab}`}
         tabIndex={-1}
       >
-        {tab === 'providers' ? <ProvidersPanel store={store} snapshot={snapshot} /> : null}
         {tab === 'execution' ? <ExecutionPanel store={store} snapshot={snapshot} /> : null}
         {tab === 'tasks' ? (
           <SessionNavigation.Provider value={props.uiWorkspace || props.workspaces ? props : null}>
             <TasksPanel store={store} snapshot={snapshot} />
           </SessionNavigation.Provider>
         ) : null}
-        {tab === 'codex' ? <CodexPanel store={store} snapshot={snapshot} /> : null}
-        {tab === 'claudeCode' ? <ClaudeCodePanel store={store} snapshot={snapshot} /> : null}
-        {tab === 'antigravity' ? <AntigravityPanel store={store} snapshot={snapshot} /> : null}
+        {tab === 'hosts' ? <HostIntegrations store={store} snapshot={snapshot} /> : null}
       </div>
 
       <div className="dshdg-row" data-dshdg-autosave="">

@@ -232,7 +232,7 @@ async function makeStore(options = {}) {
   const api = {
     async getStatus() { return { ok: true }; },
     async getSettings() { return { ok: true, settings: options.settings ?? hostSettings() }; },
-    async getNativeProviders() { return { ok: true, providers: [] }; },
+    async getNativeProviders() { return { ok: true, providers: options.providers ?? [] }; },
     async listTasks() {
       return await (options.listTasks ?? (async () => ({ ok: true, tasks: options.tasks ?? [taskRecord()] })))();
     },
@@ -749,4 +749,36 @@ test('DOM: an invalid edit is reported in the status line and never sent', async
   } finally {
     dom.restore();
   }
+});
+
+test('DOM: three tabs, one native picker, atomic switch and independent host diagnostics', async () => {
+  const dom = installDom();
+  try {
+    const { store, puts } = await makeStore({ providers: [
+      { id: 'relay', name: 'Relay', models: [{ id: 'm', efforts: ['high'] }] },
+      { id: 'second', name: 'Second', models: [{ id: 'm', efforts: ['low'] }] },
+    ] });
+    const page = await renderPage(store);
+    assert.deepEqual([...page.root.querySelectorAll('[role="tab"]')].map(t => t.textContent), ['执行设置', '任务记录', '宿主集成']);
+    const picker = page.root.querySelector('#dshdg-worker-model');
+    assert.equal(picker.querySelectorAll('optgroup').length, 2);
+    assert.equal(page.root.querySelector('#dshdg-worker-provider'), null);
+    assert.equal(page.root.querySelector('#dshdg-native-provider'), null);
+    await page.act(async () => {
+      picker.value = JSON.stringify(['second', 'm']);
+      picker.dispatchEvent(new globalThis.Event('change', { bubbles: true }));
+      await page.settle();
+    });
+    await page.settle();
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0].worker.providerId, 'second');
+    assert.equal(puts[0].worker.model, 'm');
+    assert.equal(puts[0].worker.reasoningEffort, 'low');
+    assert.equal(puts[0].providers.at(-1).source, 'native');
+    await page.openTab('宿主集成');
+    assert.equal(page.root.querySelectorAll('details > summary').length, 3);
+    assert.ok(page.root.querySelector('#dshdg-claude-code-title'));
+    await page.unmount();
+    store.dispose();
+  } finally { dom.restore(); }
 });

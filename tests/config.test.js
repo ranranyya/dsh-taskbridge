@@ -157,7 +157,7 @@ test('legacy Windows verification opt-in is ignored in settings and project over
   }
 });
 
-test('layering composes project then job overrides over global settings', () => {
+test('project and job limits cannot change the operator model selection', () => {
   const settings = validateSettings(validSettings({
     projectOverrides: {
       'C:\\work\\project': {
@@ -167,15 +167,17 @@ test('layering composes project then job overrides over global settings', () => 
   }));
   const effective = resolveEffectiveConfig(settings, {
     projectPath: 'C:\\work\\project',
-    overrides: { reasoningEffort: 'high' },
+    overrides: { timeoutSeconds: 120 },
   });
-  assert.equal(effective.worker.reasoningEffort, 'high', 'job override wins over project');
+  assert.equal(effective.worker.reasoningEffort, 'medium');
+  assert.throws(() => resolveEffectiveConfig(settings, { overrides: { reasoningEffort: 'high' } }),
+    { code: 'SELECTION_OPERATOR_REQUIRED' });
   // A project block may still carry a legacy `timeoutSeconds`, but that field no
   // longer bounds a run, so it is NOT merged into the effective worker: the published
   // value is the GLOBAL stored one, and the run budget stays `null`.
   assert.equal(effective.worker.timeoutSeconds, settings.worker.timeoutSeconds,
     'a project override cannot reintroduce the retired timeout as a budget');
-  assert.equal(effective.worker.executionTimeoutSeconds, null, 'no total deadline for an ordinary run');
+  assert.equal(effective.worker.executionTimeoutSeconds, 120);
   assert.equal(effective.worker.maxParallelism, 1, 'the project block still applies its other fields');
   assert.deepEqual(effective.provenance.applied, ['project:worker', 'job:worker']);
 });
@@ -369,7 +371,7 @@ test('a project override is reachable through any spelling of the same path', as
     assert.deepEqual(Object.keys(stored.projectOverrides), ['C:\\Work\\Project'], 'the stored key is the canonical display form');
 
     const effective = resolveEffectiveConfig(stored, { projectPath: 'c:\\work\\PROJECT' });
-    assert.equal(effective.worker.reasoningEffort, 'low', 'lookup is canonical, so a different spelling still applies');
+    assert.equal(effective.worker.reasoningEffort, 'medium', 'legacy project model selection is inert');
     assert.deepEqual(effective.provenance.applied, ['project:worker']);
     assert.equal(effective.provenance.projectKey, 'c:\\work\\project');
 
@@ -603,7 +605,8 @@ test('a stored document whose project key is not canonical is still found', asyn
     const stored = await service.read();
     assert.deepEqual(Object.keys(stored.projectOverrides), ['c:\\work\\project'], 'validation canonicalizes the key on load');
     const effective = resolveEffectiveConfig(stored, { projectPath: 'C:\\Work\\Project' });
-    assert.equal(effective.worker.reasoningEffort, 'low');
+    assert.equal(effective.worker.reasoningEffort, 'medium');
+    assert.equal(effective.worker.maxParallelism, 1);
   } finally {
     await cleanup(dir);
   }
@@ -917,7 +920,7 @@ test('monitoring is global-only: no project override or per-job override can ret
     },
   });
   const effective = resolveEffectiveConfig(settings, { projectPath: 'C:\\fixtures\\repo' });
-  assert.equal(effective.worker.reasoningEffort, 'low', 'the project override applied to its own block');
+  assert.equal(effective.worker.reasoningEffort, 'medium', 'global model effort is retained');
   assert.equal(effective.worker.timeoutSeconds, settings.worker.timeoutSeconds,
     'and its retired timeout field did not become a run budget');
   assert.deepEqual(effective.monitoring,
@@ -1110,5 +1113,16 @@ test('setExecution validates before writing, persists, and does not lose a concu
     assert.deepEqual((await reopened.read()).execution, { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'workspace-write' });
   } finally {
     await cleanup(dir);
+  }
+});
+
+test('test6: old native approval switches are inert and project concurrency stays independent', () => {
+  for (const nativeReadApproval of [true, false]) {
+    const settings = validateSettings({ ...validSettings(), execution: { nativeReadApproval },
+      projectOverrides: { '/repo': { worker: { maxParallelism: 2 } } } });
+    assert.equal(Object.hasOwn(settings.execution, 'nativeReadApproval'), false);
+    assert.equal(resolveEffectiveConfig(settings, { projectPath: '/repo' }).worker.maxParallelism, 2);
+    assert.throws(() => resolveEffectiveConfig(settings,
+      { overrides: { model: 'deepseek-reasoner', reasoningEffort: 'high' } }), { code: 'SELECTION_OPERATOR_REQUIRED' });
   }
 });

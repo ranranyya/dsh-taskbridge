@@ -22,6 +22,7 @@
    - Out-of-band local CLIs (`bin/dsh-delegate-wait.js` and `bin/dsh-delegate-control.js`) use the same loopback execution plane and bounded authentication rules.
 
 3. **Explicit DSH provider, model & effort routing (`no silent fallback`):**
+   - One saved execution model and effort applies to new tasks across hosts. Project and job settings cannot change the selection. A continuation retains its parent selection.
    - Provider choices come from DSH's native provider registry; model and reasoning-effort capabilities come from exact DSH model metadata.
    - Unsupported model/effort combinations, missing providers, or unavailable routes fail closed — never silently falling back to Harness defaults or another provider.
 
