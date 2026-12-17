@@ -366,6 +366,9 @@ export function evaluateRun(options = {}) {
 
   const manifestPath = join(genDir, 'run.json');
   const manifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/u, '')) : null;
+  if (manifest && (manifest.host !== host || manifest.mode !== 'plugin' || manifest.generation !== generation)) {
+    throw new Error('Benchmark run manifest does not match this host, mode or generation');
+  }
   const recordedCandidate = manifest?.host === host && manifest.mode === 'plugin'
     && /^[a-f0-9]{64}$/u.test(manifest.candidateSha256 ?? '') ? manifest.candidateSha256 : null;
   const suppliedCandidate = options.candidate ? benchmarkDigest('--candidate-sha256', resolve(options.candidate)) : null;

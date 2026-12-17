@@ -29,6 +29,7 @@ import json
 import os
 import re
 import subprocess
+import tarfile
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -119,6 +120,13 @@ def _verify_candidate_sha256(candidate_path: str) -> str:
         raise RuntimeError(
             f"Candidate verification failed for {candidate_path}: {(res.stderr or res.stdout).strip()[:500]}"
         )
+    # The Desktop runtime is checked by run_state. The installed Antigravity
+    # target is a second copy, so check its three bundled text files as well.
+    with tarfile.open(candidate_path, "r:gz") as archive:
+        for relative in ("agents/dsh-taskbridge.md", "skills/dsh-taskbridge/SKILL.md", "workflows/taskbridge-review.py"):
+            with archive.extractfile("package/integrations/targets/antigravity/" + relative) as source:
+                if source.read().replace(b"\r\n", b"\n") != (AG_PLUGIN / relative).read_bytes().replace(b"\r\n", b"\n"):
+                    raise ValueError(f"Antigravity integration differs from candidate: {relative}")
     return digest
 
 
