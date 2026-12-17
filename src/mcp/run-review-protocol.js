@@ -56,6 +56,7 @@ export const START_RUN_SCHEMA = Object.freeze({
     runId: Object.freeze({ type: 'string' }),
     planId: Object.freeze({ type: 'string' }),
     workspacePath: Object.freeze({ type: 'string' }),
+    checkoutConfirmation: Object.freeze({ type: 'string' }),
     flash: Object.freeze({ type: 'boolean' }),
     reviewPolicy: REVIEW_POLICY_SCHEMA,
     stages: Object.freeze({
@@ -104,7 +105,7 @@ export function boundedTextStrict(value, limit, errorFactory, fieldName = 'text'
 }
 
 const RUN_ALLOWED_KEYS = new Set([
-  'runId', 'planId', 'workspacePath', 'stages', 'integrationChecks', 'flash', 'reviewPolicy',
+  'runId', 'planId', 'workspacePath', 'stages', 'integrationChecks', 'flash', 'reviewPolicy', 'checkoutConfirmation',
 ]);
 const REVIEW_POLICY_ALLOWED_KEYS = new Set(['final', 'reviewerReadyId']);
 const STAGE_ALLOWED_KEYS = new Set(['nodeId', 'prompt', 'verificationPlan', 'prereview', 'acceptanceCriteria']);
@@ -162,6 +163,8 @@ export function normalizeStartRunInput(input, { errorFactory }) {
     }
   }
   const { runId, planId, workspacePath, stages, integrationChecks } = input;
+  if (input.checkoutConfirmation !== undefined && (typeof input.checkoutConfirmation !== 'string'
+    || !/^[a-f0-9]{64}$/u.test(input.checkoutConfirmation))) throw errorFactory('INVALID', 'Invalid checkout confirmation');
   if (typeof runId !== 'string' || !EXECUTION_ID_RE.test(runId)) {
     throw errorFactory('INVALID', 'runId must be a valid bounded execution identifier');
   }
@@ -297,6 +300,7 @@ export function normalizeStartRunInput(input, { errorFactory }) {
     runId,
     planId,
     workspacePath: workspacePath.trim(),
+    ...(input.checkoutConfirmation ? { checkoutConfirmation: input.checkoutConfirmation } : {}),
     policyVersion,
     flash,
     reviewPolicy,

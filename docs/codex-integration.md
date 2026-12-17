@@ -1,12 +1,16 @@
 # Codex integration contract
 
+## test5
+
+Reload MCP after upgrading. Check the host and original task ID before reconciling an uncertain write. For linked roots follow [checkout confirmation](workspace-contract.md).
+
 Permission events report the standing Worker sandbox and native request source. Native Auto Review denials and unknown sources use one-call review. See [Worker permissions](worker-permissions.md).
 
 The default `isolated` mode requires `danger-full-access`. TaskBridge snapshots the authorized Git root, including supported uncommitted changes, into a separate Store. Workers use reusable slots. The plugin leaves the source worktree and Git metadata untouched during execution. A full-access worker is not OS-confined. Review the sealed Store diff by task ID, never a reused slot. Acceptance three-way merges into the source worktree without staging or committing. Confirm `promotion.applied === true`, `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` before reporting success. Resume conflicts only with `resumable: true`. Preserve files on `needs-attention`. A failed receipt after application requires retrying the same acceptance.
 
 Choose `shared` globally or per project for direct serialized edits, including restricted `workspace-write` sessions. Combined preflight requires confirmation of existing changes in shared mode. Review records a decision there. Use an initialized checkout root with at least one commit in either mode.
 
-Status: implemented in 1.9.7 (retaining the 1.9.0 native skill migration from legacy subagent `agents/dsh-taskbridge.toml` to `skills/dsh-taskbridge/SKILL.md`, with safe automatic retirement of untouched 0.1.6–1.8.x legacy subagents and automatic refresh of untouched 1.9.0–1.9.6 skills; Antigravity integration is documented in `docs/antigravity-integration.md`, and Claude Code / Claude Desktop integration is planned for 2.0).
+Status: implemented in 1.9.8 (retaining the 1.9.0 native skill migration from legacy subagent `agents/dsh-taskbridge.toml` to `skills/dsh-taskbridge/SKILL.md`, with safe automatic retirement of untouched 0.1.6–1.8.x legacy subagents and automatic refresh of untouched 1.9.0–1.9.7 skills; Antigravity integration is documented in `docs/antigravity-integration.md`, and Claude Code / Claude Desktop integration is planned for 2.0).
 
 The 1.7.0 release also makes future managed upgrades self-recognising: the two exact
 companions this machine really held (`1.6.1` in both terminator spellings and the local
@@ -37,6 +41,8 @@ This document is the contract between the plugin's settings page (browser half),
 the host-side installer (`src/codex/installer.js`) and the skill files and MCP entry it manages.
 It is written so a reviewer can check the code against it without reading the
 README.
+
+> **Do not re-import into DSH Connectors:** Keep `mcp_servers.dsh-delegate` registered in Codex only. Do **not** import or enable TaskBridge's own MCP entry (`dsh-delegate` / `dsh-taskbridge` / `bin/dsh-delegate-mcp.js`) inside DSH Desktop's Connectors / MCP Servers settings, so delegated DSH workers never mount host-only dispatch, approval, or review tools.
 
 ## Native Codex Skill migration (1.9.0)
 
@@ -597,7 +603,7 @@ successful diagnosis.
 ```jsonc
 {
   "codexHome": "…",
-  "packageVersion": "1.9.7",
+  "packageVersion": "1.9.8",
   "boundary": {
     "blocked": false, "link": null, "unknown": false,
     "home": "directory", "skills": "directory", "skillDir": "directory", "agents": "directory"
@@ -682,7 +688,7 @@ If the combined receipt limits those details, call `delegate_preflight` directly
 ## 5. Skill ownership & historical legacy TOML identities
 
 From `1.9.0`, the active shipped file is the Markdown skill `$CODEX_HOME/skills/dsh-taskbridge/SKILL.md`
-(with `<!-- dsh-taskbridge-version: 1.9.7 -->` and its content-addressed `rules-reference-<sha256>.md`).
+(with `<!-- dsh-taskbridge-version: 1.9.8 -->` and its content-addressed `rules-reference-<sha256>.md`).
 Earlier `0.1.6`–`1.8.x` releases shipped a custom-agent TOML file:
 
 ```toml

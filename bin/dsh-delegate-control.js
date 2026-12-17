@@ -34,11 +34,10 @@
 // Importing this module for tests must not run the CLI: `main` is only invoked when
 // the file is executed directly.
 
-import { dirname, join, resolve } from 'node:path';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createExecutionClient, readConfig } from './dsh-delegate-mcp.js';
-import { REVIEWER_AUTH_FILE, readReviewerAuth } from '../src/runtime/run-reviewer-capabilities.js';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
@@ -148,6 +147,7 @@ export function readControlConfig(env = process.env, action = null) {
   const raw = Number(env.DSH_DELEGATE_CONTROL_TIMEOUT_MS);
   const requested = Number.isInteger(raw) && raw > 0 ? raw : null;
   return {
+    ...(base.hostType ? { hostType: base.hostType } : {}),
     baseUrl: base.baseUrl,
     discoveryFile: base.discoveryFile,
     timeoutMs: requested === null ? ceiling : Math.min(requested, ceiling),
@@ -333,9 +333,18 @@ export async function runControl(argv, deps = {}) {
     const message = typeof error?.message === 'string'
       ? error.message.slice(0, MAX_FIELD_CHARS)
       : 'the control channel could not be configured';
+    const details = error?.details !== null && typeof error?.details === 'object' && !Array.isArray(error.details)
+      && Object.keys(error.details).length > 0
+      ? error.details
+      : undefined;
     return {
       exitCode: EXIT.refused,
-      output: { ok: false, action: parsed.action, taskId: parsed.taskId, error: { code, message } },
+      output: {
+        ok: false,
+        action: parsed.action,
+        taskId: parsed.taskId,
+        error: { code, message, ...(details === undefined ? {} : { details }) },
+      },
     };
   }
   // The single bound of this command. It starts here — after the command line and the
@@ -390,20 +399,7 @@ export async function runControl(argv, deps = {}) {
       const payload = await readReviewInput(deps.stdin ?? process.stdin, DEFAULT_INPUT_MAX_BYTES, {
         allowEmpty: parsed.action === 'reviewer-ready',
       });
-      let body = { ...payload, runId: parsed.taskId };
-      if (parsed.action === 'reviewer-ready'
-        && (body.instanceId === undefined || body.registrationSecret === undefined)
-        && typeof config.discoveryFile === 'string' && config.discoveryFile.trim() !== '') {
-        const authPath = join(dirname(config.discoveryFile), REVIEWER_AUTH_FILE);
-        const auth = await readReviewerAuth(authPath);
-        if (auth) {
-          body = {
-            ...body,
-            instanceId: body.instanceId ?? auth.instanceId,
-            registrationSecret: body.registrationSecret ?? auth.registrationSecret,
-          };
-        }
-      }
+      const body = { ...payload, runId: parsed.taskId };
       const route = parsed.action === 'reviewer-ready'
         ? 'runReviewerReady'
         : parsed.action === 'reviewer-heartbeat'
@@ -441,7 +437,7 @@ export async function runControl(argv, deps = {}) {
     // the stable code instead of a stack trace, and no message is invented here. An
     // exhausted budget is its own code, so an operator can tell "too slow" from
     // "refused".
-    const expired = budget.signal.aborted === true;
+    const expired = budget.signal.aborted === true || error?.code === 'MCP_REQUEST_TIMEOUT';
     const code = expired ? 'CONTROL_TIMEOUT' : (typeof error?.code === 'string' ? error.code : 'CONTROL_CALL_FAILED');
     const message = expired
       ? `the control command did not answer within ${budgetMs} ms`

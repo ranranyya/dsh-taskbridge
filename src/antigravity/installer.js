@@ -445,6 +445,7 @@ export function renderWaitWrapper({ node, waitScript, discoveryFile = null, plat
       'setlocal DisableDelayedExpansion',
       `rem ${WAIT_WRAPPER_MARKER}`,
       'set "DSH_DELEGATE_HOST=antigravity"',
+      'set "DSH_DELEGATE_BASE_URL="',
     ];
     if (safeDiscovery !== null) {
       lines.push(`set "${DISCOVERY_ENV_VAR}=${safeDiscovery}"`);
@@ -461,6 +462,7 @@ export function renderWaitWrapper({ node, waitScript, discoveryFile = null, plat
     '#!/bin/sh',
     `# ${WAIT_WRAPPER_MARKER}`,
     'export DSH_DELEGATE_HOST=antigravity',
+    'unset DSH_DELEGATE_BASE_URL',
   ];
   if (safeDiscovery !== null) {
     lines.push(`export ${DISCOVERY_ENV_VAR}=${safeDiscovery}`);
@@ -496,6 +498,8 @@ function managedWaitWrapperTarget(contents) {
   // Accept only the exact new fixed host line or the previous managed layout.
   if (lines[0] === '@echo off' && lines[3] === 'set "DSH_DELEGATE_HOST=antigravity"') lines.splice(3, 1);
   if (lines[0] === '#!/bin/sh' && lines[2] === 'export DSH_DELEGATE_HOST=antigravity') lines.splice(2, 1);
+  if (lines[0] === '@echo off' && lines[3] === 'set "DSH_DELEGATE_BASE_URL="') lines.splice(3, 1);
+  if (lines[0] === '#!/bin/sh' && lines[2] === 'unset DSH_DELEGATE_BASE_URL') lines.splice(2, 1);
   // Strict Windows .cmd managed layout (exact line count and structure; any extra line is user-customized)
   if (lines[0] === '@echo off') {
     if (lines.length !== 5 && lines.length !== 6) return null;
@@ -999,7 +1003,7 @@ export const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
     '2f55cc3cb2d849fd29d56c7acd7017a33a765bd72f66187482a7f741e4636884',
     // Published 1.9.5 SKILL.md (LF)
     '907a4aa4f0b05ce2be2b696505505657a1fdd1c2e921833555d90fd335488156',
-    // Published 1.9.6 SKILL.md (LF)
+    // Published 1.9.6 / 1.9.7 SKILL.md (LF)
     'f356997c6daf2d54b5b95401d6541ab2365054eeea6898cf1b60346e19f672e3',
   ]),
   'agents/dsh-taskbridge.md': Object.freeze([
@@ -1011,11 +1015,11 @@ export const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
     'bce0331fdb204aec61dcf8d7397bd5e9849264dfec2194906fa6cbf216c7bead',
     // Published 1.9.5 agents/dsh-taskbridge.md (LF)
     'a7286d02283ea6852fe7cc6250ad17df72a999330e347e269d09b4334f2c51ae',
-    // Published 1.9.6 agents/dsh-taskbridge.md (LF)
+    // Published 1.9.6 / 1.9.7 agents/dsh-taskbridge.md (LF)
     '7d2957abffcd5811602887bef680897ab12a23be6acdbe26b64fec0717509cc3',
   ]),
   'workflows/taskbridge-review.py': Object.freeze([
-    // Published 1.9.6 workflows/taskbridge-review.py (LF)
+    // Published 1.9.6 / 1.9.7 workflows/taskbridge-review.py (LF)
     'e24ab63e2d32f38aed7ed37bf00cf8dcc705d0e157aba78be460a086fe65e0f5',
   ]),
 });

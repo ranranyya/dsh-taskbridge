@@ -208,6 +208,14 @@ export async function apply(ctx, config = {}) {
       () => ctx.get('sessionController', false),
       { onError: (error) => warnControllerRead('sessionController', error) },
     ),
+    sessionAutoResume: liveControllerAccessor(
+      () => ctx.get('sessionAutoResume', false),
+      { onError: (error) => warnControllerRead('sessionAutoResume', error) },
+    ),
+    mcpManager: liveControllerAccessor(
+      () => ctx.get('mcpManager', false),
+      { onError: (error) => warnControllerRead('mcpManager', error) },
+    ),
     sessionStore,
     llm: ctx.llm,
     tools: ctx.tools,
@@ -401,6 +409,7 @@ export async function apply(ctx, config = {}) {
     version: pluginVersion,
     schemaVersion: SCHEMA_VERSION,
     // Facts an operator needs to reason about exposure. Never a secret.
+    protocol: ctx.webServer?.protocol ?? 'http:',
     bind: ctx.webServer?.host ?? null,
     port: ctx.webServer?.port ?? null,
     executionPlane: EXECUTION_PREFIX,

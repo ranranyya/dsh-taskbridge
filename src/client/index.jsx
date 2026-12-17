@@ -1553,6 +1553,7 @@ function ExecutionPanel({ store, snapshot }) {
             : `已应用：${preview.applied.join('；')}`}
         />
       )}
+      <p className="dshdg-hint">升级至 2.0 后，请重新加载所用宿主的 TaskBridge MCP。遇到 MCP_ENDPOINT_INVALID 时，先重启宿主并检查连接，再按任务 ID 确认上次派工结果。</p>
       <MonitoringCard store={store} snapshot={snapshot} />
       <IsolationSettingsCard store={store} snapshot={snapshot} />
       <AgentTeamsCard store={store} snapshot={snapshot} />
@@ -1563,7 +1564,7 @@ function ExecutionPanel({ store, snapshot }) {
             onChange={(event) => void store.executionSettings.setNativeReadApproval(event.target.checked)} />
           由 DSH 审批工作区内的单文件读取与搜索
         </label>
-        <p className="dshdg-hint">默认关闭。仅转交能核实的普通文件绝对路径，DSH 无应答或超时将拒绝。提权、越界和敏感路径仍由原策略处理。</p>
+        <p className="dshdg-hint">默认关闭。仅转交能核实的普通文件绝对路径，DSH 无应答或超时将拒绝。若旧审批仍显示，迟到的批准不会生效。提权、越界和敏感路径仍由原策略处理。</p>
         <label className="dshdg-row" htmlFor="dshdg-auto-approve-full-access">
           <input
             id="dshdg-auto-approve-full-access"
@@ -1813,7 +1814,7 @@ function TaskVerification({ store, task }) {
 function TaskPlacementDetail({ task }) {
   const placement = task?.placement ?? null;
   if (placement === null && task?.isolation !== 'isolated') return null;
-  const promo = placement?.promotion ?? null;
+  const promo = task?.promotion ?? placement?.promotion ?? null;
   const changed = Array.isArray(promo?.changedFiles) ? promo.changedFiles : [];
   const conflicts = Array.isArray(promo?.conflictingPaths) ? promo.conflictingPaths : [];
   const preserved = Array.isArray(promo?.preservedUserPaths) ? promo.preservedUserPaths : [];
@@ -1827,6 +1828,8 @@ function TaskPlacementDetail({ task }) {
   return (
     <div className="dshdg-card" data-dshdg-task-placement="">
       <h4>隔离工作区与写回状态</h4>
+      {promo?.applied === true && (task.reviewPersistence?.state !== 'saved' || task.reviewPersistence?.durable !== true)
+        && <p className="dshdg-warn" role="status">已写回，签收记录尚未确认。请先核对原任务并补记原决定，避免重复派工。</p>}
       <dl className="dshdg-kv">
         <dt>槽位</dt>
         <dd className="dshdg-mono">{placement?.slotId ?? '—'}</dd>
@@ -2967,6 +2970,7 @@ function emptyPlanRow(overrides = {}) {
  * @returns {object} the form.
  */
 function PlanCreateForm({ createPlans, snapshot, view }) {
+  const [hostType, setHostType] = useState('codex');
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(() => ({
     title: '',
@@ -3032,7 +3036,7 @@ function PlanCreateForm({ createPlans, snapshot, view }) {
     const request = planCreateRequest(draft);
     setProblems(request.problems);
     if (request.problems.length > 0) return;
-    const outcome = await createPlans(request.body);
+    const outcome = await createPlans(hostType === 'codex' ? request.body : { ...request.body, hostType });
     if (outcome?.ok !== true) return;
     // ONLY a confirmed create clears the form. A refusal keeps everything, so the
     // operator fixes the one field the host objected to instead of retyping a batch.
@@ -3093,6 +3097,13 @@ function PlanCreateForm({ createPlans, snapshot, view }) {
           }}
         >
           <div className="dshdg-grid">
+            <Field label="目标宿主" htmlFor="dshdg-plan-host" hint="父节点和后续派工需属于同一宿主">
+              <select id="dshdg-plan-host" value={hostType} disabled={busy} onChange={event => setHostType(event.target.value)}>
+                <option value="codex">Codex</option>
+                <option value="antigravity">Antigravity</option>
+                <option value="claude-code">Claude Code</option>
+              </select>
+            </Field>
             <Field label="标题" htmlFor="dshdg-plan-title" hint="第一个根节点的名称（1–120 个字）">
               <input
                 id="dshdg-plan-title"
@@ -3487,6 +3498,7 @@ function CodexPanel({ store, snapshot }) {
         {'安装后需要让 Codex 重新载入：新开会话或重启 Codex，才会读到新的原生技能和 MCP 条目。'
           + 'Codex 会话在明确指派时（例如 $dsh-taskbridge 或明确要求交给 DSH / TaskBridge）会按技能规则由当前会话直接调用 delegate_submit 与单链 delegate_wait（利用 tool_timeout_sec = 3660 静默长等，不再派生子智能体并做 wait_agent 短轮询）。'
           + '技能只在明确指派时派发任务，并在提交前先检查上面的本机调用开关；本页不会替你打开该开关。'
+          + '请勿在 DSH Desktop 的「连接器 / MCP 服务」里将 Codex 的 dsh-delegate（或任何指向本插件的 MCP 入口）反向导入并启用，否则执行端可能看到宿主派工工具。'
           + '同名的自定义技能文件或你手动改过的旧 agents/*.toml 都会被保留而不被覆盖或删除；没有本插件托管标记注释的同名 MCP 条目也视为你自己写的，不会被覆盖或删除。'}
       </p>
     </section>
@@ -3584,7 +3596,8 @@ function AntigravityPanel({ store, snapshot }) {
       <p className="dshdg-hint">
         {'安装后 Antigravity 会自动发现插件（或在重启 / 新开对话后加载新的 MCP 工具与技能）。'
           + '你可以在 Antigravity 对话中直接说明“用 TaskBridge 交给 DSH 执行”（自动按需加载技能），或输入 @ 选择 @[plugin:dsh-taskbridge] 触发派工：默认由主控直调 MCP 并挂只读 CLI 后台零 Token 等待（无终端权限时回退轻量后台子智能体，多阶段托管可按需启用预审工作流）。'
-          + '本页不会替你打开顶部的本机调用开关；被你手动编辑过的 SKILL.md、工作流、包装脚本、子智能体或 MCP 配置会被保留并报告，不会被覆盖或删除。'}
+          + '本页不会替你打开顶部的本机调用开关；请勿将本插件的 dsh-taskbridge / dsh-delegate MCP 入口再次导入 DSH Desktop 连接器。'
+          + '被你手动编辑过的 SKILL.md、工作流、包装脚本、子智能体或 MCP 配置会被保留并报告，不会被覆盖或删除。'}
       </p>
     </section>
   );

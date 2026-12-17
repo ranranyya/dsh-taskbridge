@@ -351,3 +351,20 @@ test('POST /plans creates plan records only: the engine gains no task and nothin
     await h.close();
   }
 });
+
+test('operator plans use a closed host list and cannot attach to a different host parent', async () => {
+  const h = await harness();
+  try {
+    for (const hostType of ['antigravity', 'claude-code']) {
+      const nodes = [{ title: 'host plan' }];
+      const created = await h.call('/plans', { hostType, nodes });
+      assert.equal(created.status, 201);
+      assert.equal(created.body.nodes[0].connectionId, 'local-mcp:' + hostType);
+      const parentNodeId = created.body.nodes[0].nodeId;
+      const cross = await h.call('/plans', { hostType: 'codex', parentNodeId, nodes });
+      assert.ok(cross.status >= 400);
+      assert.equal((await h.call('/plans', { hostType, parentNodeId, nodes })).status, 201);
+      assert.equal((await h.call('/plans', { hostType: '__proto__', nodes })).status, 400);
+    }
+  } finally { await h.close(); }
+});

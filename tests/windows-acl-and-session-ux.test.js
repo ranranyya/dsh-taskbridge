@@ -259,7 +259,7 @@ test('JobEngine.archiveAcceptedSession archives on accepted and ignores active s
     execution: { sessionId: 'session-123' },
   });
   assert.equal(ok, true);
-  assert.deepEqual(archived, ['session-123']);
+  assert.deepEqual(archived, [{ sessionId: 'session-123' }]);
 
   // Another live non-terminal task sharing the same session prevents premature archival.
   engine.tasks.set('task-live', {
@@ -272,7 +272,7 @@ test('JobEngine.archiveAcceptedSession archives on accepted and ignores active s
     execution: { sessionId: 'session-busy' },
   });
   assert.equal(skipped, false);
-  assert.deepEqual(archived, ['session-123']);
+  assert.deepEqual(archived, [{ sessionId: 'session-123' }]);
 
   // Host archive failure never throws.
   const failingEngine = new JobEngine({
@@ -337,7 +337,7 @@ test('JobEngine.writeReview auto-archives only on accepted decision and never on
     decision: 'accepted',
     note: 'All checks passed',
   });
-  assert.deepEqual(archived, ['session-accept'], 'accepted must auto-archive the session');
+  assert.deepEqual(archived, [{ sessionId: 'session-accept' }], 'accepted must auto-archive the session');
   assert.equal(saved.length, 2);
 });
 

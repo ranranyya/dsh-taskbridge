@@ -1052,12 +1052,18 @@ export function reasonOf(observation) {
  * @returns {object} refusal-shaped result.
  */
 function failureAnswer(error) {
+  const rawDetails = error?.details;
+  const details = rawDetails !== null && typeof rawDetails === 'object' && !Array.isArray(rawDetails)
+    && Object.keys(rawDetails).length > 0
+    ? rawDetails
+    : undefined;
   return {
     taskId: null,
     reason: null,
     error: {
       code: typeof error?.code === 'string' ? error.code : 'MCP_CALL_FAILED',
       message: typeof error?.message === 'string' ? error.message : 'the wait could not be completed',
+      ...(details === undefined ? {} : { details }),
     },
   };
 }

@@ -119,3 +119,25 @@ test('JUnit retains failure identifiers and short messages without copying trace
     { id: 'pkg.test::test_init', kind: 'error', message: 'Setup failed' },
   ]);
 });
+
+test('2.0 promotion requires a durable accepted receipt and always grades SOURCE', t => {
+  const sourcePath = tempDirectory(t);
+  const slot = join(sourcePath, 'slot');
+  mkdirSync(slot);
+  const log = join(sourcePath, 'transcript.jsonl');
+  const task = { taskId: 'iso', sourcePath, isolation: 'isolated', executionWorkspacePath: slot };
+  const reviewPersistence = { accepted: true, durable: true, state: 'saved' };
+  const receipt = { taskId: 'iso', reviewPersistence, promotion: { applied: true } };
+  writeTranscript(log, [{ task }, receipt]);
+  assert.equal(detectDeliveryReceipt(log, null, sourcePath).path, sourcePath);
+  for (const changes of [
+    { promotion: undefined, sourceSync: { applied: true } },
+    { promotion: { applied: false } },
+    { reviewPersistence: { ...reviewPersistence, state: 'saving' } },
+    { reviewPersistence: { ...reviewPersistence, durable: false } },
+    { reviewPersistence: { ...reviewPersistence, accepted: false } },
+  ]) {
+    writeTranscript(log, [{ task }, { ...receipt, ...changes }]);
+    assert.equal(detectDeliveryReceipt(log, null, sourcePath), null);
+  }
+});

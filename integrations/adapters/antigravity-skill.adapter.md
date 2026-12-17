@@ -60,3 +60,5 @@ DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API
 {{CORE:04-pragmatic-review:antigravity}}
 
 {{CORE:03-dispatch-state-machine:host-contract}}
+
+预检返回 facts.gitFile 时先确认 facts.writeTarget。显式提交或启动 run 时将 facts.checkoutConfirmation 传入 checkoutConfirmation，关闭 autoPreflight。outcomeConfirmed=false 时先按原 ID 对账。

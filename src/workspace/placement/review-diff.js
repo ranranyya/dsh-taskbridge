@@ -169,14 +169,10 @@ export async function buildStoreReviewDiff(storePath, baseCommit, candidateCommi
     if (sensitivePaths.length > 0) {
       patchArgs.push('--', ...literalExclusions(sensitivePaths));
     }
-    const patchRes = await runGitRaw(patchArgs, { signal });
-    if (patchRes.code !== 0) {
-      throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'failed to render review patch from store', {
-        exitCode: patchRes.code,
-        stderr: patchRes.stderr.trim().slice(0, 300),
-      });
-    }
-    const redacted = redactText(String(patchRes.stdout ?? '').trim());
+    // The caller rechecks the host, seal and immutable ref on every page.
+    const cacheKey = meta.patchPage !== undefined && meta.owner && meta.taskId
+      ? JSON.stringify([meta.owner, meta.taskId, patchArgs]) : null;
+    const redacted = await pagedPatch(cacheKey, patchArgs, signal);
     const payload = Buffer.from(redacted, 'utf8');
     if (meta.patchPage !== undefined) {
       // Redact BEFORE paging so splitting a secret across pages cannot evade redaction.
@@ -270,4 +266,25 @@ export function validateSealedVerificationBinding(sealResult, verificationPlan) 
     unsupportedPaths,
     carriedTouched,
   };
+}
+
+// Process-local, at most 8 redacted patches of 2 MiB each. Never cache raw Git output.
+const patchCache = new Map();
+async function pagedPatch(key, args, signal) {
+  signal?.throwIfAborted();
+  const hit = key && patchCache.get(key);
+  if (hit && hit.until > Date.now()) return hit.text;
+  const result = await runGitRaw(args, { signal });
+  if (result.code !== 0) {
+    throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'failed to render review patch from store', {
+      exitCode: result.code, stderr: redactText(result.stderr.trim().slice(0, 300)),
+    });
+  }
+  const text = redactText(String(result.stdout ?? '').trim());
+  if (key && Buffer.byteLength(text) <= 2 * 1024 * 1024) {
+    patchCache.delete(key);
+    if (patchCache.size >= 8) patchCache.delete(patchCache.keys().next().value);
+    patchCache.set(key, { text, until: Date.now() + 60_000 });
+  }
+  return text;
 }

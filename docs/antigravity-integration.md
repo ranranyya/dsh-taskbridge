@@ -1,5 +1,9 @@
 # Antigravity integration contract
 
+## test5
+
+Reload MCP and refresh managed wait/control wrappers together. Both commands must report the Antigravity identity. Follow [checkout confirmation](workspace-contract.md) for linked roots.
+
 The default `isolated` mode requires `danger-full-access`. TaskBridge snapshots the authorized Git root, including supported uncommitted changes, into a separate Store. Workers use reusable slots. The plugin leaves the source worktree and Git metadata untouched during execution. A full-access worker is not OS-confined. Review the sealed Store diff by task ID, never a reused slot. Acceptance three-way merges into the source worktree without staging or committing. Confirm `promotion.applied === true`, `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` before reporting success. Resume conflicts only with `resumable: true`. Preserve files on `needs-attention`. A failed receipt after application requires retrying the same acceptance.
 
 Choose `shared` globally or per project for direct serialized edits, including restricted `workspace-write` sessions. Combined preflight requires confirmation of existing changes in shared mode. Review records a decision there. Use an initialized checkout root with at least one commit in either mode.
@@ -28,7 +32,7 @@ plugins/dsh-taskbridge/
     └── control.cmd / control.sh    # Managed local control CLI wrapper (prereview/host-prereview/pause-run/resume-run)
 ```
 
-TaskBridge **never modifies** `~/.gemini/config/mcp_config.json` or `~/.gemini/config/config.json`. Enabling or disabling the `dsh-taskbridge` plugin inside Antigravity controls the entire bundle (MCP tools, Skill, Subagent, Workflow, and CLI wrappers) as one unit.
+TaskBridge **never modifies** `~/.gemini/config/mcp_config.json` or `~/.gemini/config/config.json`. Enabling or disabling the `dsh-taskbridge` plugin inside Antigravity controls the entire bundle (MCP tools, Skill, Subagent, Workflow, and CLI wrappers) as one unit. Do **not** import or enable TaskBridge's own MCP server (`dsh-taskbridge` / `dsh-delegate` / `bin/dsh-delegate-mcp.js`) inside DSH Desktop's Connectors / MCP Servers settings; host dispatch, approval, and review tools belong exclusively to the outer host (Codex / Antigravity).
 
 Actual managed control wrapper paths (replace the config root when `ANTIGRAVITY_CONFIG_DIR` or `GEMINI_CONFIG_DIR` is set):
 

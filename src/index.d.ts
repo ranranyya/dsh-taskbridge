@@ -123,6 +123,7 @@ export interface DelegateSubmitRequest {
   planNodeId?: string;
   parentNodeId?: string;
   autoPreflight?: boolean;
+  checkoutConfirmation?: string;
   wait?: boolean;
   waitSeconds?: number;
   overrides?: {

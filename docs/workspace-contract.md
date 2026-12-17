@@ -1,5 +1,10 @@
 # Workspace contract: preflight, audit evidence and placement
 
+## Linked SOURCE confirmation
+
+When preflight reports `facts.gitFile`, inspect `facts.writeTarget`. After confirming this exact checkout, pass `facts.checkoutConfirmation` as `checkoutConfirmation` with automatic preflight disabled, or inside the managed run. A replaced gitfile, a different root or a different host requires a fresh preflight.
+
+
 The workspace layer (`src/workspace/preflight.js`, `src/workspace/audit.js`, and
 `src/workspace/locks.js`) provides read-only Git checks and an in-process lease
 for the job engine (`src/jobs/engine.js`). In 1.9.6, tasks run directly in the

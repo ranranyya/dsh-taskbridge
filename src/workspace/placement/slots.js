@@ -92,6 +92,7 @@ export class SlotPool {
           held.push([path, lease.nonce]);
         }
       }
+      for (const path of paths) await this.assertNativeIdle?.(path);
       return await fn();
     } finally {
       for (const [path, nonce] of held.reverse()) this.locks.release(path, nonce);
@@ -194,6 +195,13 @@ export class SlotPool {
           }
           continue;
         }
+        if (entry.nativePending) {
+          try { await this.assertNativeIdle?.(entry.slotPath); }
+          catch { continue; }
+          delete entry.nativePending;
+          entry.state = 'idle';
+          entry.leasedBy = null;
+        }
         if (!entry.preparingPid) continue;
         try { process.kill(entry.preparingPid, 0); }
         catch (error) {
@@ -229,7 +237,8 @@ export class SlotPool {
                 await this.withPaths([path], () => confirmSlotCleanup(path, options));
               } catch (error) {
                 options.signal?.throwIfAborted();
-                if (error.details?.reason !== 'process-cleanup-incomplete' && error.code !== LOCK_CODES.busy) throw error;
+                if (error.details?.reason !== 'process-cleanup-incomplete' && error.code !== LOCK_CODES.busy
+                  && !['JOB_NATIVE_SESSION_ACTIVE', 'JOB_INTERRUPTED_STATE_UNKNOWN'].includes(error.code)) throw error;
                 blocked ??= error;
                 continue;
               }
@@ -603,6 +612,14 @@ export class SlotPool {
       const doc = await this.readDocument(repoDir);
       const entry = doc.slots[slotId];
       if (!entry || entry.leasedBy !== ownerId) return false;
+      try { await this.assertNativeIdle?.(entry.slotPath); }
+      catch {
+        // Keep the owner until the next admission confirms quiescence.
+        entry.nativePending = true;
+        await this.writeDocument(repoDir, doc);
+        return false;
+      }
+      delete entry.nativePending;
       entry.leasedBy = null;
       delete entry.stopUnconfirmed;
       delete entry.stopUnconfirmedPid;
@@ -689,6 +706,8 @@ export class SlotPool {
       for (const [slotId, entry] of Object.entries(doc.slots ?? {})) {
         if (!entry || typeof entry !== 'object') continue;
         const slotPath = entry.slotPath ?? join(repoDir, slotId);
+        try { await this.assertNativeIdle?.(slotPath); }
+        catch { retained.push(slotId); continue; }
         const valid = await slotDirValid(slotPath);
 
         if (entry.stopUnconfirmed) {

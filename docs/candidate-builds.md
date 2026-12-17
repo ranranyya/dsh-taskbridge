@@ -7,14 +7,14 @@
 在包含本脚本的开发分支运行，输出路径指向源码仓之外的快照根目录。下例使用示例版本号，实际构建时选择下一可用编号。
 
 ```powershell
-npm run pack:candidate -- --version 2.0.0-test4 --ref HEAD --out ../snapshots --full
+npm run pack:candidate -- --version 2.0.0-test5 --ref HEAD --out ../snapshots --full
 ```
 
 - 省略 `--ref` 会使用 HEAD。若从其他工作目录调用，`--repo` 指定 Git 仓库，`--out` 和 `--verify` 相对当前进程目录解析。
 - `--version` 只接收带编号的 `test` 或 `preview` 预发布版本。开发分支保留正式版基础版本号。
 - 通过 `git archive` 导出提交，按锁文件执行 `npm ci --ignore-scripts`，检查客户端和宿主生成物，再在临时目录切换版本并重新生成宿主集成。默认执行包相关测试。`--full` 在切换版本前执行 `npm test`。缓存齐全时可加 `--offline`。
 - `npm pack --json` 后核对名称、版本、长度、SHA-512 和文件清单。归档目录按北京时间命名，包含安装包、同名 `.sha256` 与 `build.json`，其中记录源码提交、基础版本、工具版本和检查范围。已有同名目录会保留，构建会报错。
-- 打包不会签收任务、安装插件、发布、创建 Git 标签或将临时哈希写入安装器。归档成功也不表示已完成[双端真机验收](./ACCEPTANCE.md)。
+- 打包不会签收任务、安装插件、发布、创建 Git 标签或将临时哈希写入安装器。归档成功也不表示已完成[三宿主真机验收](./ACCEPTANCE.md)。
 
 ## 复现已交付包
 

@@ -22,6 +22,20 @@ def event(tool, reply):
             'tool': tool, 'result': {'structured_content': reply}}}
 
 
+class DeliveryContractTests(unittest.TestCase):
+    def test_isolated_source_only(self):
+        from run_state import confirmed_delivery
+        task = {'taskId': 'a', 'sourcePath': str(Path.cwd()), 'isolation': 'isolated'}
+        saved = {'accepted': True, 'state': 'saved', 'durable': True}
+        reply = {'taskId': 'a', 'reviewPersistence': saved, 'promotion': {'applied': True}}
+        self.assertEqual(confirmed_delivery(task, reply), 'promoted')
+        for delta in ({'taskId': 'b'}, {'promotion': {}, 'sourceSync': {'applied': True}},
+                      {'reviewPersistence': dict(saved, state='saving')},
+                      {'reviewPersistence': dict(saved, durable=False)}, {'promotion': {'applied': False}}):
+            self.assertIsNone(confirmed_delivery(task, {**reply, **delta}))
+        self.assertIsNone(confirmed_delivery(dict(task, connectionId='local-mcp:antigravity'), reply))
+
+
 class RunControlTests(unittest.TestCase):
     def test_completed_turn_clears_recovered_transport_error(self):
         rows = [{'type': 'thread.started', 'thread_id': 'test-session'},
@@ -144,7 +158,7 @@ class RunControlTests(unittest.TestCase):
                     rows.append(event('delegate_submit', {'task': {'taskId': 'task-m1',
                         'sourcePath': str(fixture), 'executionWorkspacePath': str(fixture)}}))
                     rows.append(event('delegate_review', {'taskId': 'task-m1',
-                        'reviewPersistence': {'accepted': True, 'durable': True}}))
+                        'reviewPersistence': {'state': 'saved', 'accepted': True, 'durable': True}}))
                     if len(turns) == 2:
                         if interrupted == 'paused':
                             save(run / 'pause.json', {'runId': 'test-id', 'requested': True})
@@ -210,7 +224,7 @@ class RunControlTests(unittest.TestCase):
                 rows = [{'type': 'thread.started', 'thread_id': 'test-session'},
                         event('delegate_submit', {'task': job}),
                         event('delegate_review', {'taskId': 'task-1',
-                            'reviewPersistence': {'accepted': True, 'durable': True}})]
+                            'reviewPersistence': {'state': 'saved', 'accepted': True, 'durable': True}})]
                 events.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
                 return 0, 0.1
 
@@ -278,7 +292,7 @@ class RunControlTests(unittest.TestCase):
             def accepted_review(task_id, durable=True):
                 return event('delegate_review', {
                     'taskId': task_id,
-                    'reviewPersistence': {'accepted': True, 'durable': durable},
+                    'reviewPersistence': {'state': 'saved', 'accepted': True, 'durable': durable},
                 })
 
             # 1) Old 503 superseded by later valid durable accepted delivery -> clears stale block
@@ -363,7 +377,7 @@ class RunControlTests(unittest.TestCase):
                 rows = [
                     {'type': 'thread.started', 'thread_id': 'std-session'},
                     event('delegate_submit', {'task': job}),
-                    event('delegate_review', {'taskId': 'task-1', 'reviewPersistence': {'accepted': True, 'durable': True}}),
+                    event('delegate_review', {'taskId': 'task-1', 'reviewPersistence': {'state': 'saved', 'accepted': True, 'durable': True}}),
                 ]
                 events.write_text('\n'.join(map(json.dumps, rows)), encoding='utf-8')
                 return 0, 0.1

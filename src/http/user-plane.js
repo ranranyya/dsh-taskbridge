@@ -58,7 +58,15 @@ import { fallbackSlotRoot, windowsDriveSlotRoot } from '../workspace/placement/s
  */
 export const USER_PLANE_PREFIX = '/api/dsh-delegate';
 
-// Legacy owner for plan nodes created directly from the settings page.
+import { localHostOwner } from '../runtime/host-transport.js';
+
+// Only the authenticated settings surface can choose a target integration.
+function operatorHost(body) {
+  const owner = localHostOwner(body.hostType);
+  if (!owner) throw new HttpError(400, 'MCP_HOST_INVALID', 'Unknown host integration.');
+  return owner;
+}
+
 // Task operations resolve the owner from server state, never from request JSON.
 export const USER_PLANE_PLAN_CONNECTION_ID = 'local-mcp';
 
@@ -407,11 +415,11 @@ export function userPlaneRoutes(deps) {
     //
     // Three boundaries this route deliberately keeps:
     //
-    //   * The owner is FIXED (`USER_PLANE_PLAN_CONNECTION_ID`). A body that names a
+    //   * The server maps a known host to its owner. A body that names a
     //     `connectionId` is refused with `PLAN_CONNECTION_UNTRUSTED` rather than
     //     silently rewritten, so a caller can never believe it addressed another
     //     connection.
-    //   * The body is a closed field set. Only `workspacePath`, `parentNodeId` and a
+    //   * The body is a closed field set. Only `hostType`, `workspacePath`, `parentNodeId` and a
     //     `nodes` batch of `{ key, parentKey, parentNodeId, title, goalDescription,
     //     workspacePath }` entries are accepted; anything else — a `connectionId`, a
     //     pre-minted `nodeId`, a `hostAcceptance` — is a 400, never dropped.
@@ -435,7 +443,7 @@ export function userPlaneRoutes(deps) {
         let outcome;
         try {
           outcome = await store.create(
-            { ...planRequest, connectionId: USER_PLANE_PLAN_CONNECTION_ID },
+            { ...planRequest, connectionId: operatorHost(body) },
             { resolveExternalParent: externalPlanParentResolver(deps) },
           );
         } catch (error) {
@@ -609,7 +617,10 @@ export function userPlaneRoutes(deps) {
         if (!caps || typeof caps.register !== 'function') {
           throw new HttpError(503, 'JOB_RUN_REVIEWER_UNAVAILABLE', 'host reviewer readiness service is unavailable');
         }
-        const result = caps.register(USER_PLANE_PLAN_CONNECTION_ID, body, {
+        if (!body || Object.hasOwn(body, 'connectionId')) {
+          throw new HttpError(403, 'PLAN_CONNECTION_UNTRUSTED', 'A raw owner is not accepted.');
+        }
+        const result = caps.register(operatorHost(body), body, {
           trustedSurface: 'user-plane',
         });
         return jsonResponse(200, { ok: true, ...result });
@@ -1320,7 +1331,7 @@ async function restoreSidebarSessionIds(tasks, sessionStore) {
  * request which tries to name one is refused with its own code instead of a
  * generic "unknown field", which would hide that the attempt was about identity.
  */
-const PLAN_CREATE_FIELDS = Object.freeze(['workspacePath', 'parentNodeId', 'nodes']);
+const PLAN_CREATE_FIELDS = Object.freeze(['hostType', 'workspacePath', 'parentNodeId', 'nodes']);
 const PLAN_CREATE_ITEM_FIELDS = Object.freeze([
   'key',
   'parentKey',

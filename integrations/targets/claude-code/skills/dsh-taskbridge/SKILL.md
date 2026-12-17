@@ -2,7 +2,7 @@
 name: dsh-taskbridge
 description: Delegate explicitly assigned Git implementation or verification to DSH, then review the sealed result in Claude Code. Use only for explicit TaskBridge / DSH requests.
 ---
-<!-- dsh-taskbridge-version: 1.9.7 -->
+<!-- dsh-taskbridge-version: 1.9.8 -->
 # Claude Code · TaskBridge
 
 Treat /dsh-taskbridge as explicit delegation only for Git implementation or verification.
@@ -50,3 +50,5 @@ takeover — never a long silence, a permission refusal, a failed run or your ow
 you are waiting, stay silent and do NOT narrate snapshots that have not changed (except for work
 INDEPENDENT of the delegated task, an inspection the operator explicitly asked for, or a blocked
 diagnosis).
+
+When preflight reports facts.gitFile, confirm facts.writeTarget with the operator. Use facts.checkoutConfirmation as checkoutConfirmation in explicit submit or run, with autoPreflight off. On outcomeConfirmed=false reconcile by ID before retrying.

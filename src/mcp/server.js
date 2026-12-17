@@ -349,6 +349,10 @@ export const TOOLS = Object.freeze([
           type: 'string',
           description: 'Follow-up parent taskId; pass original source path (reuses parent session; invalid parent refused).',
         },
+        checkoutConfirmation: {
+          type: 'string',
+          description: 'For a linked checkout only, confirm the exact SOURCE then echo facts.checkoutConfirmation with autoPreflight off.',
+        },
         autoPreflight: {
           type: 'boolean',
           description: 'Preflight first (default false). Dirty confirmation only for shared.',
@@ -3026,8 +3030,16 @@ export function createMcpServer(options) {
       // `result.error.failureAck` are still honoured, so the host learns from the
       // refusal whether its acknowledgment landed instead of guessing.
       const ackFact = result.failureAck ?? result.error?.failureAck;
-      if (ackFact !== null && ackFact !== undefined) {
-        throw new McpError(result.error.code, result.error.message, { details: { failureAck: ackFact } });
+      const errorDetails = result.error?.details !== null
+        && typeof result.error?.details === 'object'
+        && !Array.isArray(result.error?.details)
+        ? result.error.details
+        : undefined;
+      const combinedDetails = ackFact !== null && ackFact !== undefined
+        ? { ...(errorDetails ?? {}), failureAck: ackFact }
+        : errorDetails;
+      if (combinedDetails !== undefined && Object.keys(combinedDetails).length > 0) {
+        throw new McpError(result.error.code, result.error.message, { details: combinedDetails });
       }
       throw new McpError(result.error.code, result.error.message);
     }
@@ -3847,6 +3859,11 @@ function compactPreflight(preflight) {
     out.facts = { clean: false, changedFiles, changedPaths: changed, sensitivePaths: sensitive,
       changedPathsTruncated: changedPathsTruncated === true || changed.length < changedPaths.length
         || sensitive.length < sensitivePaths.length };
+  }
+  if (preflight.facts?.gitFile) {
+    const { writeTarget, checkoutConfirmation } = preflight.facts;
+    out.facts = { ...out.facts, gitFile: true, writeTarget, checkoutConfirmation };
+    out.guidance = preflight.guidance;
   }
   if (Object.keys(out).length < Object.keys(preflight).length) out.detailsOmitted = true;
   return out;

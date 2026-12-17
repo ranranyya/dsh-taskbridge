@@ -1168,6 +1168,7 @@ test('linked cleanup and orphan sweep remove only empty TaskBridge-managed DSH W
     }
 
     const archivedSet = new Set(['sess-already-archived']);
+    await sessions.rememberOwnedWorkspaces(['ws-tb-orphan-empty', 'ws-tb-orphan-busy']);
     const deletedWorkspaces = [];
     const liveItems = [
       { workspaceId: 'ws-tb-empty', title: 'TaskBridge · smoke-empty', sessionIds: ['sess-del-empty'] },
@@ -1176,6 +1177,7 @@ test('linked cleanup and orphan sweep remove only empty TaskBridge-managed DSH W
       { workspaceId: 'ws-tb-retained', title: 'TaskBridge · retained-project', sessionIds: ['sess-keep-active'] },
       { workspaceId: 'ws-tb-orphan-empty', title: 'TaskBridge · already-archived-smoke', sessionIds: ['sess-already-archived'] },
       { workspaceId: 'ws-tb-orphan-busy', title: 'TaskBridge · busy-orphan', sessionIds: ['sess-still-open'] },
+      { workspaceId: 'ws-user-spoofed-prefix', title: 'TaskBridge · user-hand-made', sessionIds: [] },
       { workspaceId: 'ws-user-empty', title: 'My Normal Workspace', sessionIds: [] },
     ];
     let followAborted = 0;
@@ -1188,8 +1190,11 @@ test('linked cleanup and orphan sweep remove only empty TaskBridge-managed DSH W
         signal?.addEventListener?.('abort', () => { followAborted += 1; });
         yield {
           type: 'baseline',
-          workspaces: liveItems.filter((item) => !deletedWorkspaces.includes(item.workspaceId)),
-          archivedSessionIds: [...archivedSet],
+          value: {
+            items: liveItems.filter((item) => !deletedWorkspaces.includes(item.workspaceId)),
+            archivedSessionIds: [...archivedSet],
+            pinnedSessionIds: [],
+          },
         };
         await new Promise((resolve) => { signal?.addEventListener?.('abort', resolve); });
       },
@@ -1216,16 +1221,18 @@ test('linked cleanup and orphan sweep remove only empty TaskBridge-managed DSH W
     assert.equal(await readFile(join(repoManagedEmpty, 'keep.txt'), 'utf8'), 'disk untouched');
     assert.ok(followAborted >= 1, 'follow stream must be aborted after reading baseline frame');
 
-    // Now run orphan sweep: removes already-empty TaskBridge workspace while preserving
-    // busy TaskBridge workspace, retained-task workspace, and user-owned empty workspace.
+    // Now run orphan sweep: removes already-empty owned TaskBridge workspace while preserving
+    // busy TaskBridge workspace, retained-task workspace, user-created spoofed-prefix workspace,
+    // and user-owned empty workspace.
     const orphanRes = await call(linked, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`, { confirm: true });
     assert.equal(orphanRes.status, 200, JSON.stringify(orphanRes.body));
     assert.deepEqual(orphanRes.body.cleaned.removedWorkspaceIds, ['ws-tb-orphan-empty']);
     assert.deepEqual(deletedWorkspaces, ['ws-tb-empty', 'ws-tb-orphan-empty']);
 
-    // Fail-closed: if archiveSession refuses or follow is unavailable, workspace is not removed.
+    // Fail-closed: if archiveSession refuses, workspace is not removed, archivedSessionIds
+    // stays honest (empty), failure is reported, and session mapping is retained for retry.
     const refusingHost = {
-      async archiveSession() { throw new Error('workspace/session-active'); },
+      async archiveSession() { throw Object.assign(new Error('workspace/session-active'), { code: 'workspace/session-active' }); },
       async list() {
         return {
           items: [{ workspaceId: 'ws-tb-retained', title: 'TaskBridge · retained-project', sessionIds: ['sess-keep-active'] }],
@@ -1245,6 +1252,11 @@ test('linked cleanup and orphan sweep remove only empty TaskBridge-managed DSH W
       },
     );
     assert.equal(refusedRes.status, 200, JSON.stringify(refusedRes.body));
+    assert.deepEqual(refusedRes.body.cleaned.archivedSessionIds, []);
+    assert.equal(refusedRes.body.cleaned.failedArchiveSessions.length, 1);
+    assert.equal(refusedRes.body.cleaned.failedArchiveSessions[0].sessionId, 'sess-keep-active');
+    assert.equal(refusedRes.body.cleaned.failedArchiveSessions[0].reason, 'session-active');
+    assert.ok(await sessions.get('task-keep-active'), 'failed archive must preserve session mapping for orphan retry');
     assert.deepEqual(refusedRes.body.cleaned.removedWorkspaceIds, []);
     assert.deepEqual(deletedWorkspaces, ['ws-tb-empty', 'ws-tb-orphan-empty']);
 

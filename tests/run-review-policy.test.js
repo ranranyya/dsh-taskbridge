@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
+import { listenForHosts } from '../src/runtime/host-transport.js';
+import { publishRuntimeEndpoint } from '../src/runtime/endpoint-discovery.js';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 
@@ -573,14 +574,15 @@ test('Model-agnostic second host adapter (e.g. future Claude Code) works over re
     reviewerCapabilities: capabilities,
     getBindHost: () => '127.0.0.1',
   });
-  const server = createServer(handler);
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
 
   // Publish local reviewer-auth.json beside discoveryFile (never exposed in runtime-endpoint.json!)
   const discoveryFile = join(dataDir, 'runtime-endpoint.json');
+  const server = await listenForHosts(discoveryFile, handler);
+  t.after(() => server.dispose());
+  capabilities.setInstanceId(server.instanceId);
+  const endpoint = await publishRuntimeEndpoint({ filePath: discoveryFile, privateInstance: server.instanceId,
+    host: '127.0.0.1', port: server.port });
+  t.after(() => endpoint.dispose());
   const authLease = await publishReviewerAuth({
     filePath: join(dataDir, REVIEWER_AUTH_FILE),
     instanceId: capabilities.instanceId,
@@ -588,7 +590,7 @@ test('Model-agnostic second host adapter (e.g. future Claude Code) works over re
   });
   t.after(() => authLease.dispose());
 
-  const config = { baseUrl, discoveryFile, timeoutMs: 5_000 };
+  const config = { baseUrl: null, discoveryFile, timeoutMs: 5_000 };
   const client = createExecutionClient(config);
 
   // 1. Generic non-Antigravity host adapter registers readiness via control CLI (`reviewer-ready`)

@@ -13,6 +13,7 @@
 
 import { fileURLToPath } from 'node:url';
 
+import { isLoopbackHostname } from '../src/auth/fence.js';
 import {
   createMcpServer,
   serveStdio,
@@ -23,7 +24,9 @@ import {
   MAX_WAIT_SECONDS,
   McpError,
 } from '../src/mcp/server.js';
-import { localAuthorization, readRuntimeEndpoint, resolveEndpointDiscoveryPath } from '../src/runtime/endpoint-discovery.js';
+import { dirname, join } from 'node:path';
+import { REVIEWER_AUTH_FILE, readReviewerAuth } from '../src/runtime/run-reviewer-capabilities.js';
+import { localAuthorization, isProcessRunning, readRuntimeEndpoint, resolveEndpointDiscoveryPath } from '../src/runtime/endpoint-discovery.js';
 
 /**
  * Read the endpoint configuration for the local DSH instance.
@@ -42,6 +45,15 @@ export function readConfig(env) {
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new McpError('MCP_CONFIG_INVALID', 'DSH_DELEGATE_BASE_URL must be http or https');
+    }
+    if (parsed.username !== '' || parsed.password !== '') {
+      throw new McpError('MCP_CONFIG_INVALID', 'DSH_DELEGATE_BASE_URL must not contain credentials');
+    }
+    if (!isLoopbackHostname(parsed.hostname.toLowerCase())) {
+      throw new McpError(
+        'MCP_ENDPOINT_BIND_UNSUPPORTED',
+        'DSH_DELEGATE_BASE_URL must target a loopback host (127.0.0.1, localhost, or [::1]); non-loopback delegation endpoints are unsupported',
+      );
     }
     baseUrl = `${parsed.origin}${parsed.pathname.replace(/\/$/u, '')}`;
   }
@@ -163,9 +175,79 @@ export const ENDPOINT_RETRY_BUDGET_MS = 30_000;
  *   transport, for tests and for a caller that owns its own HTTP stack).
  * @returns {(route: string, payload: object, context?: { signal?: AbortSignal, retry?: boolean }) => Promise<object>} call function.
  */
+/** Routes whose side effects are not safe to replay blindly when a response is lost or malformed. */
+const NON_IDEMPOTENT_WRITE_ROUTES = new Set([
+  'submit',
+  'permission',
+  'question',
+  'review',
+  'resumeRun',
+  'runPrereview',
+  'runHostPrereview',
+  'reverify',
+  'plan',
+]);
+
+function isTlsFailureCode(code) {
+  if (typeof code !== 'string' || code === '') return false;
+  return code.startsWith('ERR_TLS_')
+    || code.startsWith('DEPTH_ZERO_')
+    || code.startsWith('SELF_SIGNED_')
+    || code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'
+    || code === 'CERT_HAS_EXPIRED'
+    || code === 'ERR_SSL_WRONG_VERSION_NUMBER'
+    || code === 'EPROTO';
+}
+
+function describeNonJsonStatus(status, route, endpointSource) {
+  if (status === 401) {
+    return {
+      message: 'the delegation endpoint answered HTTP 401 without JSON '
+        + '(the DSH listener rejected the execution route before TaskBridge ran; verify DSH TaskBridge >= 1.9.8 and DSH Desktop version match, '
+        + 'check active port or stale DSH processes, and reload the MCP client — do not paste DSH browser cookies)',
+      details: { httpStatus: 401, reason: 'execution-route-auth-rejected', endpointSource },
+    };
+  }
+  if (status === 403) {
+    return {
+      message: 'the delegation endpoint answered HTTP 403 without JSON '
+        + '(request origin, loopback peer, or caller identity was rejected by the listener; verify 127.0.0.1 loopback access and reload MCP — '
+        + 'this is not a model API key error)',
+      details: { httpStatus: 403, reason: 'listener-access-forbidden', endpointSource },
+    };
+  }
+  if (status === 503) {
+    return {
+      message: 'the delegation endpoint answered HTTP 503 without JSON '
+        + '(DSH authentication or host listener service is not ready yet; wait for DSH Desktop initialization to finish and retry — '
+        + 'this is not a model API key error)',
+      details: { httpStatus: 503, reason: 'listener-auth-unavailable', endpointSource },
+    };
+  }
+  if (NON_IDEMPOTENT_WRITE_ROUTES.has(route)) {
+    return {
+      message: `the delegation endpoint answered HTTP ${status} without JSON `
+        + '(write outcome is unconfirmed; inspect task state via delegate_result, delegate_status, or dsh-delegate-control status/reconcile '
+        + 'before retrying — do not replay blindly)',
+      details: {
+        httpStatus: status,
+        reason: 'non-json-response',
+        endpointSource,
+        outcomeConfirmed: false,
+        recoveryAction: 'inspect-or-reconcile-before-retry',
+      },
+    };
+  }
+  return {
+    message: `the delegation endpoint answered HTTP ${status} without JSON`,
+    details: { httpStatus: status, reason: 'non-json-response', endpointSource },
+  };
+}
+
 export function createExecutionClient(config, options = {}) {
   const sleep = options.sleep ?? ((ms) => new Promise((resolvePromise) => { setTimeout(resolvePromise, ms); }));
   const fetchImpl = typeof options.fetch === 'function' ? options.fetch : null;
+  const checkProcess = typeof options.isProcessRunning === 'function' ? options.isProcessRunning : isProcessRunning;
 
   /**
    * Perform one request, with the retry policy of its route.
@@ -192,7 +274,7 @@ export function createExecutionClient(config, options = {}) {
     let spent = 0;
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await attemptOnce(entry, payload, callerSignal, config);
+        return await attemptOnce(route, entry, payload, callerSignal, config);
       } catch (error) {
         const delay = delays[attempt];
         // A restart can remove the old key between discovery and its read.
@@ -218,14 +300,29 @@ export function createExecutionClient(config, options = {}) {
    * @param {object} configValue - client configuration.
    * @returns {Promise<object>} parsed `ok:true` body.
    */
-  async function attemptOnce(entry, payload, callerSignal, configValue) {
+  async function attemptOnce(route, entry, payload, callerSignal, configValue) {
     const method = entry.method;
     const path = `${EXECUTION_PREFIX}${entry.path}`;
-    const endpoint = configValue.baseUrl == null ? await readRuntimeEndpoint(configValue.discoveryFile) : null;
-    const baseUrl = configValue.baseUrl ?? endpoint.baseUrl;
-    const authorization = endpoint?.authenticated
-      ? await localAuthorization(configValue.discoveryFile, endpoint, configValue.hostType)
+    const usingOverride = typeof configValue.baseUrl === 'string' && configValue.baseUrl !== '';
+    const discovered = usingOverride
+      ? await matchingOverride(configValue)
+      : await readRuntimeEndpoint(configValue.discoveryFile);
+    const authorization = discovered?.authenticated
+      ? await localAuthorization(configValue.discoveryFile, discovered, configValue.hostType)
       : null;
+    // Resolve reviewer credentials against the same verified instance as
+    // the Bearer, including fixed URL overrides. Never forward to another port.
+    if (route === 'runReviewerReady' && authorization) {
+      const auth = await readReviewerAuth(join(dirname(configValue.discoveryFile), REVIEWER_AUTH_FILE));
+      if (auth?.instanceId !== discovered.instanceId) {
+        throw new McpError('MCP_HOST_AUTH_UNAVAILABLE', 'Reload the host reviewer for this TaskBridge instance.');
+      }
+      payload = { instanceId: auth.instanceId, registrationSecret: auth.registrationSecret, ...payload };
+    }
+    const baseUrl = usingOverride ? configValue.baseUrl : discovered.baseUrl;
+    const endpointSource = usingOverride ? 'env-override' : 'discovery';
+    const isHttps = typeof baseUrl === 'string' && baseUrl.toLowerCase().startsWith('https:');
+    const nonIdempotentWrite = NON_IDEMPOTENT_WRITE_ROUTES.has(route);
     const timeout = AbortSignal.timeout(configValue.timeoutMs);
     // `AbortSignal.any` is absent on a host that is older than the runtimes this
     // package supports; the timeout alone then applies, which is the behaviour
@@ -251,11 +348,68 @@ export function createExecutionClient(config, options = {}) {
       // Our own cancellation is reported as such, with no URL and no socket text:
       // the caller asked for this and knows which request it cancelled.
       if (callerSignal?.aborted === true) throw abortedError();
-      // The transport failure is reported without the URL: it may carry a port an
-      // operator considers private, and it never helps the caller.
+      const timedOut = timeout.aborted === true || error?.name === 'TimeoutError';
+      if (timedOut && route !== 'observe' && route !== 'observeRun') {
+        throw new McpError(
+          'MCP_REQUEST_TIMEOUT',
+          nonIdempotentWrite
+            ? 'the DSH delegation request timed out before a response was received '
+              + '(write outcome is unconfirmed; inspect task state via delegate_result, delegate_status, or dsh-delegate-control status/reconcile '
+              + 'before retrying — do not replay blindly)'
+            : 'the DSH delegation request timed out before a response was received',
+          {
+            details: {
+              reason: 'request-timeout',
+              endpointSource,
+              ...(nonIdempotentWrite
+                ? { outcomeConfirmed: false, recoveryAction: 'inspect-or-reconcile-before-retry' }
+                : {}),
+            },
+          },
+        );
+      }
+      const causeCode = typeof error?.cause?.code === 'string'
+        ? error.cause.code
+        : (typeof error?.code === 'string' ? error.code : null);
+      const pidAlive = discovered !== null ? checkProcess(discovered.processId) : null;
+      const staleDiscovery = pidAlive === false;
+      const tlsFailed = isHttps || isTlsFailureCode(causeCode);
+      let reason = 'transport-unreachable';
+      let hint = '';
+      if (tlsFailed) {
+        reason = 'https-or-tls-failure';
+        hint = ': HTTPS/TLS connection failed; local auto-discovery supports plain loopback HTTP on 127.0.0.1 only, '
+          + 'and TLS certificate verification is never bypassed';
+      } else if (staleDiscovery) {
+        reason = 'stale-discovery-endpoint';
+        hint = ': the discovered DSH process is no longer running (stale runtime-endpoint.json); '
+          + 'start or restart DSH Desktop so it publishes its active loopback endpoint';
+      } else if (usingOverride && causeCode === 'ECONNREFUSED') {
+        reason = 'fixed-url-unreachable';
+        hint = ': fixed DSH_DELEGATE_BASE_URL refused connection (DSH may have restarted onto a new port or exited); '
+          + 'unset DSH_DELEGATE_BASE_URL to use live discovery or verify DSH Desktop is running';
+      } else if (causeCode === 'ECONNREFUSED') {
+        reason = 'connection-refused';
+        hint = ': loopback connection refused; verify DSH Desktop is running with TaskBridge loaded on 127.0.0.1';
+      }
+      const unconfirmedWrite = nonIdempotentWrite && !staleDiscovery && causeCode !== 'ECONNREFUSED';
+      if (unconfirmedWrite) {
+        hint += ' — write outcome is unconfirmed; inspect task state or reconcile before retrying (do not replay blindly)';
+      }
+      // The transport failure is reported without the URL or port: it may carry a port an
+      // operator considers private, and credentials or request payloads are never echoed.
       throw new McpError(
         'MCP_HARNESS_UNREACHABLE',
-        `the DSH delegation endpoint could not be reached (${error?.name ?? 'transport error'})`,
+        `the DSH delegation endpoint could not be reached (${error?.name ?? 'transport error'})${hint}`,
+        {
+          details: {
+            reason,
+            endpointSource,
+            ...(unconfirmedWrite
+              ? { outcomeConfirmed: false, recoveryAction: 'inspect-or-reconcile-before-retry' }
+              : {}),
+          },
+        },
       );
     }
     let body = null;
@@ -265,8 +419,9 @@ export function createExecutionClient(config, options = {}) {
       if (callerSignal?.aborted === true) throw abortedError();
       body = null;
     }
-    if (body === null || typeof body !== 'object') {
-      throw new McpError('MCP_HARNESS_MALFORMED', `the delegation endpoint answered HTTP ${response.status} without JSON`);
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+      const diagnosis = describeNonJsonStatus(response.status, route, endpointSource);
+      throw new McpError('MCP_HARNESS_MALFORMED', diagnosis.message, { details: diagnosis.details });
     }
     if (response.ok !== true || body.ok !== true) {
       const failure = typeof body.error === 'object' && body.error !== null ? body.error : {};
@@ -341,4 +496,11 @@ async function main() {
 // a stdio loop or touch process.exitCode.
 if (process.argv[1] !== undefined && fileURLToPath(import.meta.url) === process.argv[1]) {
   await main();
+}
+
+// Only an exact match with the private instance may receive its host secret.
+async function matchingOverride(config) {
+  if (!config.discoveryFile || !/^http:\/\/127\.0\.0\.1:\d+$/.test(config.baseUrl)) return null;
+  const endpoint = await readRuntimeEndpoint(config.discoveryFile).catch(() => null);
+  return endpoint?.authenticated && endpoint.baseUrl === config.baseUrl ? endpoint : null;
 }

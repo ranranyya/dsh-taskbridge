@@ -83,9 +83,10 @@ const LEADING_TEMP_KEY_PATTERN = new RegExp(
 const PATH_KEY_SEGMENT = 'masks-user-profile-segment';
 
 /**
- * Exact names of model usage counters. These keys contain the substring `token`,
- * so the secret-key pattern alone would mask every prompt/completion count and
- * publish nothing about what a run actually consumed.
+ * Exact names of model usage counters and output token budgets. These keys
+ * contain the substring `token`, so the secret-key pattern alone would mask
+ * every prompt/completion count or output budget and publish nothing about
+ * what a run requested or actually consumed.
  *
  * The exemption is deliberately an allow-list of exact names, not a `*Tokens`
  * suffix rule: a suffix rule would exempt `refreshTokens` and every future
@@ -101,6 +102,9 @@ const USAGE_COUNTER_KEYS = new Set([
   'cacheTokens',
   'cacheReadTokens',
   'cacheWriteTokens',
+  'maxTokens',
+  'requestedMaxTokens',
+  'effectiveMaxTokens',
   'input_tokens',
   'output_tokens',
   'total_tokens',
@@ -108,6 +112,7 @@ const USAGE_COUNTER_KEYS = new Set([
   'cache_tokens',
   'cache_read_tokens',
   'cache_write_tokens',
+  'max_tokens',
 ]);
 
 /**

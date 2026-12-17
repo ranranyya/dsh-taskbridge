@@ -5,7 +5,7 @@
 <h1 align="center">DSH TaskBridge</h1>
 
 <p align="center">
-  <strong>Let Codex and Antigravity focus on architecture planning and final review while <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> implements and tests changes in the selected workspace.</strong>
+  <strong>Let Codex, Antigravity and Claude Code focus on architecture planning and final review while <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> implements and tests changes in the selected workspace.</strong>
 </p>
 
 <p align="center">
@@ -41,13 +41,17 @@ Stay inside **Codex** or **Antigravity** to inspect repositories, define module 
 - **Workspace choice** — use isolated slots and review before merging, or serialize edits directly in your checkout.
 - **Silent zero-polling waits, verified deliveries & multi-stage runs:** Wait up to 60 minutes per call without polling loops, inspect concise delivery summaries with exact test commands and candidate snapshots, run `start-run` multi-stage pipelines, and approve sensitive calls one at a time.
 
-> **Current Release `1.9.7`:** Stability patch for `1.9.6` — aligns the client provider-ID precheck with the host's `1–160` char `PROVIDER_ID_PATTERN` (fixing short or symbol native DSH provider IDs such as `ao` failing to save), adds a top-of-page unsaved-draft alert and stale-provider badges, automatically unregisters empty `TaskBridge · ` sidebar workspace groups when archiving dispatched sessions or sweeping residuals (strictly fail-closed, never touching disk files or user workspaces), fixes `__file__` resolution in the Antigravity benchmark workflow sandbox, and registers published `1.9.6` template digests for seamless upgrades. See [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md) and [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md).
+> **Current Release `1.9.8`:** DSH `0.3.x` compatibility release (retaining `1.9.x` shared workspace & existing user configuration) — restores `/dsh-delegate/x/*` local execution under DSH `0.3.x` default route auth (`auth: 'anonymous'`, thanks to [@QiLechan](https://github.com/QiLechan) in [PR #2](https://github.com/ranranyya/dsh-taskbridge/pull/2)) while preserving all loopback/origin/switch/ownership fences and authenticated `/api/dsh-delegate/*` management routes, adds consistent transport diagnostics (`401`/`403`/`503`, HTTPS, stale PID, non-loopback, unconfirmed writes), guards against overlapping DSH native auto-resume and reverse-imported self-MCP recursion, fixes native Workspace `follow()` `baseline.value` parsing, ownership-verified empty-group cleanup, honest partial archive receipts with retryability, archived/`blocked` session handling, `outputBudget` provenance, and registers published `1.9.7` template digests for seamless upgrades. See [1.9.8 Release Notes (ZH)](docs/releases/1.9.8.zh.md) and [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md).
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.en.svg" width="100%" alt="DSH TaskBridge four-layer architecture: host adapters, shared dispatch core, bounded MCP protocol, and DSH execution and verification in isolated slots or a shared workspace" />
 </p>
 
 ---
+
+## Local candidate 2.0.0-test5
+
+Install the local tarball through DSH Desktop and reload the host MCP connection. Restart stale clients reporting `MCP_ENDPOINT_INVALID`. Each integration uses its own credential on a private loopback port. Confirm the exact linked checkout before submitting. Reconcile an uncertain write by task ID before retrying. See [upgrade notes](docs/taskbridge-upgrade.md) and [acceptance](docs/ACCEPTANCE.md). Published downloads and historical benchmarks below refer to their original releases.
 
 ## Quick Start
 
@@ -59,7 +63,7 @@ Open **Plugins → Add plugin** in DSH, enter the package name, and enable it:
 dsh-taskbridge
 ```
 
-> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-1.9.7.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
+> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-1.9.8.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
 
 ### 2. Pick Your Worker Model & Permissions
 
@@ -222,7 +226,7 @@ Edit tiny single-file tweaks directly in the host. Delegate multi-file features,
 ## Documentation & Feedback
 
 - [Contributing & Developer Guide (ZH)](CONTRIBUTING.md) · [Cross-Host 7-Task Benchmark Guide (ZH)](benchmarks/README.md) · [Why 1.9.6 Retired Worktree Isolation & Sandbox Notes (ZH)](docs/worktree-and-sandbox.md)
-- [简体中文完整文档](README.zh-CN.md) · [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md) · [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](docs/releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](docs/releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](docs/releases/1.9.0.zh.md)
+- [简体中文完整文档](README.zh-CN.md) · [1.9.8 Release Notes (ZH)](docs/releases/1.9.8.zh.md) · [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md) · [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](docs/releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](docs/releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](docs/releases/1.9.0.zh.md)
 - [Worker permissions](docs/worker-permissions.md) · [Codex integration](docs/codex-integration.md) · [Antigravity integration](docs/antigravity-integration.md) · [Claude Code integration](docs/claude-code.md) · [Silent waiting](docs/silent-wait.md)
 - [Workspace contract](docs/workspace-contract.md) · [Conversation placement](docs/conversation-placement.md) · [Runtime compatibility](docs/runtime-compatibility.md) · [Plugin market](docs/plugin-market.md) · [Legacy migration](docs/taskbridge-upgrade.md)
 
@@ -249,18 +253,18 @@ Report issues or suggestions on [GitHub Issues](https://github.com/ranranyya/dsh
 
 DSH installs plugins as profile bundles (`$DSH_HOME/profiles/<name>`). Do not mix Desktop and CLI profile management:
 
-1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-1.9.7.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
+1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-1.9.8.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
 2. **CLI Web Profile (Non-Desktop only):**
 
 ```bash
 # Install into a CLI profile (e.g., web)
-dsh plugin --profile web add ./dsh-taskbridge-1.9.7.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-1.9.8.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # Launch DSH
 dsh --profile web
 ```
 
-> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.7.tgz`) with a temporary `DSH_HOME`.
+> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.8.tgz`) with a temporary `DSH_HOME`.
 
 ### 3. Settings & Local Switch
 
@@ -307,7 +311,7 @@ Before delivering a prompt, TaskBridge applies native DSH session permissions an
 
 ```bash
 # Upgrade or roll back on a CLI web profile
-dsh plugin --profile web add ./dsh-taskbridge-1.9.7.tgz
+dsh plugin --profile web add ./dsh-taskbridge-1.9.8.tgz
 dsh plugin --profile web remove dsh-taskbridge
 
 # Repository development & verification

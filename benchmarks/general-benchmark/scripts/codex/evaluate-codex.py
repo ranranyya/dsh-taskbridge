@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from run_state import snapshot
+from run_state import confirmed_delivery, snapshot
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 BENCH_ROOT = SCRIPTS_DIR.parent
@@ -106,13 +106,11 @@ def evaluate(run_dir, case, mode='plugin', slug=None):
         source_sync = reply.get('sourceSync')
         if tool == 'delegate_review' and isinstance(source_sync, dict):
             call['sourceSync'] = {key: source_sync[key] for key in SOURCE_SYNC_KEYS if key in source_sync}
-            if source_sync.get('applied') is True:
-                synced.append(task_id or 'unknown')
         calls.append(call)
         if task_id:
             task = tasks.setdefault(task_id, {'taskId': task_id})
             observed = {**receipt, **job}
-            task.update({key: observed[key] for key in ('state', 'sourcePath', 'executionWorkspacePath', 'isolation', 'title') if observed.get(key) is not None})
+            task.update({key: observed[key] for key in ('state', 'sourcePath', 'executionWorkspacePath', 'isolation', 'connectionId', 'title') if observed.get(key) is not None})
             worker = (job.get('effective') or {}).get('worker')
             if worker:
                 task['worker'] = {key: worker[key] for key in ('providerId', 'model', 'reasoningEffort') if key in worker}
@@ -122,9 +120,15 @@ def evaluate(run_dir, case, mode='plugin', slug=None):
             if execution.get('sessionId'):
                 task['workerSessionId'] = execution['sessionId']
             review = reply.get('reviewPersistence') or job.get('reviewPersistence')
-            if tool == 'delegate_review' and review and review.get('durable'):
+            if tool == 'delegate_review' and review:
+                kind = confirmed_delivery(task, reply)
+                if kind in ('promoted', 'legacy-sync'):
+                    synced.append(task_id)
+                if kind == 'promoted':
+                    call['promotion'] = {'applied': True}
                 call['review'] = {key: review.get(key) for key in ('state', 'decision', 'accepted', 'durable')}
-                (accepted if review.get('accepted') else revisions).append(task_id)
+                (accepted if kind else revisions).append(task_id)
+                task['confirmed'] = bool(kind)
             if 'sourceSync' in call:
                 task['sourceSync'] = call['sourceSync']
 
@@ -134,20 +138,17 @@ def evaluate(run_dir, case, mode='plugin', slug=None):
         if not verified_delivery:
             raise ValueError(f'{case} has no confirmed delivery')
         delivery = Path(verified_delivery['path']).resolve(strict=True)
+        if mode == 'plugin' and case not in ('G1', 'G2'):
+            task = tasks.get(verified_delivery.get('review')) or {}
+            if (not task.get('confirmed') or delivery != source
+                    or Path(task['sourcePath']).resolve() != source):
+                raise ValueError(f'{case} has no durable SOURCE delivery')
         if verified_delivery.get('snapshot') and snapshot(delivery) != verified_delivery['snapshot']:
             raise ValueError(f'{case} delivery has drifted after the run finished')
-    elif mode == 'plugin' and case in ('S1', 'M1', 'M2', 'L1') and not synced:
-        candidates = {}
-        for task_id, task in tasks.items():
-            location = task.get('executionWorkspacePath')
-            if task.get('sourcePath') and Path(task['sourcePath']).resolve() == source and location and Path(location).is_dir():
-                candidates[task_id] = Path(location).resolve()
-        final = (evidence / 'final.txt').read_text(encoding='utf-8', errors='replace').casefold().replace('\\', '/')
-        confirmed = [candidates[task_id] for task_id in accepted if task_id in candidates]
-        mentioned = [path for path in confirmed if path.as_posix().casefold() in final]
-        ordered = mentioned or confirmed or list(candidates.values())
-        if ordered:
-            delivery = ordered[-1]
+    elif mode == 'plugin' and case not in ('G1', 'G2'):
+        final = tasks.get(accepted[-1]) if accepted else None
+        if not final or not final.get('confirmed') or Path(final['sourcePath']).resolve() != source:
+            raise ValueError(f'{case} has no confirmed source delivery')
 
     trace = {
         'mode': mode,

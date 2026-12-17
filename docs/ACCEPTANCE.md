@@ -17,7 +17,7 @@ Automated coverage lives in `tests/*.test.js` (`npm test`), `npm run check:integ
 - **Verification gates, candidate digests & `start-run` pipelines (`tests/delivery-snapshot.test.js`, `tests/engine.test.js`):**
   `verificationPlan` checks bind to exact candidate content digests, filter OS Temp scratch probes, detect piped exit-code masking, and prevent stage handoff or final acceptance when files drift after tests ran. Inspect the persisted review decision separately from `awaiting-host-review`. The final candidate must pass the original checks after every managed conflict continuation.
 - **Host integration layering & installer ownership (`tests/integrations-layering.test.js`, `tests/codex-integration.test.js`, `tests/antigravity-integration.test.js`):**
-  Generated files under `integrations/targets/{codex,antigravity}/` match `integrations/core/` + `integrations/adapters/` byte-for-byte. Installers never write `DeepSeek Harness.exe` as an MCP command, never overwrite user-edited files, and never carry temporary `test` / `preview` template hashes in source.
+  Generated files under `integrations/targets/{codex,antigravity,claude-code}/` match `integrations/core/` + `integrations/adapters/` byte-for-byte. Installers never write `DeepSeek Harness.exe` as an MCP command, never overwrite user-edited files, and never carry temporary `test` / `preview` template hashes in source.
 - **Secret & package hygiene (`tests/credentials.test.js`, `tests/config.test.js`, `tests/package.test.js`):**
   No credentials, tokens, `node_modules`, test files, scratch probes, or machine-local user paths (`C:\Users\...`) appear in responses, logs, job history, or `npm pack --dry-run` outputs.
 
@@ -25,7 +25,7 @@ Automated coverage lives in `tests/*.test.js` (`npm test`), `npm run check:integ
 
 Use a disposable Git repository with one commit. Record each host and build, package SHA-256, task IDs, preflight result, check outputs, final receipt and remaining changes. Record an unavailable host as pending. A local test harness or MCP handshake alone cannot certify a live session.
 
-| Scenario | Expected result on Codex and Antigravity |
+| Scenario | Expected result on Codex, Antigravity and Claude Code |
 |---|---|
 | Isolated task with unrelated uncommitted edits | Preflight permits a supported root. Verify that task execution leaves the source and index unchanged. Inspect the sealed diff by ID after slot reuse. |
 | Acceptance after a non-overlapping save | Preserve the save. Confirm the merged content, durable receipt and unchanged index. |

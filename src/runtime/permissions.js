@@ -975,7 +975,7 @@ export class PermissionBridge {
     }
     if (typeof next === 'function' && this.nativeReadApproval() && this.reverifyOperation(pending) === null) {
       const target = nativeReadTarget(this.workspacePath, pending);
-      if (target !== null) return await this.askNative(pending, target, next, signal);
+      if (target !== null) return await this.askNative(pending, target, next, signal, request);
     }
     let localOutcome = this.tryLocalPolicyResolution(pending, signal);
     if (localOutcome instanceof Promise) {
@@ -994,7 +994,14 @@ export class PermissionBridge {
     return await this.waitForDecision(pending, signal);
   }
 
-  async askNative(pending, target, next, signal) {
+  async askNative(pending, target, next, signal, request) {
+    // The waterfall forwards the same request to next(). Forward a child
+    // signal only when the request allows it. Never abort the entire agent.
+    const child = new AbortController();
+    const descriptor = Object.getOwnPropertyDescriptor(request, 'signal');
+    const forward = (descriptor ? descriptor.writable === true : Object.isExtensible(request))
+      && (!signal || signal instanceof AbortSignal);
+    if (forward) request.signal = signal ? AbortSignal.any([signal, child.signal]) : child.signal;
     // Keep a single answerer. A native denial, timeout or shutdown is final.
     this.resolvingLocalPolicy = true;
     let timer;
@@ -1018,6 +1025,11 @@ export class PermissionBridge {
       return outcome;
     } finally {
       clearTimeout(timer);
+      if (forward) {
+        child.abort();
+        if (descriptor && Object.getOwnPropertyDescriptor(request, 'signal')?.writable) request.signal = signal;
+        else if (!descriptor && Object.getOwnPropertyDescriptor(request, 'signal')?.configurable) delete request.signal;
+      }
       signal?.removeEventListener('abort', cancel);
       this.cancelNative = null;
       this.resolvingLocalPolicy = false;

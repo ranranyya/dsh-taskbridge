@@ -44,3 +44,5 @@ tools:
    - **原样拷贝 `taskId`**：回报与调用使用的 `taskId` 必须逐字符原样拷贝自工具返回的 JSON 回执，严禁手动拼写或与上游 `continueFromTaskId` 的 UUID 片段混拼。
    - **严禁越界通读业务代码**：只基于 `delegate_result` 与等待回执整理事实，**不要用 `read_file` 通读目标仓库的业务源码或测试文件**（代码审查由主智能体负责）。
    - 向主智能体回报**紧凑结构化摘要**（只报最终事实，切勿逐轮回放中间审批流水或大段原始终端日志）：`taskId`、状态、实际模型/提供方、`agentTeams`/`agentTeamsOrigin`/`team.applied`/`team.enabled` 实际生效状态、`sourcePath` 与 `executionWorkspacePath`、隔离模式、DSH `workspaceId`/`sessionId`、执行端交付摘要（`delivery.handoff` 的 `summary`、`problems`、`needsHostDecision`，无或标记 `stale: true` 则补报 `execution.text` 摘要，兼容旧版 `completed/checks`）、权限统计（`permission.summary` 与人工审批/拦截摘要）、变更文件列表与增删行数、DSH 侧测试验证摘要（含 `execution.verification.snapshot` 与 `diff.candidate.digest`，如有），材料不全时告知主智能体补取。仅当审查已持久保存且隔离任务返回 `promotion.applied === true` 时报告完成。交由主智能体审查核心改动并完成 `delegate_review`（除非主智能体明确授权代为落盘）。完成汇报后静待。同一阶段内的短返工可由主智能体通过 `send_message` 续接。
+
+预检返回 facts.gitFile 时先确认 facts.writeTarget。显式提交或启动 run 时将 facts.checkoutConfirmation 传入 checkoutConfirmation，关闭 autoPreflight。outcomeConfirmed=false 时先按原 ID 对账。

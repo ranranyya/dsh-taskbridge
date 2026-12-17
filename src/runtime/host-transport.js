@@ -14,6 +14,10 @@ const hosts = new Map([
   ['claude-code', { connectionId: 'local-mcp:claude-code', label: 'Claude Code' }],
 ]);
 
+export function localHostOwner(host = 'codex') {
+  return hosts.get(host)?.connectionId ?? null;
+}
+
 // Protect an empty new directory BEFORE writing any credential. Never change
 // the user's existing data directory or the ACL of another activation.
 async function privateDirectory(path) {

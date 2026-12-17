@@ -337,15 +337,35 @@ export function describeCleanupOutcome(outcome) {
       + 'DSH 会话、工作区与源文件均未删除。';
   }
   const archivedCount = Array.isArray(cleaned?.archivedSessionIds) ? cleaned.archivedSessionIds.length : 0;
+  const alreadyArchivedCount = Array.isArray(cleaned?.alreadyArchivedSessionIds) ? cleaned.alreadyArchivedSessionIds.length : 0;
+  const missingCount = Array.isArray(cleaned?.missingSessionIds) ? cleaned.missingSessionIds.length : 0;
+  const failedCount = Array.isArray(cleaned?.failedArchiveSessions) ? cleaned.failedArchiveSessions.length : 0;
+  const pendingCount = Array.isArray(cleaned?.pendingArchiveSessionIds) ? cleaned.pendingArchiveSessionIds.length : 0;
   const workspaceCount = Array.isArray(cleaned?.removedWorkspaceIds) ? cleaned.removedWorkspaceIds.length : 0;
   const planCount = Array.isArray(cleaned?.removedPlanNodeIds) ? cleaned.removedPlanNodeIds.length : 0;
   const extras = [];
   if (archivedCount > 0) extras.push(`归档 ${archivedCount} 个派工对话`);
+  if (alreadyArchivedCount > 0) extras.push(`${alreadyArchivedCount} 个派工对话此前已归档`);
+  if (missingCount > 0) extras.push(`${missingCount} 个派工对话已不存在`);
   if (workspaceCount > 0) extras.push(`移除 ${workspaceCount} 个已清空的派工工作区分组`);
   if (planCount > 0) extras.push(`清理 ${planCount} 个空规划节点`);
-  const linkedClause = extras.length > 0
-    ? `同步${extras.join('、')}；`
-    : '无额外需归档的派工对话或空规划节点；';
+  const retryNotes = [];
+  if (failedCount > 0) {
+    retryNotes.push(`${failedCount} 个派工对话暂未归档（可能仍在运行或归档失败，已保留映射供通过「清理残留对话」重试）`);
+  }
+  if (pendingCount > 0) {
+    retryNotes.push(`${pendingCount} 个派工对话待客户端同步归档（已保留映射供重试）`);
+  }
+  let linkedClause = '';
+  if (extras.length > 0 && retryNotes.length > 0) {
+    linkedClause = `同步${extras.join('、')}；另有 ${retryNotes.join('、')}；`;
+  } else if (extras.length > 0) {
+    linkedClause = `同步${extras.join('、')}；`;
+  } else if (retryNotes.length > 0) {
+    linkedClause = `${retryNotes.join('、')}；`;
+  } else {
+    linkedClause = '无额外需归档的派工对话或空规划节点；';
+  }
   return `已永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录与审查意见；`
     + `${linkedClause}主项目源文件与共享工作区均未删除。`;
 }
@@ -359,16 +379,33 @@ export function describeOrphanCleanupOutcome(outcome) {
   if (outcome === null || typeof outcome !== 'object') return '';
   const cleaned = outcome.cleaned ?? {};
   const archivedCount = Array.isArray(cleaned.archivedSessionIds) ? cleaned.archivedSessionIds.length : 0;
+  const alreadyArchivedCount = Array.isArray(cleaned.alreadyArchivedSessionIds) ? cleaned.alreadyArchivedSessionIds.length : 0;
+  const missingCount = Array.isArray(cleaned.missingSessionIds) ? cleaned.missingSessionIds.length : 0;
+  const failedCount = Array.isArray(cleaned.failedArchiveSessions) ? cleaned.failedArchiveSessions.length : 0;
+  const pendingCount = Array.isArray(cleaned.pendingArchiveSessionIds) ? cleaned.pendingArchiveSessionIds.length : 0;
   const workspaceCount = Array.isArray(cleaned.removedWorkspaceIds) ? cleaned.removedWorkspaceIds.length : 0;
   const forgottenCount = Number.isFinite(outcome.orphanSessionsForgotten) ? outcome.orphanSessionsForgotten : 0;
-  if (archivedCount === 0 && forgottenCount === 0 && workspaceCount === 0) {
+  const hasDone = archivedCount > 0 || alreadyArchivedCount > 0 || missingCount > 0 || forgottenCount > 0 || workspaceCount > 0;
+  if (!hasDone && failedCount === 0 && pendingCount === 0) {
     return '未发现已删记录的残留派工对话；主项目源文件与共享工作区均未改动。';
+  }
+  if (!hasDone && (failedCount > 0 || pendingCount > 0)) {
+    const retryParts = [];
+    if (failedCount > 0) retryParts.push(`${failedCount} 个派工对话暂未归档（可能仍在运行，已保留映射供稍后重试）`);
+    if (pendingCount > 0) retryParts.push(`${pendingCount} 个派工对话待客户端归档（已保留映射供重试）`);
+    return `残留清理暂未完成：${retryParts.join('、')}；主项目源文件与共享工作区均未改动。`;
   }
   const parts = [];
   if (archivedCount > 0) parts.push(`归档 ${archivedCount} 个已删记录的派工对话`);
-  else if (forgottenCount > 0) parts.push(`清理 ${forgottenCount} 条残留会话映射`);
+  if (alreadyArchivedCount > 0) parts.push(`${alreadyArchivedCount} 个派工对话此前已归档`);
+  if (missingCount > 0) parts.push(`清理 ${missingCount} 个已不存在的对话映射`);
+  if (parts.length === 0 && forgottenCount > 0) parts.push(`清理 ${forgottenCount} 条残留会话映射`);
   if (workspaceCount > 0) parts.push(`移除 ${workspaceCount} 个已清空的派工工作区分组`);
-  return `已完成残留清理：${parts.join('、')}；主项目源文件与共享工作区均未删除。`;
+  const retryTail = [];
+  if (failedCount > 0) retryTail.push(`另有 ${failedCount} 个对话暂未归档（已保留映射供稍后重试）`);
+  if (pendingCount > 0) retryTail.push(`另有 ${pendingCount} 个对话待客户端归档（已保留映射供重试）`);
+  const suffix = retryTail.length > 0 ? `；${retryTail.join('、')}` : '';
+  return `已完成残留清理：${parts.join('、')}${suffix}；主项目源文件与共享工作区均未删除。`;
 }
 
 /**

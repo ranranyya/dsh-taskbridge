@@ -207,17 +207,20 @@ export function detectDeliveryReceipt(commanderPath, brainDir = null, expectedSo
       if (typeof task?.taskId === 'string') {
         const previous = tasks.get(task.taskId) ?? {};
         tasks.set(task.taskId, {
+          isolation: task.isolation ?? previous.isolation,
+          connectionId: task.connectionId ?? previous.connectionId,
           sourcePath: task.sourcePath ?? previous.sourcePath,
           executionPath: task.executionWorkspacePath ?? previous.executionPath,
           candidate: task.diff?.candidate?.digest ?? previous.candidate,
         });
       }
-      const review = reply.reviewPersistence;
+      const review = reply.reviewPersistence ?? task?.reviewPersistence;
       const taskId = reply.taskId ?? task?.taskId;
-      if (typeof taskId === 'string' && review?.durable === true && review.state === 'saved') {
+      if (typeof taskId === 'string' && review) {
         const at = review.confirmedAt ?? Date.parse(row.created_at ?? row.timestamp ?? '');
         reviews.push({ taskId, at: Number.isFinite(at) ? at : 0,
-          accepted: review.accepted === true, sourceSynced: reply.sourceSync?.applied === true });
+          accepted: review.accepted === true && review.durable === true && review.state === 'saved',
+          promotion: reply.promotion ?? task?.promotion, legacy: reply.sourceSync });
       }
     }
   }
@@ -231,9 +234,16 @@ export function detectDeliveryReceipt(commanderPath, brainDir = null, expectedSo
   });
   if (!review?.accepted) return null;
   const task = tasks.get(review.taskId);
-  const path = review.sourceSynced ? task?.sourcePath : task?.executionPath;
+  if (!task?.sourcePath) return null;
+  if (task.connectionId && task.connectionId !== (brainDir ? 'local-mcp:antigravity' : 'local-mcp')) return null;
+  const legacy = !review.promotion && !['isolated', 'shared'].includes(task.isolation) && review.legacy;
+  const promoted = review.promotion?.applied === true;
+  const shared = task.executionPath && resolve(task.sourcePath) === resolve(task.executionPath);
+  if (!legacy && (task.isolation === 'isolated' || review.promotion ? !promoted : !shared)) return null;
+  if (task.isolation === 'shared' && (!shared || review.promotion)) return null;
+  const path = legacy && !legacy.applied ? task.executionPath : task.sourcePath;
   if (typeof path !== 'string' || !isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) return null;
-  return { taskId: review.taskId, path: resolve(path), sourceSynced: review.sourceSynced,
+  return { taskId: review.taskId, path: resolve(path), sourceSynced: promoted || legacy?.applied === true,
     ...(/^[a-f0-9]{64}$/u.test(task.candidate ?? '') ? { candidate: task.candidate } : {}) };
 }
 

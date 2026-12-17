@@ -38,8 +38,37 @@ test('every known counter spelling is published as a number', () => {
     cache_tokens: 12,
     cache_read_tokens: 13,
     cache_write_tokens: 14,
+    maxTokens: 32768,
+    requestedMaxTokens: 32768,
+    effectiveMaxTokens: 8192,
+    max_tokens: 16384,
   };
   assert.deepEqual(redactDeep(counters), counters);
+});
+
+test('execution outputBudget numeric limits survive redactDeep while string secrets under those names stay masked', () => {
+  const redacted = redactDeep({
+    execution: {
+      maxTokens: 32768,
+      outputBudget: {
+        requestedMaxTokens: 32768,
+        effectiveMaxTokens: 8192,
+        confirmed: true,
+        source: 'provider-default',
+      },
+    },
+    leaked: {
+      maxTokens: 'sk-abcdefghijklmnopqrstuvwx',
+      requestedMaxTokens: 'secret-string',
+      effectiveMaxTokens: { raw: 8192 },
+    },
+  });
+  assert.equal(redacted.execution.maxTokens, 32768);
+  assert.equal(redacted.execution.outputBudget.requestedMaxTokens, 32768);
+  assert.equal(redacted.execution.outputBudget.effectiveMaxTokens, 8192);
+  assert.equal(redacted.leaked.maxTokens, MASK);
+  assert.equal(redacted.leaked.requestedMaxTokens, MASK);
+  assert.equal(redacted.leaked.effectiveMaxTokens, MASK);
 });
 
 test('a zero counter survives, including nested inside an execution record', () => {

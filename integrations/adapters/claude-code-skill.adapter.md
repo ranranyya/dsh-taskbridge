@@ -37,3 +37,5 @@ If unavailable, report the integration error and stop. No nested agents.
 {{CORE:05-managed-run-prereview:rules}}
 
 {{CORE:03-dispatch-state-machine:codex-single-writer}}
+
+When preflight reports facts.gitFile, confirm facts.writeTarget with the operator. Use facts.checkoutConfirmation as checkoutConfirmation in explicit submit or run, with autoPreflight off. On outcomeConfirmed=false reconcile by ID before retrying.

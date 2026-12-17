@@ -241,6 +241,7 @@ async function submitTask({ req, res, connection, deps }) {
     ...(body.parentNodeId === undefined ? {} : { parentNodeId: body.parentNodeId }),
   };
   const executionFields = {
+    ...(body.checkoutConfirmation === undefined ? {} : { checkoutConfirmation: body.checkoutConfirmation }),
     ...(body.requestId === undefined ? {} : { requestId: body.requestId }),
     ...(body.runId === undefined ? {} : { runId: body.runId }),
     ...(body.verificationPlan === undefined ? {} : { verificationPlan: body.verificationPlan }),
@@ -900,13 +901,13 @@ function createAbandonment(req, res) {
  * @param {object} context - `req`, `res`, `deps`.
  * @returns {Promise<void>} resolves after the answer is sent.
  */
-async function preflight({ req, res, deps }) {
+async function preflight({ req, res, deps, connection }) {
   const body = await readJsonBody(req);
   if (typeof body.workspacePath !== 'string' || body.workspacePath.trim() === '') {
     throw new HttpError(400, 'WORKSPACE_PATH_REQUIRED', 'workspacePath is required');
   }
   const result = await preflightWorkspace({ runGit: deps.runGit, settings: deps.settings }, {
-    workspacePath: body.workspacePath,
+    workspacePath: body.workspacePath, connectionId: connection.connectionId,
   });
   sendJson(res, 200, result);
 }

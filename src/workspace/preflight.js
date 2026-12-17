@@ -18,8 +18,9 @@
 //   clean                                             → shared (PREFLIGHT_CLEAN_REPOSITORY)
 //   dirty                                             → shared (PREFLIGHT_DIRTY_REPOSITORY, facts reported)
 
-import { lstat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { AUDIT_CODES, AUDIT_LIMITS, createGitRunner, probeRepository, readStatus } from './audit.js';
 import { LOCK_CODES, WorkspaceError, resolveWorkspacePath } from './locks.js';
 import { probeSourceRepoSupport } from './placement/store.js';
@@ -28,9 +29,26 @@ import { resolveWorkerIsolation } from '../config/settings.js';
 /** The preflight decisions this module can recommend (Spec §4.3 K3). */
 export const PREFLIGHT_ISOLATIONS = Object.freeze(['isolated', 'shared', 'block']);
 
-/** Combined preflight can dispatch clean `shared` or any ready `isolated` checkout (including dirty). */
+// Bind an explicit confirmation to the host and the actual linked checkout.
+// Ordinary repositories have no extra confirmation round trip.
+export async function checkoutConfirmation(root, owner) {
+  const file = join(root, '.git');
+  const meta = await lstat(file, { bigint: true }).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  if (!meta?.isFile()) return null;
+  if (meta.size > 65536n) throw new Error('Invalid Git link');
+  const contents = await readFile(file, 'utf8');
+  const target = await realpath(resolve(root, contents.replace(/^gitdir: /, '').trimEnd()));
+  const dir = await stat(target, { bigint: true });
+  if (!dir.isDirectory()) throw new Error('Invalid Git directory');
+  return createHash('sha256').update(JSON.stringify([owner, await realpath(root), target, contents,
+    String(meta.ino), String(meta.mtimeNs), String(dir.dev), String(dir.ino)])).digest('hex');
+}
+
 export function canAutoSubmit(preflight) {
-  if (preflight?.ok !== true) return false;
+  if (preflight?.ok !== true || preflight.facts?.gitFile === true) return false;
   if (preflight.isolation === 'isolated') return true;
   return preflight.isolation === 'shared'
     && preflight.reason === PREFLIGHT_REASONS.cleanRepository;
@@ -307,8 +325,9 @@ export async function preflightWorkspace(deps = {}, request = {}) {
   // user's intended destination from its common Git directory.
   if ((await lstat(join(workspacePath, '.git')).catch(() => null))?.isFile()) {
     result.facts.gitFile = true;
+    result.facts.checkoutConfirmation = await checkoutConfirmation(workspacePath, request.connectionId);
     result.facts.writeTarget = workspacePath;
-    result.guidance = 'Linked checkout: confirm the exact SOURCE before dispatch. ' + result.guidance;
+    result.guidance = 'Linked checkout: confirm the exact SOURCE and submit with checkoutConfirmation and autoPreflight disabled. ' + result.guidance;
   }
   return result;
 }

@@ -11,7 +11,7 @@ import sys
 import time
 from uuid import uuid4
 
-from run_state import load, native_usage, request_pause, resumable_attempt, save, snapshot, subtract_usage
+from run_state import confirmed_delivery, load, native_usage, request_pause, resumable_attempt, save, snapshot, subtract_usage
 from process_scope import cli_process
 from windows_verification import FIXTURES, prepare_fixture
 
@@ -111,17 +111,18 @@ def parse_events_stream(raw_bytes, expected_source=None):
                         blocked = {'reason': 'provider-blocked', 'taskId': task_id, 'providerFailure': {'providerCode': 'no_available_account'}}
                         blocked_submission_seq = submission_seq
                 if tool == 'delegate_review':
-                    review = reply.get('reviewPersistence') or job.get('reviewPersistence') or {}
-                    sync = reply.get('sourceSync') or {}
-                    if review.get('durable') is True and review.get('accepted') is True:
+                    kind = confirmed_delivery(known, reply)
+                    if task_id == last_submission or task_id == (accepted or {}).get('taskId'):
+                        accepted = None
+                    if kind and (not last_submission or task_id == last_submission):
                         source_path = known.get('sourcePath')
                         accepted = {'taskId': task_id, 'executionPath': workspace,
-                                    'sourcePath': source_path, 'synced': sync.get('applied') is True,
+                                    'sourcePath': source_path, 'synced': kind != 'shared',
                                     'verificationSource': verification_sources.get(task_id)}
                         source_matches = (
                             expected_root is None
                             or (bool(source_path) and Path(source_path).resolve() == expected_root
-                                and (sync.get('applied') is True or workspace is not None))
+                                and (kind != 'shared' or workspace is not None))
                         )
                         if (blocked is not None
                                 and blocked.get('reason') == 'provider-blocked'
@@ -200,9 +201,7 @@ def delivery_for(case, source, previous_delivery, mode, info):
         return None
     if Path(reviewed['sourcePath']).resolve() != source:
         return None
-    if reviewed['synced']:
-        return source
-    return reviewed['executionPath']
+    return source
 
 
 def verify_stage(task, phase, path, evidence):
@@ -258,6 +257,8 @@ def run_task(task, run_dir, fixtures_root, mode, model, effort, cli, codex_home,
         first_phase, session_id, phase_records = marker['nextPhase'], marker['sessionId'], marker['phases']
         last = phase_records[-1]['delivery']
         delivery, digest = Path(last['path']), last['snapshot']
+        if mode == 'plugin' and delivery.resolve() != target.resolve():
+            raise ValueError('Refusing a checkpoint outside the authorized source')
         if snapshot(delivery) != marker['workspaceDigest']:
             raise ValueError('Delivery changed after resume validation')
         usage_total, usage_source = previous.get('usage'), previous.get('usageSource')

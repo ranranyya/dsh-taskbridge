@@ -844,6 +844,7 @@ export class IsolatedPlacement {
     }
     return await buildStoreReviewDiff(storePath, base, candidateCommit, {
       patchPage: options.patchPage,
+      owner: record.connectionId, taskId: record.taskId,
       baseline: record?.baseline,
       sensitiveTouched: placement?.sensitiveTouched ?? [],
       unsupportedPaths: placement?.unsupportedPaths ?? [],

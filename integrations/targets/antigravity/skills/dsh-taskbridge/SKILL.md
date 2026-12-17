@@ -118,3 +118,5 @@ within that packet. Escalate scope, product, interface and architectural decisio
 Never dispatch a second copy after a timeout. Resume the same taskId or runId.
 For long isolated diffs use delegate_result with patchPage: 0, then nextPage with the same
 patchDigest until nextPage is null. Missing or withheld evidence requires independent review.
+
+预检返回 facts.gitFile 时先确认 facts.writeTarget。显式提交或启动 run 时将 facts.checkoutConfirmation 传入 checkoutConfirmation，关闭 autoPreflight。outcomeConfirmed=false 时先按原 ID 对账。

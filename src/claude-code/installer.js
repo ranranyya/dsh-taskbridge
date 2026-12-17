@@ -49,7 +49,7 @@ function stateOf(actual, desired, previous) {
   return actual === desired ? 'current' : 'managed-outdated';
 }
 
-export function createClaudeCodeIntegration({ discoveryFile, env = process.env, home = homedir() }) {
+export function createClaudeCodeIntegration({ discoveryFile, env = process.env, home = homedir(), write = writeFileAtomic }) {
   const root = env.CLAUDE_CONFIG_DIR?.trim() || join(home, '.claude');
   const dir = join(root, 'skills', 'dsh-taskbridge');
   const skill = join(dir, 'SKILL.md');
@@ -75,7 +75,8 @@ export function createClaudeCodeIntegration({ discoveryFile, env = process.env, 
       type: 'stdio', command: resolveNodeExecutable({ env }), args: [script.script],
       env: { DSH_DELEGATE_HOST: 'claude-code', DSH_DELEGATE_DISCOVERY_FILE: discoveryFile, DSH_DELEGATE_BASE_URL: '' },
     };
-    const owned = parse(await load(ledger));
+    const ledgerBytes = await load(ledger);
+    const owned = parse(ledgerBytes);
     const actual = bytes === null ? null : hash(bytes.replaceAll('\r\n', '\n'));
     const target = hash(desired.replaceAll('\r\n', '\n'));
     const skillState = stateOf(actual, target, owned.skill);
@@ -84,14 +85,15 @@ export function createClaudeCodeIntegration({ discoveryFile, env = process.env, 
       config, skill, skillState, mcpState,
       ready: skillState === 'current' && mcpState === 'current',
     };
-    return { raw, bytes, desired, target, server, doc, config, owned, status };
+    return { raw, bytes, desired, target, server, doc, config, ledgerBytes, owned, status };
   }
 
   async function apply(action) {
     if (!['status', 'install', 'repair', 'remove'].includes(action)) throw refuse('CLAUDE_ACTION_INVALID');
-    const { raw, bytes, desired, target, server, doc, config, owned, status } = await inspect();
+    const { raw, bytes, desired, target, server, doc, config, ledgerBytes, owned, status } = await inspect();
     const changed = [];
     const refused = [];
+    const edits = [];
     if (action !== 'status') {
       const remove = action === 'remove';
       for (const part of action === 'repair' ? ['mcp'] : ['skill', 'mcp']) {
@@ -102,22 +104,42 @@ export function createClaudeCodeIntegration({ discoveryFile, env = process.env, 
         }
         if (remove ? state === 'missing' : state === 'current') continue;
         if (part === 'skill') {
-          if (await load(skill) !== bytes) throw refuse('CLAUDE_CONFIG_CHANGED');
-          if (remove) await unlink(skill);
-          else await writeFileAtomic(skill, desired);
+          edits.push([skill, bytes, remove ? null : desired]);
           owned.skill = remove ? null : target;
         } else {
           doc.mcpServers ??= {};
           if (remove) delete doc.mcpServers[key];
           else doc.mcpServers[key] = server;
-          // Recheck after skill writes; Claude may be persisting unrelated state.
-          if (await load(config) !== raw) throw refuse('CLAUDE_CONFIG_CHANGED');
-          await writeFileAtomic(config, JSON.stringify(doc, null, 2) + '\n');
+          edits.push([config, raw, JSON.stringify(doc, null, 2) + '\n']);
           owned.config = config;
           owned.mcp = remove ? null : digest(server);
         }
-        await writeFileAtomic(ledger, JSON.stringify(owned) + '\n');
         changed.push(part);
+      }
+      if (edits.length) edits.push([ledger, ledgerBytes, JSON.stringify(owned) + '\n']);
+      const applied = [];
+      try {
+        for (const edit of edits) {
+          const [path, before, after] = edit;
+          if (await load(path) !== before) throw refuse('CLAUDE_CONFIG_CHANGED');
+          if (after === null) await unlink(path);
+          else await write(path, after);
+          applied.push(edit);
+        }
+        for (const [path, , after] of applied) {
+          if (await load(path) !== after) throw refuse('CLAUDE_CONFIG_CHANGED');
+        }
+      } catch (error) {
+        let conflict = false;
+        for (const [path, before, after] of applied.reverse()) {
+          try {
+            if (await load(path) !== after) { conflict = true; continue; }
+            if (before === null) await unlink(path);
+            else await writeFileAtomic(path, before);
+          } catch { conflict = true; }
+        }
+        if (conflict) throw refuse('CLAUDE_ROLLBACK_CONFLICT');
+        throw error;
       }
     }
     return { action, changed, refused, claudeCode: changed.length ? (await inspect()).status : status };

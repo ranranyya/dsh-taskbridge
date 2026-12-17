@@ -42,7 +42,7 @@ const MANIFEST = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
  * Pinned rather than derived: `MANIFEST.version` is one of the places checked below,
  * so asserting itself would pass for any value. `1.5.0` adds question handling and combined waits.
  */
-const DELIVERABLE_VERSION = '1.9.7';
+const DELIVERABLE_VERSION = '1.9.8';
 
 /**
  * The published build this release upgrades *from*.
@@ -51,7 +51,7 @@ const DELIVERABLE_VERSION = '1.9.7';
  * current version must be strictly newer than this baseline,
  * and the two are different versions by construction.
  */
-const PREVIOUS_VERSION = '1.9.6';
+const PREVIOUS_VERSION = '1.9.7';
 
 // Published prior builds are retained only where the migration/ownership contract
 // names them. Other operator-facing and shipped code must not carry stale versions.
@@ -861,7 +861,9 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
   // test4 adds a third generated host integration and installer, private
   // transport, bounded Store pagination and the Desktop permission controls.
   const THREE_HOST_GROWTH_BYTES = 48_000;
-  const growth = TASK_RECORDS_GROWTH_BYTES + MONITORING_GROWTH_BYTES
+  // 1.9.8 native resume, self-MCP, archive receipts and test5 host safeguards.
+  const COMPATIBILITY_GROWTH_BYTES = 120_000;
+  const growth = COMPATIBILITY_GROWTH_BYTES + TASK_RECORDS_GROWTH_BYTES + MONITORING_GROWTH_BYTES
     + AGENT_TEAMS_DEFAULT_GROWTH_BYTES + AGENT_TEAMS_CHOICE_FIDELITY_BYTES
     + CONCURRENT_ISOLATION_GROWTH_BYTES + GROUPED_WORKSPACES_GROWTH_BYTES
     + ANTIGRAVITY_INTEGRATION_GROWTH_BYTES + LINKED_CLEANUP_GROWTH_BYTES

@@ -1,3 +1,4 @@
+import { withPublicationLock } from './endpoint-discovery.js';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lstat, readFile, rm } from 'node:fs/promises';
 import { writeFileAtomic } from '../config/store.js';
@@ -47,14 +48,16 @@ export async function publishReviewerAuth({ filePath, instanceId, registrationSe
     instanceId,
     registrationSecret,
   };
-  await writeFileAtomic(filePath, `${JSON.stringify(record)}\n`);
+  await withPublicationLock(filePath, () => writeFileAtomic(filePath, `${JSON.stringify(record)}\n`));
   return {
     filePath,
     instanceId,
     async dispose() {
       try {
-        const current = await readReviewerAuth(filePath);
-        if (current?.instanceId === instanceId) await rm(filePath, { force: true });
+        await withPublicationLock(filePath, async () => {
+          const current = await readReviewerAuth(filePath);
+          if (current?.instanceId === instanceId) await rm(filePath, { force: true });
+        });
       } catch {
         // Ignore already-removed or replaced auth files.
       }

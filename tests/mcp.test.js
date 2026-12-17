@@ -1994,3 +1994,143 @@ test('MCP initialize instructions and tool catalog stay within compact token bud
     `JSON.stringify(TOOLS) must stay <= 15500 chars (got ${catalogLength})`,
   );
 });
+
+test('P2-05 transport diagnostics cover plain-text 401/403/503, stale discovery, HTTPS/non-loopback, and unconfirmed writes without leaking secrets', async () => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { runWaitCli, EXIT: WAIT_EXIT } = await import('../bin/dsh-delegate-wait.js');
+  const { runControl, EXIT: CTRL_EXIT } = await import('../bin/dsh-delegate-control.js');
+
+  // 1. Credentials in DSH_DELEGATE_BASE_URL and non-loopback hosts are rejected without echoing secrets.
+  assert.throws(
+    () => readConfig({ DSH_DELEGATE_BASE_URL: 'http://user:super-secret-pass@127.0.0.1:3210' }),
+    (error) => error.code === 'MCP_CONFIG_INVALID' && !error.message.includes('super-secret-pass'),
+  );
+  assert.throws(
+    () => readConfig({ DSH_DELEGATE_BASE_URL: 'http://192.0.2.25:3210' }),
+    (error) => error.code === 'MCP_ENDPOINT_BIND_UNSUPPORTED' && /loopback/iu.test(error.message),
+  );
+
+  // 2. Plain-text 401, 403, and 503 give specific, non-cookie / non-API-key diagnostics across MCP, wait, and control,
+  //    and never include raw response bodies.
+  for (const [status, rawBody, expectedReason, pattern, forbidden] of [
+    [401, 'unauthorized raw secret=sk-leak', 'execution-route-auth-rejected', /do not paste DSH browser cookies/iu, /sk-leak/u],
+    [403, 'forbidden raw secret=sk-leak', 'listener-access-forbidden', /not a model API key error/iu, /sk-leak/u],
+    [503, 'authentication unavailable sk-leak', 'listener-auth-unavailable', /not ready yet/iu, /sk-leak/u],
+  ]) {
+    const client = createExecutionClient(
+      { baseUrl: 'http://127.0.0.1:3210', discoveryFile: 'unused', timeoutMs: 2_000 },
+      { fetch: async () => new Response(rawBody, { status, headers: { 'content-type': 'text/plain' } }) },
+    );
+    await assert.rejects(() => client('status', {}), (error) => {
+      assert.equal(error.code, 'MCP_HARNESS_MALFORMED');
+      assert.equal(error.details.httpStatus, status);
+      assert.equal(error.details.reason, expectedReason);
+      assert.match(error.message, pattern);
+      assert.doesNotMatch(error.message, forbidden);
+      assert.doesNotMatch(JSON.stringify(error.details), forbidden);
+      return true;
+    });
+
+    const waited = await runWaitCli(['task-1', '--wait-seconds', '10'], {
+      config: { baseUrl: 'http://127.0.0.1:3210', discoveryFile: 'unused', timeoutMs: 2_000 },
+      callExecution: client,
+    });
+    assert.equal(waited.exitCode, WAIT_EXIT.refused);
+    assert.equal(waited.output.ok, false);
+    assert.equal(waited.output.error.code, 'MCP_HARNESS_MALFORMED');
+    assert.equal(waited.output.error.details.reason, expectedReason);
+
+    const controlled = await runControl(['status', 'task-1'], {
+      config: { baseUrl: 'http://127.0.0.1:3210', discoveryFile: 'unused', timeoutMs: 2_000 },
+      callExecution: client,
+    });
+    assert.equal(controlled.exitCode, CTRL_EXIT.refused);
+    assert.equal(controlled.output.ok, false);
+    assert.equal(controlled.output.error.code, 'MCP_HARNESS_MALFORMED');
+    assert.equal(controlled.output.error.details.reason, expectedReason);
+  }
+
+  // 3. Stale discovery PID, fixed-URL ECONNREFUSED, and HTTPS transport errors carry accurate reasons without port leaks.
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-stale-endpoint-'));
+  try {
+    const discoveryFile = join(directory, 'runtime-endpoint.json');
+    await publishRuntimeEndpoint({ filePath: discoveryFile, host: '127.0.0.1', port: 43219, processId: 999_999 });
+    const staleClient = createExecutionClient(
+      { baseUrl: null, discoveryFile, timeoutMs: 2_000 },
+      {
+        isProcessRunning: () => false,
+        fetch: async () => {
+          const err = new TypeError('fetch failed');
+          err.cause = { code: 'ECONNREFUSED' };
+          throw err;
+        },
+      },
+    );
+    await assert.rejects(() => staleClient('status', {}), (error) => {
+      assert.equal(error.code, 'MCP_HARNESS_UNREACHABLE');
+      assert.equal(error.details.reason, 'stale-discovery-endpoint');
+      assert.equal(error.message.includes('43219'), false);
+      return true;
+    });
+
+    const fixedOldPortClient = createExecutionClient(
+      { baseUrl: 'http://127.0.0.1:43220', discoveryFile, timeoutMs: 2_000 },
+      {
+        fetch: async () => {
+          const err = new TypeError('fetch failed');
+          err.cause = { code: 'ECONNREFUSED' };
+          throw err;
+        },
+      },
+    );
+    await assert.rejects(() => fixedOldPortClient('status', {}), (error) => {
+      assert.equal(error.code, 'MCP_HARNESS_UNREACHABLE');
+      assert.equal(error.details.reason, 'fixed-url-unreachable');
+      assert.equal(error.message.includes('43220'), false);
+      return true;
+    });
+
+    const httpsClient = createExecutionClient(
+      { baseUrl: 'https://127.0.0.1:43221', discoveryFile, timeoutMs: 2_000 },
+      {
+        fetch: async () => {
+          const err = new TypeError('fetch failed');
+          err.cause = { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' };
+          throw err;
+        },
+      },
+    );
+    await assert.rejects(() => httpsClient('status', {}), (error) => {
+      assert.equal(error.code, 'MCP_HARNESS_UNREACHABLE');
+      assert.equal(error.details.reason, 'https-or-tls-failure');
+      assert.match(error.message, /never bypassed/iu);
+      return true;
+    });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+
+  // 4. Write receipt dropped mid-flight (submit, permission, question, review): exactly 1 request sent, outcomeConfirmed: false.
+  for (const writeRoute of ['submit', 'permission', 'question', 'review']) {
+    let attempts = 0;
+    const brokenReplyClient = createExecutionClient(
+      { baseUrl: 'http://127.0.0.1:3210', discoveryFile: 'unused', timeoutMs: 2_000 },
+      {
+        fetch: async () => {
+          attempts += 1;
+          return new Response('{"ok":true,"task":', { status: 200, headers: { 'content-type': 'application/json' } });
+        },
+      },
+    );
+    await assert.rejects(() => brokenReplyClient(writeRoute, { taskId: 't-1' }), (error) => {
+      assert.equal(error.code, 'MCP_HARNESS_MALFORMED');
+      assert.equal(error.details.outcomeConfirmed, false);
+      assert.equal(error.details.recoveryAction, 'inspect-or-reconcile-before-retry');
+      assert.match(error.message, /do not replay blindly/iu);
+      return true;
+    });
+    assert.equal(attempts, 1, `${writeRoute} must never be auto-replayed after a broken write receipt`);
+  }
+});

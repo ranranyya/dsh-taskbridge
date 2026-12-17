@@ -2,6 +2,13 @@ import { dirname } from 'node:path';
 import { buildTaskTree } from './task-tree.js';
 import { HISTORY_CODES, HISTORY_DELETE_MAX_TASKS } from './history.js';
 import { isManagedWorkspaceTitle } from '../runtime/session-placement.js';
+import {
+  normalizeHostWorkspaceSnapshot,
+  readHostWorkspaceSnapshot,
+  resolveWorkspaceController,
+} from '../runtime/workspace-snapshot.js';
+
+export { normalizeHostWorkspaceSnapshot, readHostWorkspaceSnapshot };
 
 export const MAX_CLEANUP_CHAINS = 100;
 const FINISHED = new Set(['awaiting-host-review', 'failed', 'cancelled', 'interrupted']);
@@ -297,266 +304,262 @@ function extractTaskFacts(row, sessionRow = null) {
   };
 }
 
-function resolveController(serviceOrAccessor) {
-  if (serviceOrAccessor === null || serviceOrAccessor === undefined) return null;
-  if (typeof serviceOrAccessor === 'object' && 'current' in serviceOrAccessor) {
-    return serviceOrAccessor.current ?? null;
+function classifyArchiveError(error) {
+  const code = typeof error?.code === 'string' && error.code.trim() !== '' ? error.code.trim() : null;
+  const message = typeof error?.message === 'string' ? error.message : String(error ?? '');
+  if (code === 'session/not-found' || /\bsession\/not-found\b/i.test(message)) {
+    return { kind: 'missing', code: 'session/not-found', reason: 'session-not-found', retryable: false };
   }
-  return serviceOrAccessor;
+  if (code === 'workspace/session-active' || code === 'workspace/sessions-active' || /\bworkspace\/sessions?-active\b/i.test(message)) {
+    return { kind: 'active', code: code ?? 'workspace/session-active', reason: 'session-active', retryable: true };
+  }
+  if (code === null && (error instanceof TypeError || /sessionId must be a string|expected.*string/i.test(message))) {
+    return { kind: 'legacy-signature', code: null, reason: 'legacy-signature', retryable: true };
+  }
+  return { kind: 'failed', code: code ?? 'ARCHIVE_FAILED', reason: 'archive-failed', retryable: true };
 }
 
-const HOST_WORKSPACE_SNAPSHOT_TIMEOUT_MS = 2000;
-
-function toStringSet(value) {
-  const out = new Set();
-  if (Array.isArray(value) || value instanceof Set) {
-    for (const entry of value) {
-      if (typeof entry === 'string' && entry.trim() !== '') out.add(entry.trim());
-    }
+function classifyDeleteError(error) {
+  const code = typeof error?.code === 'string' && error.code.trim() !== '' ? error.code.trim() : null;
+  const message = typeof error?.message === 'string' ? error.message : String(error ?? '');
+  if (code === 'workspace/not-found' || code === 'workspace/session-active' || code === 'workspace/sessions-active') {
+    return 'business';
   }
-  return out;
-}
-
-function extractWorkspaceItems(value) {
-  if (Array.isArray(value)) return value;
-  if (value instanceof Map) return [...value.values()];
-  if (value !== null && typeof value === 'object') {
-    const values = Object.values(value);
-    if (values.length > 0 && values.every((entry) => entry !== null && typeof entry === 'object' && (typeof entry.workspaceId === 'string' || typeof entry.id === 'string'))) {
-      return values;
-    }
+  if (code === null && (error instanceof TypeError || /workspaceId must be a string|expected.*string|expected \{ workspaceId \}/i.test(message))) {
+    return 'signature';
   }
-  return null;
-}
-
-function normalizeHostWorkspaceSnapshot(raw) {
-  if (raw === null || raw === undefined || typeof raw !== 'object') return null;
-  const containers = [raw, raw.snapshot, raw.baseline, raw.state, raw.data].filter(
-    (entry) => entry !== null && entry !== undefined && typeof entry === 'object',
-  );
-  let rawItems = null;
-  let archivedSessionIds = new Set();
-  for (const box of containers) {
-    if (rawItems === null) {
-      rawItems = extractWorkspaceItems(box.items)
-        ?? extractWorkspaceItems(box.workspaces)
-        ?? (Array.isArray(box) ? box : null);
-    }
-    for (const sid of toStringSet(box.archivedSessionIds)) archivedSessionIds.add(sid);
-  }
-  if (rawItems === null) return null;
-  const items = [];
-  for (const entry of rawItems) {
-    if (entry === null || typeof entry !== 'object') continue;
-    const workspaceId = firstNonEmpty(entry.workspaceId, entry.id);
-    if (workspaceId === null) continue;
-    const title = typeof entry.title === 'string' ? entry.title : (typeof entry.name === 'string' ? entry.name : '');
-    let sessionIds = null;
-    if (Array.isArray(entry.sessionIds)) {
-      sessionIds = entry.sessionIds.filter((sid) => typeof sid === 'string' && sid.trim() !== '').map((sid) => sid.trim());
-    } else if (Array.isArray(entry.sessions)) {
-      sessionIds = [];
-      for (const session of entry.sessions) {
-        if (typeof session === 'string' && session.trim() !== '') {
-          sessionIds.push(session.trim());
-        } else if (session !== null && typeof session === 'object') {
-          const sid = firstNonEmpty(session.sessionId, session.id);
-          if (sid !== null) {
-            sessionIds.push(sid);
-            if (session.archived === true) archivedSessionIds.add(sid);
-          }
-        }
-      }
-    }
-    items.push({ workspaceId, title, sessionIds });
-  }
-  return { items, archivedSessionIds };
-}
-
-async function readFirstFollowFrame(ws) {
-  if (typeof ws?.follow !== 'function') return null;
-  const controller = new AbortController();
-  let timer = null;
-  let iterator = null;
-  const timeoutPromise = new Promise((resolve) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      resolve(null);
-    }, HOST_WORKSPACE_SNAPSHOT_TIMEOUT_MS);
-    timer.unref?.();
-  });
-  try {
-    let stream = null;
-    try {
-      stream = await ws.follow(controller.signal);
-    } catch {
-      try {
-        stream = await ws.follow({}, controller.signal);
-      } catch {
-        return null;
-      }
-    }
-    iterator = stream?.[Symbol.asyncIterator]?.() ?? null;
-    if (iterator === null) return normalizeHostWorkspaceSnapshot(stream) !== null ? stream : null;
-    const nextResult = await Promise.race([
-      iterator.next().catch(() => ({ done: true, value: null })),
-      timeoutPromise,
-    ]);
-    if (nextResult === null || nextResult?.done === true) return null;
-    return nextResult.value ?? null;
-  } catch {
-    return null;
-  } finally {
-    if (timer !== null) clearTimeout(timer);
-    controller.abort();
-    try {
-      await iterator?.return?.();
-    } catch {
-      // Ignore cleanup errors on aborted follow stream.
-    }
-  }
-}
-
-export async function readHostWorkspaceSnapshot(deps) {
-  const ws = resolveController(deps?.workspaces);
-  if (ws === null || typeof ws !== 'object') return null;
-  if (typeof ws.list === 'function') {
-    try {
-      const normalized = normalizeHostWorkspaceSnapshot(await ws.list());
-      if (normalized !== null) return normalized;
-    } catch {
-      // Fall through to other snapshot accessors.
-    }
-  } else if (typeof ws.list?.getSnapshot === 'function') {
-    try {
-      const snap = ws.list.getSnapshot();
-      if (snap?.phase === undefined || snap.phase === 'ready') {
-        const normalized = normalizeHostWorkspaceSnapshot(snap);
-        if (normalized !== null) return normalized;
-      }
-    } catch {
-      // Fall through.
-    }
-  }
-  if (typeof ws.getSnapshot === 'function') {
-    try {
-      const normalized = normalizeHostWorkspaceSnapshot(await ws.getSnapshot());
-      if (normalized !== null) return normalized;
-    } catch {
-      // Fall through.
-    }
-  }
-  if (typeof ws.follow === 'function') {
-    const frame = await readFirstFollowFrame(ws);
-    const normalized = normalizeHostWorkspaceSnapshot(frame);
-    if (normalized !== null) return normalized;
-  }
-  return null;
+  return 'other';
 }
 
 export async function tryDeleteHostWorkspace(deps, workspaceId) {
   if (typeof workspaceId !== 'string' || workspaceId.trim() === '') return false;
   const id = workspaceId.trim();
-  const ws = resolveController(deps?.workspaces);
+  const ws = resolveWorkspaceController(deps?.workspaces);
   if (ws === null || typeof ws !== 'object') return false;
-  const attempts = [
-    () => (typeof ws.delete === 'function' ? ws.delete({ workspaceId: id }) : undefined),
-    () => (typeof ws.delete === 'function' ? ws.delete(id) : undefined),
-    () => (typeof ws.deleteWorkspace === 'function' ? ws.deleteWorkspace({ workspaceId: id }) : undefined),
-    () => (typeof ws.deleteWorkspace === 'function' ? ws.deleteWorkspace(id) : undefined),
-    () => (typeof ws.removeWorkspace === 'function' ? ws.removeWorkspace({ workspaceId: id }) : undefined),
-    () => (typeof ws.removeWorkspace === 'function' ? ws.removeWorkspace(id) : undefined),
+
+  // Prefer native conditional delete when exposed by DSH; otherwise use object signature
+  // first and only adapt legacy string signature on explicit signature mismatch.
+  const methods = [
+    { fn: ws.deleteIfEmpty, objectFirst: true },
+    { fn: ws.delete, objectFirst: true },
+    { fn: ws.deleteWorkspace, objectFirst: true },
+    { fn: ws.removeWorkspace, objectFirst: true },
   ];
-  for (const attempt of attempts) {
+  for (const entry of methods) {
+    if (typeof entry.fn !== 'function') continue;
     try {
-      const result = attempt();
-      if (result === undefined) continue;
-      await result;
+      await entry.fn.call(ws, { workspaceId: id });
       return true;
-    } catch {
-      // Try next supported signature or degrade safely.
+    } catch (error) {
+      const kind = classifyDeleteError(error);
+      if (kind === 'business') return false;
+      if (kind === 'signature') {
+        try {
+          await entry.fn.call(ws, id);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
     }
   }
   return false;
 }
 
+function collectLiveEngineWorkspaceIds(deps) {
+  const active = new Set();
+  const engine = deps?.engine;
+  const live = engine?.list?.() ?? [];
+  for (const row of live) {
+    if (FINISHED.has(row?.state)) continue;
+    const wid = firstNonEmpty(
+      row?.workspaceId,
+      row?.execution?.workspaceId,
+      row?.execution?.conversation?.workspaceId,
+      row?.conversation?.workspaceId,
+    );
+    if (wid !== null) active.add(wid);
+  }
+  if (typeof engine?.reservedContinuationRefsForCleanup === 'function') {
+    const refs = engine.reservedContinuationRefsForCleanup();
+    for (const wid of Array.isArray(refs?.workspaceIds) ? refs.workspaceIds : []) {
+      if (typeof wid === 'string' && wid.trim() !== '') active.add(wid.trim());
+    }
+  }
+  return active;
+}
+
 export async function cleanupEmptyDispatchedWorkspaces(deps, {
   candidateWorkspaceIds = [],
   activeWorkspaceIds = new Set(),
+  blockedWorkspaceIds = new Set(),
   archivedSessionIds = [],
+  ownedWorkspaceIds = null,
   sweepOwnedEmpty = false,
 } = {}) {
   const snapshot = await readHostWorkspaceSnapshot(deps);
   if (snapshot === null) {
     // Fail closed: never unregister a DSH Workspace without live proof it is managed and empty.
-    return { removedWorkspaceIds: [], snapshotRead: false };
+    return { removedWorkspaceIds: [], snapshotRead: false, ownedWorkspaceIds: [] };
   }
+
+  const ownedSet = new Set();
+  if (Array.isArray(ownedWorkspaceIds) || ownedWorkspaceIds instanceof Set) {
+    for (const wid of ownedWorkspaceIds) {
+      if (typeof wid === 'string' && wid.trim() !== '') ownedSet.add(wid.trim());
+    }
+  } else if (typeof deps?.sessionStore?.listOwnedWorkspaceIds === 'function') {
+    try {
+      for (const wid of await deps.sessionStore.listOwnedWorkspaceIds()) {
+        if (typeof wid === 'string' && wid.trim() !== '') ownedSet.add(wid.trim());
+      }
+    } catch {
+      // Fail closed when ownership proof cannot be read.
+    }
+  }
+
   const byId = new Map(snapshot.items.map((item) => [item.workspaceId, item]));
-  const archivedSessions = new Set(snapshot.archivedSessionIds);
+  const newlyArchivedSet = new Set();
   for (const sid of archivedSessionIds) {
-    if (typeof sid === 'string' && sid.trim() !== '') archivedSessions.add(sid.trim());
+    if (typeof sid === 'string' && sid.trim() !== '') newlyArchivedSet.add(sid.trim());
   }
+  const archivedSessions = new Set([...snapshot.archivedSessionIds, ...newlyArchivedSet]);
 
   const orderedCandidates = [];
   const seen = new Set();
   for (const wid of candidateWorkspaceIds) {
-    if (typeof wid === 'string' && wid.trim() !== '' && !seen.has(wid.trim())) {
-      seen.add(wid.trim());
-      orderedCandidates.push(wid.trim());
+    const trimmed = typeof wid === 'string' ? wid.trim() : '';
+    if (trimmed !== '' && ownedSet.has(trimmed) && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      orderedCandidates.push(trimmed);
     }
   }
   if (sweepOwnedEmpty) {
-    for (const item of snapshot.items) {
-      if (isManagedWorkspaceTitle(item.title) && !seen.has(item.workspaceId)) {
-        seen.add(item.workspaceId);
-        orderedCandidates.push(item.workspaceId);
+    // Only sweep groups with trusted plugin ownership proof — title prefix alone is never sufficient.
+    for (const wid of ownedSet) {
+      if (!seen.has(wid)) {
+        seen.add(wid);
+        orderedCandidates.push(wid);
       }
     }
   }
 
   const removedWorkspaceIds = [];
   for (const workspaceId of orderedCandidates) {
-    if (activeWorkspaceIds.has(workspaceId)) continue;
+    if (activeWorkspaceIds.has(workspaceId) || blockedWorkspaceIds.has(workspaceId)) continue;
     const item = byId.get(workspaceId);
     if (item === undefined) continue;
-    // Gate 1: Only TaskBridge-created Workspace groups may ever be unregistered.
-    if (!isManagedWorkspaceTitle(item.title)) continue;
+    // Gate 1: Trusted plugin ownership AND managed title.
+    if (!ownedSet.has(workspaceId) || !isManagedWorkspaceTitle(item.title)) continue;
     // Gate 2: Live session membership must be known and contain zero unarchived sessions.
     if (!Array.isArray(item.sessionIds)) continue;
     const hasActiveSession = item.sessionIds.some((sid) => !archivedSessions.has(sid));
     if (hasActiveSession) continue;
+
+    // Gate 3: Re-check live engine refs & fresh host snapshot immediately before deletion
+    // so a concurrently added session prevents unregistering the Workspace group.
+    if (collectLiveEngineWorkspaceIds(deps).has(workspaceId)) continue;
+    const freshSnapshot = await readHostWorkspaceSnapshot(deps);
+    if (freshSnapshot === null) continue;
+    const freshItem = freshSnapshot.items.find((entry) => entry.workspaceId === workspaceId);
+    if (freshItem === undefined || !isManagedWorkspaceTitle(freshItem.title) || !Array.isArray(freshItem.sessionIds)) {
+      continue;
+    }
+    const freshArchived = new Set([...freshSnapshot.archivedSessionIds, ...newlyArchivedSet]);
+    if (freshItem.sessionIds.some((sid) => !freshArchived.has(sid))) continue;
+
     if (await tryDeleteHostWorkspace(deps, workspaceId)) {
       removedWorkspaceIds.push(workspaceId);
+      ownedSet.delete(workspaceId);
     }
   }
-  return { removedWorkspaceIds, snapshotRead: true };
+
+  if (removedWorkspaceIds.length > 0 && typeof deps?.sessionStore?.forgetOwnedWorkspaces === 'function') {
+    await deps.sessionStore.forgetOwnedWorkspaces(removedWorkspaceIds).catch(() => []);
+  }
+  return { removedWorkspaceIds, snapshotRead: true, ownedWorkspaceIds: [...ownedSet] };
+}
+
+/**
+ * Archive one host session and return an honest, structured receipt.
+ * Never passes `stopActivity: true`, and never treats a business refusal
+ * (`workspace/session-active`, `session/not-found`) as a legacy signature mismatch.
+ * @param {object} deps - runtime dependencies.
+ * @param {string} sessionId - DSH session id.
+ * @param {object | null} [preSnapshot] - optional complete Workspace snapshot captured beforehand.
+ * @returns {Promise<{ sessionId: string, status: 'archived'|'already-archived'|'missing'|'failed'|'pending-client', code?: string, reason?: string, retryable: boolean }>}
+ */
+export async function archiveHostSessionDetailed(deps, sessionId, preSnapshot = null) {
+  const id = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (id === '') {
+    return { sessionId: '', status: 'failed', code: 'ARCHIVE_INVALID', reason: 'invalid-session-id', retryable: false };
+  }
+  if (preSnapshot?.archivedSessionIds instanceof Set && preSnapshot.archivedSessionIds.has(id)) {
+    return { sessionId: id, status: 'already-archived', retryable: false };
+  }
+
+  const attemptController = async (controller) => {
+    try {
+      // Server-side `WorkspaceController.archiveSession({ sessionId })` takes an object.
+      // Never pass `stopActivity: true`.
+      await controller.archiveSession({ sessionId: id });
+      return { sessionId: id, status: 'archived', retryable: false };
+    } catch (error) {
+      const classified = classifyArchiveError(error);
+      if (classified.kind === 'missing') {
+        return { sessionId: id, status: 'missing', code: classified.code, reason: classified.reason, retryable: false };
+      }
+      if (classified.kind === 'active') {
+        return { sessionId: id, status: 'failed', code: classified.code, reason: classified.reason, retryable: true };
+      }
+      if (classified.kind === 'legacy-signature') {
+        try {
+          await controller.archiveSession(id);
+          return { sessionId: id, status: 'archived', retryable: false };
+        } catch (legacyError) {
+          const retryClassified = classifyArchiveError(legacyError);
+          if (retryClassified.kind === 'missing') {
+            return { sessionId: id, status: 'missing', code: retryClassified.code, reason: retryClassified.reason, retryable: false };
+          }
+          return {
+            sessionId: id,
+            status: 'failed',
+            code: retryClassified.code ?? 'ARCHIVE_FAILED',
+            reason: retryClassified.reason,
+            retryable: true,
+          };
+        }
+      }
+      return {
+        sessionId: id,
+        status: 'failed',
+        code: classified.code ?? 'ARCHIVE_FAILED',
+        reason: classified.reason,
+        retryable: true,
+      };
+    }
+  };
+
+  const ws = resolveWorkspaceController(deps?.workspaces);
+  if (typeof ws?.archiveSession === 'function') {
+    return await attemptController(ws);
+  }
+  const sc = resolveWorkspaceController(deps?.sessionController);
+  if (typeof sc?.archiveSession === 'function') {
+    return await attemptController(sc);
+  }
+  return {
+    sessionId: id,
+    status: 'pending-client',
+    reason: 'host-archive-unavailable',
+    retryable: true,
+  };
 }
 
 export async function tryArchiveHostSession(deps, sessionId) {
-  const ws = resolveController(deps?.workspaces);
-  if (typeof ws?.archiveSession === 'function') {
-    try {
-      await ws.archiveSession(sessionId);
-      return true;
-    } catch {
-      try {
-        await ws.archiveSession({ sessionId });
-        return true;
-      } catch {
-        // Ignore host controller error; browser client also reconciles via client workspaces service.
-      }
-    }
-  }
-  const sc = resolveController(deps?.sessionController);
-  if (typeof sc?.archiveSession === 'function') {
-    try {
-      await sc.archiveSession(sessionId);
-      return true;
-    } catch {
-      // Ignore
-    }
-  }
-  return false;
+  const receipt = await archiveHostSessionDetailed(deps, sessionId);
+  return receipt.status === 'archived' || receipt.status === 'already-archived';
 }
 
 function collectReservedContinuationRefs(rows, knownRowsById, sessionByTask, engine) {
@@ -614,23 +617,52 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
 
   const deletedFacts = deletedTaskIds.map((taskId) => {
     const row = deletedRows.find((item) => item?.taskId === taskId) ?? { taskId };
-    return extractTaskFacts(row, sessionByTask.get(taskId));
+    return { taskId, row, sessionRow: sessionByTask.get(taskId) ?? null, ...extractTaskFacts(row, sessionByTask.get(taskId)) };
   });
 
   const archivedSessionIds = [];
-  const serverArchivedSessionIds = [];
-  const archivedSet = new Set();
+  const alreadyArchivedSessionIds = [];
+  const missingSessionIds = [];
+  const pendingArchiveSessionIds = [];
+  const failedArchiveSessions = [];
+  const confirmedArchivedForWs = [];
+  const attemptedSessionSet = new Set();
+  const retryableSessionSet = new Set();
+  const blockedWorkspaceIds = new Set();
   const candidateWorkspaceIds = [];
   const candidateWorkspaceSet = new Set();
   let removedWorkspaceIds = [];
+  let wsSnapshotRead = false;
+  let remainingOwnedWorkspaceIds = [];
   if (options.archiveSessions) {
+    const preSnapshot = await readHostWorkspaceSnapshot(deps);
     for (const facts of deletedFacts) {
-      if (facts.sessionId !== null && !activeSessionIds.has(facts.sessionId) && !archivedSet.has(facts.sessionId)) {
-        archivedSet.add(facts.sessionId);
-        archivedSessionIds.push(facts.sessionId);
-        if (await tryArchiveHostSession(deps, facts.sessionId)) {
-          serverArchivedSessionIds.push(facts.sessionId);
+      if (facts.sessionId !== null && !activeSessionIds.has(facts.sessionId) && !attemptedSessionSet.has(facts.sessionId)) {
+        attemptedSessionSet.add(facts.sessionId);
+        const receipt = await archiveHostSessionDetailed(deps, facts.sessionId, preSnapshot);
+        if (receipt.status === 'archived') {
+          archivedSessionIds.push(facts.sessionId);
+          confirmedArchivedForWs.push(facts.sessionId);
+        } else if (receipt.status === 'already-archived') {
+          alreadyArchivedSessionIds.push(facts.sessionId);
+          confirmedArchivedForWs.push(facts.sessionId);
+        } else if (receipt.status === 'missing') {
+          missingSessionIds.push(facts.sessionId);
+        } else if (receipt.status === 'pending-client') {
+          pendingArchiveSessionIds.push(facts.sessionId);
+          retryableSessionSet.add(facts.sessionId);
+        } else {
+          failedArchiveSessions.push({
+            sessionId: facts.sessionId,
+            reason: receipt.reason ?? 'archive-failed',
+            code: receipt.code ?? 'ARCHIVE_FAILED',
+            retryable: receipt.retryable !== false,
+          });
+          retryableSessionSet.add(facts.sessionId);
         }
+      }
+      if (facts.sessionId !== null && retryableSessionSet.has(facts.sessionId) && facts.workspaceId !== null) {
+        blockedWorkspaceIds.add(facts.workspaceId);
       }
       if (facts.workspaceId !== null && !activeWorkspaceIds.has(facts.workspaceId) && !candidateWorkspaceSet.has(facts.workspaceId)) {
         candidateWorkspaceSet.add(facts.workspaceId);
@@ -641,16 +673,46 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
       const wsCleanup = await cleanupEmptyDispatchedWorkspaces(deps, {
         candidateWorkspaceIds,
         activeWorkspaceIds,
-        archivedSessionIds: serverArchivedSessionIds,
+        blockedWorkspaceIds,
+        archivedSessionIds: confirmedArchivedForWs,
         sweepOwnedEmpty: false,
       });
       removedWorkspaceIds = wsCleanup.removedWorkspaceIds;
+      wsSnapshotRead = wsCleanup.snapshotRead;
+      remainingOwnedWorkspaceIds = wsCleanup.ownedWorkspaceIds;
     }
-    if (typeof deps?.sessionStore?.forgetMany === 'function') {
-      await deps.sessionStore.forgetMany(deletedSet).catch(() => []);
-    } else if (typeof deps?.sessionStore?.forget === 'function') {
-      for (const id of deletedSet) {
-        await deps.sessionStore.forget(id).catch(() => false);
+
+    // Preserve session mappings for failed/pending sessions so cleanup-orphans can retry them.
+    const forgettableTaskIds = [];
+    for (const facts of deletedFacts) {
+      if (facts.sessionId !== null && retryableSessionSet.has(facts.sessionId)) {
+        // Ensure a durable mapping exists in sessionStore for orphan retry if the task row
+        // only carried session identity inside history.json.
+        if (facts.sessionRow === null && typeof deps?.sessionStore?.put === 'function') {
+          const execPath = firstNonEmpty(facts.row?.executionWorkspacePath, facts.row?.executionPath, facts.row?.sourcePath);
+          if (execPath !== null) {
+            await deps.sessionStore.put({
+              taskId: facts.taskId,
+              sourcePath: firstNonEmpty(facts.row?.sourcePath, execPath),
+              executionPath: execPath,
+              workspaceId: facts.workspaceId ?? '',
+              workspaceCreated: false,
+              sessionId: facts.sessionId,
+              isolation: facts.row?.isolation ?? null,
+            }).catch(() => null);
+          }
+        }
+        continue;
+      }
+      forgettableTaskIds.push(facts.taskId);
+    }
+    if (forgettableTaskIds.length > 0) {
+      if (typeof deps?.sessionStore?.forgetMany === 'function') {
+        await deps.sessionStore.forgetMany(forgettableTaskIds).catch(() => []);
+      } else if (typeof deps?.sessionStore?.forget === 'function') {
+        for (const id of forgettableTaskIds) {
+          await deps.sessionStore.forget(id).catch(() => false);
+        }
       }
     }
   }
@@ -675,8 +737,14 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
 
   return {
     archivedSessionIds,
+    alreadyArchivedSessionIds,
+    missingSessionIds,
+    pendingArchiveSessionIds,
+    failedArchiveSessions,
     removedWorkspaceIds,
     removedPlanNodeIds,
+    snapshotRead: wsSnapshotRead,
+    ...(remainingOwnedWorkspaceIds.length > 0 ? { ownedWorkspaceIds: remainingOwnedWorkspaceIds } : {}),
     ...(candidateWorkspaceIds.length > 0 ? { candidateWorkspaceIds } : {}),
   };
 }
@@ -752,20 +820,47 @@ export async function runOrphanCleanup(deps, body) {
   const orphanTaskIds = orphanRows.map((row) => row.taskId);
 
   const archivedSessionIds = [];
-  const serverArchivedSessionIds = [];
-  const archivedSet = new Set();
+  const alreadyArchivedSessionIds = [];
+  const missingSessionIds = [];
+  const pendingArchiveSessionIds = [];
+  const failedArchiveSessions = [];
+  const confirmedArchivedForWs = [];
+  const attemptedSessionSet = new Set();
+  const retryableSessionSet = new Set();
+  const blockedWorkspaceIds = new Set();
   const candidateWorkspaceIds = [];
   const candidateWorkspaceSet = new Set();
+  const preSnapshot = options.archiveSessions ? await readHostWorkspaceSnapshot(deps) : null;
 
   for (const row of orphanRows) {
     const facts = extractTaskFacts(null, row);
     if (options.archiveSessions && facts.sessionId !== null) {
-      if (!activeSessionIds.has(facts.sessionId) && !archivedSet.has(facts.sessionId)) {
-        archivedSet.add(facts.sessionId);
-        archivedSessionIds.push(facts.sessionId);
-        if (await tryArchiveHostSession(deps, facts.sessionId)) {
-          serverArchivedSessionIds.push(facts.sessionId);
+      if (!activeSessionIds.has(facts.sessionId) && !attemptedSessionSet.has(facts.sessionId)) {
+        attemptedSessionSet.add(facts.sessionId);
+        const receipt = await archiveHostSessionDetailed(deps, facts.sessionId, preSnapshot);
+        if (receipt.status === 'archived') {
+          archivedSessionIds.push(facts.sessionId);
+          confirmedArchivedForWs.push(facts.sessionId);
+        } else if (receipt.status === 'already-archived') {
+          alreadyArchivedSessionIds.push(facts.sessionId);
+          confirmedArchivedForWs.push(facts.sessionId);
+        } else if (receipt.status === 'missing') {
+          missingSessionIds.push(facts.sessionId);
+        } else if (receipt.status === 'pending-client') {
+          pendingArchiveSessionIds.push(facts.sessionId);
+          retryableSessionSet.add(facts.sessionId);
+        } else {
+          failedArchiveSessions.push({
+            sessionId: facts.sessionId,
+            reason: receipt.reason ?? 'archive-failed',
+            code: receipt.code ?? 'ARCHIVE_FAILED',
+            retryable: receipt.retryable !== false,
+          });
+          retryableSessionSet.add(facts.sessionId);
         }
+      }
+      if (retryableSessionSet.has(facts.sessionId) && facts.workspaceId !== null) {
+        blockedWorkspaceIds.add(facts.workspaceId);
       }
     }
     if (options.archiveSessions && facts.workspaceId !== null && !activeWorkspaceIds.has(facts.workspaceId) && !candidateWorkspaceSet.has(facts.workspaceId)) {
@@ -775,32 +870,55 @@ export async function runOrphanCleanup(deps, body) {
   }
 
   let removedWorkspaceIds = [];
+  let wsSnapshotRead = false;
+  let remainingOwnedWorkspaceIds = [];
   if (options.archiveSessions) {
     const wsCleanup = await cleanupEmptyDispatchedWorkspaces(deps, {
       candidateWorkspaceIds,
       activeWorkspaceIds,
-      archivedSessionIds: serverArchivedSessionIds,
+      blockedWorkspaceIds,
+      archivedSessionIds: confirmedArchivedForWs,
       sweepOwnedEmpty: true,
     });
     removedWorkspaceIds = wsCleanup.removedWorkspaceIds;
+    wsSnapshotRead = wsCleanup.snapshotRead;
+    remainingOwnedWorkspaceIds = wsCleanup.ownedWorkspaceIds;
   }
 
-  if (options.archiveSessions && orphanTaskIds.length > 0) {
+  const forgettableOrphanIds = [];
+  if (options.archiveSessions) {
+    for (const row of orphanRows) {
+      const facts = extractTaskFacts(null, row);
+      if (facts.sessionId !== null && retryableSessionSet.has(facts.sessionId)) continue;
+      forgettableOrphanIds.push(row.taskId);
+    }
+  }
+
+  if (options.archiveSessions && forgettableOrphanIds.length > 0) {
     if (typeof deps?.sessionStore?.forgetMany === 'function') {
-      await deps.sessionStore.forgetMany(orphanTaskIds).catch(() => []);
+      await deps.sessionStore.forgetMany(forgettableOrphanIds).catch(() => []);
     } else if (typeof deps?.sessionStore?.forget === 'function') {
-      for (const id of orphanTaskIds) {
+      for (const id of forgettableOrphanIds) {
         await deps.sessionStore.forget(id).catch(() => false);
       }
     }
   }
 
   return {
-    orphanSessionsForgotten: options.archiveSessions ? orphanTaskIds.length : 0,
+    orphanSessionsForgotten: options.archiveSessions ? forgettableOrphanIds.length : 0,
     cleaned: {
       archivedSessionIds,
+      alreadyArchivedSessionIds,
+      missingSessionIds,
+      pendingArchiveSessionIds,
+      failedArchiveSessions,
       removedWorkspaceIds,
-      ...(options.archiveSessions ? { sweepOwnedEmpty: true, activeWorkspaceIds: [...activeWorkspaceIds] } : {}),
+      snapshotRead: wsSnapshotRead,
+      ...(options.archiveSessions ? {
+        sweepOwnedEmpty: true,
+        activeWorkspaceIds: [...activeWorkspaceIds],
+        ...(remainingOwnedWorkspaceIds.length > 0 ? { ownedWorkspaceIds: remainingOwnedWorkspaceIds } : {}),
+      } : {}),
       ...(candidateWorkspaceIds.length > 0 ? { candidateWorkspaceIds } : {}),
     },
     retained: {

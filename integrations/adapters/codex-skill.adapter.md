@@ -13,7 +13,7 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Read this entry in full. Open [the reference]({{CODEX_REFERENCE_FILE}}) BEFORE acting on
+Open [the reference]({{CODEX_REFERENCE_FILE}}) BEFORE acting on
 multi-stage or `start-run` planning, a dirty source, an explicit teams choice, task continuation,
 scratch-file cleanup, `permission`, `question`, `attention`, `failed`, `cancelled`, `interrupted`,
 client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
@@ -21,7 +21,7 @@ client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
 {{CORE:01-activation-and-redlines:codex}}
 
 ## CODE MODE CALLS
-Keep skill reads separate from large outputs. Omit unused optional keys, parse
+Omit unused keys. Parse
 `const data = JSON.parse(res.content[0].text)`, handle `res.isError` or `data.ok !== true` first,
 and keep receipts.
 
@@ -37,7 +37,7 @@ text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
 
 {{CORE:03-dispatch-state-machine:codex-dispatch:entry}}
 
-For a normal single repo, submit and wait in one script:
+Single repo:
 
 ```js
 // @exec: {"yield_time_ms": 1200000}
@@ -50,7 +50,7 @@ text(await tools.mcp__dsh_delegate__delegate_submit({
 ## WAIT & EVENTS (SINGLE DIRECT CHAIN IN THIS SESSION)
 **Direct single-chain wait — NO `spawn_agent` / `wait_agent` wrapper**. Omit `waitSeconds` (default 3600 seconds,
 Codex tool timeout 3660 seconds). A shorter wait is only for an explicitly requested one-off diagnostic.
-Never poll `delegate_status` or `delegate_result` during a wait — the cadence belongs to the tool, not to you.
+Never poll `delegate_status` or `delegate_result` during a wait.
 Resume an existing task with its `taskId`.
 
 ```js
@@ -58,13 +58,10 @@ Resume an existing task with its `taskId`.
 text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
 ```
 
-- Prefer a direct blocking MCP call when Codex exposes one. In Code Mode, set a long outer yield
-  before the first call that waits, and keep it for every continuation (including after decisions or
-  answers): ALWAYS start every waiting `functions.exec` script with
-  `// @exec: {"yield_time_ms": 1200000}` — never self-downgrade to a 60000 ms short yield.
-- On `Script running with cell ID`, keep the MCP call active: let automatic continuation resume, or
-  call `functions.wait` on the same `cell_id` with the same long `yield_time_ms` (`1200000`, never
-  `60000`).
+- In Code Mode, set a long outer yield before the first call that waits. Start every wait
+  and continuation with `// @exec: {"yield_time_ms": 1200000}`, never self-downgrade to a 60000 ms short yield.
+- On `Script running with cell ID`, keep the call active. Resume automatically or use
+  `functions.wait` on the same `cell_id` with the same long `yield_time_ms` (1200000).
 
 {{CORE:03-dispatch-state-machine:codex-wait-reasons:entry}}
 - `permission` / `question` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
@@ -86,7 +83,7 @@ once, inspect the checkout and run missing checks once in the confirmed `executi
 For `isolated`, call `delegate_result({ taskId, includeDiff: true })`. Review the immutable Store
 `base..T` or managed `B₀..T_N` diff. Never inspect or test a reusable slot as evidence.
 Match registered checks to `diff.candidate.digest` and commit. If evidence is missing or truncated,
-obtain the full sealed material or a protected candidate checkout, otherwise withhold acceptance.
+use patchPage 0 then nextPage with the same patchDigest. Withhold acceptance if incomplete.
 
 Then record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`,
 `receiptOnly: true`), passing `candidate: diff.candidate.digest` when accepting a reverified
@@ -98,3 +95,5 @@ Only resume a conflict with `resumable: true`. Preserve user files on `needs-att
 ```js
 text(await tools.mcp__dsh_delegate__delegate_review({ taskId, decision, note, receiptOnly: true }));
 ```
+
+When preflight reports facts.gitFile, confirm facts.writeTarget with the operator. Use facts.checkoutConfirmation as checkoutConfirmation in explicit submit or run, with autoPreflight off. On outcomeConfirmed=false reconcile by ID before retrying.

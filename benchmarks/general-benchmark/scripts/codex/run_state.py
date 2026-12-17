@@ -286,3 +286,27 @@ if __name__ == '__main__':
     result = request_pause(args.run_dir, manifest['runId'])
     print(json.dumps(result, ensure_ascii=False))
     raise SystemExit(0 if result.get('stopped') else 1)
+
+
+def confirmed_delivery(task, reply):
+    """Return the receipt kind, or None for an unconfirmed or mismatched handoff."""
+    job = reply.get('task') or {}
+    review = reply.get('reviewPersistence') or job.get('reviewPersistence') or {}
+    if (reply.get('ok') is False or review.get('state') != 'saved'
+            or review.get('accepted') is not True or review.get('durable') is not True):
+        return None
+    ids = {v for v in (reply.get('taskId'), job.get('taskId'), task.get('taskId')) if v}
+    if len(ids) != 1 or task.get('connectionId') not in (None, 'local-mcp'):
+        return None
+    mode = task.get('isolation')
+    src, cwd = task.get('sourcePath'), task.get('executionWorkspacePath')
+    if not src or not Path(src).is_absolute():
+        return None
+    promotion = reply.get('promotion') or job.get('promotion') or {}
+    if mode == 'isolated' or promotion:
+        return 'promoted' if mode in (None, 'isolated') and promotion.get('applied') is True else None
+    if mode in (None, 'shared') and cwd and Path(cwd).resolve() == Path(src).resolve():
+        return 'shared'
+    if mode in (None, 'worktree') and (reply.get('sourceSync') or {}).get('applied') is True:
+        return 'legacy-sync'
+    return None

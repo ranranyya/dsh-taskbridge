@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { diagnostic, redactText } from '../config/redact.js';
 import { normalizeVerificationPlan, validateVerificationPlanPolicy } from '../runtime/verification.js';
+import { checkoutConfirmation } from '../workspace/preflight.js';
 import { resolveWorkspacePath } from '../workspace/locks.js';
 import { recordedDirectoryIs } from './continuation-identity.js';
 import {
@@ -425,6 +426,9 @@ export class RunCoordinator {
       if (existing.status === 'running') this.kick(key);
       return receiptOf(existing);
     }
+    if (await checkoutConfirmation(workspace, owner) !== (normalized.checkoutConfirmation ?? null)) {
+      throw error('INVALID', 'Confirm the linked SOURCE via delegate_preflight before starting a run');
+    }
     // Preflight check structure and workspace boundaries before persisting a new registration.
     for (const [index, packet] of packets.entries()) {
       const policyCheck = await validateVerificationPlanPolicy(packet.checks, { workspacePath: workspace });
@@ -555,6 +559,7 @@ export class RunCoordinator {
         planGoal: optionalBoundedText(plan.goalDescription, 2000),
         identity,
         workspace,
+        ...(normalized.checkoutConfirmation ? { checkoutConfirmation: normalized.checkoutConfirmation } : {}),
         isolation,
         placement: null,
         sandboxCeiling,
@@ -873,6 +878,7 @@ export class RunCoordinator {
             runId: run.runId,
             requestId,
             workspacePath: run.workspace,
+            ...(run.checkoutConfirmation ? { checkoutConfirmation: run.checkoutConfirmation } : {}),
             title: stage.title,
             prompt: stage.prompt + (run.repairPrompt ?? ''),
             ...(stage.acceptanceCriteria?.length ? { stageAcceptanceCriteria: stage.acceptanceCriteria } : {}),
@@ -1226,6 +1232,11 @@ export class RunCoordinator {
     }
 
     const transition = await this.planResumeTransition(owner, currentRun, targetFrom, stored, latest.pause, latest.requests);
+    if (transition?.status === 'running'
+      && typeof currentRun?.workspace === 'string'
+      && typeof this.engine?.assertNoConflictingWorkspaceSession === 'function') {
+      await this.engine.assertNoConflictingWorkspaceSession(currentRun.workspace);
+    }
     const now = this.now();
     const outcome = await this.control.update((state) => {
       const p = state.pauses[key];
