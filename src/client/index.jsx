@@ -125,6 +125,15 @@ import {
 } from './session-nav.js';
 import { registerSessionRowMarker } from './workspaces-browser.jsx';
 import {
+  DSH_VIEW_STORAGE_KEY,
+  SIDEBAR_VIEW_PREF_KEY,
+  formatRelativeTime,
+  mountSidebarGrouping,
+  readDshWorkspaceView,
+  registerSidebarGrouping,
+} from './sidebar-groups-adapter.js';
+import { projectSidebarGroups } from './sidebar-groups-model.js';
+import {
   cleanupCandidates,
   cleanupConfirmText,
   cleanupProjection,
@@ -178,7 +187,8 @@ export function registerBundleConfiguration(ctx, options) {
  */
 export function apply(ctx) {
   ctx.effect(() => injectStyles(globalThis.document), 'dsh-delegate: settings styles');
-  const store = createStore({ api: createApi(), cleanup: cleanupProjection() });
+  const api = createApi();
+  const store = createStore({ api, cleanup: cleanupProjection() });
   ctx.effect(() => () => store.dispose(), 'dsh-delegate: settings store');
   const navigation = {
     store,
@@ -186,11 +196,10 @@ export function apply(ctx) {
     workspaces: () => resolveWorkspaces(ctx),
   };
   ctx.effect(() => registerBundleConfiguration(ctx, navigation), 'dsh-delegate: bundle configuration');
-  // The TaskBridge sidebar integration. The shell's workspace region stays the HOST's: this
-  // registers only the published per-row child slot (`sidebar.workspaces.session.row.action`), so
-  // every native row, name, order, search box, menu and action is exactly as shipped, and a
-  // dispatched conversation gains one quiet marker inside its own native row.
-  ctx.effect(() => registerSessionRowMarker(ctx, { store }), 'dsh-delegate: dispatched session marker');
+  // Per-row dispatched badge inside native session rows (used in native view and shared workspaces).
+  ctx.effect(() => registerSessionRowMarker(ctx, { store, api }), 'dsh-delegate: dispatched session marker');
+  // Pure display-layer 3-level sidebar grouping for verified isolated workspaces (`TaskBridge · 派工 → 源仓库 → 任务`).
+  ctx.effect(() => registerSidebarGrouping(ctx, { store, api }), 'dsh-delegate: sidebar task grouping');
 }
 
 // ---------------------------------------------------------------------------
@@ -2579,7 +2588,12 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
   const [cleanupOptions, setCleanupOptions] = useState({
     archiveSessions: false,
     cleanPlans: false,
+    cleanSlots: false,
   });
+  const [emptyWsOpen, setEmptyWsOpen] = useState(false);
+  const [emptyWsSelected, setEmptyWsSelected] = useState({});
+  const [emptyWsConfirm, setEmptyWsConfirm] = useState(false);
+  const [emptyWsOutcome, setEmptyWsOutcome] = useState(null);
   if (view === null) {
     return <p className="dshdg-faint" data-dshdg-tree-unavailable="">
       {snapshot.tasksError ? '任务树读取失败，下面显示已有记录。' : '当前宿主按列表显示任务。'}
@@ -2603,6 +2617,41 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
   const candidates = cleanupCandidates({ roots });
   const canCleanup = view.cleanupAvailable === true && (view.counts?.taskChains ?? 0) > 0;
   const canSweepOrphans = view.cleanupAvailable === true && typeof store?.cleanupOrphans === 'function';
+  const canPreviewEmptyWs = typeof store?.previewEmptyWorkspaces === 'function'
+    && typeof store?.cleanupEmptyWorkspaces === 'function';
+  const emptyWsPreviewBusy = snapshot.loading?.emptyWorkspacesPreview === true;
+  const emptyWsCleanupBusy = snapshot.loading?.emptyWorkspacesCleanup === true;
+  const emptyWsPreview = snapshot.emptyWorkspacesPreview ?? null;
+  const emptyWsRemovable = Array.isArray(emptyWsPreview?.removable) ? emptyWsPreview.removable : [];
+  const emptyWsRetained = Array.isArray(emptyWsPreview?.retained) ? emptyWsPreview.retained : [];
+  const emptyWsSelectedIds = emptyWsRemovable
+    .map((entry) => entry.workspaceId)
+    .filter((id) => emptyWsSelected[id] === true);
+  async function toggleEmptyWsPreview() {
+    if (emptyWsOpen) {
+      setEmptyWsOpen(false);
+      setEmptyWsConfirm(false);
+      return;
+    }
+    setEmptyWsOpen(true);
+    setEmptyWsConfirm(false);
+    setEmptyWsOutcome(null);
+    const res = await store.previewEmptyWorkspaces();
+    if (res?.ok && Array.isArray(res.preview?.removable)) {
+      const nextSel = {};
+      for (const entry of res.preview.removable) nextSel[entry.workspaceId] = true;
+      setEmptyWsSelected(nextSel);
+    }
+  }
+  async function confirmEmptyWsCleanup() {
+    if (emptyWsCleanupBusy || emptyWsSelectedIds.length === 0) return;
+    const res = await store.cleanupEmptyWorkspaces(emptyWsSelectedIds);
+    if (res?.ok) {
+      setEmptyWsOutcome(res.outcome ?? null);
+      setEmptyWsSelected({});
+      setEmptyWsConfirm(false);
+    }
+  }
   const cleanupActive = cleanupMode && canCleanup;
   const cleanupBusy = snapshot.loading?.cleanup === true;
   const orphanSweepBusy = snapshot.loading?.cleanupOrphans === true;
@@ -2644,7 +2693,7 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
   function leaveCleanup() {
     setCleanupMode(false);
     clearSelection();
-    setCleanupOptions({ archiveSessions: false, cleanPlans: false });
+    setCleanupOptions({ archiveSessions: false, cleanPlans: false, cleanSlots: false });
   }
   function onToggleChain(candidate) {
     setCleanupSelection((old) => toggleCleanupSelection(old, withSelectionState(candidate, old[candidate.chainId])));
@@ -2712,6 +2761,18 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
             项目树
           </button>
         </div>
+        {canPreviewEmptyWs ? (
+          <button
+            type="button"
+            data-dshdg-empty-ws-toggle=""
+            aria-pressed={emptyWsOpen}
+            disabled={emptyWsPreviewBusy || emptyWsCleanupBusy || cleanupBusy}
+            title="预览已核实为空的隔离工作区登记（绝不删除磁盘文件、源仓、槽位缓存、任务记录或任何对话）"
+            onClick={() => { void toggleEmptyWsPreview(); }}
+          >
+            {emptyWsPreviewBusy ? '正在扫描空工作区…' : (emptyWsOpen ? '收起空工作区整理' : '整理空工作区登记')}
+          </button>
+        ) : null}
         {canSweepOrphans ? (
           <button
             type="button"
@@ -2776,6 +2837,110 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
       {view.cleanupError && view.cleanupError !== 'CLEANUP_UNAVAILABLE' ? (
         <p className="dshdg-warn" role="alert">清理状态暂不可用，任务树照常显示。</p>
       ) : null}
+      {emptyWsOpen ? (
+        <div className="dshdg-cleanup-bar" data-dshdg-empty-ws-panel="">
+          <div className="dshdg-row">
+            <strong>空工作区登记预览</strong>
+            <span className="dshdg-spacer" />
+            <button
+              type="button"
+              data-dshdg-empty-ws-refresh=""
+              disabled={emptyWsPreviewBusy || emptyWsCleanupBusy}
+              onClick={() => { void store.previewEmptyWorkspaces(); setEmptyWsConfirm(false); }}
+            >
+              重新扫描
+            </button>
+          </div>
+          <p className="dshdg-hint">
+            仅列出已核实由 TaskBridge 新建且完全为空（无活跃对话、无归档对话、无活动租约、无保留任务引用）的隔离工作区登记。移除登记绝不删除磁盘目录、源仓、槽位缓存、Store、Git 元数据、任务记录或任何对话。
+          </p>
+          {snapshot.emptyWorkspacesError ? (
+            <p className="dshdg-warn" role="alert">{snapshot.emptyWorkspacesError}</p>
+          ) : null}
+          {emptyWsPreview && emptyWsPreview.snapshotAvailable === false ? (
+            <p className="dshdg-warn" role="alert">{emptyWsPreview.reasonLabel ?? '当前无法读取完整的 DSH 工作区快照，暂不清理。'}</p>
+          ) : null}
+          {emptyWsPreview && emptyWsPreview.snapshotAvailable !== false ? (
+            <>
+              {emptyWsRemovable.length === 0 ? (
+                <p className="dshdg-faint" data-dshdg-empty-ws-none="">当前没有可移除的空隔离工作区登记。</p>
+              ) : (
+                <div data-dshdg-empty-ws-removable="">
+                  {emptyWsRemovable.map((entry) => (
+                    <label key={entry.workspaceId} className="dshdg-row" style={{ gap: '8px', marginBottom: '4px' }}>
+                      <input
+                        type="checkbox"
+                        checked={emptyWsSelected[entry.workspaceId] === true}
+                        disabled={emptyWsCleanupBusy}
+                        onChange={(event) => {
+                          setEmptyWsSelected((prev) => ({ ...prev, [entry.workspaceId]: event.target.checked }));
+                          setEmptyWsConfirm(false);
+                        }}
+                      />
+                      <span>
+                        <strong>{entry.title || entry.workspaceId}</strong>
+                        {entry.path ? <span className="dshdg-faint">{` · ${entry.path}`}</span> : null}
+                      </span>
+                    </label>
+                  ))}
+                  <div className="dshdg-row" style={{ marginTop: '8px' }}>
+                    {!emptyWsConfirm ? (
+                      <button
+                        type="button"
+                        className="dshdg-danger"
+                        data-dshdg-empty-ws-confirm-step=""
+                        disabled={emptyWsCleanupBusy || emptyWsSelectedIds.length === 0}
+                        onClick={() => setEmptyWsConfirm(true)}
+                      >
+                        {`移除所选 ${emptyWsSelectedIds.length} 个空工作区登记`}
+                      </button>
+                    ) : (
+                      <>
+                        <span className="dshdg-warn">
+                          {`确认仅移除 ${emptyWsSelectedIds.length} 个空工作区登记？（不动磁盘、源仓、任务记录与对话）`}
+                        </span>
+                        <button
+                          type="button"
+                          className="dshdg-danger"
+                          data-dshdg-empty-ws-execute=""
+                          disabled={emptyWsCleanupBusy}
+                          onClick={() => { void confirmEmptyWsCleanup(); }}
+                        >
+                          {emptyWsCleanupBusy ? '正在移除…' : '确认移除'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={emptyWsCleanupBusy}
+                          onClick={() => setEmptyWsConfirm(false)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+              {emptyWsRetained.length > 0 ? (
+                <details style={{ marginTop: '8px' }} data-dshdg-empty-ws-retained="">
+                  <summary className="dshdg-faint">{`保留原位的工作区（${emptyWsRetained.length} 个）`}</summary>
+                  <ul className="dshdg-hint" style={{ marginTop: '4px', paddingLeft: '18px' }}>
+                    {emptyWsRetained.map((entry) => (
+                      <li key={entry.workspaceId}>
+                        {`${entry.title || entry.workspaceId}：${entry.reasonLabel ?? entry.reason}`}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              ) : null}
+            </>
+          ) : null}
+          {emptyWsOutcome ? (
+            <p className="dshdg-hint" data-dshdg-empty-ws-outcome="">
+              {`本次结果：已移除 ${emptyWsOutcome.removed?.length ?? 0} 个，跳过 ${emptyWsOutcome.skipped?.length ?? 0} 个，失败 ${emptyWsOutcome.failed?.length ?? 0} 个。`}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
       {cleanupActive ? (
         <div className="dshdg-cleanup-bar" data-dshdg-cleanup-bar="">
           <p className="dshdg-hint" data-dshdg-cleanup-counts="">
@@ -2828,6 +2993,16 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
                 onChange={() => toggleCleanupOption('cleanPlans')}
               />
               <span>同时清理已无关联任务的空规划节点</span>
+            </label>
+            <label className="dshdg-check">
+              <input
+                type="checkbox"
+                data-dshdg-cleanup-opt="cleanSlots"
+                checked={cleanupOptions.cleanSlots}
+                disabled={cleanupBusy}
+                onChange={() => toggleCleanupOption('cleanSlots')}
+              />
+              <span>同时删除已空闲的关联隔离槽位目录（仅删隔离副本槽位，绝不触碰源码仓；有保留任务或租用中自动跳过）</span>
             </label>
           </div>
           {cleanupConfirm ? null : <p className="dshdg-warn">{cleanupWarningText()}</p>}
@@ -3794,3 +3969,16 @@ export {
   loadSessionMap,
   registerSessionRowMarker,
 } from './workspaces-browser.jsx';
+
+/**
+ * Pure display-layer 3-level sidebar grouping adapter and projection helpers.
+ */
+export {
+  DSH_VIEW_STORAGE_KEY,
+  SIDEBAR_VIEW_PREF_KEY,
+  formatRelativeTime,
+  mountSidebarGrouping,
+  readDshWorkspaceView,
+  registerSidebarGrouping,
+};
+export { projectSidebarGroups };

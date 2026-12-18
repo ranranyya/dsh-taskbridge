@@ -7252,13 +7252,17 @@ export class JobEngine {
     try {
       const saved = await rememberSession(store, {
         workspaceId: placement.workspaceId,
-        ...(typeof placement.workspaceCreated === 'boolean' ? { workspaceCreated: placement.workspaceCreated } : {}),
+        workspaceCreated: placement.workspaceCreated === true,
+        ...(typeof placement.workspaceTitle === 'string' && placement.workspaceTitle.trim() !== ''
+          ? { workspaceTitle: placement.workspaceTitle.trim() }
+          : {}),
         sessionId: placement.sessionId,
       }, {
         taskId: task.taskId,
         sourcePath: task.sourcePath,
         executionPath: task.executionPath,
         isolation: task.effective?.worker?.isolation ?? null,
+        slotId: task.placement?.slotId ?? null,
         agentTeams: task.agentTeams ?? null,
       });
       task.conversationSaved = saved;

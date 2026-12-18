@@ -251,6 +251,7 @@ test('P2-02 (T14): 5-session partial archive reports exact receipts, avoids doub
         sourcePath: repo,
         executionPath: repo,
         workspaceId: r.workspaceId,
+        workspaceCreated: true,
         sessionId: r.sessionId,
         isolation: 'shared',
       });

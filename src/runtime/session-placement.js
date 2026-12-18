@@ -312,11 +312,13 @@ const ISOLATED_WORKSPACE_TITLE_SUFFIX = ' · 隔离区';
  * @param {unknown} title - DSH Workspace display title.
  * @returns {boolean} true only for TaskBridge-managed Workspace titles.
  */
+const ISOLATED_WORKSPACE_TITLE_RE = /^.+ · 隔离区(?:\s+[1-9]\d*)?(?:\s+·\s+[^\s·][^·]*)?$/u;
+
 export function isManagedWorkspaceTitle(title) {
   if (typeof title !== 'string') return false;
   const trimmed = title.trim();
   if (trimmed === '') return false;
-  return trimmed.startsWith(WORKSPACE_TITLE_PREFIX) || trimmed.endsWith(ISOLATED_WORKSPACE_TITLE_SUFFIX);
+  return trimmed.startsWith(WORKSPACE_TITLE_PREFIX) || ISOLATED_WORKSPACE_TITLE_RE.test(trimmed);
 }
 
 /**
@@ -333,19 +335,46 @@ export function prefixedWorkspaceTitle(targetPath) {
   return base.startsWith(WORKSPACE_TITLE_PREFIX) ? base : `${WORKSPACE_TITLE_PREFIX}${base}`;
 }
 
+export const WORKSPACE_CREDENTIAL_VERSION = 1;
+
 /**
- * Derive a display name for an isolated slot Workspace (Spec §4.3 K9):
- * `<repoName> · 隔离区` for slot-1 (or unspecified), `<repoName> · 隔离区 N` for slot-2+.
- * @param {string} sourcePath - canonical source repository path.
- * @param {string | null} [slotId] - slot identifier such as `slot-1`, `slot-2`.
+ * Derive a safe repository display name from a source path, or null.
+ * Rejects empty strings and bare Windows drive roots (`C:`).
+ * @param {unknown} sourcePath - repository root path.
  * @returns {string | null}
  */
-export function isolatedWorkspaceTitle(sourcePath, slotId = null) {
+export function deriveRepoName(sourcePath) {
   if (typeof sourcePath !== 'string') return null;
   const trimmed = sourcePath.trim().replace(/[\\/]+$/u, '');
   if (trimmed === '') return null;
   const repoName = trimmed.split(/[\\/]/u).pop()?.trim() ?? '';
   if (repoName === '' || /^[A-Za-z]:$/u.test(repoName)) return null;
+  return repoName;
+}
+
+/**
+ * Extract an isolated slot identifier (`slot-1`, `slot-2`, ...) from the final
+ * path segment of an execution directory, or null.
+ * @param {unknown} executionPath - execution directory path.
+ * @returns {string | null}
+ */
+export function extractSlotIdFromPath(executionPath) {
+  if (typeof executionPath !== 'string') return null;
+  const trimmed = executionPath.trim().replace(/[\\/]+$/u, '');
+  if (trimmed === '') return null;
+  const base = trimmed.split(/[\\/]/u).pop()?.trim() ?? '';
+  return /^slot-[1-9]\d*$/u.test(base) ? base : null;
+}
+
+/**
+ * Resolve the native Workspace title for an isolated slot directory.
+ * @param {string} sourcePath - source repository path.
+ * @param {string | null} [slotId] - slot identifier such as `slot-1`, `slot-2`.
+ * @returns {string | null}
+ */
+export function isolatedWorkspaceTitle(sourcePath, slotId = null) {
+  const repoName = deriveRepoName(sourcePath);
+  if (repoName === null) return null;
   const match = typeof slotId === 'string' ? /^slot-(\d+)$/u.exec(slotId.trim()) : null;
   const slotNum = match ? Number(match[1]) : 1;
   return Number.isInteger(slotNum) && slotNum >= 2
@@ -860,6 +889,7 @@ export class SessionStore {
     this.logger = options.logger ?? null;
     this.records = null;
     this.ownedWorkspaceIds = null;
+    this.workspaceCredentials = null;
     this.loading = null;
     this.queue = Promise.resolve();
     this.disposed = false;
@@ -880,6 +910,30 @@ export class SessionStore {
   async listOwnedWorkspaceIds() {
     await this.ensureLoaded();
     return [...(this.ownedWorkspaceIds ?? [])];
+  }
+
+  /**
+   * Read explicit, versioned workspace creation credentials recorded when
+   * TaskBridge genuinely created a DSH Workspace (`created: true`).
+   * Legacy records lacking an explicit creation credential are never synthesized here.
+   * @returns {Promise<object[]>} detached credential objects.
+   */
+  async listWorkspaceCredentials() {
+    await this.ensureLoaded();
+    return [...(this.workspaceCredentials?.values() ?? [])].map((cred) => ({ ...cred }));
+  }
+
+  /**
+   * Read one explicit workspace creation credential by Workspace id, or null.
+   * @param {string} workspaceId - DSH Workspace id.
+   * @returns {Promise<object | null>} detached credential or null.
+   */
+  async getWorkspaceCredential(workspaceId) {
+    const key = typeof workspaceId === 'string' ? workspaceId.trim() : '';
+    if (key === '') return null;
+    await this.ensureLoaded();
+    const found = this.workspaceCredentials?.get(key) ?? null;
+    return found === null ? null : { ...found };
   }
 
   /**
@@ -906,14 +960,15 @@ export class SessionStore {
         }
       }
       if (added.length === 0) return [];
-      await this.writeDocument(base, nextOwned);
+      await this.writeDocument(base, nextOwned, this.workspaceCredentials);
       this.ownedWorkspaceIds = nextOwned;
       return added;
     });
   }
 
   /**
-   * Forget DSH Workspace ids after their empty managed groups have been unregistered.
+   * Forget DSH Workspace ids and their creation credentials after empty managed
+   * groups have been unregistered.
    * @param {Iterable<string>} workspaceIds - workspace ids to forget.
    * @returns {Promise<string[]>} removed workspace ids.
    */
@@ -928,15 +983,29 @@ export class SessionStore {
     return await this.enqueue(async () => {
       const base = await this.ensureLoaded();
       const nextOwned = new Set(this.ownedWorkspaceIds ?? []);
+      const nextCredentials = new Map(this.workspaceCredentials ?? []);
       const removed = [];
       for (const id of keys) {
-        if (nextOwned.delete(id)) removed.push(id);
+        const hadOwned = nextOwned.delete(id);
+        const hadCred = nextCredentials.delete(id);
+        if (hadOwned || hadCred) removed.push(id);
       }
       if (removed.length === 0) return [];
-      await this.writeDocument(base, nextOwned);
+      await this.writeDocument(base, nextOwned, nextCredentials);
       this.ownedWorkspaceIds = nextOwned;
+      this.workspaceCredentials = nextCredentials;
       return removed;
     });
+  }
+
+  /**
+   * Alias of {@link forgetOwnedWorkspaces} for callers explicitly removing
+   * workspace creation credentials after unregistration.
+   * @param {Iterable<string>} workspaceIds - workspace ids to forget.
+   * @returns {Promise<string[]>} removed workspace ids.
+   */
+  async forgetWorkspaceCredentials(workspaceIds) {
+    return await this.forgetOwnedWorkspaces(workspaceIds);
   }
 
   /**
@@ -964,17 +1033,28 @@ export class SessionStore {
    */
   async put(entry) {
     if (this.disposed) throw new Error('the session map has been disposed');
-    const record = projectSessionRecord(entry);
-    const ownsWorkspace = entry?.workspaceCreated !== false && record.workspaceId !== '';
+    const record = projectSessionRecord(entry, { backfillTimestamp: true });
+    // Strict fail-closed ownership: ONLY an explicit boolean `workspaceCreated === true`
+    // proves TaskBridge created this Workspace. Missing or false values never claim it.
+    const explicitlyCreated = entry?.workspaceCreated === true && record.workspaceId !== '';
     const run = this.enqueue(async () => {
       const base = await this.ensureLoaded();
       const next = base.filter((item) => item.taskId !== record.taskId);
       next.push(record);
       const nextOwned = new Set(this.ownedWorkspaceIds ?? []);
-      if (ownsWorkspace) nextOwned.add(record.workspaceId);
-      await this.writeDocument(next, nextOwned);
+      const nextCredentials = new Map(this.workspaceCredentials ?? []);
+      if (explicitlyCreated) {
+        nextOwned.add(record.workspaceId);
+        const existing = nextCredentials.get(record.workspaceId) ?? null;
+        const candidate = buildWorkspaceCredential(record, entry, existing);
+        if (candidate !== null) {
+          nextCredentials.set(record.workspaceId, candidate);
+        }
+      }
+      await this.writeDocument(next, nextOwned, nextCredentials);
       this.records = next;
       this.ownedWorkspaceIds = nextOwned;
+      this.workspaceCredentials = nextCredentials;
       return { ...record };
     });
     return await run;
@@ -1076,11 +1156,13 @@ export class SessionStore {
       if (error?.code === 'ENOENT') {
         this.records = [];
         this.ownedWorkspaceIds = new Set();
+        this.workspaceCredentials = new Map();
         return this.records;
       }
       this.logger?.warn?.('dsh-delegate: the session map could not be read', diagnostic(error?.message ?? error, 200));
       this.records = [];
       this.ownedWorkspaceIds = new Set();
+      this.workspaceCredentials = new Map();
       return this.records;
     }
     let parsed;
@@ -1090,6 +1172,7 @@ export class SessionStore {
       this.logger?.warn?.('dsh-delegate: the session map is not valid JSON; starting from an empty map (the file was left as found)');
       this.records = [];
       this.ownedWorkspaceIds = new Set();
+      this.workspaceCredentials = new Map();
       return this.records;
     }
     const stored = Array.isArray(parsed?.sessions) ? parsed.sessions : [];
@@ -1106,7 +1189,7 @@ export class SessionStore {
         continue;
       }
       try {
-        records.push(projectSessionRecord(migrated));
+        records.push(projectSessionRecord(migrated, { backfillTimestamp: false }));
       } catch {
         this.logger?.warn?.('dsh-delegate: one session map row was unusable and was ignored');
       }
@@ -1117,8 +1200,16 @@ export class SessionStore {
         if (typeof wid === 'string' && wid.trim() !== '') owned.add(wid.trim());
       }
     }
+    const credentials = new Map();
+    if (Array.isArray(parsed?.workspaceCredentials)) {
+      for (const rawCred of parsed.workspaceCredentials) {
+        const normalized = normalizeWorkspaceCredential(rawCred);
+        if (normalized !== null) credentials.set(normalized.workspaceId, normalized);
+      }
+    }
     this.records = records;
     this.ownedWorkspaceIds = owned;
+    this.workspaceCredentials = credentials;
     return this.records;
   }
 
@@ -1126,15 +1217,18 @@ export class SessionStore {
    * Replace the document atomically (temporary sibling, then rename).
    * @param {object[]} records - records to store.
    * @param {Set<string>} [ownedSet] - TaskBridge-created Workspace ids.
+   * @param {Map<string, object>} [credentialsMap] - explicit versioned creation credentials.
    * @returns {Promise<void>} resolves after the rename.
    */
-  async writeDocument(records, ownedSet = this.ownedWorkspaceIds) {
+  async writeDocument(records, ownedSet = this.ownedWorkspaceIds, credentialsMap = this.workspaceCredentials) {
     const owned = ownedSet instanceof Set ? [...ownedSet] : [];
+    const credentials = credentialsMap instanceof Map ? [...credentialsMap.values()] : [];
     const content = `${JSON.stringify({
       schemaVersion: 2,
       updatedAt: new Date().toISOString(),
       sessions: records,
       ...(owned.length > 0 ? { ownedWorkspaceIds: owned } : {}),
+      ...(credentials.length > 0 ? { workspaceCredentials: credentials } : {}),
     }, null, 2)}\n`;
     const temp = `${this.path}.${process.pid}.${Date.now()}.tmp`;
     try {
@@ -1183,7 +1277,7 @@ export function migrateSessionRow(entry) {
  * @returns {object} bounded record.
  * @throws {TypeError} when the row is not a usable identity.
  */
-function projectSessionRecord(value) {
+function projectSessionRecord(value, options = {}) {
   if (value === null || typeof value !== 'object') throw new TypeError('a session map row must be an object');
   const taskId = typeof value.taskId === 'string' ? value.taskId.trim() : '';
   const sessionId = typeof value.sessionId === 'string' ? value.sessionId.trim() : '';
@@ -1194,6 +1288,9 @@ function projectSessionRecord(value) {
   const isolation = typeof value.isolation === 'string' && LEGACY_ISOLATION_MODES.includes(value.isolation)
     ? value.isolation
     : null;
+  const updatedAt = Number.isFinite(value.updatedAt)
+    ? Math.trunc(value.updatedAt)
+    : (options.backfillTimestamp === true ? Date.now() : null);
   return {
     taskId,
     sourcePath,
@@ -1222,8 +1319,98 @@ function projectSessionRecord(value) {
     // dispatcher made no choice": the Session keeps its own mode. That is the compatible
     // reading, not a silent `false`.
     agentTeams: typeof value.agentTeams === 'boolean' ? value.agentTeams : null,
-    updatedAt: Number.isFinite(value.updatedAt) ? Math.trunc(value.updatedAt) : Date.now(),
+    updatedAt,
   };
+}
+
+/**
+ * Normalize one stored workspace creation credential strictly.
+ * Missing `created: true`, missing `workspaceId`, or missing `executionPath`/digest
+ * returns `null` so unverified legacy entries are never promoted.
+ * @param {unknown} value - raw stored credential.
+ * @returns {object | null} normalized credential or null.
+ */
+export function normalizeWorkspaceCredential(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (value.created !== true) return null;
+  const workspaceId = typeof value.workspaceId === 'string' ? value.workspaceId.trim() : '';
+  const executionPath = firstPath(value.executionPath);
+  if (workspaceId === '' || executionPath === null) return null;
+  const executionPathDigest = isPathDigest(value.executionPathDigest)
+    ? value.executionPathDigest
+    : pathDigest(executionPath);
+  if (!isPathDigest(executionPathDigest)) return null;
+  const sourcePath = firstPath(value.sourcePath);
+  const sourcePathDigest = isPathDigest(value.sourcePathDigest)
+    ? value.sourcePathDigest
+    : (sourcePath === null ? null : pathDigest(sourcePath));
+  const repoName = typeof value.repoName === 'string' && value.repoName.trim() !== ''
+    ? value.repoName.trim()
+    : (sourcePath === null ? null : deriveRepoName(sourcePath));
+  const slotId = typeof value.slotId === 'string' && /^slot-[1-9]\d*$/u.test(value.slotId.trim())
+    ? value.slotId.trim()
+    : extractSlotIdFromPath(executionPath);
+  const expectedTitle = typeof value.expectedTitle === 'string' && value.expectedTitle.trim() !== ''
+    ? value.expectedTitle.trim()
+    : null;
+  const isolation = typeof value.isolation === 'string' && LEGACY_ISOLATION_MODES.includes(value.isolation)
+    ? value.isolation
+    : null;
+  const createdAt = Number.isFinite(value.createdAt) ? Math.trunc(value.createdAt) : null;
+  const updatedAt = Number.isFinite(value.updatedAt) ? Math.trunc(value.updatedAt) : createdAt;
+  return {
+    version: WORKSPACE_CREDENTIAL_VERSION,
+    workspaceId,
+    executionPath,
+    executionPathDigest,
+    sourcePath,
+    sourcePathDigest,
+    repoName,
+    slotId,
+    expectedTitle,
+    isolation,
+    created: true,
+    createdAt,
+    updatedAt,
+  };
+}
+
+/**
+ * Build a creation credential when `put()` records an explicitly created workspace.
+ * Preserves the original `createdAt` when updating an existing matching credential.
+ * @param {object} record - projected session record.
+ * @param {object} entry - caller-supplied write payload.
+ * @param {object | null} existing - prior credential for the same workspace id.
+ * @returns {object | null}
+ */
+function buildWorkspaceCredential(record, entry, existing) {
+  if (record.workspaceId === '' || record.executionPath === null || !isPathDigest(record.executionPathDigest)) {
+    return null;
+  }
+  const now = Number.isFinite(record.updatedAt) ? record.updatedAt : Date.now();
+  const sameBinding = existing !== null
+    && existing.executionPathDigest === record.executionPathDigest;
+  const expectedTitle = typeof entry?.workspaceTitle === 'string' && entry.workspaceTitle.trim() !== ''
+    ? entry.workspaceTitle.trim()
+    : (sameBinding ? existing.expectedTitle : null);
+  const slotId = typeof entry?.slotId === 'string' && /^slot-[1-9]\d*$/u.test(entry.slotId.trim())
+    ? entry.slotId.trim()
+    : extractSlotIdFromPath(record.executionPath);
+  return normalizeWorkspaceCredential({
+    version: WORKSPACE_CREDENTIAL_VERSION,
+    workspaceId: record.workspaceId,
+    executionPath: record.executionPath,
+    executionPathDigest: record.executionPathDigest,
+    sourcePath: record.sourcePath,
+    sourcePathDigest: record.sourcePathDigest,
+    repoName: deriveRepoName(record.sourcePath),
+    slotId,
+    expectedTitle,
+    isolation: record.isolation,
+    created: true,
+    createdAt: sameBinding && Number.isFinite(existing.createdAt) ? existing.createdAt : now,
+    updatedAt: now,
+  });
 }
 
 /**
@@ -1291,7 +1478,13 @@ async function rememberIdentity(store, placement, target, identity) {
     sourcePathDigest: identity.sourcePathDigest ?? (sourcePath === '' ? null : pathDigest(sourcePath)),
     executionPathDigest: identity.executionPathDigest ?? pathDigest(executionPath),
     workspaceId: typeof placement.workspaceId === 'string' ? placement.workspaceId : '',
-    workspaceCreated: placement.workspaceCreated === false ? false : true,
+    workspaceCreated: placement.workspaceCreated === true,
+    workspaceTitle: typeof placement.workspaceTitle === 'string' && placement.workspaceTitle.trim() !== ''
+      ? placement.workspaceTitle.trim()
+      : null,
+    slotId: typeof target.slotId === 'string' && target.slotId.trim() !== ''
+      ? target.slotId.trim()
+      : extractSlotIdFromPath(executionPath),
     sessionId,
     isolation: typeof target.isolation === 'string' ? target.isolation : null,
     // The chain's Agent Teams decision travels with the identity, so a follow-up in a

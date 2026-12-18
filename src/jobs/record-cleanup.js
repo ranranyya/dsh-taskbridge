@@ -1,19 +1,54 @@
-import { dirname } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { buildTaskTree } from './task-tree.js';
 import { HISTORY_CODES, HISTORY_DELETE_MAX_TASKS } from './history.js';
-import { isManagedWorkspaceTitle } from '../runtime/session-placement.js';
+import { pathDigest, isPathDigest } from './continuation-identity.js';
+import {
+  extractSlotIdFromPath,
+  isManagedWorkspaceTitle,
+  normalizeWorkspaceCredential,
+} from '../runtime/session-placement.js';
 import {
   normalizeHostWorkspaceSnapshot,
   readHostWorkspaceSnapshot,
   resolveWorkspaceController,
 } from '../runtime/workspace-snapshot.js';
+import { SlotPool, deleteIsolatedSlot } from '../workspace/placement/index.js';
 
 export { normalizeHostWorkspaceSnapshot, readHostWorkspaceSnapshot };
 
 export const MAX_CLEANUP_CHAINS = 100;
+export const MAX_EMPTY_WORKSPACE_CLEANUP = 100;
 const FINISHED = new Set(['awaiting-host-review', 'failed', 'cancelled', 'interrupted']);
-const ALLOWED_CLEANUP_KEYS = new Set(['chains', 'confirm', 'archiveSessions', 'cleanPlans']);
+const ALLOWED_CLEANUP_KEYS = new Set(['chains', 'confirm', 'archiveSessions', 'cleanPlans', 'cleanSlots']);
 const ALLOWED_ORPHAN_KEYS = new Set(['confirm', 'archiveSessions']);
+const ALLOWED_EMPTY_WORKSPACE_KEYS = new Set(['confirm', 'workspaceIds']);
+
+const EMPTY_WORKSPACE_REASON_LABELS = Object.freeze({
+  'active-sessions': '工作区内仍有活跃对话，保留原位',
+  'archived-sessions': '工作区内有已归档对话，请通过 DSH 归档视图查看',
+  'active-lease': '对应隔离槽位正在被任务租用或准备中，保留原位',
+  'workspace-busy': '工作区目录正被任务占用，已跳过',
+  'retained-task-refs': '仍有任务记录或可续接引用指向该工作区，保留原位',
+  'pending-cleanup': '关联任务正在清理中，保留原位',
+  'legacy-missing-credential': '旧版本缺少显式创建凭据，无法核实归属，保留原位',
+  'shared-workspace': '非隔离槽位工作区（共享目录或普通工作区），不自动清理',
+  'user-renamed': '工作区标题已被修改，保留原位',
+  'path-mismatch': '工作区路径与创建凭据不一致，保留原位',
+  'unverified-sessions': '宿主未返回完整会话成员列表，保留原位',
+  'history-unreadable': '任务历史不可读，按安全原则暂不清理',
+  'snapshot-unavailable': '无法读取完整的 DSH 工作区快照',
+  'not-found': '该工作区已不在 DSH 注册列表中',
+  'host-delete-refused': 'DSH 拒绝移除该工作区登记',
+});
+
+let emptyWorkspaceCleanupTail = Promise.resolve();
+
+function serializeEmptyWorkspaceCleanup(work) {
+  const run = emptyWorkspaceCleanupTail.then(work, work);
+  emptyWorkspaceCleanupTail = run.then(() => undefined, () => undefined);
+  return run;
+}
 
 export const CLEANUP_CODES = Object.freeze({
   invalid: 'CLEANUP_INVALID',
@@ -56,7 +91,7 @@ export function validateCleanupRequest(body) {
     invalid('expected only chains and explicit confirmation');
   }
   if (body.confirm !== true) invalid('cleanup requires explicit confirmation', { field: 'confirm' });
-  for (const flag of ['archiveSessions', 'cleanPlans']) {
+  for (const flag of ['archiveSessions', 'cleanPlans', 'cleanSlots']) {
     if (body[flag] !== undefined && typeof body[flag] !== 'boolean') {
       invalid(`${flag} must be a boolean`, { field: flag });
     }
@@ -85,6 +120,7 @@ export function validateCleanupRequest(body) {
     options: {
       archiveSessions: body.archiveSessions === true,
       cleanPlans: body.cleanPlans === true,
+      cleanSlots: body.cleanSlots === true,
     },
   };
 }
@@ -242,7 +278,7 @@ export async function runCleanup(deps, body) {
     throw new CleanupError(code, 'the task records could not be removed', { deleted: 0 });
   }
 
-  const hasLinkedCleanup = options.archiveSessions || options.cleanPlans;
+  const hasLinkedCleanup = options.archiveSessions || options.cleanPlans || options.cleanSlots;
   if (!hasLinkedCleanup) {
     return {
       chains: chains.length,
@@ -269,6 +305,7 @@ export async function runCleanup(deps, body) {
       workspaces: true,
       sourceFiles: true,
       plans: !options.cleanPlans,
+      ...(options.cleanSlots ? { slots: false } : {}),
     },
     cleaned: linked,
   };
@@ -735,6 +772,97 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
     }
   }
 
+  let removedSlots = [];
+  let skippedSlots = [];
+  if (options.cleanSlots) {
+    const foldPath = (p) => {
+      if (typeof p !== 'string' || p.trim() === '') return null;
+      const trimmed = p.trim().replace(/[\\/]+$/u, '');
+      return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed;
+    };
+    const activeSlotKeys = new Set();
+    for (const row of remainingRows) {
+      const sRow = sessionByTask.get(row?.taskId) ?? null;
+      for (const candidatePath of [sRow?.executionPath, row?.executionWorkspacePath, row?.executionPath, row?.execution?.conversation?.workspacePath]) {
+        const key = foldPath(candidatePath);
+        if (key !== null) activeSlotKeys.add(key);
+      }
+    }
+    for (const liveTask of deps?.engine?.list?.() ?? []) {
+      if (FINISHED.has(liveTask?.state)) continue;
+      for (const candidatePath of [liveTask?.executionPath, liveTask?.executionWorkspacePath]) {
+        const key = foldPath(candidatePath);
+        if (key !== null) activeSlotKeys.add(key);
+      }
+    }
+
+    const candidateSlots = new Map();
+    for (const facts of deletedFacts) {
+      const isIsolated = facts.row?.isolation === 'isolated'
+        || facts.row?.placement?.mode === 'isolated'
+        || facts.sessionRow?.isolation === 'isolated';
+      if (!isIsolated) continue;
+      let slotPath = firstNonEmpty(
+        facts.sessionRow?.executionPath,
+        facts.row?.executionWorkspacePath,
+        facts.row?.executionPath,
+        facts.row?.execution?.conversation?.workspacePath,
+      );
+      if ((slotPath === null || extractSlotIdFromPath(slotPath) === null) && typeof deps?.engine?.resolveIsolatedPaths === 'function') {
+        const resolved = await deps.engine.resolveIsolatedPaths(facts.row).catch(() => null);
+        if (typeof resolved?.slotPath === 'string' && resolved.slotPath.trim() !== '') {
+          slotPath = resolved.slotPath.trim();
+        }
+      }
+      if (slotPath === null) continue;
+      const slotId = extractSlotIdFromPath(slotPath);
+      if (slotId === null) continue;
+      const key = foldPath(slotPath);
+      if (key === null || candidateSlots.has(key)) continue;
+      candidateSlots.set(key, { slotPath, repoDir: dirname(slotPath), slotId });
+    }
+
+    const pool = deps?.engine?.slotPool ?? deps?.slotPool ?? new SlotPool();
+    for (const [key, target] of candidateSlots.entries()) {
+      if (activeSlotKeys.has(key)) {
+        skippedSlots.push({ repoDir: target.repoDir, slotId: target.slotId, reason: 'retained-task-refs' });
+        continue;
+      }
+      // Verify `slots.json` exists in `repoDir` before deleting so an arbitrary
+      // directory named `slot-1` outside a managed slot pool can never be deleted.
+      let metaRaw = null;
+      try {
+        metaRaw = await readFile(join(target.repoDir, 'slots.json'), 'utf8');
+      } catch {
+        skippedSlots.push({ repoDir: target.repoDir, slotId: target.slotId, reason: 'unmanaged-slot-dir' });
+        continue;
+      }
+      let meta = null;
+      try {
+        meta = JSON.parse(metaRaw);
+      } catch {
+        skippedSlots.push({ repoDir: target.repoDir, slotId: target.slotId, reason: 'unmanaged-slot-dir' });
+        continue;
+      }
+      const hasEntry = meta?.slots && (
+        Array.isArray(meta.slots)
+          ? meta.slots.some((s) => s?.slotId === target.slotId)
+          : Boolean(meta.slots[target.slotId])
+      );
+      if (!hasEntry) {
+        skippedSlots.push({ repoDir: target.repoDir, slotId: target.slotId, reason: 'unmanaged-slot-dir' });
+        continue;
+      }
+      try {
+        await deleteIsolatedSlot(pool, target.repoDir, target.slotId);
+        removedSlots.push({ repoDir: target.repoDir, slotId: target.slotId });
+      } catch (error) {
+        const code = typeof error?.code === 'string' ? error.code : 'slot-delete-failed';
+        skippedSlots.push({ repoDir: target.repoDir, slotId: target.slotId, reason: code });
+      }
+    }
+  }
+
   return {
     archivedSessionIds,
     alreadyArchivedSessionIds,
@@ -743,6 +871,7 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
     failedArchiveSessions,
     removedWorkspaceIds,
     removedPlanNodeIds,
+    ...(options.cleanSlots ? { removedSlots, skippedSlots } : {}),
     snapshotRead: wsSnapshotRead,
     ...(remainingOwnedWorkspaceIds.length > 0 ? { ownedWorkspaceIds: remainingOwnedWorkspaceIds } : {}),
     ...(candidateWorkspaceIds.length > 0 ? { candidateWorkspaceIds } : {}),
@@ -925,4 +1054,440 @@ export async function runOrphanCleanup(deps, body) {
       sourceFiles: true,
     },
   };
+}
+
+/**
+ * Inspect whether an isolated slot directory currently holds an active lease,
+ * preparing process, or unconfirmed stop marker on disk (`slots.json`).
+ * Missing `slots.json` returns `false` (the slot may already have been pruned
+ * while its empty DSH Workspace registration remains).
+ * @param {string | null} executionPath - isolated slot directory path.
+ * @returns {Promise<boolean>} true if slot is actively leased/busy.
+ */
+async function isSlotLeasedOnDisk(executionPath) {
+  if (typeof executionPath !== 'string' || executionPath.trim() === '') return false;
+  const slotId = extractSlotIdFromPath(executionPath);
+  if (slotId === null) return false;
+  const metaPath = join(dirname(executionPath), 'slots.json');
+  let raw;
+  try {
+    raw = await readFile(metaPath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    // Fail closed when metadata exists but cannot be read.
+    return true;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return true;
+  }
+  let entry = null;
+  if (Array.isArray(parsed?.slots)) {
+    entry = parsed.slots.find((slot) => slot?.slotId === slotId) ?? null;
+  } else if (parsed?.slots && typeof parsed.slots === 'object') {
+    entry = parsed.slots[slotId] ?? null;
+  }
+  if (!entry) return false;
+  if (entry.state === 'leased' || entry.state === 'preparing') return true;
+  if (typeof entry.leasedBy === 'string' && entry.leasedBy.trim() !== '') return true;
+  if (entry.stopUnconfirmed === true) return true;
+  if (Number.isSafeInteger(entry.preparingPid) && entry.preparingPid > 0) return true;
+  return false;
+}
+
+function isWorkspacePathLocked(deps, executionPath) {
+  if (typeof executionPath !== 'string' || executionPath.trim() === '') return false;
+  const locks = deps?.locks ?? deps?.engine?.locks ?? null;
+  if (locks === null || locks === undefined) return false;
+  if (typeof locks.isLocked === 'function') {
+    try {
+      return locks.isLocked(executionPath) === true;
+    } catch {
+      return true;
+    }
+  }
+  if (locks.held instanceof Map) {
+    const normalized = executionPath.trim().replace(/[\\/]+$/u, '');
+    const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    return locks.held.has(key);
+  }
+  return false;
+}
+
+function emptyReasonLabel(reason) {
+  return EMPTY_WORKSPACE_REASON_LABELS[reason] ?? '条件不满足，保留原位';
+}
+
+/**
+ * Build a strictly read-only preview of TaskBridge-related DSH Workspaces,
+ * separating proven-empty isolated registrations eligible for removal from
+ * workspaces that must remain untouched (with explicit reasons).
+ *
+ * Never writes any file, credential, task record, or DSH Workspace mutation.
+ * @param {object} deps - `{ workspaces, sessionStore, history, engine, locks }`.
+ * @returns {Promise<object>} `{ snapshotAvailable, removable, retained, reason? }`.
+ */
+export async function previewEmptyWorkspaces(deps, options = {}) {
+  const ignoreLockedPath = typeof options?.ignoreLockedPath === 'string' && options.ignoreLockedPath.trim() !== ''
+    ? (process.platform === 'win32'
+      ? options.ignoreLockedPath.trim().replace(/[\\/]+$/u, '').toLowerCase()
+      : options.ignoreLockedPath.trim().replace(/[\\/]+$/u, ''))
+    : null;
+  const snapshot = await readHostWorkspaceSnapshot(deps);
+  if (snapshot === null) {
+    return {
+      snapshotAvailable: false,
+      reason: 'snapshot-unavailable',
+      reasonLabel: emptyReasonLabel('snapshot-unavailable'),
+      removable: [],
+      retained: [],
+    };
+  }
+
+  let historyReadable = true;
+  let archivedTasks = [];
+  if (typeof deps?.history?.load === 'function') {
+    try {
+      const loaded = await deps.history.load();
+      archivedTasks = Array.isArray(loaded) ? loaded : [];
+    } catch {
+      historyReadable = false;
+      archivedTasks = [];
+    }
+  }
+
+  const liveTasks = deps?.engine?.list?.() ?? [];
+  const allTasks = [...archivedTasks, ...liveTasks];
+  let sessionRows = [];
+  if (typeof deps?.sessionStore?.list === 'function') {
+    try {
+      sessionRows = await deps.sessionStore.list();
+    } catch {
+      return {
+        snapshotAvailable: false,
+        reason: 'snapshot-unavailable',
+        reasonLabel: emptyReasonLabel('snapshot-unavailable'),
+        removable: [],
+        retained: [],
+      };
+    }
+  }
+  const sessionByTask = new Map(sessionRows.map((row) => [row.taskId, row]));
+  const knownRowsById = new Map(
+    allTasks
+      .filter((row) => typeof row?.taskId === 'string' && row.taskId !== '')
+      .map((row) => [row.taskId, row]),
+  );
+
+  const referencedWorkspaceIds = new Set();
+  const liveWorkspaceIds = collectLiveEngineWorkspaceIds(deps);
+  for (const wid of liveWorkspaceIds) referencedWorkspaceIds.add(wid);
+  for (const row of allTasks) {
+    const facts = extractTaskFacts(row, sessionByTask.get(row?.taskId));
+    if (facts.workspaceId !== null) referencedWorkspaceIds.add(facts.workspaceId);
+  }
+  const reserved = collectReservedContinuationRefs(allTasks, knownRowsById, sessionByTask, deps?.engine);
+  for (const wid of reserved.workspaceIds) referencedWorkspaceIds.add(wid);
+
+  const cleanupTaskIds = deps?.engine?.cleanupIds instanceof Set ? deps.engine.cleanupIds : new Set();
+  const pendingCleanupWorkspaceIds = new Set();
+  for (const taskId of cleanupTaskIds) {
+    const facts = extractTaskFacts(knownRowsById.get(taskId) ?? null, sessionByTask.get(taskId) ?? null);
+    if (facts.workspaceId !== null) pendingCleanupWorkspaceIds.add(facts.workspaceId);
+  }
+
+  const credentialsById = new Map();
+  if (typeof deps?.sessionStore?.listWorkspaceCredentials === 'function') {
+    try {
+      for (const raw of await deps.sessionStore.listWorkspaceCredentials()) {
+        const cred = normalizeWorkspaceCredential(raw);
+        if (cred !== null) credentialsById.set(cred.workspaceId, cred);
+      }
+    } catch {
+      return {
+        snapshotAvailable: false,
+        reason: 'snapshot-unavailable',
+        reasonLabel: emptyReasonLabel('snapshot-unavailable'),
+        removable: [],
+        retained: [],
+      };
+    }
+  }
+
+  const ownedIds = new Set();
+  if (typeof deps?.sessionStore?.listOwnedWorkspaceIds === 'function') {
+    try {
+      for (const wid of await deps.sessionStore.listOwnedWorkspaceIds()) {
+        if (typeof wid === 'string' && wid.trim() !== '') ownedIds.add(wid.trim());
+      }
+    } catch {
+      // Fail closed: omit legacy hints if unreadable.
+    }
+  }
+  const sessionRowWorkspaceIds = new Set(
+    sessionRows
+      .map((row) => (typeof row?.workspaceId === 'string' ? row.workspaceId.trim() : ''))
+      .filter(Boolean),
+  );
+
+  const removable = [];
+  const retained = [];
+  const archivedSessionSet = snapshot.archivedSessionIds instanceof Set ? snapshot.archivedSessionIds : new Set();
+
+  for (const item of snapshot.items) {
+    const wid = item.workspaceId;
+    const cred = credentialsById.get(wid) ?? null;
+    const isTaskBridgeRelated = cred !== null
+      || ownedIds.has(wid)
+      || sessionRowWorkspaceIds.has(wid)
+      || isManagedWorkspaceTitle(item.title);
+    if (!isTaskBridgeRelated) continue;
+
+    const sessionList = Array.isArray(item.sessionIds) ? item.sessionIds : null;
+    const sessionCount = sessionList === null ? null : sessionList.length;
+    const archivedSessionCount = sessionList === null
+      ? null
+      : sessionList.filter((sid) => archivedSessionSet.has(sid)).length;
+    const activeSessionCount = sessionList === null ? null : sessionCount - archivedSessionCount;
+
+    const baseInfo = {
+      workspaceId: wid,
+      title: item.title ?? '',
+      path: item.path ?? cred?.executionPath ?? null,
+      repoName: cred?.repoName ?? null,
+      slotId: cred?.slotId ?? extractSlotIdFromPath(item.path ?? cred?.executionPath ?? null),
+      sourcePathDigest: cred?.sourcePathDigest ?? null,
+      createdAt: cred?.createdAt ?? null,
+      sessionCount,
+      archivedSessionCount,
+    };
+
+    const retain = (reason) => {
+      retained.push({
+        ...baseInfo,
+        reason,
+        reasonLabel: emptyReasonLabel(reason),
+      });
+    };
+
+    if (!historyReadable) {
+      retain('history-unreadable');
+      continue;
+    }
+    if (cred === null) {
+      retain('legacy-missing-credential');
+      continue;
+    }
+    if (cred.isolation !== 'isolated' || cred.slotId === null) {
+      retain('shared-workspace');
+      continue;
+    }
+    const itemPathDigest = typeof item.path === 'string' && item.path.trim() !== ''
+      ? pathDigest(item.path.trim())
+      : null;
+    if (!isPathDigest(itemPathDigest) || itemPathDigest !== cred.executionPathDigest) {
+      retain('path-mismatch');
+      continue;
+    }
+    if (cred.expectedTitle === null || item.title !== cred.expectedTitle) {
+      retain('user-renamed');
+      continue;
+    }
+    if (sessionList === null) {
+      retain('unverified-sessions');
+      continue;
+    }
+    if (activeSessionCount > 0) {
+      retain('active-sessions');
+      continue;
+    }
+    if (archivedSessionCount > 0) {
+      retain('archived-sessions');
+      continue;
+    }
+    if (pendingCleanupWorkspaceIds.has(wid)) {
+      retain('pending-cleanup');
+      continue;
+    }
+    if (referencedWorkspaceIds.has(wid)) {
+      retain('retained-task-refs');
+      continue;
+    }
+    const normalizedExecPath = typeof cred.executionPath === 'string'
+      ? (process.platform === 'win32'
+        ? cred.executionPath.trim().replace(/[\\/]+$/u, '').toLowerCase()
+        : cred.executionPath.trim().replace(/[\\/]+$/u, ''))
+      : null;
+    const lockedByOther = ignoreLockedPath !== null && normalizedExecPath === ignoreLockedPath
+      ? false
+      : isWorkspacePathLocked(deps, cred.executionPath);
+    if (lockedByOther || await isSlotLeasedOnDisk(cred.executionPath)) {
+      retain('active-lease');
+      continue;
+    }
+
+    removable.push({
+      ...baseInfo,
+      evidence: 'verified-isolated-empty-registration',
+      impact: '仅移除 DSH 侧栏空工作区登记，不删除磁盘目录、源仓、槽位缓存、任务记录或任何对话',
+    });
+  }
+
+  return {
+    snapshotAvailable: true,
+    removable,
+    retained,
+  };
+}
+
+export function validateEmptyWorkspaceCleanupRequest(body) {
+  if (!isObject(body) || Object.keys(body).some((key) => !ALLOWED_EMPTY_WORKSPACE_KEYS.has(key))) {
+    invalid('expected explicit confirmation and a bounded workspaceIds list');
+  }
+  if (body.confirm !== true) {
+    invalid('empty workspace cleanup requires explicit confirmation', { field: 'confirm' });
+  }
+  if (!Array.isArray(body.workspaceIds) || body.workspaceIds.length === 0 || body.workspaceIds.length > MAX_EMPTY_WORKSPACE_CLEANUP) {
+    invalid('select a bounded list of empty workspaces to unregister', {
+      field: 'workspaceIds',
+      limit: MAX_EMPTY_WORKSPACE_CLEANUP,
+    });
+  }
+  const seen = new Set();
+  const workspaceIds = [];
+  for (let index = 0; index < body.workspaceIds.length; index += 1) {
+    const id = body.workspaceIds[index];
+    if (!isId(id) || seen.has(id)) {
+      invalid('expected unique workspace ids', { field: 'workspaceIds', index });
+    }
+    seen.add(id);
+    workspaceIds.push(id);
+  }
+  return { workspaceIds };
+}
+
+/**
+ * Unregister explicitly confirmed, verified-empty isolated DSH Workspace
+ * registrations. Re-validates every precondition immediately before each
+ * deletion and acquires the per-path mutex when available so a concurrent
+ * dispatch/reuse cannot race with removal.
+ *
+ * Never touches disk directories, source repos, slot caches, Store, Git
+ * metadata, task records, or chats.
+ * @param {object} deps - runtime dependencies.
+ * @param {object} body - `{ confirm: true, workspaceIds: string[] }`.
+ * @returns {Promise<object>} per-workspace outcome.
+ */
+export async function runEmptyWorkspaceCleanup(deps, body) {
+  const { workspaceIds } = validateEmptyWorkspaceCleanupRequest(body);
+  return await serializeEmptyWorkspaceCleanup(async () => {
+    const removed = [];
+    const skipped = [];
+    const failed = [];
+    const locks = deps?.locks ?? deps?.engine?.locks ?? null;
+
+    for (const workspaceId of workspaceIds) {
+      const freshPreview = await previewEmptyWorkspaces(deps);
+      if (!freshPreview.snapshotAvailable) {
+        skipped.push({
+          workspaceId,
+          reason: 'snapshot-unavailable',
+          reasonLabel: emptyReasonLabel('snapshot-unavailable'),
+        });
+        continue;
+      }
+      const candidate = freshPreview.removable.find((entry) => entry.workspaceId === workspaceId) ?? null;
+      if (candidate === null) {
+        const kept = freshPreview.retained.find((entry) => entry.workspaceId === workspaceId) ?? null;
+        const reason = kept?.reason ?? 'not-found';
+        skipped.push({
+          workspaceId,
+          reason,
+          reasonLabel: kept?.reasonLabel ?? emptyReasonLabel(reason),
+        });
+        continue;
+      }
+
+      // Mutually exclusive with dispatch/slot reuse on the same execution path.
+      let heldLock = null;
+      if (candidate.path && typeof locks?.acquire === 'function' && typeof locks?.release === 'function') {
+        try {
+          heldLock = locks.acquire(candidate.path, { taskId: 'empty-workspace-cleanup', explicitRelease: true });
+        } catch {
+          skipped.push({
+            workspaceId,
+            reason: 'workspace-busy',
+            reasonLabel: emptyReasonLabel('workspace-busy'),
+          });
+          continue;
+        }
+      }
+
+      try {
+        // Re-check once more inside our own path lock before calling the host controller.
+        const lockedPreview = await previewEmptyWorkspaces(deps, {
+          ignoreLockedPath: heldLock !== null ? candidate.path : null,
+        });
+        if (!lockedPreview.snapshotAvailable) {
+          skipped.push({
+            workspaceId,
+            reason: 'snapshot-unavailable',
+            reasonLabel: emptyReasonLabel('snapshot-unavailable'),
+          });
+          continue;
+        }
+        const rechecked = lockedPreview.removable.find((entry) => entry.workspaceId === workspaceId) ?? null;
+        if (rechecked === null) {
+          const kept = lockedPreview.retained.find((entry) => entry.workspaceId === workspaceId) ?? null;
+          const reason = kept?.reason ?? 'not-found';
+          skipped.push({
+            workspaceId,
+            reason,
+            reasonLabel: kept?.reasonLabel ?? emptyReasonLabel(reason),
+          });
+          continue;
+        }
+
+        const deleted = await tryDeleteHostWorkspace(deps, workspaceId);
+        if (deleted) {
+          removed.push(workspaceId);
+          if (typeof deps?.sessionStore?.forgetWorkspaceCredentials === 'function') {
+            await deps.sessionStore.forgetWorkspaceCredentials([workspaceId]).catch(() => []);
+          } else if (typeof deps?.sessionStore?.forgetOwnedWorkspaces === 'function') {
+            await deps.sessionStore.forgetOwnedWorkspaces([workspaceId]).catch(() => []);
+          }
+        } else {
+          failed.push({
+            workspaceId,
+            reason: 'host-delete-refused',
+            reasonLabel: emptyReasonLabel('host-delete-refused'),
+          });
+        }
+      } finally {
+        if (heldLock !== null) {
+          try {
+            locks.release(candidate.path, heldLock.nonce);
+          } catch {
+            // Ignore already-released lock on shutdown.
+          }
+        }
+      }
+    }
+
+    return {
+      removed,
+      skipped,
+      failed,
+      retained: {
+        diskFiles: true,
+        sourceRepos: true,
+        slotCaches: true,
+        store: true,
+        taskRecords: true,
+        sessions: true,
+      },
+    };
+  });
 }

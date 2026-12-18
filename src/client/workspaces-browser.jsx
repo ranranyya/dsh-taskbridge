@@ -145,19 +145,27 @@ export function DispatchedSessionMarker(props) {
 }
 
 const EMPTY_TASKS = Object.freeze([]);
+const sharedSessionMapPromises = new WeakMap();
+
+function loadIdentityShared(loadIdentity) {
+  if (typeof loadIdentity !== 'function') return Promise.resolve([]);
+  const existing = sharedSessionMapPromises.get(loadIdentity);
+  if (existing !== undefined) return existing;
+  const promise = Promise.resolve()
+    .then(() => loadIdentity())
+    .then((rows) => (Array.isArray(rows) ? rows : []))
+    .catch(() => []);
+  sharedSessionMapPromises.set(loadIdentity, promise);
+  return promise;
+}
 
 function SessionMarker({ sessionId, store, loadIdentity, tasks }) {
   const [identities, setIdentities] = useState(null);
   useEffect(() => {
     let live = true;
-    (async () => {
-      try {
-        const rows = await loadIdentity?.();
-        if (live) setIdentities(Array.isArray(rows) ? rows : []);
-      } catch {
-        if (live) setIdentities([]);
-      }
-    })();
+    loadIdentityShared(loadIdentity).then((rows) => {
+      if (live) setIdentities(rows);
+    });
     return () => { live = false; };
   }, [loadIdentity]);
 

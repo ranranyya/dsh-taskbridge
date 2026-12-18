@@ -1048,12 +1048,12 @@ test('linked cleanup archives sessions and removes empty plans while never touch
 test('the cleanup flags are optional booleans and an absent flag keeps the old behaviour', () => {
   const chain = [{ chainId: 'task-a', taskIds: ['task-a'] }];
   const bare = validateCleanupRequest({ confirm: true, chains: chain });
-  assert.deepEqual(bare.options, { archiveSessions: false, cleanPlans: false });
+  assert.deepEqual(bare.options, { archiveSessions: false, cleanPlans: false, cleanSlots: false });
   const all = validateCleanupRequest({
-    confirm: true, chains: chain, archiveSessions: true, cleanPlans: true,
+    confirm: true, chains: chain, archiveSessions: true, cleanPlans: true, cleanSlots: true,
   });
-  assert.deepEqual(all.options, { archiveSessions: true, cleanPlans: true });
-  for (const flag of ['archiveSessions', 'cleanPlans']) {
+  assert.deepEqual(all.options, { archiveSessions: true, cleanPlans: true, cleanSlots: true });
+  for (const flag of ['archiveSessions', 'cleanPlans', 'cleanSlots']) {
     for (const value of ['true', 1, null, {}, []]) {
       assert.throws(
         () => validateCleanupRequest({ confirm: true, chains: chain, [flag]: value }),
@@ -1161,7 +1161,15 @@ test('linked cleanup and orphan sweep remove only empty TaskBridge-managed DSH W
       ['task-del-user', repoUserOwned, 'ws-user-owned', 'sess-del-user'],
       ['task-keep-active', repoRetained, 'ws-tb-retained', 'sess-keep-active'],
     ]) {
-      await sessions.put({ taskId, sourcePath: executionPath, executionPath, workspaceId, sessionId, isolation: 'shared' });
+      await sessions.put({
+        taskId,
+        sourcePath: executionPath,
+        executionPath,
+        workspaceId,
+        workspaceCreated: workspaceId !== 'ws-user-owned',
+        sessionId,
+        isolation: 'shared',
+      });
       await built.history.save(isolated(taskId, {
         executionPath, isolation: 'shared', session: sessionId, workspace: workspaceId, createdAt: 1_700_000_100_000,
       }));

@@ -106,6 +106,11 @@ export const ROUTES = Object.freeze({
   // The durable task → Workspace/Session identity map, narrowed to identity fields.
   // The native session-row marker reads it to identify dispatches.
   sessionMap: `${USER_PLANE_PREFIX}/session-map`,
+  // Server-verified 3-level sidebar grouping projection (read-only).
+  sidebarGroups: `${USER_PLANE_PREFIX}/sidebar-groups`,
+  // Preview and explicit confirmation cleanup for verified-empty isolated DSH Workspaces.
+  emptyWorkspacesPreview: `${USER_PLANE_PREFIX}/workspaces/empty-preview`,
+  emptyWorkspacesCleanup: `${USER_PLANE_PREFIX}/workspaces/cleanup-empty`,
   models: `${USER_PLANE_PREFIX}/models`,
   credentialsStatus: `${USER_PLANE_PREFIX}/credentials/status`,
   credentialsSet: `${USER_PLANE_PREFIX}/credentials/set`,
@@ -299,6 +304,31 @@ export function createApi(options = {}) {
       return await request('GET', ROUTES.sessionMap);
     },
     /**
+     * Read the server-verified 3-level sidebar grouping projection.
+     * @returns {Promise<object>} `{ schemaVersion, complete, generatedAt, bindings, tasks, chains }`.
+     */
+    async getSidebarGroups() {
+      return await request('GET', ROUTES.sidebarGroups);
+    },
+    /**
+     * Strictly read-only preview of verified-empty isolated DSH Workspaces.
+     * @returns {Promise<object>} `{ snapshotAvailable, removable, retained }`.
+     */
+    async previewEmptyWorkspaces() {
+      return await request('GET', ROUTES.emptyWorkspacesPreview);
+    },
+    /**
+     * Explicitly unregister confirmed verified-empty isolated DSH Workspaces.
+     * @param {string[]} workspaceIds - explicit list of workspace ids to unregister.
+     * @returns {Promise<object>} `{ removed, skipped, failed, retained }`.
+     */
+    async cleanupEmptyWorkspaces(workspaceIds) {
+      return await request('POST', ROUTES.emptyWorkspacesCleanup, {
+        confirm: true,
+        workspaceIds: Array.isArray(workspaceIds) ? workspaceIds : [],
+      });
+    },
+    /**
      * Cancel a task as the operator.
      * @param {string} taskId - task identity.
      * @returns {Promise<object>} `{ task }`.
@@ -322,6 +352,7 @@ export function createApi(options = {}) {
       const payload = { confirm: true, chains };
       if (body?.archiveSessions === true) payload.archiveSessions = true;
       if (body?.cleanPlans === true) payload.cleanPlans = true;
+      if (body?.cleanSlots === true) payload.cleanSlots = true;
       return await request('POST', ROUTES.tasksCleanup, payload);
     },
     async cleanupOrphans(options = {}) {
@@ -3889,6 +3920,63 @@ export function createStore(options = {}) {
       });
     },
 
+    /** Strictly read-only preview of verified-empty isolated DSH Workspaces. */
+    async previewEmptyWorkspaces() {
+      if (typeof api.previewEmptyWorkspaces !== 'function') {
+        return { ok: false, unsupported: true };
+      }
+      return await track('emptyWorkspacesPreview', async () => {
+        try {
+          const preview = await api.previewEmptyWorkspaces();
+          patch({
+            emptyWorkspacesPreview: preview,
+            emptyWorkspacesError: null,
+          });
+          return { ok: true, preview };
+        } catch (error) {
+          const msg = describeError(error);
+          patch({ emptyWorkspacesError: msg });
+          return { ok: false, error };
+        }
+      });
+    },
+
+    /** Unregister explicitly confirmed verified-empty isolated DSH Workspaces. */
+    async cleanupEmptyWorkspaces(workspaceIds) {
+      if (typeof api.cleanupEmptyWorkspaces !== 'function') {
+        notify('error', '当前宿主未提供空工作区整理接口。');
+        return { ok: false, unsupported: true };
+      }
+      return await track('emptyWorkspacesCleanup', async () => {
+        try {
+          const outcome = await api.cleanupEmptyWorkspaces(workspaceIds);
+          const removedCount = Array.isArray(outcome?.removed) ? outcome.removed.length : 0;
+          const skippedCount = Array.isArray(outcome?.skipped) ? outcome.skipped.length : 0;
+          const failedCount = Array.isArray(outcome?.failed) ? outcome.failed.length : 0;
+          const parts = [];
+          if (removedCount > 0) parts.push(`已移除 ${removedCount} 个空工作区登记`);
+          if (skippedCount > 0) parts.push(`跳过 ${skippedCount} 个`);
+          if (failedCount > 0) parts.push(`失败 ${failedCount} 个`);
+          notify(
+            failedCount > 0 ? 'error' : 'success',
+            `${parts.length > 0 ? parts.join('，') : '未移除任何工作区登记'}（磁盘文件、源仓、槽位缓存与对话均保留）。`,
+          );
+          if (typeof api.previewEmptyWorkspaces === 'function') {
+            try {
+              const refreshed = await api.previewEmptyWorkspaces();
+              patch({ emptyWorkspacesPreview: refreshed, emptyWorkspacesError: null });
+            } catch {
+              // Best-effort preview refresh.
+            }
+          }
+          return { ok: true, outcome };
+        } catch (error) {
+          notify('error', describeError(error));
+          return { ok: false, error };
+        }
+      });
+    },
+
     async loadIsolationSlots() {
       if (typeof api.getIsolationSlots !== 'function') return { ok: false, unsupported: true };
       return await track('isolationSlots', async () => {
@@ -4061,10 +4149,12 @@ export function createStore(options = {}) {
   return store;
 }
 
+const ISOLATED_WORKSPACE_TITLE_CLIENT_RE = /^.+ · 隔离区(?:\s+[1-9]\d*)?(?:\s+·\s+[^\s·][^·]*)?$/u;
+
 function isManagedWorkspaceTitleClient(title) {
   if (typeof title !== 'string') return false;
   const trimmed = title.trim();
-  return trimmed.startsWith('TaskBridge · ') || trimmed.endsWith(' · 隔离区');
+  return trimmed.startsWith('TaskBridge · ') || ISOLATED_WORKSPACE_TITLE_CLIENT_RE.test(trimmed);
 }
 
 async function tryClientDeleteWorkspace(wsService, workspaceId) {

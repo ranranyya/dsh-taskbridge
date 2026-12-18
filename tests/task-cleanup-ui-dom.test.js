@@ -454,11 +454,11 @@ test('DOM cleanup: a preset fills the selection, the linked ticks widen it, and 
     );
     assert.equal(calls.cleanup.length, 0, 'choosing a shortcut sends nothing');
 
-    // 2. Narrow back to one single-round chain, then tick both linked choices.
+    // 2. Narrow back to one single-round chain, then tick all linked choices.
     await page.click(page.root.querySelector('[data-dshdg-cleanup-preset="failed-cancelled"]'));
     const options = page.all('[data-dshdg-cleanup-opt]').map((input) => input.getAttribute('data-dshdg-cleanup-opt'));
-    assert.deepEqual(options.sort(), ['archiveSessions', 'cleanPlans']);
-    for (const flag of ['archiveSessions', 'cleanPlans']) {
+    assert.deepEqual(options.sort(), ['archiveSessions', 'cleanPlans', 'cleanSlots']);
+    for (const flag of ['archiveSessions', 'cleanPlans', 'cleanSlots']) {
       const box = page.root.querySelector(`[data-dshdg-cleanup-opt="${flag}"]`);
       assert.equal(box.checked, false, `${flag} starts unticked: linked deletion is opt-in`);
       await page.toggle(box);
@@ -466,27 +466,29 @@ test('DOM cleanup: a preset fills the selection, the linked ticks widen it, and 
     }
     assert.equal(calls.cleanup.length, 0, 'ticking a linked choice sends nothing');
 
-    // 3. The confirmation restates BOTH the batch and the linked consequences.
+    // 3. The confirmation restates the batch and all linked consequences.
     await page.click(page.root.querySelector('[data-dshdg-cleanup-review]'));
     const dialog = page.text('[data-dshdg-cleanup-confirm-dialog]');
     assert.match(dialog, /确认永久删除 1 条执行链、共 1 轮/u);
     assert.match(dialog, /归档对应的 DSH 派工对话/u);
     assert.match(dialog, /清理已无关联任务的空规划节点/u);
+    assert.match(dialog, /删除已空闲的关联隔离槽位目录/u);
     assert.match(dialog, /主项目源文件与共享工作区不会被删除/u);
 
-    // 4. One request, carrying the chains and exactly those two booleans.
+    // 4. One request, carrying the chains and exactly those three booleans.
     await page.click(page.root.querySelector('[data-dshdg-cleanup-confirm]'));
     assert.deepEqual(calls.cleanup, [{
       confirm: true,
       chains: [{ chainId: 'task-missing-plan', taskIds: ['task-missing-plan'] }],
       archiveSessions: true,
       cleanPlans: true,
+      cleanSlots: true,
     }]);
     // The mode closed on success and the linked choices reset, so a second batch can
     // never inherit an irreversible choice by accident.
     assert.equal(page.all('[data-dshdg-cleanup-check]').length, 0);
     await page.click(page.root.querySelector('[data-dshdg-cleanup-toggle]'));
-    for (const flag of ['archiveSessions', 'cleanPlans']) {
+    for (const flag of ['archiveSessions', 'cleanPlans', 'cleanSlots']) {
       assert.equal(page.root.querySelector(`[data-dshdg-cleanup-opt="${flag}"]`).checked, false, `${flag} was reset`);
     }
 

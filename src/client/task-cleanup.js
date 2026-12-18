@@ -284,6 +284,7 @@ export function cleanupRequest(selection, candidates, options = {}) {
   const body = { chains };
   if (options?.archiveSessions === true) body.archiveSessions = true;
   if (options?.cleanPlans === true) body.cleanPlans = true;
+  if (options?.cleanSlots === true) body.cleanSlots = true;
   return { body, problems: [] };
 }
 
@@ -331,6 +332,7 @@ export function describeCleanupOutcome(outcome) {
     || (retained !== null && (
       retained.sessions === false
       || retained.plans === false
+      || retained.slots === false
     ));
   if (!hasLinkedOption) {
     return `已永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录与审查意见；`
@@ -343,12 +345,16 @@ export function describeCleanupOutcome(outcome) {
   const pendingCount = Array.isArray(cleaned?.pendingArchiveSessionIds) ? cleaned.pendingArchiveSessionIds.length : 0;
   const workspaceCount = Array.isArray(cleaned?.removedWorkspaceIds) ? cleaned.removedWorkspaceIds.length : 0;
   const planCount = Array.isArray(cleaned?.removedPlanNodeIds) ? cleaned.removedPlanNodeIds.length : 0;
+  const slotCount = Array.isArray(cleaned?.removedSlots) ? cleaned.removedSlots.length : 0;
+  const skippedSlotCount = Array.isArray(cleaned?.skippedSlots) ? cleaned.skippedSlots.length : 0;
   const extras = [];
   if (archivedCount > 0) extras.push(`归档 ${archivedCount} 个派工对话`);
   if (alreadyArchivedCount > 0) extras.push(`${alreadyArchivedCount} 个派工对话此前已归档`);
   if (missingCount > 0) extras.push(`${missingCount} 个派工对话已不存在`);
   if (workspaceCount > 0) extras.push(`移除 ${workspaceCount} 个已清空的派工工作区分组`);
   if (planCount > 0) extras.push(`清理 ${planCount} 个空规划节点`);
+  if (slotCount > 0) extras.push(`删除 ${slotCount} 个空闲隔离槽位目录`);
+  if (skippedSlotCount > 0) extras.push(`跳过 ${skippedSlotCount} 个仍在使用或非托管槽位目录`);
   const retryNotes = [];
   if (failedCount > 0) {
     retryNotes.push(`${failedCount} 个派工对话暂未归档（可能仍在运行或归档失败，已保留映射供通过「清理残留对话」重试）`);
@@ -417,12 +423,14 @@ export function describeOrphanCleanupOutcome(outcome) {
 export function cleanupConfirmText(summary, options = {}) {
   const archiveSessions = options?.archiveSessions === true;
   const cleanPlans = options?.cleanPlans === true;
-  if (!archiveSessions && !cleanPlans) {
+  const cleanSlots = options?.cleanSlots === true;
+  if (!archiveSessions && !cleanPlans && !cleanSlots) {
     return `确认永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录及审查意见？删除后无法按任务编号查询或续接。DSH 会话、工作区与源文件不会被删除。`;
   }
   const linked = [];
   if (archiveSessions) linked.push('归档对应的 DSH 派工对话（并移除已清空的 TaskBridge 派工工作区分组，不影响你自己的普通对话）');
   if (cleanPlans) linked.push('清理已无关联任务的空规划节点');
+  if (cleanSlots) linked.push('删除已空闲的关联隔离槽位目录（仅删隔离副本，不动源码仓）');
   return `确认永久删除 ${summary.chains} 条执行链、共 ${summary.rounds} 轮的任务记录及审查意见，并同时${linked.join('、')}？删除后无法按任务编号查询或续接；主项目源文件与共享工作区不会被删除。`;
 }
 
