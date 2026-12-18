@@ -23,7 +23,7 @@ Permission events report the standing Worker sandbox and native request source. 
   5. `05-managed-run-prereview.md` — 托管运行的冻结条款、预审返工、风险升级和候选绑定规则。
 - `integrations/adapters/`（L1 极薄宿主适配壳）与 `integrations/targets/`（生成的随包宿主模板产物）：
   - `codex-skill.adapter.md` 和 `codex-reference.adapter.md` → 组装生成 `integrations/targets/codex/skills/dsh-taskbridge/SKILL.md` 及同目录 `rules-reference-<sha256>.md`。入口提供常规流程，多阶段规划和低频事件按需读取同源附页。构建为 Codex 首读入口设置 16,000 UTF-8 字节预算、为按需附页设置 24,000 UTF-8 字节预算。
-  - `antigravity-skill.adapter.md` → 组装生成 `integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md`
+  - `antigravity-skill.adapter.md` 和 `antigravity-reference.adapter.md` → 组装生成 `integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md`（入口预算 15,000 UTF-8 字节）及同目录按需参考手册 `rules-reference.md`（预算 24,000 UTF-8 字节）
   - `antigravity-subagent.adapter.md` → 组装生成 `integrations/targets/antigravity/agents/dsh-taskbridge.md`
   - `antigravity-review-workflow.py` → 同步生成 `integrations/targets/antigravity/workflows/taskbridge-review.py`（Antigravity 托管运行后台长等待与 Flash 阶段预审固定工作流）
 

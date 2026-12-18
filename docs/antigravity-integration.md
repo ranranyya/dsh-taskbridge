@@ -24,7 +24,9 @@ plugins/dsh-taskbridge/
 ├── plugin.json                     # Antigravity plugin manifest
 ├── mcp_config.json                 # Plugin-scoped stdio MCP entry (`dsh-taskbridge`)
 ├── assets/logo.svg                 # TaskBridge icon
-├── skills/dsh-taskbridge/SKILL.md  # Progressive-disclosure commander manual
+├── skills/dsh-taskbridge/
+│   ├── SKILL.md                    # Progressive-disclosure commander entry manual
+│   └── rules-reference.md          # On-demand low-frequency & managed-run reference
 ├── agents/dsh-taskbridge.md        # Background dispatcher & watcher subagent
 ├── workflows/taskbridge-review.py  # Fixed Flash + CLI background run observer
 └── bin/
@@ -71,5 +73,5 @@ For v2 managed runs (`reviewPolicy: { final?: "off" | "advisory", reviewerReadyI
 
 ## 5. Layered rule maintenance (source repository)
 
-- `integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md`, `integrations/targets/antigravity/agents/dsh-taskbridge.md`, and `integrations/targets/antigravity/workflows/taskbridge-review.py` (along with `integrations/targets/codex/skills/dsh-taskbridge/SKILL.md` and its co-located `rules-reference-<sha256>.md`) are generated from the layered single-source definitions under `integrations/core/` (Layer 2 shared commander core `01–05`: activation redlines, decompose-and-steer planning philosophy, dispatch state machine, pragmatic review, and managed-run frozen criteria & stage prereview) and `integrations/adapters/` (Layer 1 host-specific thin adapters and review workflow).
+- `integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md`, `integrations/targets/antigravity/skills/dsh-taskbridge/rules-reference.md`, `integrations/targets/antigravity/agents/dsh-taskbridge.md`, and `integrations/targets/antigravity/workflows/taskbridge-review.py` (along with `integrations/targets/codex/skills/dsh-taskbridge/SKILL.md` and its co-located `rules-reference-<sha256>.md`) are generated from the layered single-source definitions under `integrations/core/` (Layer 2 shared commander core `01–05`: activation redlines, decompose-and-steer planning philosophy, dispatch state machine, pragmatic review, and managed-run frozen criteria & stage prereview) and `integrations/adapters/` (Layer 1 host-specific thin adapters and review workflow).
 - After editing layered sources, run `npm run build:integrations`; `npm run check:integrations` and `tests/integrations-layering.test.js` verify byte-for-byte sync.

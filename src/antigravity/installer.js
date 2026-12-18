@@ -10,6 +10,7 @@
 //   ├── mcp_config.json
 //   ├── assets/logo.svg
 //   ├── skills/dsh-taskbridge/SKILL.md
+//   ├── skills/dsh-taskbridge/rules-reference.md
 //   └── agents/dsh-taskbridge.md
 //
 // Safety and ownership mirror `src/codex/installer.js`:
@@ -82,6 +83,8 @@ export const ANTIGRAVITY_ENV_VARS = Object.freeze(['ANTIGRAVITY_CONFIG_DIR', 'GE
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PACKAGE_MANIFEST_PATH = join(PACKAGE_ROOT, 'package.json');
 const SKILL_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', 'skills', 'dsh-taskbridge', 'SKILL.md');
+const SKILL_REFERENCE_KEY = 'skills/dsh-taskbridge/rules-reference.md';
+const SKILL_REFERENCE_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', SKILL_REFERENCE_KEY);
 const AGENT_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', 'agents', 'dsh-taskbridge.md');
 const WORKFLOW_KEY = 'workflows/taskbridge-review.py';
 const WORKFLOW_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', WORKFLOW_KEY);
@@ -90,6 +93,7 @@ const LOGO_TEMPLATE_PATH = join(PACKAGE_ROOT, 'icon.svg');
 const PLUGIN_FILE_KEYS = Object.freeze([
   'plugin.json',
   'skills/dsh-taskbridge/SKILL.md',
+  SKILL_REFERENCE_KEY,
   'agents/dsh-taskbridge.md',
   'assets/logo.svg',
   WORKFLOW_KEY,
@@ -190,8 +194,9 @@ export async function readAntigravityTemplates(versionOverride = null) {
   const version = typeof versionOverride === 'string' && versionOverride.trim() !== ''
     ? versionOverride.trim()
     : await readPackageVersion();
-  const [skill, agent, logo, workflow] = await Promise.all([
+  const [skill, skillReference, agent, logo, workflow] = await Promise.all([
     readFile(SKILL_TEMPLATE_PATH, 'utf8'),
+    readFile(SKILL_REFERENCE_TEMPLATE_PATH, 'utf8'),
     readFile(AGENT_TEMPLATE_PATH, 'utf8'),
     readFile(LOGO_TEMPLATE_PATH, 'utf8'),
     readFile(WORKFLOW_TEMPLATE_PATH, 'utf8'),
@@ -201,6 +206,7 @@ export async function readAntigravityTemplates(versionOverride = null) {
     files: {
       'plugin.json': renderAntigravityManifest(version),
       'skills/dsh-taskbridge/SKILL.md': normalizeLf(skill),
+      [SKILL_REFERENCE_KEY]: normalizeLf(skillReference),
       'agents/dsh-taskbridge.md': normalizeLf(agent),
       'assets/logo.svg': normalizeLf(logo),
       [WORKFLOW_KEY]: normalizeLf(workflow),
@@ -221,6 +227,7 @@ function pluginPathsFor(realHome, platform = process.platform) {
     files: {
       'plugin.json': join(pluginDir, 'plugin.json'),
       'skills/dsh-taskbridge/SKILL.md': join(pluginDir, 'skills', 'dsh-taskbridge', 'SKILL.md'),
+      [SKILL_REFERENCE_KEY]: join(pluginDir, 'skills', 'dsh-taskbridge', 'rules-reference.md'),
       'agents/dsh-taskbridge.md': join(pluginDir, 'agents', 'dsh-taskbridge.md'),
       'assets/logo.svg': join(pluginDir, 'assets', 'logo.svg'),
       [WORKFLOW_KEY]: join(pluginDir, WORKFLOW_KEY),

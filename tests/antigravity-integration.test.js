@@ -20,6 +20,7 @@ import {
   runAntigravityAction,
   useDirectoryClassifier,
 } from '../src/antigravity/installer.js';
+import { antigravityRuleText } from './helpers/antigravity-rule-files.js';
 import { createAntigravitySeam } from '../src/antigravity/seam.js';
 import { isKnownPriorTemplate, refreshKnownAgentTemplate } from '../src/codex/installer.js';
 import { buildWorkerPrompt } from '../src/runtime/worker-prompt.js';
@@ -428,7 +429,7 @@ test('published 1.7.1 Codex companion fixture migrates cleanly to 1.9.0 native s
 
 test('antigravity subagent omits call_mcp_tool from tools frontmatter (auto-injected via mcp_config.json) and SKILL defaults to flash subagent', () => {
   const agent = readFileSync(join(ROOT, 'integrations', 'targets', 'antigravity', 'agents', 'dsh-taskbridge.md'), 'utf8');
-  const skill = readFileSync(join(ROOT, 'integrations', 'targets', 'antigravity', 'skills', 'dsh-taskbridge', 'SKILL.md'), 'utf8');
+  const skill = antigravityRuleText();
   // Listing `call_mcp_tool` in Antigravity YAML `tools:` causes executor startup failure:
   // "unknown component: tool \"call_mcp_tool\" not found in registry". Antigravity injects
   // MCP tools automatically from the plugin's `mcp_config.json`.

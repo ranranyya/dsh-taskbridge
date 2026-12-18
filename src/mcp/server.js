@@ -439,15 +439,15 @@ export const TOOLS = Object.freeze([
           maximum: MAX_COMPLETION_SUMMARY_PAGE_CHARS,
           description: `Page size (1..${MAX_COMPLETION_SUMMARY_PAGE_CHARS}).`,
         },
-        patchPage: { type: 'integer', minimum: 0, maximum: 100000, description: 'Sealed diff, start at 0.' },
+        patchPage: { type: 'integer', minimum: 0, maximum: 100000, description: 'Sealed diff page (0-based; returns totalPages and nextPage).' },
         patchDigest: { type: 'string', description: 'Required with nextPage.' },
         includeDiff: {
           type: 'boolean',
-          description: 'Include patchText (default true, omit only for local shared review).',
+          description: 'Include patchText (default true; pass compact: true with includeDiff: true for isolated review).',
         },
         compact: {
           type: 'boolean',
-          description: 'Omit verbose evidence and patch unless includeDiff.',
+          description: 'Omit verbose metadata; also omits patch unless includeDiff: true.',
         },
       },
       required: ['taskId'],
@@ -2804,6 +2804,19 @@ export function createMcpServer(options) {
             ...result,
             task: compactResultTask(result.task, omitPatch),
           };
+        } else if (compact !== true && !omitPatch && result?.ok === true && result.task && typeof result.task === 'object'
+          && typeof result.task.diff?.patchText === 'string' && result.task.diff.patchText.length > 0
+          && !fitsBound(result)) {
+          // Before boundedJson zeros patchText under MAX_TOOL_TEXT_CHARS, try compacting
+          // verbose task metadata so medium isolated diffs arrive intact in one round-trip.
+          const autoCompact = {
+            ...result,
+            task: {
+              ...compactResultTask(result.task, false),
+              detailsOmitted: true,
+            },
+          };
+          if (fitsBound(autoCompact)) result = autoCompact;
         }
       } else if (name === 'delegate_permission_decide') {
         result = await decidePermissionAnswer(payload, context);
@@ -3886,37 +3899,210 @@ function compactPreflight(preflight) {
   return out;
 }
 
+function compactUsage(usage) {
+  if (usage === null || typeof usage !== 'object' || Array.isArray(usage)) return usage;
+  const keys = ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens'];
+  const matchesTop = (sub) => sub !== null && typeof sub === 'object' && !Array.isArray(sub)
+    && keys.every((k) => sub[k] === usage[k]);
+  const out = {};
+  for (const [key, value] of Object.entries(usage)) {
+    if (key === 'delta' && matchesTop(value)) continue;
+    if (key === 'cumulative' && matchesTop(value)) continue;
+    if (key === 'cumulativeComplete' && matchesTop(usage.cumulative)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function compactPlacement(placement, diff = null) {
+  if (placement === null || typeof placement !== 'object' || Array.isArray(placement)) return placement;
+  const out = {};
+  for (const key of ['mode', 'slotId']) {
+    if (placement[key] !== undefined) out[key] = placement[key];
+  }
+  if (placement.base !== undefined && placement.base !== diff?.baseHead) out.base = placement.base;
+  if (placement.sourceHead !== undefined && placement.sourceHead !== diff?.baseHead && placement.sourceHead !== diff?.head) {
+    out.sourceHead = placement.sourceHead;
+  }
+  if (placement.candidateCommit !== undefined && placement.candidateCommit !== diff?.candidateCommit && placement.candidateCommit !== diff?.candidate?.commit) {
+    out.candidateCommit = placement.candidateCommit;
+  }
+  if (placement.candidateDigest !== undefined && placement.candidateDigest !== diff?.candidate?.digest) {
+    out.candidateDigest = placement.candidateDigest;
+  }
+  for (const key of ['sourceBaselineDigest', 'promotion']) {
+    if (placement[key] !== undefined && placement[key] !== null) out[key] = placement[key];
+  }
+  for (const key of [
+    'sensitiveTouched', 'unsupportedPaths', 'snapshotSkipped', 'carriedTouched', 'carryPaths',
+    'changedLockFiles', 'boundaryViolations', 'boundaryWarnings',
+  ]) {
+    if (Array.isArray(placement[key]) && placement[key].length > 0) out[key] = placement[key];
+  }
+  for (const key of ['carriedDigests', 'pendingLockDigests']) {
+    if (placement[key] && typeof placement[key] === 'object' && Object.keys(placement[key]).length > 0) {
+      out[key] = placement[key];
+    }
+  }
+  if (placement.reverifyOnSourceDrift === true) out.reverifyOnSourceDrift = true;
+  if (placement.envSetupRequired === true
+    || (typeof placement.envSetupStatus === 'string' && placement.envSetupStatus !== 'ready' && placement.envSetupStatus !== 'none')) {
+    if (placement.envSetupRequired !== undefined) out.envSetupRequired = placement.envSetupRequired;
+    if (placement.envSetupStatus !== undefined) out.envSetupStatus = placement.envSetupStatus;
+    if (placement.envSetupNote !== undefined) out.envSetupNote = placement.envSetupNote;
+  }
+  return out;
+}
+
+function sameDiffSummary(left, right) {
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+  return left.status === right.status
+    && left.before === right.before
+    && left.after === right.after
+    && left.headChanged === right.headChanged
+    && left.fileCount === right.fileCount
+    && left.truncated === right.truncated
+    && JSON.stringify(left.files ?? null) === JSON.stringify(right.files ?? null);
+}
+
+function compactDiffEntry(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+  const out = {};
+  for (const [key, value] of Object.entries(entry)) {
+    if (key === 'from' && value === null) continue;
+    if (key === 'sensitive' && value === false) continue;
+    if (key === 'code' && typeof entry.status === 'string') continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function compactDiffIncremental(inc, diff) {
+  if (!inc || typeof inc !== 'object' || Array.isArray(inc)) return inc;
+  const out = { ...inc };
+  if (out.headChanged === false) delete out.headChanged;
+  if (out.truncated === false) delete out.truncated;
+  if (out.after && out.after === diff?.candidate?.digest) delete out.after;
+  const diffPaths = Array.isArray(diff?.files)
+    ? diff.files.map((item) => (typeof item === 'string' ? item : item?.path)).filter(Boolean)
+    : [];
+  if (Array.isArray(out.files) && diffPaths.length > 0 && JSON.stringify(out.files) === JSON.stringify(diffPaths)) {
+    delete out.files;
+  }
+  return out;
+}
+
 function compactResultTask(task, omitPatch = false) {
   if (task === null || typeof task !== 'object' || Array.isArray(task)) return task;
   const out = {};
+  const omitWhenNull = new Set(['continueFromTaskId', 'planNodeId', 'runId', 'error', 'cancelledBy', 'hostAcceptance']);
   for (const key of [
-    'taskId', 'state', 'title', 'phase', 'createdAt', 'startedAt', 'endedAt', 'runId',
-    'sourcePath', 'workspacePath', 'executionWorkspacePath', 'isolation', 'placement',
-    'route', 'diff', 'conversation', 'continueFromTaskId', 'planNodeId',
-    'error', 'cancelledBy', 'question', 'decisions', 'taskScope', 'scopeEvaluation',
-    'agentTeams', 'agentTeamsOrigin', 'team',
-    'hostAcceptance', 'reviewPersistence', 'selfApproved', 'goalDescription',
+    'taskId', 'state', 'title', 'phase', 'startedAt', 'endedAt', 'runId',
+    'sourcePath', 'workspacePath', 'executionWorkspacePath', 'isolation',
+    'route', 'diff', 'continueFromTaskId', 'planNodeId',
+    'error', 'cancelledBy', 'taskScope',
+    'agentTeams', 'agentTeamsOrigin',
+    'hostAcceptance', 'selfApproved',
   ]) {
-    if (key in task) out[key] = task[key];
+    if (key in task && !(omitWhenNull.has(key) && task[key] === null)) out[key] = task[key];
+  }
+  if (out.phase === out.state) delete out.phase;
+  if (out.selfApproved === false) delete out.selfApproved;
+  if (out.workspacePath !== undefined && out.workspacePath === out.executionWorkspacePath) delete out.workspacePath;
+  if (task.placement && typeof task.placement === 'object' && !Array.isArray(task.placement)) {
+    out.placement = compactPlacement(task.placement, task.diff);
+  }
+  if (task.conversation && typeof task.conversation === 'object' && !Array.isArray(task.conversation)) {
+    const conv = {};
+    for (const key of ['kind', 'reused', 'workspaceId', 'sessionId']) {
+      if (task.conversation[key] !== undefined) conv[key] = task.conversation[key];
+    }
+    if (task.conversation.continuedFromTaskId !== undefined && task.conversation.continuedFromTaskId !== null) {
+      conv.continuedFromTaskId = task.conversation.continuedFromTaskId;
+    }
+    if (Object.keys(conv).length > 0) out.conversation = conv;
+  }
+  if (task.team && typeof task.team === 'object' && !Array.isArray(task.team)) {
+    out.team = {
+      ...(task.team.applied !== undefined ? { applied: task.team.applied } : {}),
+      ...(task.team.enabled !== undefined ? { enabled: task.team.enabled } : {}),
+      ...(task.team.reason !== undefined && task.team.reason !== null ? { reason: task.team.reason } : {}),
+    };
+  }
+  if (task.question && typeof task.question === 'object' && !Array.isArray(task.question)) {
+    const q = task.question;
+    if (q.bridged || q.waiting || q.pending || (Array.isArray(q.evidence) && q.evidence.length > 0)) {
+      out.question = q;
+    }
+  }
+  if (task.decisions && typeof task.decisions === 'object' && !Array.isArray(task.decisions)) {
+    const d = task.decisions;
+    if (d.blocked || d.corrupted || d.openCount !== 0 || d.unknownCount !== 0 || d.totalCount !== 0
+      || (Array.isArray(d.items) && d.items.length > 0)) {
+      out.decisions = d;
+    }
+  }
+  if (task.scopeEvaluation && typeof task.scopeEvaluation === 'object' && !Array.isArray(task.scopeEvaluation)) {
+    const se = task.scopeEvaluation;
+    if (!(se.mode === 'manual-review-only' && !se.checked && !se.blocking
+      && !(Array.isArray(se.violations) && se.violations.length > 0)
+      && !(Array.isArray(se.manualReviewReasons) && se.manualReviewReasons.length > 0)
+      && !(Array.isArray(se.ambiguousDirtyPaths) && se.ambiguousDirtyPaths.length > 0))) {
+      out.scopeEvaluation = se;
+    }
+  }
+  if (task.reviewPersistence && typeof task.reviewPersistence === 'object' && !Array.isArray(task.reviewPersistence)) {
+    const rp = task.reviewPersistence;
+    out.reviewPersistence = (rp.state === 'none' && !rp.accepted && !rp.durable && !rp.pending && !rp.error)
+      ? { state: 'none', durable: false }
+      : rp;
   }
   const sessionId = task.execution?.sessionId ?? task.conversation?.sessionId
     ?? task.sessionId ?? task.execution?.conversation?.sessionId;
   const workspaceId = task.workspaceId ?? task.conversation?.workspaceId ?? task.execution?.conversation?.workspaceId;
   if (sessionId != null) out.sessionId = sessionId;
   if (workspaceId != null) out.workspaceId = workspaceId;
-  if (omitPatch && out.diff && typeof out.diff === 'object') {
-    const { files, changes, sensitivePaths, incremental, cumulative, ...summary } = out.diff;
-    const limit = (value) => Array.isArray(value) && value.length > 8 ? value.slice(0, 8) : value;
-    const content = (value) => ({ ...value,
-      ...(Array.isArray(value.files) ? { files: limit(value.files) } : {}),
-      truncated: value.truncated === true || (value.files?.length ?? 0) > 8 });
-    out.diff = { ...summary,
-      ...(files === undefined ? {} : { files: limit(files) }),
-      ...(changes === undefined ? {} : { changes: limit(changes) }),
-      ...(sensitivePaths === undefined ? {} : { sensitivePaths: limit(sensitivePaths) }),
-      ...(incremental ? { incremental: content(incremental) } : {}),
-      ...(cumulative ? { cumulative: content(cumulative) } : {}),
-      listsOmitted: [files, changes, sensitivePaths].some((value) => (value?.length ?? 0) > 8) };
+  if (out.diff && typeof out.diff === 'object') {
+    if (omitPatch) {
+      const { files, changes, sensitivePaths, incremental, cumulative, ...summary } = out.diff;
+      const limit = (value) => Array.isArray(value) && value.length > 8 ? value.slice(0, 8) : value;
+      const content = (value) => ({ ...value,
+        ...(Array.isArray(value.files) ? { files: limit(value.files) } : {}),
+        truncated: value.truncated === true || (value.files?.length ?? 0) > 8 });
+      const keepCumulative = cumulative && (!incremental || !sameDiffSummary(incremental, cumulative));
+      out.diff = { ...summary,
+        ...(files === undefined ? {} : { files: limit(files) }),
+        ...(changes === undefined ? {} : { changes: limit(changes) }),
+        ...(Array.isArray(sensitivePaths) && sensitivePaths.length > 0 ? { sensitivePaths: limit(sensitivePaths) } : {}),
+        ...(incremental ? { incremental: content(incremental) } : {}),
+        ...(keepCumulative ? { cumulative: content(cumulative) } : {}),
+        listsOmitted: [files, changes, sensitivePaths].some((value) => (value?.length ?? 0) > 8) };
+    } else {
+      const diffCopy = { ...out.diff };
+      if (diffCopy.head !== undefined && diffCopy.head === diffCopy.baseHead) delete diffCopy.head;
+      if (diffCopy.candidateCommit !== undefined && diffCopy.candidateCommit === diffCopy.candidate?.commit) {
+        delete diffCopy.candidateCommit;
+      }
+      if (diffCopy.dirtyBaseline === false) delete diffCopy.dirtyBaseline;
+      if (diffCopy.preexistingChanges === 0) delete diffCopy.preexistingChanges;
+      if (diffCopy.truncatedFiles === false) delete diffCopy.truncatedFiles;
+      if (diffCopy.patchWithheld === false) delete diffCopy.patchWithheld;
+      if (diffCopy.patchTruncated === false) delete diffCopy.patchTruncated;
+      delete diffCopy.capturedAt;
+      delete diffCopy.patchBytes;
+      if (Array.isArray(diffCopy.files)) diffCopy.files = diffCopy.files.map(compactDiffEntry);
+      if (Array.isArray(diffCopy.changes)) diffCopy.changes = diffCopy.changes.map(compactDiffEntry);
+      if (diffCopy.incremental && diffCopy.cumulative && sameDiffSummary(diffCopy.incremental, diffCopy.cumulative)) {
+        delete diffCopy.cumulative;
+      }
+      if (diffCopy.incremental) diffCopy.incremental = compactDiffIncremental(diffCopy.incremental, out.diff);
+      if (Array.isArray(diffCopy.sensitivePaths) && diffCopy.sensitivePaths.length === 0 && !diffCopy.sensitiveTouchedCount) {
+        delete diffCopy.sensitivePaths;
+        delete diffCopy.sensitiveContentWithheld;
+        delete diffCopy.sensitiveTouchedCount;
+      }
+      out.diff = diffCopy;
+    }
   }
   if (task.worktree && typeof task.worktree === 'object' && !Array.isArray(task.worktree)) {
     const wt = {};
@@ -3926,14 +4112,33 @@ function compactResultTask(task, omitPatch = false) {
     if (Object.keys(wt).length > 0) out.worktree = wt;
   }
   if (task.baseline && typeof task.baseline === 'object' && !Array.isArray(task.baseline)) {
-    out.baseline = {
-      ...(task.baseline.head !== undefined ? { head: task.baseline.head } : {}),
-      ...(task.baseline.dirtyBaseline !== undefined ? { dirtyBaseline: task.baseline.dirtyBaseline } : {}),
-    };
+    const diffHasBase = out.diff && (out.diff.head === task.baseline.head || out.diff.baseHead === task.baseline.head);
+    if (!diffHasBase || task.baseline.dirtyBaseline === true) {
+      out.baseline = {
+        ...(task.baseline.head !== undefined ? { head: task.baseline.head } : {}),
+        ...(task.baseline.dirtyBaseline !== undefined ? { dirtyBaseline: task.baseline.dirtyBaseline } : {}),
+      };
+    }
   }
   let taskHandoff;
   if (task.execution && typeof task.execution === 'object' && !Array.isArray(task.execution)) {
-    const { conversation: _dupConv, finalText, handoff, ...execRest } = task.execution;
+    const {
+      conversation: _dupConv,
+      finalText,
+      handoff,
+      workspacePath: _dupWs,
+      agentId: _dupAgent,
+      selection: _dupSel,
+      team: _dupTeam,
+      maxTokens: _maxTok,
+      outputBudget: _budget,
+      ...execRest
+    } = task.execution;
+    if (execRest.cancelCause === null) delete execRest.cancelCause;
+    if (execRest.error === null) delete execRest.error;
+    if (execRest.reasoningOnly === false) delete execRest.reasoningOnly;
+    if (execRest.turnEnd?.reason !== undefined && execRest.turnEnd.reason === execRest.outcome) delete execRest.turnEnd;
+    if (execRest.usage && typeof execRest.usage === 'object') execRest.usage = compactUsage(execRest.usage);
     if (sessionId != null) execRest.sessionId = sessionId;
     const MAX_COMPACT_EXEC_TEXT = 1600;
     const hasHandoff = handoff !== null && typeof handoff === 'object' && !Array.isArray(handoff);
@@ -3956,11 +4161,15 @@ function compactResultTask(task, omitPatch = false) {
     out.execution = execRest;
   }
   if (task.activity && typeof task.activity === 'object' && !Array.isArray(task.activity)) {
-    out.activity = {
-      ...(task.activity.lastActivityAt !== undefined ? { lastActivityAt: task.activity.lastActivityAt } : {}),
-      ...(task.activity.idleForMs !== undefined ? { idleForMs: task.activity.idleForMs } : {}),
-      ...(task.activity.waitingOn !== undefined ? { waitingOn: task.activity.waitingOn } : {}),
-    };
+    const settledIdle = ['awaiting-host-review', 'completed', 'failed', 'cancelled', 'interrupted'].includes(out.state)
+      && task.activity.waitingOn === 'idle';
+    if (!settledIdle) {
+      out.activity = {
+        ...(task.activity.lastActivityAt !== undefined ? { lastActivityAt: task.activity.lastActivityAt } : {}),
+        ...(task.activity.idleForMs !== undefined ? { idleForMs: task.activity.idleForMs } : {}),
+        ...(task.activity.waitingOn !== undefined ? { waitingOn: task.activity.waitingOn } : {}),
+      };
+    }
   }
   if (task.permission && typeof task.permission === 'object' && !Array.isArray(task.permission)) {
     const perm = task.permission;
@@ -3984,18 +4193,25 @@ function compactResultTask(task, omitPatch = false) {
           : {}),
       });
     }
-    out.permission = {
-      ...(perm.bridged !== undefined ? { bridged: perm.bridged } : {}),
-      ...(perm.waiting !== undefined ? { waiting: perm.waiting } : {}),
-      ...(perm.pending !== undefined ? { pending: perm.pending } : {}),
-      ...(perm.summary !== undefined ? { summary: perm.summary } : {}),
-      ...(perm.pausedExecutionMs !== undefined ? { pausedExecutionMs: perm.pausedExecutionMs } : {}),
-      ...(perm.standingSandboxMode !== undefined ? { standingSandboxMode: perm.standingSandboxMode } : {}),
-      ...(perm.grantScope !== undefined ? { grantScope: perm.grantScope } : {}),
-      evidenceTotalCount: rawEvidence.length,
-      evidenceOmitted: rawEvidence.length > 0,
-      ...(nonAuto.length > 0 ? { nonAutoDecisions: nonAuto.slice(-8) } : {}),
-    };
+    if (perm.bridged === false && !perm.waiting && !perm.pending && rawEvidence.length === 0 && nonAuto.length === 0) {
+      out.permission = {
+        bridged: false,
+        ...(perm.standingSandboxMode !== undefined ? { standingSandboxMode: perm.standingSandboxMode } : {}),
+      };
+    } else {
+      out.permission = {
+        ...(perm.bridged !== undefined ? { bridged: perm.bridged } : {}),
+        ...(perm.waiting !== undefined ? { waiting: perm.waiting } : {}),
+        ...(perm.pending !== undefined ? { pending: perm.pending } : {}),
+        ...(perm.summary !== undefined ? { summary: perm.summary } : {}),
+        ...(perm.pausedExecutionMs !== undefined ? { pausedExecutionMs: perm.pausedExecutionMs } : {}),
+        ...(perm.standingSandboxMode !== undefined ? { standingSandboxMode: perm.standingSandboxMode } : {}),
+        ...(perm.grantScope !== undefined ? { grantScope: perm.grantScope } : {}),
+        evidenceTotalCount: rawEvidence.length,
+        evidenceOmitted: rawEvidence.length > 0,
+        ...(nonAuto.length > 0 ? { nonAutoDecisions: nonAuto.slice(-8) } : {}),
+      };
+    }
   }
   // Unified compact delivery view combining objective verification/failures/permission blocks
   // with the worker's single structured handoff report (when present).

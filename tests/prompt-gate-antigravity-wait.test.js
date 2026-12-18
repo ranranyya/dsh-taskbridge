@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { antigravityRuleText } from './helpers/antigravity-rule-files.js';
 import { buildWorkerPrompt } from '../src/runtime/worker-prompt.js';
 import {
   MAX_VERIFICATION_GATE_RETRIES,
@@ -635,11 +636,12 @@ test('Antigravity installer writes 150s default wait env to mcp_config.json and 
 
 test('Antigravity generated templates prohibit wait:true on delegate_submit while Codex keeps autoPreflight+wait:true', () => {
   const agySkill = readFileSync(join(ROOT, 'integrations', 'targets', 'antigravity', 'skills', 'dsh-taskbridge', 'SKILL.md'), 'utf8');
+  const agyAll = antigravityRuleText();
   const agyAgent = readFileSync(join(ROOT, 'integrations', 'targets', 'antigravity', 'agents', 'dsh-taskbridge.md'), 'utf8');
   const codexSkill = readFileSync(join(ROOT, 'integrations', 'targets', 'codex', 'skills', 'dsh-taskbridge', 'SKILL.md'), 'utf8');
 
   assert.match(agySkill, /切勿传 `wait: true`/u);
-  assert.match(agySkill, /150 秒软超时返回 `wait-limit`/u);
+  assert.match(agyAll, /150 秒软超时返回 `wait-limit`/u);
   assert.match(agyAgent, /切勿传 `wait: true`/u);
   assert.match(agyAgent, /150s 软超时返回 `wait-limit`/u);
   assert.match(agyAgent, /零废话直接静默续调/u);

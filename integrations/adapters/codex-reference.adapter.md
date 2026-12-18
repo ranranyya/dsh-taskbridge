@@ -31,9 +31,9 @@ host verification, and `delegate_review` (omitting `verificationPlan` by default
 explicitly choose a machine-gated multi-stage chain whose dependencies, scope, and checks are all
 frozen up front, authorize it once with `delegate_plan` action `start-run` and
 `run: { runId, planId, workspacePath, stages, integrationChecks }` (no Flash or reviewer handshake;
-keep `flash` omitted/`false` or `reviewPolicy: { final: "off" }`). Each stage has `nodeId`,
+keep `reviewPolicy: { final: "off" }`). Each stage has `nodeId`,
 `prompt` and `verificationPlan`, with the final stage checks plus integration checks totaling at
-most five. TaskBridge advances verified stages directly in the shared workspace. Wait via
+most five. TaskBridge advances verified stages in the configured workspace mode. Wait via
 `delegate_wait({ runId })` on the same direct chain, handle any question/decision/blocking event
 by its `taskId`, then resume waiting on the same `runId`. Final `ready` is the one delivery for
 independent host review via `delegate_result` and `delegate_review` on the final `taskId`.

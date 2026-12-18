@@ -696,6 +696,7 @@ test('the archive carries every install-critical file', () => {
     'bin/dsh-delegate-codex-agent.js',
     'integrations/targets/codex/skills/dsh-taskbridge/SKILL.md',
     'integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md',
+    'integrations/targets/antigravity/skills/dsh-taskbridge/rules-reference.md',
     'integrations/targets/antigravity/agents/dsh-taskbridge.md',
     // bundle composition
     'cordis.patch.yml',

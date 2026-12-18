@@ -14,14 +14,15 @@ The host reads the source, fixes scope, dependencies and acceptance criteria bef
 then reviews evidence and decides whether to merge. DSH implements, runs checks and repairs
 within that packet. Escalate scope, product, interface and architectural decisions to the host.
 Never dispatch a second copy after a timeout. Resume the same taskId or runId.
-For long isolated diffs use delegate_result with patchPage: 0, then nextPage with the same
-patchDigest until nextPage is null. Missing or withheld evidence requires independent review.
+For isolated review call delegate_result with compact: true and includeDiff: true; if the diff is
+still truncated, page with patchPage: 0 (reading totalPages and patchDigest), then nextPage until
+nextPage is null. Missing or withheld evidence requires independent review.
 
 1. Read project instructions and inspect the Git root and branch. For a linked worktree,
    verify the intended authorized SOURCE and merge target. Never substitute the common Git
    directory or another checkout. Call delegate_preflight when unsure. Stop on refusal.
-2. Call delegate_submit once with workspacePath, prompt, a unique stable requestId and the
-   agreed verificationPlan. Prefer isolated. Use shared only on explicit authorization.
+2. Call delegate_submit once with workspacePath, prompt, a unique stable requestId (and
+   verificationPlan only when a post-delivery machine gate is required). Prefer isolated. Use shared only on explicit authorization.
    Read the actual placement. Shared writes directly to SOURCE under an exclusive lease.
 3. Wait on a single delegate_wait chain. On wait-limit silently renew the same ID.
    A background call is still active. Do not poll result, logs or start parallel waiters.
@@ -29,7 +30,7 @@ patchDigest until nextPage is null. Missing or withheld evidence requires indepe
    on `question` answer in-scope clarifications with `delegate_question_answer`, and use
    `delegate_decision` for offline decisions or stopping a round before expanding scope. Escalate
    when authority is missing. Cancel only on explicit instruction.
-4. At delivery call delegate_result with includeDiff: true. Inspect the sealed Store diff,
+4. At delivery call delegate_result with compact: true and includeDiff: true. Inspect the sealed Store diff,
    check outputs and actual changes against the original criteria. Never read a reused slot.
    Record concrete blockers with delegate_review changes-requested, consolidate rework via
    continueFromTaskId. Use delegate_review accepted only after independent review.

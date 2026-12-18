@@ -10,6 +10,53 @@ import { isSensitivePath, redactText } from '../../config/redact.js';
 import { AUDIT_LIMITS, parseNumstatZ } from '../audit.js';
 import { PLACEMENT_CODES, PlacementError, runGitRaw } from './store.js';
 
+export const MAX_PATCH_PAGE_JSON_CHARS = 12_000;
+export const MAX_PATCH_PAGE_UTF8_BYTES = 12_000;
+
+function jsonEscapedCharLength(ch, cp) {
+  if (cp === 0x22 || cp === 0x5c || (cp >= 0x08 && cp <= 0x0d && cp !== 0x0b)) return 2;
+  if (cp < 0x20 || (cp >= 0xd800 && cp <= 0xdfff)) return 6;
+  return ch.length;
+}
+
+function utf8CharLength(cp) {
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+export function paginatePatchText(
+  redacted,
+  requestedPage,
+  maxJsonChars = MAX_PATCH_PAGE_JSON_CHARS,
+  maxUtf8Bytes = MAX_PATCH_PAGE_UTF8_BYTES,
+) {
+  if (redacted === '') {
+    return { patchText: '', totalPages: 1, totalChars: 0, nextPage: null };
+  }
+  let pageIndex = 0;
+  let pageJson = 0;
+  let pageBytes = 0;
+  let selected = '';
+  for (const ch of redacted) {
+    const cp = ch.codePointAt(0);
+    const addJson = jsonEscapedCharLength(ch, cp);
+    const addBytes = utf8CharLength(cp);
+    if (pageJson > 0 && (pageJson + addJson > maxJsonChars || pageBytes + addBytes > maxUtf8Bytes)) {
+      pageIndex += 1;
+      pageJson = 0;
+      pageBytes = 0;
+    }
+    pageJson += addJson;
+    pageBytes += addBytes;
+    if (pageIndex === requestedPage) selected += ch;
+  }
+  const totalPages = pageIndex + 1;
+  const nextPage = requestedPage < totalPages - 1 ? requestedPage + 1 : null;
+  return { patchText: selected, totalPages, totalChars: redacted.length, nextPage };
+}
+
 function statusVerb(code) {
   const letter = String(code ?? '').charAt(0);
   if (letter === 'A') return 'added';
@@ -176,20 +223,17 @@ export async function buildStoreReviewDiff(storePath, baseCommit, candidateCommi
     const payload = Buffer.from(redacted, 'utf8');
     if (meta.patchPage !== undefined) {
       // Redact BEFORE paging so splitting a secret across pages cannot evade redaction.
-      // Bound even worst-case JSON escaping, without breaking UTF-16 surrogate pairs.
+      // Size pages by actual JSON-escaped length and UTF-8 bytes without breaking surrogate pairs.
       const patchDigest = createHash('sha256').update(baseCommit).update(candidateCommit).update(payload).digest('hex');
-      const size = 3000;
-      const start = meta.patchPage * size;
-      let index = 0;
-      let text = '';
-      let more = false;
-      for (const ch of redacted) {
-        if (index >= start + size) { more = true; break; }
-        if (index++ >= start) text += ch;
-      }
-      page = { patchDigest, patchPage: meta.patchPage, patchText: text,
-        nextPage: more
-          ? meta.patchPage + 1 : null };
+      const sliced = paginatePatchText(redacted, meta.patchPage);
+      page = {
+        patchDigest,
+        patchPage: meta.patchPage,
+        totalPages: sliced.totalPages,
+        totalChars: sliced.totalChars,
+        patchText: sliced.patchText,
+        nextPage: sliced.nextPage,
+      };
     } else if (payload.byteLength <= AUDIT_LIMITS.patchBytes) {
       patchText = redacted;
     } else {

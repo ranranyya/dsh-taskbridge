@@ -13,7 +13,7 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Open [the reference](rules-reference-35b64bf4bd53628695e815cbc0780cc9fbfc15c004a67e1e1966c575d9aa58e2.md) BEFORE acting on
+Open [the reference](rules-reference-4db340fc1986f7ca56068d99685614ead15a56b9de365000a74f8ca6686cf3ba.md) BEFORE acting on
 multi-stage or `start-run` planning, a dirty source, an explicit teams choice, task continuation,
 scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`,
 client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
@@ -93,7 +93,7 @@ text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
    - `isolation: "shared"` (`PREFLIGHT_CLEAN_REPOSITORY`): submit directly without `overrides` —
      TaskBridge executes directly in the authorized shared workspace with exclusive per-workspace
      serialization.
-   - Shared workspace execution requires an initialized Git repository root with at least one
+   - Both isolated and shared execution require an initialized Git repository root with at least one
      commit. Any `isolation: "block"` (`PREFLIGHT_NOT_A_REPOSITORY`,
      `PREFLIGHT_NOT_A_REPOSITORY_ROOT`, `PREFLIGHT_NO_COMMITS`): stop and report the reason code
      (and any reported repository root), and never take over coding locally.
@@ -140,10 +140,10 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
   call `delegate_wait` on the same `taskId` immediately.
 - `heartbeat`: nothing to report — call `delegate_wait` on the same `taskId`.
 - `ready`: execution finished — this is not acceptance. Call `delegate_result` ONCE
-  (isolated: `includeDiff: true`, shared: `compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
+  (isolated: `compact: true, includeDiff: true`, shared: `compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
 - `question` / `decisionRequired` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
   receipt recovery (`waitError` / `confirmation: "unknown"`): **open and read the complete matching
-  section in [the reference](rules-reference-35b64bf4bd53628695e815cbc0780cc9fbfc15c004a67e1e1966c575d9aa58e2.md) BEFORE calling the tool** (the reference carries the exact
+  section in [the reference](rules-reference-4db340fc1986f7ca56068d99685614ead15a56b9de365000a74f8ca6686cf3ba.md) BEFORE calling the tool** (the reference carries the exact
   `delegate_question_answer` / `delegate_decision` templates, revision / `waitAfterAnswer`
   rules, and recovery steps). Use its control section for an explicit stop/inspect request during a
   blocking wait.
@@ -177,7 +177,7 @@ formats, dependencies or test configuration change, or when the diff is missing 
    candidate, stop writing ad-hoc scripts/heredocs to explore unlisted state combinations (only run
    missing checklist checks or minimal repros of existing failures). Focus on core changed files,
    `delivery.handoff` (`summary`, `problems`, `needsHostDecision`), `execution.observedFailures`,
-   `execution.verification`, and (when the handoff is absent or marked `stale: true`) `execution.text`/`finalText`; read legacy `completed`/`checks` when present. Confirm 0 failures and no unexpected skips without reading lengthy
+   `execution.verification`, and (when the handoff is absent or marked `stale: true`) `execution.text`/`finalText`. Confirm 0 failures and no unexpected skips without reading lengthy
    test boilerplate or logs line-by-line unless diagnosing a failure. Explicitly decide any verified
    out-of-scope blocker, `scopeEvaluation` finding, open `decisions` item (via `delegate_decision`),
    or `needsHostDecision` reported by the worker before accepting (unresolved decisions, `unknown`
@@ -194,10 +194,10 @@ Read the reference before moving leftover task-created scratch files and running
 After `ready`, match the authorized source, task ID and isolation. Verify `!res.isError` and `data.ok === true`.
 For `shared`, call `tools.mcp__dsh_delegate__delegate_result({ taskId, compact: true, includeDiff: false })`
 once, inspect the checkout and run missing checks once in the confirmed `executionWorkspacePath`.
-For `isolated`, call `delegate_result({ taskId, includeDiff: true })`. Review the immutable Store
+For `isolated`, call `delegate_result({ taskId, compact: true, includeDiff: true })`. Review the immutable Store
 `base..T` or managed `B₀..T_N` diff. Never inspect or test a reusable slot as evidence.
 Match registered checks to `diff.candidate.digest` and commit. If evidence is missing or truncated,
-use patchPage 0 then nextPage with the same patchDigest. Withhold acceptance if incomplete.
+use patchPage 0 (checking totalPages) then nextPage with the same patchDigest. Withhold acceptance if incomplete.
 
 Then record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`,
 `receiptOnly: true`), passing `candidate: diff.candidate.digest` when accepting a reverified

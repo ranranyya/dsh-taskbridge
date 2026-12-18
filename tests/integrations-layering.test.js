@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { antigravityRuleText, readAntigravityRuleFiles } from './helpers/antigravity-rule-files.js';
 import { codexRuleText } from './helpers/codex-rule-files.js';
 import { fileURLToPath } from 'node:url';
 
@@ -43,7 +44,7 @@ test('shipped Codex and Antigravity integration files match layered integrations
 
 test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decompose, steer direction without dictating code, pragmatic review', () => {
   const codex = codexRuleText().replace(/\s+/gu, ' ');
-  const agy = readFileSync(join(ROOT, 'integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md'), 'utf8');
+  const agy = antigravityRuleText();
   const agySub = readFileSync(join(ROOT, 'integrations/targets/antigravity/agents/dsh-taskbridge.md'), 'utf8');
 
   // Shared planning philosophy (decompose + direction/guardrails, forbid dictating line-by-line code)
@@ -69,7 +70,7 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   assert.match(agy, /锁定返工范围/u);
   assert.match(agy, /条款外重大风险按角色区分处理/u);
   assert.match(agy, /记为非阻塞备注直接 `accepted`/u);
-  assert.match(agy, /snapshot.+diff\.candidate\.digest.+覆盖指定检查/u);
+  assert.match(agy, /snapshot === diff\.candidate\.digest.+覆盖指定检查/u);
   assert.match(agy, /禁止用执行目录读取或测试旧候选/u);
   assert.match(agy, /promotion\.applied === true/u);
   assert.match(agy, /仅共享模式缺少有效凭证时，在核实归属的执行工作区补跑/u);
@@ -185,6 +186,8 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
   assert.match(reference, /waitAfterAnswer: true/u);
   assert.match(reference, /`question`:/u);
   assert.match(reference, /`interrupted`: the wait itself was cut off/u);
+  assert.match(entry, /compact: true, includeDiff: true/u);
+  assert.doesNotMatch(reference, /directly in the shared workspace/u);
   const flatRef = reference.replace(/\s+/gu, ' ');
   assert.match(
     flatRef,
@@ -194,6 +197,24 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
     flatRef,
     /`question`:[\s\S]*?waitAfterAnswer: true[\s\S]*?keep `\/\/ @exec: \{"yield_time_ms": 1200000\}` on `waitAfterAnswer: true` and any `delegate_wait` resume, not 60000 ms/u,
   );
+});
+
+test('Antigravity reads a bounded entry and loads low-frequency event rules on demand', () => {
+  const { entry, reference } = readAntigravityRuleFiles();
+  assert.ok(Buffer.byteLength(entry) <= 15000, `Antigravity entry is ${Buffer.byteLength(entry)} bytes`);
+  assert.ok(Buffer.byteLength(reference) <= 24000, `Antigravity reference is ${Buffer.byteLength(reference)} bytes`);
+  assert.match(entry, /\{ taskId, compact: true, includeDiff: true \}/u);
+  assert.match(entry, /totalPages/u);
+  assert.match(entry, /rules-reference\.md/u);
+  assert.doesNotMatch(entry, /JOB_PROMOTION_CONFLICT|delegate_permission_decide|flash: true|completed\/checks/u);
+  assert.doesNotMatch(reference, /delegate_permission_decide|flash: true|completed\/checks/u);
+  assert.match(reference, /JOB_PROMOTION_CONFLICT/u);
+  assert.match(reference, /control reverify <taskId>/u);
+  assert.match(reference, /Model:\s*"flash"/u);
+  assert.match(reference, /answerReceipt\.applied === true/u);
+
+  const claude = readFileSync(join(ROOT, 'integrations/targets/claude-code/skills/dsh-taskbridge/SKILL.md'), 'utf8');
+  assert.match(claude, /compact: true and includeDiff: true/u);
 });
 
 test('shipped Codex Code Mode examples pass the MCP argument validator as separate calls', async () => {

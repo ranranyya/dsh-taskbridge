@@ -8,7 +8,7 @@
  *
  * Outputs (LF normalized):
  *   - integrations/targets/codex/skills/dsh-taskbridge/SKILL.md + rules-reference-<sha256>.md
- *   - integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md
+ *   - integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md + rules-reference.md
  *   - integrations/targets/antigravity/agents/dsh-taskbridge.md
  *
  * Usage:
@@ -44,6 +44,11 @@ export const INTEGRATION_TARGETS = Object.freeze([
     id: 'antigravity-skill',
     adapter: 'integrations/adapters/antigravity-skill.adapter.md',
     output: 'integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md',
+  }),
+  Object.freeze({
+    id: 'antigravity-reference',
+    adapter: 'integrations/adapters/antigravity-reference.adapter.md',
+    output: 'integrations/targets/antigravity/skills/dsh-taskbridge/rules-reference.md',
   }),
   Object.freeze({
     id: 'antigravity-subagent',
@@ -207,6 +212,12 @@ export function renderAllIntegrations(root = DEFAULT_ROOT) {
     }
     if (target.id === 'codex-reference' && bytes > 24000) {
       throw new Error(`${output} is ${bytes} bytes, over the 24,000-byte Codex reference read budget`);
+    }
+    if (target.id === 'antigravity-skill' && bytes > 15000) {
+      throw new Error(`${output} is ${bytes} bytes, over the 15,000-byte Antigravity entry read budget`);
+    }
+    if (target.id === 'antigravity-reference' && bytes > 24000) {
+      throw new Error(`${output} is ${bytes} bytes, over the 24,000-byte Antigravity reference read budget`);
     }
     results.push({
       id: target.id,
