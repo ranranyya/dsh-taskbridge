@@ -5,14 +5,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+import { execFileSync } from 'node:child_process';
 import {
   MAX_PATCH_PAGE_JSON_CHARS,
   MAX_PATCH_PAGE_UTF8_BYTES,
+  buildStoreReviewDiff,
+  normalizePatchPaths,
   paginatePatchText,
 } from '../src/workspace/placement/review-diff.js';
-import { MAX_TOOL_TEXT_CHARS, createMcpServer } from '../src/mcp/server.js';
+import { COMPACT_INLINE_DIFF_RESULT_CHARS, MAX_TOOL_TEXT_CHARS, createMcpServer } from '../src/mcp/server.js';
+import { waitForTask } from '../src/mcp/wait.js';
 import {
   ANTIGRAVITY_PLUGIN_NAME,
   readAntigravityStatus,
@@ -197,23 +204,29 @@ function makeRealisticIsolatedTask(patchText, { multiTurnUsage = false } = {}) {
   };
 }
 
-test('paginatePatchText uses dynamic 12 KB JSON/UTF-8 budgets, reports totalPages/totalChars, and preserves surrogate pairs', () => {
+test('paginatePatchText uses dynamic 8 KB JSON/UTF-8 budgets (below Antigravity spill line), reports totalPages/totalChars, and preserves surrogate pairs', () => {
+  assert.equal(MAX_PATCH_PAGE_JSON_CHARS, 8_000);
+  assert.equal(MAX_PATCH_PAGE_UTF8_BYTES, 8_000);
+
   // 1. Empty patch
   assert.deepEqual(paginatePatchText('', 0), { patchText: '', totalPages: 1, totalChars: 0, nextPage: null });
 
-  // 2. Medium ASCII diff (16,475 chars like S1) splits into 2 pages instead of 6
+  // 2. Medium ASCII diff (16,475 chars like S1) splits into 3 pages, each safely under Antigravity ~10 KB inline bound
   const asciiDiff = '+const line = "abc";\n'.repeat(784) + 'end';
   assert.ok(asciiDiff.length > 16_000 && asciiDiff.length < 17_000);
   const p0 = paginatePatchText(asciiDiff, 0);
-  assert.equal(p0.totalPages, 2);
+  assert.equal(p0.totalPages, 3);
   assert.equal(p0.totalChars, asciiDiff.length);
   assert.equal(p0.nextPage, 1);
   assert.ok(JSON.stringify(p0.patchText).length - 2 <= MAX_PATCH_PAGE_JSON_CHARS);
   const p1 = paginatePatchText(asciiDiff, 1);
-  assert.equal(p1.totalPages, 2);
-  assert.equal(p1.nextPage, null);
-  assert.equal(p0.patchText + p1.patchText, asciiDiff);
-  assert.equal(paginatePatchText(asciiDiff, 2).patchText, '');
+  assert.equal(p1.totalPages, 3);
+  assert.equal(p1.nextPage, 2);
+  const p2 = paginatePatchText(asciiDiff, 2);
+  assert.equal(p2.totalPages, 3);
+  assert.equal(p2.nextPage, null);
+  assert.equal(p0.patchText + p1.patchText + p2.patchText, asciiDiff);
+  assert.equal(paginatePatchText(asciiDiff, 3).patchText, '');
 
   // 3. Worst-case JSON escaping (control characters expand 6x to \u0000) stays strictly within JSON char budget
   const worstCase = '\u0000'.repeat(4500);
@@ -227,7 +240,7 @@ test('paginatePatchText uses dynamic 12 KB JSON/UTF-8 budgets, reports totalPage
     page = slice.nextPage;
   }
   assert.equal(rebuilt, worstCase);
-  assert.equal(page + 1, 3);
+  assert.equal(page + 1, 4);
 
   // 4. Astral emoji + CJK never splits UTF-16 surrogate pairs and stays within UTF-8 byte budget
   const unicode = '中文😀'.repeat(2400);
@@ -244,47 +257,99 @@ test('paginatePatchText uses dynamic 12 KB JSON/UTF-8 budgets, reports totalPage
     uPage = slice.nextPage;
   }
   assert.equal(rebuiltUnicode, unicode);
-  assert.equal(uTotalPages, 2);
+  assert.equal(uTotalPages, 3);
 });
 
-test('delegate_result delivers a 16.5 KB isolated diff intact in one call under compact:true and auto-compacts non-compact overflow before zeroing patchText', async () => {
+test('delegate_result inlines small compact isolated diffs directly, defers large ones cleanly for patchPaths, and preserves non-compact auto-compact rescue', async () => {
+  const smallPatch = `diff --git a/src/pricing.js b/src/pricing.js\n${'+const ok = 1;\n'.repeat(220)}`;
+  assert.ok(smallPatch.length > 3_000 && smallPatch.length < 4_000);
   const mediumPatch = `diff --git a/src/pattern.ts b/src/pattern.ts\n${'+const x = 1;\n'.repeat(1150)}`;
   assert.ok(mediumPatch.length > 16_000 && mediumPatch.length < 16_500);
 
-  let taskFactory = () => makeRealisticIsolatedTask(mediumPatch);
+  let taskFactory = () => makeRealisticIsolatedTask(smallPatch);
+  const seenCalls = [];
   const server = createMcpServer({
-    callExecution: async () => ({ ok: true, task: taskFactory() }),
+    callExecution: async (route, payload) => {
+      seenCalls.push({ route, payload });
+      if (payload.patchPage !== undefined || payload.patchPaths !== undefined) {
+        return {
+          ok: true,
+          taskId: payload.taskId,
+          patchPage: payload.patchPage,
+          patchPaths: payload.patchPaths,
+          patchDigest: 'f'.repeat(64),
+          totalPages: 1,
+          totalChars: 24,
+          patchText: 'diff --git a/src/pattern.ts\n',
+          nextPage: null,
+        };
+      }
+      return { ok: true, task: taskFactory() };
+    },
   });
   await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
 
-  // 1. Explicit { compact: true, includeDiff: true }: metadata is slimmed (~2 KB), full 16.5 KB patch fits whole in 1 call
-  const compactReply = await server.handle({
+  // 1. Small isolated diff (~3.7 KB): fits under COMPACT_INLINE_DIFF_RESULT_CHARS (9.2 KB) and returns whole in 1 call
+  const smallReply = await server.handle({
     jsonrpc: '2.0',
     id: 2,
     method: 'tools/call',
     params: { name: 'delegate_result', arguments: { taskId: 'task-s1-isolated', compact: true, includeDiff: true } },
   });
-  assert.notEqual(compactReply.result.isError, true);
-  const compactRaw = compactReply.result.content[0].text;
-  assert.ok(compactRaw.length <= MAX_TOOL_TEXT_CHARS, `expected <= ${MAX_TOOL_TEXT_CHARS}, got ${compactRaw.length}`);
-  const compactBody = JSON.parse(compactRaw);
-  assert.equal(compactBody.truncation, undefined, 'full patch must fit without truncation');
-  assert.equal(compactBody.task.diff.patchText, mediumPatch);
-  assert.equal(compactBody.task.diff.cumulative, undefined, 'identical cumulative summary is deduplicated');
-  assert.equal(compactBody.task.diff.incremental.fileCount, 2);
-  assert.equal(compactBody.task.diff.candidate.digest, '2'.repeat(64));
-  assert.equal(compactBody.task.placement.mode, 'isolated');
-  assert.equal(compactBody.task.placement.candidateDigest, undefined, 'duplicate digest omitted from placement when present in diff');
-  assert.equal(compactBody.task.placement.envSetupNote, undefined);
-  assert.equal(compactBody.task.placement.storePath, undefined);
-  assert.equal(compactBody.task.execution.selection, undefined);
-  assert.equal(compactBody.task.execution.outputBudget, undefined);
-  assert.equal(compactBody.task.execution.usage.delta, undefined, 'identical single-turn delta is deduplicated');
-  assert.equal(compactBody.task.execution.usage.totalTokens, 1965885);
-  assert.equal(compactBody.task.permission.summary, undefined, 'all-zero non-bridged permission summary omitted');
-  assert.equal(compactBody.task.delivery.handoff.summary.includes('856 pass'), true);
+  assert.notEqual(smallReply.result.isError, true);
+  const smallRaw = smallReply.result.content[0].text;
+  assert.ok(smallRaw.length <= COMPACT_INLINE_DIFF_RESULT_CHARS, `expected <= ${COMPACT_INLINE_DIFF_RESULT_CHARS}, got ${smallRaw.length}`);
+  const smallBody = JSON.parse(smallRaw);
+  assert.equal(smallBody.truncation, undefined);
+  assert.equal(smallBody.task.diff.patchText, smallPatch);
+  assert.equal(smallBody.task.diff.patchDeferred, undefined);
+  assert.equal(smallBody.task.baseline, undefined, 'redundant baseline omitted when diff.baseHead and dirtyBaseline match');
+  assert.equal(smallBody.task.diff.cumulative, undefined, 'identical cumulative summary is deduplicated');
+  assert.equal(smallBody.task.diff.incremental.fileCount, 2);
+  assert.equal(smallBody.task.diff.candidate.digest, '2'.repeat(64));
+  assert.equal(smallBody.task.placement.mode, 'isolated');
+  assert.equal(smallBody.task.placement.candidateDigest, undefined, 'duplicate digest omitted from placement when present in diff');
+  assert.equal(smallBody.task.placement.envSetupNote, undefined);
+  assert.equal(smallBody.task.placement.storePath, undefined);
+  assert.equal(smallBody.task.execution.selection, undefined);
+  assert.equal(smallBody.task.execution.outputBudget, undefined);
+  assert.equal(smallBody.task.execution.usage.delta, undefined, 'identical single-turn delta is deduplicated');
+  assert.equal(smallBody.task.execution.usage.totalTokens, 1965885);
+  assert.equal(smallBody.task.permission.summary, undefined, 'all-zero non-bridged permission summary omitted');
+  assert.equal(smallBody.task.delivery.handoff.summary.includes('856 pass'), true);
 
-  // 2. Even if caller forgets compact:true, auto-compact rescues the 16.5 KB diff instead of wiping patchText to 0 chars
+  // 2. Medium/large isolated diff (~16.5 KB) under { compact: true, includeDiff: true }:
+  // defers patchText cleanly below the ~10 KB host spill bound while keeping full file/change stats and handoff.
+  taskFactory = () => makeRealisticIsolatedTask(mediumPatch);
+  const deferredReply = await server.handle({
+    jsonrpc: '2.0',
+    id: 21,
+    method: 'tools/call',
+    params: { name: 'delegate_result', arguments: { taskId: 'task-s1-isolated', compact: true, includeDiff: true } },
+  });
+  const deferredRaw = deferredReply.result.content[0].text;
+  assert.ok(deferredRaw.length <= COMPACT_INLINE_DIFF_RESULT_CHARS, `deferred result must stay compact, got ${deferredRaw.length}`);
+  const deferredBody = JSON.parse(deferredRaw);
+  assert.equal(deferredBody.truncation, undefined, 'deferring must not emit a truncation alarm');
+  assert.equal(deferredBody.task.diff.patchText, '');
+  assert.equal(deferredBody.task.diff.patchOmitted, true);
+  assert.equal(deferredBody.task.diff.patchDeferred, true);
+  assert.equal(deferredBody.task.diff.patchBytes, Buffer.byteLength(mediumPatch, 'utf8'));
+  assert.equal(deferredBody.task.diff.changes.length, 2, 'per-file change stats stay intact for targeted selection');
+
+  // 3. Targeted patchPaths defaults patchPage to 0 and normalizes path separators
+  const targetedReply = await server.handle({
+    jsonrpc: '2.0',
+    id: 22,
+    method: 'tools/call',
+    params: { name: 'delegate_result', arguments: { taskId: 'task-s1-isolated', patchPaths: ['./src\\pattern.ts', 'src/pattern.ts'] } },
+  });
+  assert.notEqual(targetedReply.result.isError, true);
+  const lastCall = seenCalls[seenCalls.length - 1];
+  assert.equal(lastCall.payload.patchPage, 0);
+  assert.deepEqual(lastCall.payload.patchPaths, ['src/pattern.ts']);
+
+  // 4. Even if caller forgets compact:true, auto-compact rescues the 16.5 KB diff instead of wiping patchText to 0 chars
   const autoReply = await server.handle({
     jsonrpc: '2.0',
     id: 3,
@@ -298,7 +363,7 @@ test('delegate_result delivers a 16.5 KB isolated diff intact in one call under 
   assert.equal(autoBody.task.detailsOmitted, true);
   assert.equal(autoBody.task.diff.patchText, mediumPatch);
 
-  // 3. Multi-turn continuation preserves distinct delta and cumulative usage under compact:true
+  // 5. Multi-turn continuation preserves distinct delta and cumulative usage under compact:true
   taskFactory = () => makeRealisticIsolatedTask('diff --git a/a b/a\n+ok\n', { multiTurnUsage: true });
   const multiReply = await server.handle({
     jsonrpc: '2.0',
@@ -309,7 +374,7 @@ test('delegate_result delivers a 16.5 KB isolated diff intact in one call under 
   const multiBody = JSON.parse(multiReply.result.content[0].text);
   assert.equal(multiBody.task.execution.usage.cumulative.totalTokens, 1900000);
 
-  // 4. Truly huge diff (> 20 KB even after compacting) still truncates structurally via boundedJson
+  // 6. Truly huge diff (> 20 KB even after compacting) still truncates structurally via boundedJson
   taskFactory = () => makeRealisticIsolatedTask('+'.repeat(40_000));
   const hugeReply = await server.handle({
     jsonrpc: '2.0',
@@ -320,6 +385,134 @@ test('delegate_result delivers a 16.5 KB isolated diff intact in one call under 
   const hugeBody = JSON.parse(hugeReply.result.content[0].text);
   assert.equal(hugeBody.truncation?.truncated, true);
   assert.equal(hugeBody.task.diff.patchTruncated, true);
+});
+
+test('normalizePatchPaths validates repo-relative paths and buildStoreReviewDiff scopes sealed patches without leaking sensitive files', async () => {
+  assert.deepEqual(normalizePatchPaths(['./b\\file.ts', 'a/file.ts', 'a/file.ts']), ['a/file.ts', 'b/file.ts']);
+  for (const invalid of [[], [''], ['/etc/passwd'], ['C:\\secret.txt'], ['../escape.js'], ['a/../b.js'], ['a\u0000b']]) {
+    assert.throws(() => normalizePatchPaths(invalid), { code: 'PATCH_PATHS_INVALID' });
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'taskbridge-patch-paths-'));
+  const workDir = join(root, 'work');
+  const storeDir = join(root, 'store.git');
+  mkdirSync(join(workDir, 'src'), { recursive: true });
+  mkdirSync(join(workDir, 'test'), { recursive: true });
+  const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  try {
+    git(workDir, ['init', '-q']);
+    git(workDir, ['config', 'user.email', 'test@example.com']);
+    git(workDir, ['config', 'user.name', 'Test']);
+    writeFileSync(join(workDir, 'src', 'core.js'), 'export const v = 1;\n');
+    writeFileSync(join(workDir, 'test', 'large.test.js'), 'export const t = 1;\n');
+    git(workDir, ['add', '.']);
+    git(workDir, ['commit', '-qm', 'base']);
+    const baseCommit = git(workDir, ['rev-parse', 'HEAD']);
+
+    writeFileSync(join(workDir, 'src', 'core.js'), 'export const v = 2;\n');
+    writeFileSync(join(workDir, 'test', 'large.test.js'), `${'// test line\n'.repeat(600)}export const t = 2;\n`);
+    writeFileSync(join(workDir, '.env.local'), 'API_SECRET=super-secret-value\n');
+    git(workDir, ['add', '.']);
+    git(workDir, ['commit', '-qm', 'candidate']);
+    const candidateCommit = git(workDir, ['rev-parse', 'HEAD']);
+
+    git(root, ['clone', '--bare', '-q', workDir, storeDir]);
+
+    // 1. Targeted read of src/core.js excludes large test file and sensitive file
+    const coreOnly = await buildStoreReviewDiff(storeDir, baseCommit, candidateCommit, {
+      patchPage: 0,
+      patchPaths: ['src/core.js'],
+      owner: 'host-a',
+      taskId: 'task-1',
+    });
+    assert.equal(coreOnly.page.totalPages, 1);
+    assert.equal(coreOnly.page.nextPage, null);
+    assert.deepEqual(coreOnly.page.patchPaths, ['src/core.js']);
+    assert.match(coreOnly.page.patchText, /export const v = 2;/);
+    assert.doesNotMatch(coreOnly.page.patchText, /large\.test\.js/);
+    assert.doesNotMatch(coreOnly.page.patchText, /super-secret-value/);
+
+    // 2. Requesting a sensitive path returns empty patchText and never leaks secret content
+    const sensitiveReq = await buildStoreReviewDiff(storeDir, baseCommit, candidateCommit, {
+      patchPage: 0,
+      patchPaths: ['.env.local'],
+      owner: 'host-a',
+      taskId: 'task-1',
+    });
+    assert.equal(sensitiveReq.page.patchText, '');
+    assert.equal(sensitiveReq.page.nextPage, null);
+    assert.ok(sensitiveReq.patchIncompleteReasons.includes('sensitive-content-withheld'));
+
+    // 3. Targeted patchDigest differs from full patchDigest to prevent cross-filter pagination
+    const fullPage0 = await buildStoreReviewDiff(storeDir, baseCommit, candidateCommit, {
+      patchPage: 0,
+      owner: 'host-a',
+      taskId: 'task-1',
+    });
+    assert.notEqual(coreOnly.page.patchDigest, fullPage0.page.patchDigest);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('waitForTask strips live-monitoring-only fields on terminal ready returns while preserving them on attention', async () => {
+  const richTask = {
+    taskId: 'task-term-1',
+    state: 'awaiting-host-review',
+    phase: 'awaiting-host-review',
+    elapsedMs: 120_000,
+    route: {
+      providerId: 'ao',
+      model: 'cn:deepseek-v4.1-flash',
+      isolation: 'isolated',
+      monitoring: { selfCheckSeconds: 600, attentionSeconds: 2400, repeatFailureThreshold: 3 },
+    },
+    reviewPersistence: {
+      state: 'none', decision: null, accepted: false, durable: false, pending: false,
+      startedAt: null, confirmedAt: null, retryable: false, error: null,
+    },
+    activity: {
+      lastActivityAt: 1_797_579_000_000,
+      idleForMs: 2000,
+      waitingOn: 'idle',
+      currentTool: null,
+      lastTool: { name: 'submit_delivery_report', durationMs: 500 },
+      events: 150,
+      toolCallsStarted: 25,
+      toolCallsFinished: 25,
+      kinds: { 'assistant-message': 19, 'model-step': 19, unrelated: 44 },
+      selfCheckSeconds: 600,
+      attentionSeconds: 2400,
+      selfCheckDueAt: 1_797_579_600_000,
+      progressCheck: { thresholdSeconds: 2400, state: 'awaiting-host-review', padding: 'x'.repeat(300) },
+      selfCheck: { episode: null, checkedAt: null, verdict: null },
+      repeatFailure: { threshold: 3, reported: [] },
+    },
+    selfCheck: { episode: null, checkedAt: null, verdict: null },
+  };
+
+  const ready = await waitForTask({
+    callExecution: async () => ({ ok: true, reason: 'ready', task: richTask }),
+    taskId: 'task-term-1',
+    waitMs: 60_000,
+  });
+  assert.equal(ready.terminal, true);
+  assert.equal(ready.task.route.monitoring, undefined);
+  assert.deepEqual(ready.task.reviewPersistence, { state: 'none', durable: false });
+  assert.equal(ready.task.selfCheck, undefined, 'empty null selfCheck omitted on terminal ready');
+  assert.equal(ready.task.activity.kinds, undefined);
+  assert.equal(ready.task.activity.progressCheck, undefined);
+  assert.equal(ready.task.activity.repeatFailure, undefined);
+  assert.equal(ready.task.activity.toolCallsFinished, 25);
+
+  const attn = await waitForTask({
+    callExecution: async () => ({ ok: true, reason: 'attention', checkpoint: 'progress', task: { ...richTask, state: 'running', phase: 'execute' } }),
+    taskId: 'task-term-1',
+    waitMs: 60_000,
+  });
+  assert.equal(attn.terminal, false);
+  assert.ok(attn.task.activity.progressCheck, 'live attention keeps full progressCheck diagnostics');
+  assert.ok(attn.task.route.monitoring, 'live attention keeps monitoring thresholds');
 });
 
 test('Antigravity installer manages rules-reference.md across install, upgrade backfill, user-edit preservation, and remove', async () => {
@@ -366,7 +559,7 @@ test('Antigravity installer manages rules-reference.md across install, upgrade b
     assert.ok(kept.refused.some((r) => r.code === 'PLUGIN_USER_MODIFIED'));
 
     // Restoring managed content allows clean removal
-    const orig = readFileSync(join(process.cwd(), 'integrations', 'targets', 'antigravity', 'skills', 'dsh-taskbridge', 'rules-reference.md'), 'utf8');
+    const orig = readFileSync(join(REPO_ROOT, 'integrations', 'targets', 'antigravity', 'skills', 'dsh-taskbridge', 'rules-reference.md'), 'utf8');
     writeFileSync(refPath, orig);
     await runAntigravityAction('install', { antigravityHome: agyHome, env, version: '2.0.0-test9' });
     const removed = await runAntigravityAction('remove', { antigravityHome: agyHome, env, version: '2.0.0-test9' });

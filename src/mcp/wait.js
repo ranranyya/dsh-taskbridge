@@ -176,6 +176,35 @@ const SETTLED_STATE_REASONS = Object.freeze({
  */
 const INTERACTIVE_PAUSE_DROP = new Set(['route', 'hostAcceptance']);
 
+const TERMINAL_ACTIVITY_DROP = new Set([
+  'kinds',
+  'progressCheck',
+  'selfCheck',
+  'selfCheckSeconds',
+  'attentionSeconds',
+  'selfCheckDueAt',
+  'repeatFailure',
+]);
+
+function compactTerminalActivity(activity) {
+  const cleaned = stripEvidenceFields(activity);
+  if (cleaned === null || typeof cleaned !== 'object' || Array.isArray(cleaned)) return cleaned;
+  const out = {};
+  for (const [key, value] of Object.entries(cleaned)) {
+    if (TERMINAL_ACTIVITY_DROP.has(key)) continue;
+    if (key === 'currentTool' && value === null) continue;
+    if (key === 'waitingOn' && value === 'idle') continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+function hasMeaningfulSelfCheck(selfCheck) {
+  if (selfCheck === null || typeof selfCheck !== 'object' || Array.isArray(selfCheck)) return false;
+  return selfCheck.verdict != null || selfCheck.episode != null || selfCheck.checkedAt != null
+    || Object.entries(selfCheck).some(([key, value]) => !['verdict', 'episode', 'checkedAt', 'sinceStartMs', 'noDeliveryForMs'].includes(key) && value != null);
+}
+
 /**
  * Compact one observation's task view into what a wait answer carries.
  *
@@ -183,17 +212,23 @@ const INTERACTIVE_PAUSE_DROP = new Set(['route', 'hostAcceptance']);
  * answer small and keeps a diff from reaching a host through the one tool that is
  * supposed to be cheap.
  * @param {object | null | undefined} task - observation `task`.
- * @param {{ interactivePause?: boolean }} [options] - `interactivePause`: omit bulky monitoring
- *   and static routing fields on live `permission` / `question` turns.
+ * @param {{ interactivePause?: boolean, terminal?: boolean }} [options] - `interactivePause`: omit bulky monitoring
+ *   and static routing fields on live `permission` / `question` turns; `terminal`: trim live-monitoring-only fields
+ *   once the task has settled.
  * @returns {object} the compact task.
  */
 export function compactTask(task, options = {}) {
   if (task === null || typeof task !== 'object' || Array.isArray(task)) return {};
   const interactivePause = options?.interactivePause === true;
+  const terminal = options?.terminal === true;
   const out = {};
   for (const key of TASK_FIELDS) {
     if (interactivePause && INTERACTIVE_PAUSE_DROP.has(key)) continue;
     if (task[key] !== undefined) out[key] = task[key];
+  }
+  if (terminal && out.route !== null && typeof out.route === 'object' && !Array.isArray(out.route) && 'monitoring' in out.route) {
+    const { monitoring: _monitoring, ...routeRest } = out.route;
+    out.route = routeRest;
   }
   if (task.error?.details?.providerFailure) {
     out.error = { code: task.error.code, details: { providerFailure: task.error.details.providerFailure } };
@@ -225,15 +260,25 @@ export function compactTask(task, options = {}) {
     };
   }
   if (!interactivePause) {
-    if (task.reviewPersistence !== undefined) out.reviewPersistence = task.reviewPersistence;
+    if (task.reviewPersistence !== undefined) {
+      const rp = task.reviewPersistence;
+      out.reviewPersistence = (terminal && rp !== null && typeof rp === 'object' && !Array.isArray(rp)
+        && rp.state === 'none' && !rp.accepted && !rp.durable && !rp.pending && !rp.error)
+        ? { state: 'none', durable: false }
+        : rp;
+    }
     // Activity and self-check are small, bounded summaries the engine produced for
     // exactly this purpose; they are carried whole rather than re-projected here — EXCEPT
     // the fields a wait must never carry whatever depth they arrive at. An engine (or a
     // fixture) that nested a diff or execution prose inside `activity` would otherwise put
     // evidence on the one answer that is supposed to be cheap, so evidence keys are
     // dropped at any depth.
-    if (task.activity !== undefined) out.activity = stripEvidenceFields(task.activity);
-    if (task.selfCheck !== undefined) out.selfCheck = stripEvidenceFields(task.selfCheck);
+    if (task.activity !== undefined) {
+      out.activity = terminal ? compactTerminalActivity(task.activity) : stripEvidenceFields(task.activity);
+    }
+    if (task.selfCheck !== undefined && (!terminal || hasMeaningfulSelfCheck(task.selfCheck))) {
+      out.selfCheck = stripEvidenceFields(task.selfCheck);
+    }
   }
   return out;
 }
@@ -775,8 +820,10 @@ export async function waitForTask(options) {
    * @returns {object} compact answer.
    */
   function answer(reason, observation, facts = {}) {
+    const isTerminal = facts.resolved === true ? facts.terminal === true : TERMINAL_REASONS.has(reason);
     const fullTask = compactTask(observation?.task, {
       interactivePause: reason === 'permission' || reason === 'question',
+      terminal: isTerminal,
     });
     // A resolved interruption carries the state and terminal flag its resolution decided;
     // every other answer derives them from the reason and the published task.
@@ -960,7 +1007,7 @@ function projectRunObservation(result, runId, failureAck) {
     ...(result?.progress !== undefined && result.progress !== null ? { progress: result.progress } : {}),
   };
   if (result?.task !== undefined && result.task !== null && typeof result.task === 'object') {
-    out.task = compactTask(result.task, { interactivePause });
+    out.task = compactTask(result.task, { interactivePause, terminal: out.terminal === true });
   }
   if (reason === 'permission') {
     Object.assign(out, projectPermissionGate(result?.permission));

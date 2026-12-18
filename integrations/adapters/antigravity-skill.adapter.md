@@ -10,7 +10,7 @@ description: >-
 
 DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽位由 DSH 插件管理）。你作为**顶层指挥官**，负责规划、边界与独立验收；普通工具风险由 DSH 原生 Auto Review 处理，不要代写实现代码，也不要自行改写正在由 DSH 执行的目标代码。
 
-> 遇多阶段 `delegate_plan`/`start-run` 与 Flash 预审、无终端权限子智能体兜底、共享模式脏仓、`facts.gitFile`、`question`/`delegate_decision`/`needs-verification`/`attention`/断线恢复、`JOB_PROMOTION_*` 拒签或临时文件清理时，**先读取同目录 [rules-reference.md](./rules-reference.md) 对应章节再操作**。
+> 仅在确认命中以下低频场景后再读取同目录 [rules-reference.md](./rules-reference.md)（**切勿在预检前提前读取**）：多阶段 `delegate_plan`/`start-run` 与 Flash 预审、无终端权限子智能体兜底、预检确认 `isolation: "shared"` 脏仓、`facts.gitFile`、`question`/`delegate_decision`/`needs-verification`/`attention`/断线恢复、`JOB_PROMOTION_*` 拒签或临时文件清理。
 
 {{CORE:01-activation-and-redlines:antigravity}}
 
@@ -21,7 +21,7 @@ DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽�
    - `delegate_status`: `{}`
    - `delegate_preflight`: `{ workspacePath }`
    - `delegate_submit`: `{ workspacePath, title, prompt, taskScope?, verificationPlan?, requestId?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（**切勿传 `wait: true`**）
-   - `delegate_result`: 隔离模式用 `{ taskId, compact: true, includeDiff: true }`（若仍截断再用 `patchPage: 0` 取 `patchDigest`/`totalPages` 分页至 `nextPage: null`）；共享模式用 `{ taskId, compact: true, includeDiff: false }`
+   - `delegate_result`: 隔离模式用 `{ taskId, compact: true, includeDiff: true }`（小改动直接内联完整 diff；若返回 `patchDeferred: true` / `patchTruncated: true`，优先按 `{ taskId, patchPaths: ["<核心文件>"] }` 抽查核心业务 diff，或按 `{ taskId, patchPage: 0 }` 取 `patchDigest`/`totalPages` 后同轮并行拉取 `patchPage: 1..N`，**`patchPage >= 1` 必传 `patchDigest`**）；共享模式用 `{ taskId, compact: true, includeDiff: false }`
    - `delegate_question_answer`: `{ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers: [{ id, selected?, custom? }], waitAfterAnswer: false }`
    - `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?: "record_decision" | "stop_for_redispatch" | "terminate" | "mark_non_blocking" | "link_followup", note?, idempotencyKey?, followUpTaskId? }`
    - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true }`

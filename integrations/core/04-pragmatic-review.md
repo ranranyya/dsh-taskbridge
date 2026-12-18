@@ -71,14 +71,14 @@ formats, dependencies or test configuration change, or when the diff is missing 
 ## 5. 务实审查与验收闭环
 指定检查通过且匹配当前快照时，先看 `diff.incremental`、上轮未关闭问题及受影响契约；前包已持久接受且内容与依赖未变时沿用结论；复验后通过须在 `delegate_review` 传入 `candidate: diff.candidate.digest`。
 1. **获取交付证据**：等待返回 `ready`、`failed`、`cancelled` 或终态 `interrupted` 后按模式取证：
-   - **隔离模式（默认）**：调用 `delegate_result({ taskId, compact: true, includeDiff: true })` 核对 Store 封存的 `base..T`（槽位可复用，禁止用执行目录读取或测试旧候选）；仅当 `patchTruncated: true` 时再用 `patchPage: 0` 取 `patchDigest` 与 `totalPages` 分页拉至 `nextPage: null`。材料截断或扣留无法核实时暂停签收。
+   - **隔离模式（默认）**：调用 `delegate_result({ taskId, compact: true, includeDiff: true })` 核对报告、测试凭证与 `diff.files`/`diff.changes`（槽位可复用，禁止用执行目录读取或测试旧候选）。小改动会直接内联完整 diff；若返回 `patchDeferred: true` 或 `patchTruncated: true`，在确认无越界文件与敏感触碰且测试全绿后，优先调用 `delegate_result({ taskId, patchPaths: ["<核心业务文件>"] })` 仅抽查核心源码封存 diff（免将大段测试/样板代码全文拉入上下文）；确需全量查看时用 `patchPage: 0` 取 `patchDigest` 与 `totalPages`，并在同一轮并行拉取 `patchPage: 1..totalPages-1`（**`patchPage >= 1` 必传 `patchDigest`**）。材料被扣留或无法核实时暂停签收。
    - **共享模式**：调用一次 `delegate_result({ taskId, compact: true, includeDiff: false })`；若走纯 MCP 子智能体兜底且已回报完整结构化交付证据，主智能体无需重复调用 `delegate_result`。
 2. **务实独立审查与轻量落盘**：
    - 先核对 `delivery.handoff`（`summary`、`problems`、`needsHostDecision`，无或 `stale: true` 读 `execution.text`）及 `execution.observedFailures`、`execution.verification`：传入了 `verificationPlan` 时须核对 `execution.verification.snapshot === diff.candidate.digest` 且覆盖指定检查；未传 `verificationPlan` 的常规单包结合封存 diff 与执行端完整测试输出独立评估（隔离签收写回源仓且无冲突合并时，无特殊要求无需重跑全量测试）。仅共享模式缺少有效凭证时，在核实归属的执行工作区补跑一次范围明确的验收检查。通过须 0 失败且**无异常跳过用例**。有未结 `decisions`、`scopeEvaluation` 越界或 `needsHostDecision` 阻断时先经 `delegate_decision` 裁决。
    - **务实验收标准**：沿用派工前锁定的可执行验收清单与规范契约；**仅当**有具体证据指向某条已约定的验收条件（检查失败/缺失或异常跳过、明确需求/契约违背、越界修改或遗留临时垃圾文件）时才判 `changes-requested`。指定检查全绿且对应当前候选时，**停止编写临时脚本或探针去探索清单外的新状态组合**。**锁定返工范围**：首轮一次性合并列出全部阻塞项，复审仅收口原阻断项（清单外组合或风格偏好一律记为非阻塞备注直接 `accepted`）。**条款外重大风险按角色区分处理**：主控复审仅限从现有 diff 或既有测试输出直接证实的重大缺陷（崩溃、丢数据、安全漏洞、越界修改）。
    - **轻量落盘**：**必须**调用 `delegate_review({ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true })`（不填 `completionSummary` 直接省略勿传 `null`），确认 `reviewPersistence.state === "saved"` 且 `reviewPersistence.durable === true`。
    - **通过 vs 返工**：
-     - **`accepted`**：共享模式下改动已直接留在共享工作区（不自动 `git commit`）；隔离模式签收时自动三方合并写回源仓工作树（不自动 `git commit`），须同时确认 `promotion.applied === true` 再推进下游或结案。遇 `JOB_PROMOTION_*` / `JOB_BOUNDARY_VIOLATION` 或普通共享任务仅剩临时文件清理时，先读 [rules-reference.md](./rules-reference.md)。
+     - **`accepted`**：共享模式下改动已直接留在共享工作区（不自动 `git commit`）；隔离模式签收时自动三方合并写回源仓工作树（不自动 `git commit`），须同时确认 `promotion.applied === true` 再推进下游或结案（无冲突合并且无特殊要求时无需在本地重跑全量测试）。遇 `JOB_PROMOTION_*` / `JOB_BOUNDARY_VIOLATION` 或普通共享任务仅剩临时文件清理时，先读 [rules-reference.md](./rules-reference.md)。
      - **`changes-requested`**：**立即冻结所有依赖该包的后续子包**；汇总失败要点同回合发起 `delegate_review(..., decision: "changes-requested", receiptOnly: true)` 并以 `continueFromTaskId: taskId` + 原 `workspacePath` 合并返工；**严禁主智能体在自身高上下文会话中连续运行 `python -c` / `node -e` 交互探针替 Worker 单步调试内部逻辑**；待返工复验 `accepted` 后再解锁下游。
 <!-- @endblock -->
 

@@ -176,8 +176,8 @@ diagnosis).
 1. **检查与预检**（新任务链首轮执行；同链 `continueFromTaskId` 沿用已验证事实）：
    - 调用 `delegate_status` 确认总开关已开启；开关关闭或前置能力缺失时说明原因并暂停，勿自行开启。
    - 调用 `delegate_preflight({ workspacePath })`（常规单仓新任务也可在 `delegate_submit` 直接传 `autoPreflight: true` 合并预检与提交）：
-     - `isolation: "isolated"`（2.0 默认隔离模式）：干净仓和脏仓均返回 `ok: true` 且 `autoPreflight: true` 直接放行；Worker 在隔离槽位执行，签收时三方合并写回源仓工作树（不触碰源仓索引）。
-     - `isolation: "shared"`：`PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`）；脏仓（`PREFLIGHT_DIRTY_REPOSITORY`）或预检返回 `facts.gitFile` 时先读 [rules-reference.md](./rules-reference.md)。
+     - `isolation: "isolated"`（2.0 默认隔离模式）：干净仓和脏仓均返回 `ok: true` 且 `autoPreflight: true` 直接放行（勿为隔离模式脏仓提前读 `rules-reference.md`）；Worker 在隔离槽位执行，签收时三方合并写回源仓工作树（不触碰源仓索引）。
+     - `isolation: "shared"`：`PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`）；仅在预检确认 `isolation: "shared"` 且脏仓（`PREFLIGHT_DIRTY_REPOSITORY`）或返回 `facts.gitFile` 时再读 [rules-reference.md](./rules-reference.md)。
      - `block`（`PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS` 等）：停止并向用户报告原因码，严禁本地接管编码。
 2. **提交与核对回执**：
    - 调用 `delegate_submit({ workspacePath, title, prompt, ... })`（**切勿传 `wait: true`**，避免撞 180 秒 MCP 超时丢 `taskId`）；不覆盖插件模型/思考强度，不随意传 `overrides.timeoutSeconds`。

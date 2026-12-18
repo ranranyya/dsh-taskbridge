@@ -136,11 +136,19 @@ test('authenticated transport isolates three hosts, request replay, stale ports 
       await assert.rejects(call('result', { taskId: task.taskId }), { code: 'JOB_TASK_NOT_FOUND' });
       await assert.rejects(call('cancel', { taskId: task.taskId }));
       await assert.rejects(call('result', { taskId: task.taskId, patchPage: 0 }));
+      await assert.rejects(call('result', { taskId: task.taskId, patchPaths: ['src/n.js'] }));
     }
+    await assert.rejects(claude('result', { taskId: task.taskId, patchPaths: ['../escape'] }));
+    const scoped = await claude('result', { taskId: task.taskId, patchPaths: ['src/n.js'] });
+    assert.deepEqual(scoped.patchPaths, ['src/n.js']);
+    assert.equal(scoped.patchPage, 0);
+    assert.ok(scoped.patchText.includes('diff --git a/src/n.js b/src/n.js'));
     const first = await claude('result', { taskId: task.taskId, patchPage: 0 });
     assert.equal(first.nextPage, 1);
     const { patchDigest } = first;
+    assert.notEqual(scoped.patchDigest, patchDigest);
     await assert.rejects(claude('result', { taskId: task.taskId, patchPage: 1, patchDigest: 'a'.repeat(64) }));
+    await assert.rejects(claude('result', { taskId: task.taskId, patchPaths: ['src/n.js'], patchPage: 1, patchDigest }));
     let page = first;
     let text = page.patchText;
     while (page.nextPage !== null) {

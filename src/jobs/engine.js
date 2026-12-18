@@ -5147,12 +5147,15 @@ export class JobEngine {
     return { row, path, snapshot };
   }
 
-  async sealedPatchPage(taskId, owner, patchPage, patchDigest) {
+  async sealedPatchPage(taskId, owner, patchPage, patchDigest, patchPaths = undefined) {
     const row = await this.storedTaskRow(taskId, owner);
     if (!row) throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection');
     if (row.isolation !== 'isolated') throw new JobError('JOB_REVIEW_NOT_REVIEWABLE', 'isolated task required');
     this.assertSealedBinding(row);
-    const diff = await this.placementFor('isolated').buildReviewDiff(row, { patchPage });
+    const diff = await this.placementFor('isolated').buildReviewDiff(row, {
+      patchPage,
+      ...(patchPaths !== undefined ? { patchPaths } : {}),
+    });
     if (!diff.page || (patchDigest !== undefined && patchDigest !== diff.page.patchDigest)) {
       throw new JobError('JOB_CANDIDATE_DRIFT', 'sealed patch unavailable or changed');
     }

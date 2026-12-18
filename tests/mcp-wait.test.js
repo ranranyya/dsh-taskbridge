@@ -1444,7 +1444,7 @@ test('delegate_result keeps its own schema and behaviour beside the new tool', a
   // paged readers of the review note, completion summary and sealed patch, so a plain
   // `{ taskId }` call is unchanged.
   assert.deepEqual(Object.keys(result.inputSchema.properties), [
-    'taskId', 'reviewNoteOffset', 'reviewNoteLimit', 'completionSummaryOffset', 'completionSummaryLimit', 'patchPage', 'patchDigest', 'includeDiff', 'compact',
+    'taskId', 'reviewNoteOffset', 'reviewNoteLimit', 'completionSummaryOffset', 'completionSummaryLimit', 'patchPage', 'patchDigest', 'patchPaths', 'includeDiff', 'compact',
   ]);
   assert.deepEqual(result.inputSchema.required, ['taskId']);
   assert.equal(result.inputSchema.additionalProperties, false);

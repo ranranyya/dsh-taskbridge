@@ -114,6 +114,7 @@ const LEGACY_AUTO_FULL_ACCESS_DECIDER = 'auto-full-access';
 const LEGACY_PERMISSION_ARGUMENTS_CAP = 4096;
 import { reportedVersion } from '../version.js';
 import { canAutoSubmit } from '../workspace/preflight.js';
+import { MAX_PATCH_PATHS, normalizePatchPaths } from '../workspace/placement/review-diff.js';
 // The question answer's own bounds, re-exported so the MCP schema and the runtime agree on
 // the custom-text limit rather than restating it.
 import { QUESTION_BOUNDS } from '../runtime/questions.js';
@@ -152,6 +153,12 @@ export const SERVER_INFO = Object.freeze({ name: REPORTED.name, version: REPORTE
 
 /** Bound on a tool result's text. A task view can be large; a model's context cannot. */
 export const MAX_TOOL_TEXT_CHARS = 20_000;
+
+/**
+ * Inline cap for `{ compact: true, includeDiff: true }` isolated results so medium/large diffs
+ * defer to targeted `patchPaths` / `patchPage` reads instead of spilling to host disk (~10 KB).
+ */
+export const COMPACT_INLINE_DIFF_RESULT_CHARS = 9_200;
 
 /**
  * Largest page of a review note one `delegate_result` call returns, in code points.
@@ -402,9 +409,9 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_result',
     title: 'Read task result',
-    description: 'Read task snapshot, diff, evidence, and review ({ ok, task }). '
-      + 'Truncated fields set noteOmitted/completionSummaryOmitted; page via reviewNoteOffset or completionSummaryOffset separately (never combine both; *Limit requires its *Offset). '
-      + 'After delegate_wait, inspect isolated Store diff (includeDiff: true), never a reused slot. Then delegate_review.',
+    description: 'Read task snapshot, diff, and review ({ ok, task }). '
+      + 'Page omitted note/summary separately via reviewNoteOffset or completionSummaryOffset. '
+      + 'Inspect isolated Store diff (compact+includeDiff, or patchPaths/patchPage), never a reused slot; then delegate_review.',
     // A read of a stored task: no work is created, changed or cancelled.
     annotations: Object.freeze({
       title: 'Read task result',
@@ -417,38 +424,21 @@ export const TOOLS = Object.freeze([
       type: 'object',
       properties: {
         taskId: { type: 'string' },
-        reviewNoteOffset: {
-          type: 'integer',
-          minimum: 0,
-          description: 'Offset to page review note.',
+        reviewNoteOffset: { type: 'integer', minimum: 0, description: 'Review note offset.' },
+        reviewNoteLimit: { type: 'integer', minimum: 1, maximum: MAX_REVIEW_NOTE_PAGE_CHARS, description: `Max ${MAX_REVIEW_NOTE_PAGE_CHARS}.` },
+        completionSummaryOffset: { type: 'integer', minimum: 0, description: 'Summary offset.' },
+        completionSummaryLimit: { type: 'integer', minimum: 1, maximum: MAX_COMPLETION_SUMMARY_PAGE_CHARS, description: `Max ${MAX_COMPLETION_SUMMARY_PAGE_CHARS}.` },
+        patchPage: { type: 'integer', minimum: 0, maximum: 100000, description: 'Sealed diff page (0-based).' },
+        patchDigest: { type: 'string', description: '64-hex digest from page 0 (required if patchPage > 0).' },
+        patchPaths: {
+          type: 'array',
+          minItems: 1,
+          maxItems: MAX_PATCH_PATHS,
+          items: { type: 'string', minLength: 1, maxLength: 512 },
+          description: 'Filter sealed diff to these repo-relative paths (defaults patchPage=0).',
         },
-        reviewNoteLimit: {
-          type: 'integer',
-          minimum: 1,
-          maximum: MAX_REVIEW_NOTE_PAGE_CHARS,
-          description: `Page size (1..${MAX_REVIEW_NOTE_PAGE_CHARS}).`,
-        },
-        completionSummaryOffset: {
-          type: 'integer',
-          minimum: 0,
-          description: 'Offset to page completionSummary.',
-        },
-        completionSummaryLimit: {
-          type: 'integer',
-          minimum: 1,
-          maximum: MAX_COMPLETION_SUMMARY_PAGE_CHARS,
-          description: `Page size (1..${MAX_COMPLETION_SUMMARY_PAGE_CHARS}).`,
-        },
-        patchPage: { type: 'integer', minimum: 0, maximum: 100000, description: 'Sealed diff page (0-based; returns totalPages and nextPage).' },
-        patchDigest: { type: 'string', description: 'Required with nextPage.' },
-        includeDiff: {
-          type: 'boolean',
-          description: 'Include patchText (default true; pass compact: true with includeDiff: true for isolated review).',
-        },
-        compact: {
-          type: 'boolean',
-          description: 'Omit verbose metadata; also omits patch unless includeDiff: true.',
-        },
+        includeDiff: { type: 'boolean', description: 'Include patchText (large isolated compact diffs defer via patchDeferred).' },
+        compact: { type: 'boolean', description: 'Compact metadata (omits patch unless includeDiff: true).' },
       },
       required: ['taskId'],
       additionalProperties: false,
@@ -1075,10 +1065,18 @@ function validateArgs(tool, args) {
     throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_wait requires exactly one taskId or runId');
   }
   if (tool.name === 'delegate_result') {
-    if (out.patchPage !== undefined || out.patchDigest !== undefined) {
+    if (out.patchPaths !== undefined) {
+      try {
+        out.patchPaths = normalizePatchPaths(out.patchPaths);
+      } catch (error) {
+        throw new McpError('MCP_ARGUMENTS_INVALID', error?.message ?? 'delegate_result.patchPaths must be a valid array of repo-relative paths');
+      }
+      if (out.patchPage === undefined) out.patchPage = 0;
+    }
+    if (out.patchPage !== undefined || out.patchDigest !== undefined || out.patchPaths !== undefined) {
       if (out.patchPage === undefined || out.reviewNoteOffset !== undefined || out.completionSummaryOffset !== undefined
         || (out.patchPage > 0 && !/^[0-9a-f]{64}$/u.test(out.patchDigest))) {
-        throw new McpError('MCP_ARGUMENTS_INVALID', 'Use a separate patchPage read. Supply patchDigest from page zero.');
+        throw new McpError('MCP_ARGUMENTS_INVALID', 'Use a separate patchPage/patchPaths read. When patchPage > 0, supply the 64-hex patchDigest returned by page 0.');
       }
     }
     if (out.reviewNoteLimit !== undefined && out.reviewNoteOffset === undefined) {
@@ -2784,8 +2782,9 @@ export function createMcpServer(options) {
       } else if (name === 'delegate_result') {
         const { includeDiff, compact, ...resultBody } = payload;
         result = await callExecution(route, resultBody);
+        const isPagedPatchRead = resultBody.patchPage !== undefined || resultBody.patchPaths !== undefined;
         const omitPatch = includeDiff === false || (compact === true && includeDiff !== true);
-        if (omitPatch && result?.ok === true && result.task?.diff && typeof result.task.diff === 'object') {
+        if (!isPagedPatchRead && omitPatch && result?.ok === true && result.task?.diff && typeof result.task.diff === 'object') {
           result = {
             ...result,
             task: {
@@ -2799,12 +2798,33 @@ export function createMcpServer(options) {
             },
           };
         }
-        if (compact === true && result?.ok === true && result.task && typeof result.task === 'object') {
-          result = {
+        if (!isPagedPatchRead && compact === true && result?.ok === true && result.task && typeof result.task === 'object') {
+          const compacted = compactResultTask(result.task, omitPatch);
+          const compactedResponse = {
             ...result,
-            task: compactResultTask(result.task, omitPatch),
+            task: compacted,
           };
-        } else if (compact !== true && !omitPatch && result?.ok === true && result.task && typeof result.task === 'object'
+          if (!omitPatch && compacted.isolation === 'isolated'
+            && typeof compacted.diff?.patchText === 'string' && compacted.diff.patchText.length > 0
+            && compactJson(compactedResponse).length > COMPACT_INLINE_DIFF_RESULT_CHARS) {
+            const rawPatchBytes = Buffer.byteLength(result.task.diff.patchText, 'utf8');
+            result = {
+              ...result,
+              task: {
+                ...compacted,
+                diff: {
+                  ...compacted.diff,
+                  patchText: '',
+                  patchOmitted: true,
+                  patchDeferred: true,
+                  patchBytes: rawPatchBytes,
+                },
+              },
+            };
+          } else {
+            result = compactedResponse;
+          }
+        } else if (!isPagedPatchRead && compact !== true && !omitPatch && result?.ok === true && result.task && typeof result.task === 'object'
           && typeof result.task.diff?.patchText === 'string' && result.task.diff.patchText.length > 0
           && !fitsBound(result)) {
           // Before boundedJson zeros patchText under MAX_TOOL_TEXT_CHARS, try compacting
@@ -4113,7 +4133,9 @@ function compactResultTask(task, omitPatch = false) {
   }
   if (task.baseline && typeof task.baseline === 'object' && !Array.isArray(task.baseline)) {
     const diffHasBase = out.diff && (out.diff.head === task.baseline.head || out.diff.baseHead === task.baseline.head);
-    if (!diffHasBase || task.baseline.dirtyBaseline === true) {
+    const diffDirty = out.diff?.dirtyBaseline === true;
+    const baseDirty = task.baseline.dirtyBaseline === true;
+    if (!diffHasBase || diffDirty !== baseDirty) {
       out.baseline = {
         ...(task.baseline.head !== undefined ? { head: task.baseline.head } : {}),
         ...(task.baseline.dirtyBaseline !== undefined ? { dirtyBaseline: task.baseline.dirtyBaseline } : {}),

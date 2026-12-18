@@ -194,10 +194,7 @@ Read the reference before moving leftover task-created scratch files and running
 After `ready`, match the authorized source, task ID and isolation. Verify `!res.isError` and `data.ok === true`.
 For `shared`, call `tools.mcp__dsh_delegate__delegate_result({ taskId, compact: true, includeDiff: false })`
 once, inspect the checkout and run missing checks once in the confirmed `executionWorkspacePath`.
-For `isolated`, call `delegate_result({ taskId, compact: true, includeDiff: true })`. Review the immutable Store
-`base..T` or managed `B₀..T_N` diff. Never inspect or test a reusable slot as evidence.
-Match registered checks to `diff.candidate.digest` and commit. If evidence is missing or truncated,
-use patchPage 0 (checking totalPages) then nextPage with the same patchDigest. Withhold acceptance if incomplete.
+For `isolated`, call `delegate_result({ taskId, compact: true, includeDiff: true })` for Store `base..T` / `B₀..T_N` evidence. Never inspect or test a reusable slot. Match checks to `diff.candidate.digest`. On `patchDeferred`/`patchTruncated`, prefer `patchPaths: [...]` for core source files when tests passed, or `patchPage: 0` then `nextPage` with `patchDigest`. Withhold if incomplete.
 
 Then record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`,
 `receiptOnly: true`), passing `candidate: diff.candidate.digest` when accepting a reverified

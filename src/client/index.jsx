@@ -410,7 +410,7 @@ function IsolationMigrationBanner({ store, snapshot }) {
       ) : (
         <>
           <p className="dshdg-hint">
-            当前保留了受限权限配置（工作区写入）；隔离工作区需要完全权限，如需启用请先在下方调整权限后再手动切换。
+            当前保留了受限权限配置（工作区写入）；隔离工作区需启用 DSH 自动审查（审查通过后使用本机完整权限），如需启用请先在下方迁移保护方式后再手动切换。
           </p>
           <div className="dshdg-row">
             <button
@@ -1015,7 +1015,7 @@ function MonitoringCard({ store, snapshot }) {
         模型和工具再活跃也不会推迟它，整个运行只自检一次。
         <strong>运行进度检查</strong>从<strong>最近一次真正回传给派工方的新成果</strong>算起（第一段基准是运行开始），
         不是"没有进展"，也不是运行总时长：DSH 内部的模型输出、思考步骤、工具调用与结果，心跳、空轮询、页面刷新、
-        等待授权或等待问题答复、重复失败提醒、检查本身，以及本机自检的结论，<strong>都不算新成果</strong>。
+        等待问题答复、重复失败提醒、检查本身，以及本机自检的结论，<strong>都不算新成果</strong>。
         当前等待通道只在任务结束时交付成果，所以运行一开始就长时间没有新交付的任务，会在到达你设定的「运行进度检查」间隔时被提醒一次。
         <strong>这些检查完全在本机进行，不会调用任何大模型，也不消耗 token；提醒只是提示，绝不取消、重启或重新提交任务。</strong>
         任一间隔填 <strong>0</strong> 即关闭对应提醒，两项可以分别关闭。
@@ -1397,7 +1397,11 @@ function ExecutionPanel({ store, snapshot }) {
           value={worker.maxParallelism}
           min={LIMITS.maxParallelismMin}
           max={LIMITS.maxParallelismMax}
-          hint={`${LIMITS.maxParallelismMin}–${LIMITS.maxParallelismMax}，超出会被拒绝而不是自动调整。限制的是本插件同时接纳的派工数：按到达顺序争取名额，超出会被拒绝而不是排队；准备中、运行中和等待授权的任务都算占用，执行器确认结束后才让位。每个独立工作包各占一个名额；同一工作区一次只跑一个任务（串行互斥），不同工作区可在名额内并行；智能体协作的子智能体只在会话内部，不计入名额。`}
+          hint={`${LIMITS.maxParallelismMin}–${LIMITS.maxParallelismMax}，超出会被拒绝而不是自动调整。限制的是本插件同时接纳的派工数：按到达顺序争取名额，超出会被拒绝而不是排队；准备中、运行中和等待问题答复的任务都算占用，执行器确认结束后才让位。每个独立工作包各占一个名额；${
+            worker.isolation === 'shared'
+              ? '原地直改模式下同一仓库一次只跑一个任务（串行互斥），不同仓库可在名额内并行'
+              : '隔离模式下同仓并行上限取 min(最大并发, 单仓最大槽位数)（单槽位内互斥），不同仓库可在名额内并行'
+          }；智能体协作的子智能体只在会话内部，不计入名额。`}
           onChange={(value) => {
             store.editDraft((current) => { current.worker.maxParallelism = value; });
           }}
@@ -1407,7 +1411,7 @@ function ExecutionPanel({ store, snapshot }) {
           htmlFor="dshdg-worker-isolation"
           hint={worker.isolation === 'shared'
             ? '原地直改：任务直接在授权的 Git 仓库根目录执行（需已初始化且至少有 1 次 commit），同一工作区串行互斥。'
-            : '隔离工作区（默认）：在独立槽位执行并封存不可变候选，审查通过后再三方合并写回源仓；需要完全权限。'}
+            : '隔离工作区（默认）：在独立槽位执行并封存不可变候选，审查通过后再三方合并写回源仓；需启用 DSH 自动审查（审查通过后使用本机完整权限）。'}
         >
           <select
             id="dshdg-worker-isolation"
@@ -1422,14 +1426,16 @@ function ExecutionPanel({ store, snapshot }) {
           </select>
           {worker.isolation !== 'shared' && executionOf(snapshot.settings).sandboxMode === 'workspace-write' ? (
             <p className="dshdg-warn">
-              当前全局权限为「工作区写入」，隔离工作区需要「完全权限」才能启动；请调整权限或切回原地直改。
+              当前全局保护方式为「工作区写入」，隔离工作区需迁移至「DSH 自动审查」才能启动；请先在下方迁移保护方式或切回原地直改。
             </p>
           ) : null}
         </Field>
         <Field
           label="对话"
           htmlFor="dshdg-conversation-policy"
-          hint="固定的按任务策略：每个新提交在执行目录对应的 Workspace 里新开一条会话；只有显式带 continueFromTaskId 的跟进任务才续接那一条会话。"
+          hint={worker.isolation === 'shared'
+            ? '固定的按任务策略：每个新提交在授权源仓目录对应的 Workspace 里新开一条会话；只有显式带 continueFromTaskId 的跟进任务才续接那一条会话。'
+            : '固定的按任务策略：每个新提交在独立槽位对应的隔离区 Workspace 里新开一条会话；只有显式带 continueFromTaskId 的跟进任务才续接那一条会话。'}
         >
           <p id="dshdg-conversation-policy" className="dshdg-hint">
             {CONVERSATION_POLICY_LABEL}

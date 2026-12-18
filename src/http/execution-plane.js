@@ -14,6 +14,7 @@ import {
 import { PLAN_CODES } from '../jobs/plan-store.js';
 import { buildTaskTree } from '../jobs/task-tree.js';
 import { recordedDirectoryIs } from '../jobs/continuation-identity.js';
+import { normalizePatchPaths } from '../workspace/placement/review-diff.js';
 
 /** Route prefix owned by this plane. Deliberately not under `/api`. */
 export const EXECUTION_PREFIX = '/dsh-delegate/x';
@@ -384,14 +385,23 @@ async function getTask({ req, res, connection, deps }) {
   if (typeof body.taskId !== 'string') {
     throw new HttpError(400, 'TASK_ID_REQUIRED', 'taskId is required');
   }
-  if (body.patchPage !== undefined || body.patchDigest !== undefined) {
-    const { patchPage, patchDigest } = body;
+  if (body.patchPage !== undefined || body.patchDigest !== undefined || body.patchPaths !== undefined) {
+    let normalizedPatchPaths;
+    if (body.patchPaths !== undefined) {
+      try {
+        normalizedPatchPaths = normalizePatchPaths(body.patchPaths);
+      } catch (error) {
+        throw new HttpError(400, 'PATCH_PATHS_INVALID', error?.message ?? 'patchPaths must be a valid array of repo-relative paths');
+      }
+    }
+    const patchPage = body.patchPage === undefined && normalizedPatchPaths !== undefined ? 0 : body.patchPage;
+    const { patchDigest } = body;
     if (!Number.isSafeInteger(patchPage) || patchPage < 0 || patchPage > 100000
       || ((patchPage > 0 || patchDigest !== undefined)
         && (typeof patchDigest !== 'string' || !/^[a-f0-9]{64}$/u.test(patchDigest)))) {
       throw new HttpError(400, 'PATCH_PAGE_INVALID', 'Use page 0 first, then pass patchDigest on each subsequent page.');
     }
-    const page = await deps.engine.sealedPatchPage(body.taskId, connection.connectionId, patchPage, patchDigest);
+    const page = await deps.engine.sealedPatchPage(body.taskId, connection.connectionId, patchPage, patchDigest, normalizedPatchPaths);
     sendJson(res, 200, { ok: true, ...page });
     return;
   }

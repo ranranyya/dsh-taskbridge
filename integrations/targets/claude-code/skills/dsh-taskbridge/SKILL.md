@@ -30,8 +30,9 @@ nextPage is null. Missing or withheld evidence requires independent review.
    on `question` answer in-scope clarifications with `delegate_question_answer`, and use
    `delegate_decision` for offline decisions or stopping a round before expanding scope. Escalate
    when authority is missing. Cancel only on explicit instruction.
-4. At delivery call delegate_result with compact: true and includeDiff: true. Inspect the sealed Store diff,
-   check outputs and actual changes against the original criteria. Never read a reused slot.
+4. At delivery call delegate_result with compact: true and includeDiff: true. Inspect the report,
+   checks and sealed Store diff (on patchDeferred/patchTruncated, prefer targeted patchPaths for core
+   source files when tests passed, or patchPage: 0 then nextPage with patchDigest). Never read a reused slot.
    Record concrete blockers with delegate_review changes-requested, consolidate rework via
    continueFromTaskId. Use delegate_review accepted only after independent review.
    For isolated, require promotion.applied === true. For both modes require

@@ -10,8 +10,41 @@ import { isSensitivePath, redactText } from '../../config/redact.js';
 import { AUDIT_LIMITS, parseNumstatZ } from '../audit.js';
 import { PLACEMENT_CODES, PlacementError, runGitRaw } from './store.js';
 
-export const MAX_PATCH_PAGE_JSON_CHARS = 12_000;
-export const MAX_PATCH_PAGE_UTF8_BYTES = 12_000;
+export const MAX_PATCH_PAGE_JSON_CHARS = 8_000;
+export const MAX_PATCH_PAGE_UTF8_BYTES = 8_000;
+export const MAX_PATCH_PATHS = 20;
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
+
+/**
+ * Validate and normalize repo-relative file paths for targeted sealed diff reads.
+ * @param {unknown} rawPaths - caller-provided path list.
+ * @returns {string[]} deduplicated, lexicographically sorted repo-relative paths.
+ */
+export function normalizePatchPaths(rawPaths) {
+  if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > MAX_PATCH_PATHS) {
+    throw new PlacementError(
+      'PATCH_PATHS_INVALID',
+      `patchPaths must be a non-empty array of at most ${MAX_PATCH_PATHS} repo-relative file paths`,
+    );
+  }
+  const normalized = new Set();
+  for (const item of rawPaths) {
+    if (typeof item !== 'string' || item.trim() === '' || item.length > 512 || CONTROL_CHAR_RE.test(item)) {
+      throw new PlacementError('PATCH_PATHS_INVALID', 'patchPaths entries must be non-empty repo-relative strings');
+    }
+    const slashed = item.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/u, '').replace(/\/+$/u, '');
+    if (slashed === '' || slashed.startsWith('/') || /^[A-Za-z]:/u.test(slashed)) {
+      throw new PlacementError('PATCH_PATHS_INVALID', 'patchPaths entries must be relative to the repository root');
+    }
+    const segments = slashed.split('/');
+    if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
+      throw new PlacementError('PATCH_PATHS_INVALID', 'patchPaths entries must not contain empty, ".", or ".." segments');
+    }
+    normalized.add(slashed);
+  }
+  return [...normalized].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
 
 function jsonEscapedCharLength(ch, cp) {
   if (cp === 0x22 || cp === 0x5c || (cp >= 0x08 && cp <= 0x0d && cp !== 0x0b)) return 2;
@@ -202,6 +235,10 @@ export async function buildStoreReviewDiff(storePath, baseCommit, candidateCommi
   let patchTruncated = false;
   const incompleteReasons = new Set();
 
+  const requestedPatchPaths = Array.isArray(meta.patchPaths) && meta.patchPaths.length > 0
+    ? normalizePatchPaths(meta.patchPaths)
+    : null;
+
   if (withheldAll) {
     patchText = `diff withheld: ${sensitiveCount} sensitive paths were touched, above the ${AUDIT_LIMITS.sensitivePaths} exclusion bound`;
     patchTruncated = true;
@@ -213,22 +250,38 @@ export async function buildStoreReviewDiff(storePath, baseCommit, candidateCommi
       'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--unified=3',
       baseCommit, candidateCommit,
     ];
-    if (sensitivePaths.length > 0) {
+    let allowedPatchPaths = null;
+    if (requestedPatchPaths !== null) {
+      allowedPatchPaths = requestedPatchPaths.filter((relPath) => !sensitiveSet.has(relPath) && !isSensitivePath(relPath));
+      if (allowedPatchPaths.length < requestedPatchPaths.length) {
+        incompleteReasons.add('sensitive-content-withheld');
+      }
+      if (allowedPatchPaths.length > 0) {
+        patchArgs.push('--', ...allowedPatchPaths.map((relPath) => `:(literal)${relPath}`), ...literalExclusions(sensitivePaths));
+      }
+    } else if (sensitivePaths.length > 0) {
       patchArgs.push('--', ...literalExclusions(sensitivePaths));
     }
     // The caller rechecks the host, seal and immutable ref on every page.
     const cacheKey = meta.patchPage !== undefined && meta.owner && meta.taskId
       ? JSON.stringify([meta.owner, meta.taskId, patchArgs]) : null;
-    const redacted = await pagedPatch(cacheKey, patchArgs, signal);
+    const redacted = (allowedPatchPaths !== null && allowedPatchPaths.length === 0)
+      ? ''
+      : await pagedPatch(cacheKey, patchArgs, signal);
     const payload = Buffer.from(redacted, 'utf8');
     if (meta.patchPage !== undefined) {
       // Redact BEFORE paging so splitting a secret across pages cannot evade redaction.
       // Size pages by actual JSON-escaped length and UTF-8 bytes without breaking surrogate pairs.
-      const patchDigest = createHash('sha256').update(baseCommit).update(candidateCommit).update(payload).digest('hex');
+      const digestHash = createHash('sha256').update(baseCommit).update(candidateCommit);
+      if (requestedPatchPaths !== null) {
+        digestHash.update('\0paths\0').update(JSON.stringify(requestedPatchPaths)).update('\0');
+      }
+      const patchDigest = digestHash.update(payload).digest('hex');
       const sliced = paginatePatchText(redacted, meta.patchPage);
       page = {
         patchDigest,
         patchPage: meta.patchPage,
+        ...(requestedPatchPaths !== null ? { patchPaths: requestedPatchPaths } : {}),
         totalPages: sliced.totalPages,
         totalChars: sliced.totalChars,
         patchText: sliced.patchText,

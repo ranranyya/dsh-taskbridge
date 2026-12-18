@@ -839,11 +839,12 @@ export class IsolatedPlacement {
     if (!storePath || !base || !candidateCommit) {
       throw new PlacementError(PLACEMENT_CODES.promotionBaseLost, 'isolated store commits are unavailable for review diff', {});
     }
-    if (options.patchPage !== undefined && (!repoDir || !(await this.verifyImmutableCandidateRef(storePath, record)))) {
+    if ((options.patchPage !== undefined || options.patchPaths !== undefined) && (!repoDir || !(await this.verifyImmutableCandidateRef(storePath, record)))) {
       throw new PlacementError(PLACEMENT_CODES.promotionBaseLost, 'sealed Store candidate no longer available', {});
     }
     return await buildStoreReviewDiff(storePath, base, candidateCommit, {
       patchPage: options.patchPage,
+      ...(options.patchPaths !== undefined ? { patchPaths: options.patchPaths } : {}),
       owner: record.connectionId, taskId: record.taskId,
       baseline: record?.baseline,
       sensitiveTouched: placement?.sensitiveTouched ?? [],
