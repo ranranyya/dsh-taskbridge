@@ -66,30 +66,6 @@ function summary(overrides = {}) {
   };
 }
 
-/** A pending per-call permission request, with its decision-bound identity. */
-function pending(overrides = {}) {
-  return {
-    requestId: 'permission-task-wait-1-1',
-    taskId: 'task-wait-1',
-    sessionId: 'session-1',
-    toolName: 'pwsh',
-    callId: 'call-1',
-    state: 'pending',
-    completeness: 'complete',
-    argumentsComplete: true,
-    allowBlocked: null,
-    fingerprint: `sha256:${'b'.repeat(64)}`,
-    arguments: JSON.stringify({ command: 'Get-Content C:\\outside\\secret.txt' }),
-    argumentKeys: ['command'],
-    requestedAccess: { kind: 'sandbox-escalation', mode: 'danger-full-access' },
-    reason: 'reading a file outside the workspace',
-    reasonSource: 'asker-claim',
-    boundsApplied: [],
-    omitted: { valueChars: 0, keys: 0, depth: 0, items: 0 },
-    ...overrides,
-  };
-}
-
 /**
  * One observation answer, as the engine publishes it.
  * @param {string} reason - observation reason.
@@ -100,7 +76,7 @@ function observation(reason, overrides = {}) {
   return {
     task: summary(),
     reason,
-    permission: reason === 'permission' ? pending() : null,
+    permission: null,
     // A `question` observation carries the whole pending question, exactly as the engine
     // publishes it — the wait answer must be answerable from this one reply.
     question: reason === 'question' ? pendingQuestion() : null,
@@ -468,17 +444,17 @@ test('only a real task event is actionable; a spent deadline is not', async () =
   assert.equal(limited.body.reason, WAIT_LIMIT_REASON);
   assert.equal(limited.body.actionable, false, 'a spent deadline is never actionable');
   assert.equal(limited.body.terminal, false, 'and it never ends the task');
-  // The permission payload a decision needs is unaffected by the flag above.
-  const pendingRequest = pending();
-  const pendingWait = waitFixture([observation('permission', {
-    task: summary({ state: 'running', phase: 'awaiting-permission' }),
-    permission: pendingRequest,
+  // The question payload an interactive pause needs is unaffected by the flag above.
+  const pendingQ = pendingQuestion();
+  const pendingWait = waitFixture([observation('question', {
+    task: summary({ state: 'running', phase: 'awaiting-question' }),
+    question: pendingQ,
   })]);
-  const decided = await callWait(pendingWait.server, { taskId: 'task-wait-1', waitSeconds: 60 });
-  assert.equal(decided.body.actionable, true);
-  assert.equal(decided.body.permission.requestId, pendingRequest.requestId, 'the full operation is still delivered');
-  assert.equal(decided.body.permission.fingerprint, pendingRequest.fingerprint);
-  assert.equal(decided.body.permissionDecidable, true);
+  const asked = await callWait(pendingWait.server, { taskId: 'task-wait-1', waitSeconds: 60 });
+  assert.equal(asked.body.actionable, true);
+  assert.equal(asked.body.question.requestId, pendingQ.requestId, 'the full question set is still delivered');
+  assert.equal(asked.body.questionAnswerable, true);
+  assert.equal(asked.body.grantsAccess, false);
 });
 
 test('a repeated-failure reminder rides attention and is distinguishable from silence', async () => {
@@ -576,7 +552,7 @@ test('a checkpoint is never carried on any other reason', async () => {
   // The classification is CLOSED: only `attention` describes a reminder. A fixture (or
   // an engine) that leaked a checkpoint onto another reason must not make this answer
   // claim one — a terminal outcome or a pending decision is not a checkpoint.
-  for (const reason of ['permission', 'ready', 'failed', 'cancelled', 'interrupted']) {
+  for (const reason of ['question', 'ready', 'failed', 'cancelled', 'interrupted']) {
     const { server } = waitFixture([observation(reason, {
       task: summary({ state: reason === 'ready' ? 'awaiting-host-review' : 'running' }),
       checkpoint: 'progress',
@@ -680,7 +656,7 @@ test('attention, failure and cancellation are reported as they are, with the tas
   const cases = [
     // reason, task state the engine publishes, expected terminal flag
     ['attention', 'running', false],
-    ['permission', 'running', false],
+    ['question', 'running', false],
     ['ready', 'awaiting-host-review', true],
     ['failed', 'failed', true],
     ['cancelled', 'cancelled', true],
@@ -897,77 +873,6 @@ test('a settled reason never invents a state the engine cannot have', async () =
 });
 
 // ---------------------------------------------------------------------------
-// 4. Permission: the full, still-decidable request
-// ---------------------------------------------------------------------------
-
-test('a permission wait carries the whole request so it can be decided without another read', async () => {
-  const request = pending();
-  const { server } = waitFixture([observation('permission', { permission: request })]);
-  const { body, text } = await callWait(server, { taskId: 'task-wait-1', waitSeconds: 3_600 });
-
-  assert.equal(body.reason, 'permission');
-  assert.deepEqual(body.permission, request, 'the request must be carried unchanged, not summarised');
-  assert.equal(body.permission.fingerprint, request.fingerprint);
-  assert.equal(body.permission.arguments, request.arguments, 'the operation must survive byte-for-byte');
-  assert.equal(body.permission.requestId, request.requestId);
-  assert.equal(body.permissionDecidable, true);
-  assert.match(body.instruction, /delegate_permission_decide/u);
-  assert.ok(text.length <= MAX_TOOL_TEXT_CHARS);
-});
-
-test('an unboundedly large operation is shortened AND marked unapprovable, never complete-looking', async () => {
-  // This is the property the per-call permission boundary depends on: the tool-text
-  // bound may cut the operation, but it may not leave the answer saying "complete".
-  const huge = JSON.stringify({ command: `Get-ChildItem ${'x'.repeat(MAX_TOOL_TEXT_CHARS * 3)}` });
-  const { server } = waitFixture([observation('permission', {
-    permission: pending({ arguments: huge }),
-  })]);
-  const { body, text } = await callWait(server, { taskId: 'task-wait-1', waitSeconds: 600 });
-
-  assert.equal(body.ok, true, 'a bounded answer is still an answer');
-  assert.ok(text.length <= MAX_TOOL_TEXT_CHARS, `answer is ${text.length} chars`);
-  const carried = body.permission;
-  assert.ok(carried !== undefined && carried !== null, 'the request must survive the bound');
-  assert.equal(carried.requestId, 'permission-task-wait-1-1', 'identity is never cut');
-  assert.equal(carried.fingerprint, `sha256:${'b'.repeat(64)}`, 'the fingerprint is never cut');
-  // THE ASSERTION: the published operation was shortened, so it can never read as
-  // complete or decidable.
-  assert.equal(carried.argumentsComplete, false, 'a shortened operation must not claim completeness');
-  assert.equal(carried.completeness, 'truncated', 'the completeness label must not survive a cut');
-  assert.ok(typeof carried.allowBlocked === 'string' && carried.allowBlocked.length > 0,
-    'a shortened operation must say why an allow is refused');
-  assert.ok(carried.boundsApplied.includes('mcp-text'), 'this server\'s own cut must be visible');
-  assert.equal(body.permissionDecidable, false, 'the answer must not invite a decision it cannot support');
-});
-
-test('an operation the engine already marked incomplete stays unapprovable through the wait', async () => {
-  const { server } = waitFixture([observation('permission', {
-    permission: pending({
-      completeness: 'truncated',
-      argumentsComplete: false,
-      allowBlocked: 'the operation was shortened by a bound, so an allow cannot be granted on it',
-      boundsApplied: ['value'],
-      omitted: { valueChars: 900, keys: 0, depth: 0, items: 0 },
-    }),
-  })]);
-  const { body } = await callWait(server, { taskId: 'task-wait-1', waitSeconds: 600 });
-  assert.equal(body.permission.completeness, 'truncated');
-  assert.equal(body.permission.argumentsComplete, false);
-  assert.deepEqual(body.permission.boundsApplied, ['value'], 'the engine\'s own bounds are carried verbatim');
-  assert.deepEqual(body.permission.omitted, { valueChars: 900, keys: 0, depth: 0, items: 0 });
-  assert.equal(body.permissionDecidable, false);
-});
-
-test('reject remains available on a shortened operation, which is why it is still returned', async () => {
-  const { server } = waitFixture([observation('permission', {
-    permission: pending({ completeness: 'truncated', argumentsComplete: false, allowBlocked: 'shortened' }),
-  })]);
-  const { body } = await callWait(server, { taskId: 'task-wait-1', waitSeconds: 600 });
-  // `requestId` is all a reject needs; it is present even when no allow could be made.
-  assert.equal(typeof body.permission.requestId, 'string');
-  assert.match(body.instruction, /reject/u);
-});
-
 // ---------------------------------------------------------------------------
 // 5. The deadline
 // ---------------------------------------------------------------------------
@@ -1517,22 +1422,22 @@ test('a settled state reached while the observer was interrupted still reaches r
 test('interactive pauses omit bulky monitoring fields from wait.task while progress checks and terminal returns keep them', async () => {
   const richTask = summary({
     state: 'running',
-    phase: 'awaiting-permission',
+    phase: 'awaiting-question',
     route: { providerId: 'p1', model: 'm1', isolation: 'shared' },
     reviewPersistence: { state: 'none', accepted: false },
   });
-  const permServer = waitFixture([
-    observation('permission', {
+  const questionServer = waitFixture([
+    observation('question', {
       task: richTask,
-      permission: { requestId: 'req-1', state: 'pending', argumentsComplete: true, completeness: 'complete', fingerprint: 'fp-1' },
+      question: pendingQuestion(),
     }),
   ]).server;
-  const perm = await callWait(permServer, { taskId: 'task-wait-1', waitSeconds: 60 });
-  assert.equal(perm.body.reason, 'permission');
-  assert.equal('activity' in perm.body.task, false, 'permission pause omits bulky activity');
-  assert.equal('selfCheck' in perm.body.task, false, 'permission pause omits selfCheck');
-  assert.equal('route' in perm.body.task, false, 'permission pause omits static route');
-  assert.equal('reviewPersistence' in perm.body.task, false, 'permission pause omits reviewPersistence');
+  const q = await callWait(questionServer, { taskId: 'task-wait-1', waitSeconds: 60 });
+  assert.equal(q.body.reason, 'question');
+  assert.equal('activity' in q.body.task, false, 'question pause omits bulky activity');
+  assert.equal('selfCheck' in q.body.task, false, 'question pause omits selfCheck');
+  assert.equal('route' in q.body.task, false, 'question pause omits static route');
+  assert.equal('reviewPersistence' in q.body.task, false, 'question pause omits reviewPersistence');
 
   const attentionServer = waitFixture([observation('attention', { task: richTask })]).server;
   const attn = await callWait(attentionServer, { taskId: 'task-wait-1', waitSeconds: 60 });
@@ -1545,7 +1450,7 @@ test('interactive pauses omit bulky monitoring fields from wait.task while progr
   const waitTool = TOOLS.find((entry) => entry.name === 'delegate_wait');
   assert.doesNotMatch(waitTool.description, /ten minutes by default|so it may be stuck/iu);
 
-  const initResp = await permServer.handle({ jsonrpc: '2.0', id: 99, method: 'initialize', params: {} });
+  const initResp = await questionServer.handle({ jsonrpc: '2.0', id: 99, method: 'initialize', params: {} });
   const initText = initResp.result.instructions;
   assert.doesNotMatch(initText, /genuine inactivity|ten minutes by default/iu);
   assert.match(initText, /question/u);

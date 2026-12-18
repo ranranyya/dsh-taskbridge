@@ -1,19 +1,10 @@
-// TB151-01: a LONG permission answer must not drop the already-applied failure
-// acknowledgement.
+// TB151-01: an oversized wait answer must never drop an already-applied failure
+// acknowledgement or answer receipt.
 //
-// The audit reproduced this: the host confirms a repeated-failure reminder with
-// `ackFailureEventId`, the server applies it (and reports `acknowledged: true`), but
-// the same wait answer also carries a big pending permission operation, so it enters
-// `permissionRescue()`. `withReceipt()` there re-attached only `decisionReceipt` and
-// `answerReceipt`, so the confirmed `failureAck` vanished from the compressed answer
-// while the reminder had already been cleared. A short answer kept it, which is why
-// the short control passed.
-//
-// Cases 1–3 and the final question-rescue test drive the REAL production `tools/call`
-// handler and the real `boundedJson`/rescue path (no internals stubbed, no constructed
-// command executed — the command is inert data). The final `MCP_RESULT_OVER_BUDGET`
-// refusal branch is NOT independently reproduced here and is not claimed unreachable;
-// see the note beside the recorded-bounds test below.
+// The audit reproduced this when `boundedJson` entered its last-resort rescue path
+// and failed to re-attach `failureAck`. These tests drive the REAL production
+// `tools/call` handler and `boundedJson` rescue paths (`rescueQuestion` and
+// `rescueReceipt`) to verify both applied and refused ack verdicts survive verbatim.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,6 +13,7 @@ import { QuestionBridge } from '../src/runtime/questions.js';
 import { TaskMonitor } from '../src/jobs/activity.js';
 import {
   MAX_TOOL_TEXT_CHARS,
+  boundedJson,
   createMcpServer,
 } from '../src/mcp/server.js';
 
@@ -53,29 +45,6 @@ function deliveredFailure() {
     });
   }
   return { now, task, monitor };
-}
-
-/**
- * A long synthetic legacy permission payload (kept to verify MCP boundedJson
- * rescue never drops failureAck even if an oversized permission block arrives).
- * @param {string} taskId - owning task.
- * @param {number} repeats - backslash-quote repetitions (sizes the command).
- * @returns {object} legacy pending view shape.
- */
-function longPending(taskId, repeats) {
-  const command = `Write-Output '${'\\"'.repeat(repeats)}'`;
-  return {
-    requestId: `permission-${taskId}-1`,
-    taskId,
-    callId: 'pending-call',
-    toolName: 'pwsh',
-    state: 'pending',
-    completeness: 'complete',
-    argumentsComplete: true,
-    fingerprint: 'a'.repeat(64),
-    reason: 'fixture request',
-    arguments: { command, sandbox_permissions: 'danger-full-access' },
-  };
 }
 
 /**
@@ -170,9 +139,9 @@ async function runWait(options) {
       monitorAck = options.monitor.ackFailureReport(payload.ackFailureEventId);
       const observation = {
         ok: true,
-        reason: options.question !== undefined ? 'question' : 'permission',
+        reason: options.reason ?? 'question',
         task: options.task,
-        permission: options.permission ?? null,
+        permission: null,
         question: options.question ?? null,
         failure: null,
         activity: {},
@@ -201,58 +170,15 @@ async function runWait(options) {
   return { body: JSON.parse(text), text, monitorAck };
 }
 
-test('TB151-01: a LONG permission answer keeps the already-applied failureAck, and the short control is unchanged', async () => {
+test('TB151-01: a REFUSED ack is kept verbatim through the oversized question rescue, never rewritten as success', async () => {
   const { now, task, monitor } = deliveredFailure();
+  const questionSet = oversizedQuestionSet();
   try {
     const delivered = await monitor.observe({ waitMs: 1 });
-    const eventId = delivered.failure.eventId;
-    const pendingLong = longPending(task.taskId, 10_000);
-    assert.equal(pendingLong.argumentsComplete, true, 'the synthetic projection keeps the operation complete');
-
-    const long = await runWait({ task, monitor, permission: pendingLong, ackFailureEventId: eventId, now });
-    assert.equal(long.monitorAck.acknowledged, true, 'the engine really applied the acknowledgement');
-    assert.ok(long.text.length <= MAX_TOOL_TEXT_CHARS, `the answer fits the bound (${long.text.length})`);
-    assert.equal(long.body.truncation?.truncated, true, 'the answer is genuinely a long rescue, not the short path');
-    assert.deepEqual(
-      long.body.failureAck,
-      { acknowledged: true, eventId, reason: null },
-      'the compressed answer keeps the EXACT applied receipt (eventId unchanged, acknowledged true)',
-    );
-
-    // The cut operation must still not be presented as decidable.
-    const operation = long.body.permission ?? long.body.task?.permission?.pending ?? null;
-    assert.ok(operation !== null, 'the operation survives the rescue');
-    assert.equal(long.body.permissionDecidable, false,
-      'a capped operation is never advertised as decidable (no accidental allowance)');
-
-    // The SHORT control: same acknowledgement, small operation, normal path.
-    const shortCase = deliveredFailure();
-    const delivered2 = await shortCase.monitor.observe({ waitMs: 1 });
-    const short = await runWait({
-      task: shortCase.task,
-      monitor: shortCase.monitor,
-      permission: longPending(shortCase.task.taskId, 1),
-      ackFailureEventId: delivered2.failure.eventId,
-      now: shortCase.now,
-    });
-    assert.deepEqual(
-      short.body.failureAck,
-      { acknowledged: true, eventId: delivered2.failure.eventId, reason: null },
-      'the short control keeps the receipt (unchanged behaviour)',
-    );
-    shortCase.monitor.dispose();
-  } finally {
-    monitor.dispose();
-  }
-});
-
-test('TB151-01: a REFUSED ack is kept verbatim through the long-permission rescue, never rewritten as success', async () => {
-  const { now, task, monitor } = deliveredFailure();
-  try {
-    const delivered = await monitor.observe({ waitMs: 1 });
-    const pendingLong = longPending(task.taskId, 10_000);
-    const long = await runWait({ task, monitor, permission: pendingLong, ackFailureEventId: 'deadbeefdeadbeef', now });
+    const long = await runWait({ task, monitor, question: questionSet.pending, ackFailureEventId: 'deadbeefdeadbeef', now });
     assert.equal(long.monitorAck.acknowledged, false);
+    assert.ok(long.text.length <= MAX_TOOL_TEXT_CHARS, `the answer fits the bound (${long.text.length})`);
+    assert.equal(long.body.truncation?.truncated, true, 'the answer is genuinely a long rescue');
     assert.deepEqual(
       long.body.failureAck,
       { acknowledged: false, eventId: 'deadbeefdeadbeef', reason: 'unknown-event' },
@@ -262,8 +188,46 @@ test('TB151-01: a REFUSED ack is kept verbatim through the long-permission rescu
     assert.ok(stillPending !== null, 'a refused ack never cleared the reminder');
     assert.equal(stillPending.eventId, delivered.failure.eventId);
   } finally {
+    questionSet.close();
     monitor.dispose();
   }
+});
+
+test('TB151-01: rescueReceipt retains answerReceipt and failureAck when a non-question payload exceeds every stage', () => {
+  const bloated = {
+    ok: true,
+    taskId: 'task-budget',
+    state: 'running',
+    phase: 'execute',
+    reason: 'attention',
+    actionable: true,
+    answerReceipt: {
+      receiptId: 'answer-1',
+      taskId: 'task-budget',
+      requestId: 'question-1',
+      answers: [{ id: 'q-0', selected: ['alpha'] }],
+      applied: true,
+      confirmation: 'confirmed',
+      grantsAccess: false,
+    },
+    failureAck: { acknowledged: true, eventId: 'evt-42', reason: null },
+  };
+  for (let i = 0; i < 400; i += 1) {
+    bloated[`extraField_${i}`] = 'x'.repeat(120);
+  }
+  const bounded = boundedJson(bloated);
+  assert.equal(bounded.isError, false);
+  assert.ok(bounded.text.length <= MAX_TOOL_TEXT_CHARS, `rescued receipt fits bound (${bounded.text.length})`);
+  const parsed = JSON.parse(bounded.text);
+  assert.equal(parsed.truncation?.truncated, true);
+  assert.equal(parsed.truncation?.fullResultIncluded, false);
+  assert.deepEqual(parsed.failureAck, { acknowledged: true, eventId: 'evt-42', reason: null });
+  assert.equal(parsed.answerReceipt?.receiptId, 'answer-1');
+  assert.equal(parsed.answerReceipt?.applied, true);
+  assert.equal(parsed.answerReceipt?.confirmation, 'confirmed');
+  assert.equal(parsed.answerReceipt?.answersOmitted, true);
+  assert.equal(parsed.answerReceipt?.answerCount, 1);
+  assert.equal(parsed.answerReceipt?.grantsAccess, false);
 });
 
 test('TB151-01: a long question answer produced by the LEGAL QuestionBridge keeps the acknowledgement', async () => {

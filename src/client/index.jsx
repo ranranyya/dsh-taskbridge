@@ -85,7 +85,6 @@ import {
   exportDocument,
   formatBytes,
   formatTime,
-  isAwaitingPermission,
   isCancellable,
   isSensitivePath,
   isolationOf,
@@ -105,7 +104,6 @@ import {
   monitoringDraftOf,
   monitoringOf,
   monitoringText,
-  pendingPermission,
   permissionSummary,
   planCreateRequest,
   precheckDraft,
@@ -1875,11 +1873,7 @@ function TaskDetail({ store, task }) {
   const execution = task.execution ?? null;
   const error = task.error ?? execution?.error ?? null;
   const permission = permissionSummary(task);
-  const pending = pendingPermission(task);
   const evidence = Array.isArray(task.permission?.evidence) ? task.permission.evidence : [];
-  // The detail header uses the SAME headline as the list, so a task that was reviewed
-  // never still says "等待宿主审查" here while the list says "审查通过".
-  const badgeTone = isAwaitingPermission(task) ? 'warn' : outcome.tone;
   return (
     <div className="dshdg-item">
       <div className="dshdg-item-head">
@@ -1888,10 +1882,9 @@ function TaskDetail({ store, task }) {
           'local-mcp:claude-code': 'Claude Code',
         })[task.connectionId] ?? '本地'}</span>}
         <strong>{task.title || task.taskId}</strong>
-        <Badge tone={badgeTone}>
+        <Badge tone={outcome.tone}>
           {outcome.label}
         </Badge>
-        {isAwaitingPermission(task) ? <Badge tone="warn">{PERMISSION_STATE_LABELS.pending}</Badge> : null}
         <span className="dshdg-spacer" />
         <button
           type="button"
@@ -2013,25 +2006,7 @@ function TaskDetail({ store, task }) {
         </details>
       ) : null}
 
-      <h4>本次调用授权</h4>
-      <p className={isAwaitingPermission(task) ? 'dshdg-hint' : 'dshdg-faint'}>{permission.note}</p>
-      {permission.detail === '' ? null : <p className="dshdg-faint dshdg-mono">{permission.detail}</p>}
-      {pending === null ? null : (
-        <dl className="dshdg-kv">
-          <dt>工具</dt>
-          <dd className="dshdg-mono">{pending.toolName ?? '—'}</dd>
-          <dt>调用编号</dt>
-          <dd className="dshdg-mono">{pending.callId ?? '—'}</dd>
-          <dt>请求的权限</dt>
-          <dd className="dshdg-mono">{pending.requestedAccess?.mode ?? '（该工具自身的调用）'}</dd>
-          <dt>实际参数（已脱敏）</dt>
-          <dd className="dshdg-mono">{boundedText(pending.arguments ?? '（不可读）', 2000)}</dd>
-          <dt>工作进程给出的理由</dt>
-          <dd>{pending.reason ?? '（未给出）'}（这是工作进程自己的说法，不是被决定的操作本身）</dd>
-          <dt>截止</dt>
-          <dd>{formatTime(pending.deadlineAt)}</dd>
-        </dl>
-      )}
+      <h4>执行端保护与宿主决策</h4>
       {(task.execution?.nativeReview ?? task.permission?.nativeReview) ? (() => {
         const nr = task.execution?.nativeReview ?? task.permission?.nativeReview;
         return (
@@ -2059,6 +2034,8 @@ function TaskDetail({ store, task }) {
       {evidence.length === 0 ? null : (
         <>
           <h4>历史旧版审批记录（只读）</h4>
+          {permission.note ? <p className="dshdg-faint">{permission.note}</p> : null}
+          {permission.detail ? <p className="dshdg-faint dshdg-mono">{permission.detail}</p> : null}
           <ul className="dshdg-mono">
             {evidence.slice().reverse().map((entry) => (
               <li key={entry.requestId}>
@@ -2433,7 +2410,7 @@ function ChainRoundRow({ store, round, snapshot, onOpen }) {
       <div className="dshdg-tree-round-head">
         <span className="dshdg-faint dshdg-mono">{`第 ${round.round} 轮`}</span>
         <span>{task.title || task.taskId || '未记录标题'}</span>
-        <Badge tone={isAwaitingPermission(task) ? 'warn' : outcome.tone}>{outcome.label}</Badge>
+        <Badge tone={outcome.tone}>{outcome.label}</Badge>
         <span className="dshdg-spacer" />
         {round.position === 'first' ? <span className="dshdg-faint">首轮</span> : <span className="dshdg-faint">整改轮次</span>}
         <button
@@ -3309,11 +3286,10 @@ function TasksPanel({ store, snapshot }) {
               <div className="dshdg-item" key={task.taskId}>
                 <div className="dshdg-item-head">
                   <span>{task.title || task.taskId}</span>
-                  <Badge tone={isAwaitingPermission(task) ? 'warn' : outcome.tone}>
+                  <Badge tone={outcome.tone}>
                     {outcome.label}
                   </Badge>
                   {phase === null ? null : <Badge tone={progress.tone}>{phase}</Badge>}
-                  {isAwaitingPermission(task) ? <Badge tone="warn">{PERMISSION_STATE_LABELS.pending}</Badge> : null}
                   <span className="dshdg-mono dshdg-faint">
                     {task.config?.worker?.model ?? task.effective?.worker?.model ?? '—'}
                     {' / '}
@@ -3341,9 +3317,6 @@ function TasksPanel({ store, snapshot }) {
                 </div>
                 <p className="dshdg-hint">{progress.headline}</p>
                 <TaskListNote task={task} onOpen={() => openTask(task.taskId)} />
-                {isAwaitingPermission(task)
-                  ? <p className="dshdg-hint">{permissionSummary(task).note}</p>
-                  : null}
               </div>
             );
           })}

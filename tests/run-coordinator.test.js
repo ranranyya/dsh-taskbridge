@@ -503,15 +503,6 @@ test('intermediate needs-host enters actionable needs-host-prereview, hostPrerev
 });
 
 test('waitForRun and run CLI project human-gate flags identically to single-task wait and preserve failureAck across heartbeats, stage advance, and exceptions', async () => {
-  const pendingPermission = {
-    requestId: 'req-1',
-    state: 'pending',
-    toolName: 'bash',
-    fingerprint: 'fp-1',
-    arguments: '{"command":"npm test"}',
-    argumentsComplete: true,
-    completeness: 'complete',
-  };
   const pendingQuestion = {
     requestId: 'q-1',
     state: 'pending',
@@ -519,10 +510,10 @@ test('waitForRun and run CLI project human-gate flags identically to single-task
   };
   const ack = { acknowledged: true, eventId: 'evt-99', reason: 'acknowledged' };
 
-  // 1. Permission gate via waitForRun + boundedJson
+  // 1. Question gate via waitForRun + boundedJson
   let calls = 0;
   const sentAcks = [];
-  const permAns = await waitForRun({
+  const questionAns = await waitForRun({
     runId: 'run-gate',
     waitMs: 5_000,
     ackFailureEventId: 'evt-99',
@@ -538,21 +529,23 @@ test('waitForRun and run CLI project human-gate flags identically to single-task
         taskId: 'task-1',
         stage: 1,
         stageCount: 2,
-        reason: 'permission',
+        reason: 'question',
         actionable: true,
         terminal: false,
-        permission: { pending: pendingPermission },
-        task: { taskId: 'task-1', state: 'running', phase: 'awaiting-permission', prompt: 'SECRET_SHOULD_BE_STRIPPED' },
+        question: { pending: pendingQuestion },
+        task: { taskId: 'task-1', state: 'running', phase: 'awaiting-question', prompt: 'SECRET_SHOULD_BE_STRIPPED' },
       };
     },
   });
-  assert.equal(permAns.permissionDecidable, true);
-  assert.equal(permAns.permission.requestId, 'req-1');
-  assert.equal(permAns.task.prompt, undefined);
-  assert.deepEqual(permAns.failureAck, ack);
+  assert.equal(questionAns.questionAnswerable, true);
+  assert.equal(questionAns.grantsAccess, false);
+  assert.equal(questionAns.question.requestId, 'q-1');
+  assert.equal(questionAns.task.prompt, undefined);
+  assert.deepEqual(questionAns.failureAck, ack);
   assert.deepEqual(sentAcks, ['evt-99', null], 'must stop resending ackFailureEventId once confirmed');
-  const shortPermJson = JSON.parse(boundedJson(permAns).text);
-  assert.equal(shortPermJson.permissionDecidable, true);
+  const shortQuestionJson = JSON.parse(boundedJson(questionAns).text);
+  assert.equal(shortQuestionJson.questionAnswerable, true);
+  assert.equal(shortQuestionJson.grantsAccess, false);
 
   // 2. Question gate via runWaitCli (--run) carries questionAnswerable & grantsAccess: false
   const cliRes = await runWaitCli(['--run', 'run-q', '--wait-seconds', '10'], {

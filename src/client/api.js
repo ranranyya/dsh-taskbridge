@@ -1487,34 +1487,10 @@ export function taskPhaseLabel(phase) {
 }
 
 /**
- * Whether a task is currently waiting for a per-call permission decision.
- *
- * Read from the task's own permission block when it is present and from the phase
- * otherwise (an older host reports only the phase). It is a WAIT, not a failure and
- * not an execution result, which is what the panel has to say.
- * @param {object} task - task view.
- * @returns {boolean} true when a decision is outstanding.
- */
-export function isAwaitingPermission(task) {
-  if (task?.permission?.waiting === true) return true;
-  return task?.phase === 'awaiting-permission';
-}
-
-/**
- * The pending per-call permission request of one task, or `null`.
- * @param {object} task - task view.
- * @returns {object | null} the pending request.
- */
-export function pendingPermission(task) {
-  const pending = task?.permission?.pending ?? null;
-  return pending !== null && typeof pending === 'object' ? pending : null;
-}
-
-/**
  * Whether the worker is waiting for an ORDINARY QUESTION answer.
  *
- * Kept separate from {@link isAwaitingPermission}: answering a question authorizes
- * nothing, so a UI must not present it as an approval card.
+ * Answering a question authorizes nothing, so the UI presents it as a question
+ * rather than a permission approval card.
  * @param {object} task - task view.
  * @returns {boolean} true when a question is outstanding.
  */
@@ -1534,44 +1510,25 @@ export function pendingQuestion(task) {
 }
 
 /**
- * One-line, plain-Chinese summary of what a task's permission state means.
+ * Read-only summary of historical 1.x per-call permission evidence on a task.
  *
- * It never says "已批准" for a task, because a decision covers one call and not the
- * task: an `allow-once` is reported as "仅本次调用可继续", and a rejection as "该调用
- * 被拒绝", with the task itself still running.
+ * TaskBridge 2.0 handles routine tool risk via native DSH Auto Review and never
+ * creates live per-call permission prompts; this helper summarizes legacy
+ * `permission.evidence` entries when rendering archived tasks.
  * @param {object} task - task view.
- * @returns {{ waiting: boolean, label: string, note: string, detail: string }} summary.
+ * @returns {{ waiting: false, label: string, note: string, detail: string }} summary.
  */
 export function permissionSummary(task) {
-  const permission = task?.permission ?? null;
-  const waiting = isAwaitingPermission(task);
-  if (waiting) {
-    const pending = pendingPermission(task);
-    const tool = pending?.toolName ?? '未知工具';
-    const access = pending?.requestedAccess?.mode;
-    const standing = pending?.standingSandboxMode ?? permission?.standingSandboxMode;
-    return {
-      waiting: true,
-      label: '等待本次调用授权决定',
-      note: '工作进程暂停在 ' + tool + ' 的本次调用上，等待宿主端决定。'
-        + '常驻权限为 ' + (WORKER_SANDBOX_LABELS[standing] ?? '未采集到') + '。'
-        + (access ? '本次调用请求 ' + access + '。' : ''),
-      detail: `请求编号 ${pending?.requestId ?? '—'} · 调用 ${pending?.callId ?? '—'}`,
-    };
-  }
-  if (permission === null || permission === undefined) {
-    return { waiting: false, label: '未使用逐次授权桥', note: '本次任务未挂载逐次授权桥：工作进程的提权请求会被直接拒绝，不会等待。', detail: '' };
-  }
-  const evidence = Array.isArray(permission.evidence) ? permission.evidence : [];
+  const evidence = Array.isArray(task?.permission?.evidence) ? task.permission.evidence : [];
   if (evidence.length === 0) {
-    return { waiting: false, label: '本次任务尚无授权请求', note: '暂无。请求出现时，该次调用会暂停，并在这里显示。', detail: '' };
+    return { waiting: false, label: '无历史审批记录', note: '', detail: '' };
   }
   const last = evidence[evidence.length - 1];
   const outcome = PERMISSION_OUTCOME_LABELS[last?.outcome] ?? last?.outcome ?? '未知结果';
   return {
     waiting: false,
-    label: '最近一次决定',
-    note: `最近一次调用授权请求：${outcome}。该决定只对那一次调用有效，不构成常规权限，也不会被后续调用复用。`,
+    label: '最近一次历史记录',
+    note: `历史逐次调用审批记录：最近一条为「${outcome}」。该记录仅作只读留档，2.0 已改由 DSH 执行端原生保护。`,
     detail: `请求编号 ${last?.requestId ?? '—'}（共 ${evidence.length} 条记录）`,
   };
 }

@@ -39,7 +39,6 @@ import {
   ACTIONABLE_REASONS,
   OBSERVE_WAIT_MS,
   WAIT_LIMIT_REASON,
-  isPermissionDecidable,
   isQuestionAnswerable,
 } from './server.js';
 import { REPEATED_FAILURE_KIND } from '../jobs/diagnostics.js';
@@ -131,7 +130,7 @@ const TERMINAL_REASONS = new Set(['ready', 'failed', 'cancelled', 'interrupted']
  * @type {ReadonlySet<string>}
  */
 const ACTIONABLE_ANSWER_REASONS = new Set([
-  'attention', 'permission', 'question', 'needs-verification', 'ready', 'failed', 'cancelled', 'interrupted',
+  'attention', 'question', 'needs-verification', 'ready', 'failed', 'cancelled', 'interrupted',
 ]);
 
 /**
@@ -349,10 +348,6 @@ function instructionFor(reason, facts = {}) {
       return 'This call\'s own wait budget ran out and NOTHING changed about the task. It is not a result and '
         + 'no decision is needed. Call delegate_wait again with the same taskId (omit waitSeconds); do not '
         + 'review, resubmit, restart or cancel the task on account of this answer.';
-    case 'permission':
-      return 'A native tool call is paused. Review permission.requestSource, standingSandboxMode and the complete operation. '
-        + 'Decide with delegate_permission_decide using permission.requestId and the fingerprint for allow-once, or reject. '
-        + 'Use once for native Auto Review denials and unknown sources. Task-command reuse is limited to eligible workspace-write escalations.';
     case 'attention':
       if (facts.checkpoint === REPEATED_FAILURE_KIND || facts.failureKind === REPEATED_FAILURE_KIND) {
         return 'The worker has repeated the SAME tool operation and failed the same way several times in a row, '
@@ -513,15 +508,7 @@ export function resolveInterruption(observation) {
  * and receives only counts, durations and a reason label — never task content or a size
  * this loop could not know before the answer was bounded and redacted.
  *
- * `skipPermission` is the ONE hook the post-decision continuation needs, and it is
- * deliberately a predicate rather than a second loop: after `allow-once` the engine may
- * still report the settled request until the paused native call resumes, and answering
- * that back to the host would present the commander's own decision as a new question.
- * When the predicate says the observation describes the request already decided, the loop
- * keeps waiting — with the same observation bound, the same early-heartbeat floor and the
- * same deadline as any other turn — so there is exactly ONE wait loop in this program.
- *
- * `skipQuestion` is the same rollover for an ANSWERED question: the just-answered set can
+ * `skipQuestion` is the rollover predicate for an ANSWERED question: the just-answered set can
  * still occupy the engine's slot for a moment. A DIFFERENT request id is never skipped, so
  * a genuinely new question returns at once.
  *
@@ -534,8 +521,7 @@ export function resolveInterruption(observation) {
  * @param {object} options - `callExecution`, `taskId`, `waitMs` (deadline), `signal`,
  *   `observeWaitMs` (per-request bound), `now`, `sleep`, optional `waitMetrics`
  *   (`(summary) => void`), optional `correlation` facts to echo back, optional
- *   `skipPermission` / `skipQuestion` (`(observation) => boolean`), optional
- *   `ackFailureEventId` (string).
+ *   `skipQuestion` (`(observation) => boolean`), optional `ackFailureEventId` (string).
  * @returns {Promise<object>} the compact wait answer (without `ok`).
  */
 export async function waitForTask(options) {
@@ -547,7 +533,6 @@ export async function waitForTask(options) {
   const now = options.now ?? (() => Date.now());
   const sleep = options.sleep ?? ((ms) => new Promise((resolvePromise) => { setTimeout(resolvePromise, ms); }));
   const waitMetrics = typeof options.waitMetrics === 'function' ? options.waitMetrics : null;
-  const skipPermission = typeof options.skipPermission === 'function' ? options.skipPermission : null;
   const skipQuestion = typeof options.skipQuestion === 'function' ? options.skipQuestion : null;
   // The receiver's ack, bound to the exact reminder it observed. Carried only until
   // a verdict exists: the FIRST observation applies it, later observations of this
@@ -708,25 +693,7 @@ export async function waitForTask(options) {
         ackFailureResult = observation.failureAck;
       }
       const reason = reasonOf(observation);
-      // The post-decision rollover: the request this call already decided may still occupy
-      // the engine's slot until the paused native call resumes. It is not a new question,
-      // and it is never answered (or decided) again — the loop simply keeps waiting on the
-      // SAME task, under the SAME deadline and the SAME observation bound. A DIFFERENT
-      // requestId (or a changed fingerprint) is NOT skipped: it falls through and is
-      // answered as a new request that needs its own decision.
-      if (reason === 'permission' && skipPermission !== null && skipPermission(observation) === true) {
-        skipped += 1;
-        // The skip still costs time, so an engine that answers instantly with the settled
-        // request cannot turn one call into a request storm (same floor as a heartbeat).
-        const elapsed = now() - startedAt;
-        const nextDueOffset = (observationRequests + skipped) * EARLY_HEARTBEAT_INTERVAL_MS;
-        if (elapsed < nextDueOffset) {
-          const pause = Math.min(nextDueOffset - elapsed, remaining);
-          if (pause > 0) await sleep(pause);
-        }
-        continue;
-      }
-      // The same rollover for a question this call just answered. Only the request that
+      // Rollover for a question this call just answered. Only the request that
       // was actually answered is skipped; a new id falls through and is returned at once.
       if (reason === 'question' && skipQuestion !== null && skipQuestion(observation) === true) {
         skipped += 1;
@@ -822,7 +789,7 @@ export async function waitForTask(options) {
   function answer(reason, observation, facts = {}) {
     const isTerminal = facts.resolved === true ? facts.terminal === true : TERMINAL_REASONS.has(reason);
     const fullTask = compactTask(observation?.task, {
-      interactivePause: reason === 'permission' || reason === 'question',
+      interactivePause: reason === 'question',
       terminal: isTerminal,
     });
     // A resolved interruption carries the state and terminal flag its resolution decided;
@@ -889,20 +856,6 @@ export async function waitForTask(options) {
     // The bounded progress diagnostic (elapsed, interval, phase, open tool, silence)
     // — facts the engine already held, no output, diff or review prose.
     if (progress !== null) out.progress = progress;
-    // The permission block is carried WHOLE — identity, fingerprint, completeness
-    // flags and the redacted operation — because a host that had to read
-    // `delegate_result` first would be doing two round trips to answer one question,
-    // and a host that reconstructed the operation from a summary would be deciding
-    // something the worker never asked for.
-    //
-    // The engine publishes this as the pending operation ITSELF (the contract:
-    // "permission is the full existing redacted pending-operation object including
-    // requestId/fingerprint/completeness/arguments"), so the operation is read from
-    // the observation directly, with the task-view wrapper honoured for a harness
-    // that nests it under `pending`.
-    if (reason === 'permission') {
-      Object.assign(out, projectPermissionGate(observation?.permission));
-    }
     if (reason === 'question') {
       Object.assign(out, projectQuestionGate(observation?.question));
     }
@@ -953,17 +906,6 @@ export async function waitForTask(options) {
   }
 }
 
-function projectPermissionGate(block) {
-  const pendingOperation = block !== null && typeof block === 'object' && block.pending !== undefined
-    ? block.pending
-    : block;
-  if (pendingOperation === null || typeof pendingOperation !== 'object') return {};
-  return {
-    permission: pendingOperation,
-    permissionDecidable: isPermissionDecidable(pendingOperation),
-  };
-}
-
 function projectQuestionGate(block) {
   const pendingQuestion = block !== null && typeof block === 'object' && block.questions === undefined
     && block.pending !== undefined
@@ -982,7 +924,7 @@ function projectQuestionGate(block) {
 
 function projectRunObservation(result, runId, failureAck) {
   const reason = typeof result?.reason === 'string' ? result.reason : 'attention';
-  const interactivePause = reason === 'permission' || reason === 'question';
+  const interactivePause = reason === 'question';
   const out = {
     ok: true,
     runId: typeof result?.runId === 'string' ? result.runId : runId,
@@ -1008,9 +950,6 @@ function projectRunObservation(result, runId, failureAck) {
   };
   if (result?.task !== undefined && result.task !== null && typeof result.task === 'object') {
     out.task = compactTask(result.task, { interactivePause, terminal: out.terminal === true });
-  }
-  if (reason === 'permission') {
-    Object.assign(out, projectPermissionGate(result?.permission));
   }
   if (reason === 'question') {
     Object.assign(out, projectQuestionGate(result?.question));

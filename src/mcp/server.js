@@ -9,8 +9,8 @@
 //   delegate_result            → POST /dsh-delegate/x/tasks/get
 //   delegate_wait              → POST /dsh-delegate/x/tasks/observe  (repeated)
 //   delegate_cancel            → POST /dsh-delegate/x/tasks/cancel
-//   delegate_permission_decide → POST /dsh-delegate/x/tasks/permission
 //   delegate_question_answer   → POST /dsh-delegate/x/tasks/question
+//   delegate_decision          → POST /dsh-delegate/x/tasks/decision
 //   delegate_review            → POST /dsh-delegate/x/tasks/review
 //   delegate_plan              → POST /dsh-delegate/x/plans
 //   delegate_preflight         → POST /dsh-delegate/x/workspace/preflight
@@ -19,42 +19,29 @@
 // `delegate_wait` is a read like `delegate_result`, and it is the one tool whose
 // single call may take a long time: it composes several BOUNDED observation
 // requests (each ≤ {@link OBSERVE_WAIT_MS}) into one host-visible wait, and returns
-// as soon as the task reaches a state the host must act on — a permission request,
-// a finished run, a failure, a cancellation — or when the caller's own deadline is
-// reached. It never calls `delegate_result`: a wait answer is compact by design, and
-// the full snapshot stays behind its own bounded projection.
+// as soon as the task reaches a state the host must act on — an ordinary question,
+// a verification gate, a finished run, a failure, a cancellation — or when the
+// caller's own deadline is reached. It never calls `delegate_result`: a wait answer
+// is compact by design, and the full snapshot stays behind its own bounded projection.
 //
-// `delegate_permission_decide` is the one NARROW EXCEPTION to the sentence above,
-// and it is narrow in exactly one way: it consumes an ALREADY PENDING per-call
-// permission request that a delegated worker raised, and it can answer only
-// `allow-once` or `reject` for that one exact tool call. It cannot create a
-// connection, cannot issue, widen or extend a grant, cannot change settings, the
-// switch, the provider/model or a credential, and cannot pre-approve any future
-// operation: the request is bound to one Session, one tool call id and an exact
-// fingerprint of the real arguments, and it is consumed by the decision. The
-// worker's standing sandbox mode is never changed by it. This tool is NOT part of the
-// native worker's declared tool catalog, so the worker's own model is never handed it —
-// a real tool-surface restriction, but NOT a claim that a process running as the same OS
-// user could not reach the shared local-MCP endpoint directly. See `runtime/permissions.js`.
+// Legacy per-call permission approval (`delegate_permission_decide`) is retired in
+// TaskBridge 2.0 and explicitly refused with `PERMISSION_CHANNEL_RETIRED`; routine
+// tool risk is handled natively by DSH Auto Review, while host decisions go through
+// `delegate_question_answer` and `delegate_decision`.
 //
-// `delegate_review` is the second narrow write, and it is the ONLY thing that records a
-// task's `hostAcceptance`: the commander's own delivery conclusion (`accepted` or
-// `changes-requested`). A finished run stays `awaiting-host-review` — that underlying
-// state is what keeps older clients and `continueFromTaskId` compatible — and the review
-// lives in its own field. It cannot approve a permission, change the switch, a provider,
-// a model, the isolation or a credential, merge a diff, or create work; it also cannot
-// be reached by the worker's own catalog, for the same reason as above.
+// `delegate_review` is the narrow write that records a task's `hostAcceptance`: the
+// commander's own delivery conclusion (`accepted` or `changes-requested`). A finished
+// run stays `awaiting-host-review` — that underlying state is what keeps older clients
+// and `continueFromTaskId` compatible — and the review lives in its own field. It
+// cannot approve a permission, change the switch, a provider, a model, the isolation
+// or a credential, or create work; it also cannot be reached by the worker's own
+// catalog.
 //
 // `delegate_metrics` is the one tool with NO plane route at all: it reports this MCP
 // process's own bounded accounting (tool calls, wait answers and their reasons, durations,
-// UTF-8 byte sizes, applied decisions and the waits that followed them). It is a read of
+// UTF-8 byte sizes, applied answers and the waits that followed them). It is a read of
 // a census this process kept — not of the host's model, whose turns, tokens and cost are
 // reported as `not-integrated` rather than as zero.
-//
-// `delegate_permission_decide`'s optional `waitAfterDecision` is the one argument this
-// surface adds for itself. It is a CONTROL field of the MCP call, stripped at this
-// boundary and never sent to the plane; its continuation reuses the bounded observation
-// loop in `./wait.js` through `./continuation.js` rather than growing a second one.
 //
 // `delegate_preflight` is the one addition that is not an authorization at all: it
 // is a read-only measurement of a workspace, and it exists so a dispatcher can
@@ -104,24 +91,15 @@ import {
 } from '../jobs/plan-store.js';
 import { waitForRun, waitForTask } from './wait.js';
 import { QUESTION_ANSWER_KIND, createCallMetrics, correlationId } from './metrics.js';
-// The engine's own per-call permission bounds. Imported rather than re-stated so this
-// layer can never publish a SMALLER operation cap than the engine allowed: a smaller
-// one here re-cuts an operation the engine already published whole and turns a
-// reviewable request into an unapprovable one.
 // Legacy per-call permission approval is retired in TaskBridge 2.0.
 const PERMISSION_CHANNEL_RETIRED = 'PERMISSION_CHANNEL_RETIRED';
 const LEGACY_AUTO_FULL_ACCESS_DECIDER = 'auto-full-access';
-const LEGACY_PERMISSION_ARGUMENTS_CAP = 4096;
 import { reportedVersion } from '../version.js';
 import { canAutoSubmit } from '../workspace/preflight.js';
 import { MAX_PATCH_PATHS, normalizePatchPaths } from '../workspace/placement/review-diff.js';
 // The question answer's own bounds, re-exported so the MCP schema and the runtime agree on
 // the custom-text limit rather than restating it.
 import { QUESTION_BOUNDS } from '../runtime/questions.js';
-import {
-  decidedRequestMatcher,
-  decisionReceipt,
-} from './continuation.js';
 import {
   START_RUN_SCHEMA,
   normalizeStartRunInput,
@@ -231,16 +209,14 @@ export const MAX_CALL_LOG = 256;
 /**
  * Reasons on which `delegate_wait` returns to the host.
  *
- * `question` is here for the same reason `permission` is: the worker is PAUSED on an
- * ordinary question it cannot answer itself, so the host must act now. Surfacing it only
- * through the silence threshold is the acceptance defect this reason removes — a question
- * asked at minute one used to be reported at minute ten.
+ * `question` is here because the worker is PAUSED on an ordinary question it cannot
+ * answer itself, so the host must act now.
  *
  * `heartbeat` is deliberately absent: it is the engine's internal "nothing changed
  * yet" signal, consumed by the wait loop and never surfaced as an answer.
  */
 export const ACTIONABLE_REASONS = Object.freeze([
-  'attention', 'permission', 'question', 'needs-verification', 'ready', 'failed', 'cancelled', 'interrupted',
+  'attention', 'question', 'needs-verification', 'ready', 'failed', 'cancelled', 'interrupted',
 ]);
 
 /** The reason a wait that reached its own deadline reports. */
@@ -1569,12 +1545,10 @@ function projectWithStage(value, stage, collect) {
   // skeletonised answer cannot turn an applied confirmation into an unknown outcome.
   const projectedAck = minimalFailureAck(projected.failureAck);
   if (projectedAck !== null) projected.failureAck = projectedAck;
-  for (const key of ['decisionReceipt', 'answerReceipt']) {
-    const receipt = minimalReceipt(projected[key]);
-    if (receipt !== null) {
-      projected[key] = receipt;
-      collect.push({ path: key, field: 'receipt', detail: 'identity and application facts retained; bulky evidence omitted' });
-    }
+  const projectedAnswerReceipt = minimalReceipt(projected.answerReceipt);
+  if (projectedAnswerReceipt !== null) {
+    projected.answerReceipt = projectedAnswerReceipt;
+    collect.push({ path: 'answerReceipt', field: 'receipt', detail: 'identity and application facts retained; bulky evidence omitted' });
   }
   if (projected.question !== null && typeof projected.question === 'object') {
     projected.question = boundQuestionBlock(projected.question, 'question', collect, QUESTION_WIRE_BUDGET);
@@ -1627,9 +1601,7 @@ function projectWithStage(value, stage, collect) {
         );
       }
     }
-    // The settled decision trail is HISTORY; the pending request is the thing the
-    // commander must act on NOW. Under a bound the history goes first, so a running
-    // task can never keep an outstanding request invisible behind old evidence.
+    // Historical read-only permission evidence is history and trimmed under a bound.
     const permission = target.permission;
     if (permission !== null && typeof permission === 'object' && Array.isArray(permission.evidence)) {
       const keep = Math.min(permission.evidence.length, stage.permissionEvidence);
@@ -1637,7 +1609,7 @@ function projectWithStage(value, stage, collect) {
         collect.push(truncationRecord(`${prefix}permission.evidence`, {
           total: permission.evidence.length,
           omitted: permission.evidence.length - keep,
-          detail: 'the live pending request is prioritised over settled history',
+          detail: 'historical permission evidence trimmed to fit the tool-text bound',
         }));
         // `slice(-0)` keeps EVERY entry, so the zero-keep stage would claim a drop
         // it did not perform and then still publish the history it said it removed.
@@ -1662,28 +1634,18 @@ function projectWithStage(value, stage, collect) {
       projected.tasks = projected.tasks.map((task, index) => skeletonize(task, `tasks[${index}]`, cap, collect, stage));
     }
     // Anything else at the top level (a status answer's grants, a list's extras)
-    // is trimmed rather than dropped, so nothing disappears unexplained. The
-    // exception is `permission`: a wait answer publishes the pending operation there,
-    // and a generic per-string cut would shorten the operation WITHOUT updating
-    // `argumentsComplete`/`allowBlocked`, publishing a shortened operation that still
-    // reads as complete. It is bounded by the permission rule instead. A top-level
-    // `hostAcceptance` (the review answer) is the recorded conclusion and is bounded by
-    // its own rule, so a small per-string cap cannot shorten it.
+    // is trimmed rather than dropped, so nothing disappears unexplained. Top-level
+    // `question` and `hostAcceptance` use their own structural rules so a generic
+    // per-string cap never shortens them silently.
     for (const [key, item] of Object.entries(projected)) {
       if (key === 'task' || key === 'tasks' || key === 'ok') continue;
-      if (key === 'permission') {
-        projected[key] = boundPermissionBlock(item, key, collect);
-        continue;
-      }
-      // A pending QUESTION is the other decision surface a wait answer publishes, and it is
-      // held to the same rule: published whole, or explicitly unusable. A generic per-string
-      // cut here would shorten `question`/`detail` while the answer still said
-      // `questionAnswerable: true`, which is the defect this branch removes.
+      // A pending QUESTION is bounded whole or explicitly marked unanswerable so a
+      // generic per-string cut never shortens `question`/`detail` while `questionAnswerable: true`.
       if (key === 'question') {
         projected[key] = boundQuestionBlock(item, key, collect, stage.questionBudget ?? QUESTION_WIRE_BUDGET);
         continue;
       }
-      if (key === 'answerReceipt' || key === 'decisionReceipt') continue;
+      if (key === 'answerReceipt') continue;
       if (key === 'hostAcceptance' && item !== null && typeof item === 'object' && !Array.isArray(item)) {
         projected[key] = boundAcceptance(item, key, collect, stage.omitNote === true, stage.omitSummary === true);
         continue;
@@ -1776,14 +1738,6 @@ function skeletonize(task, path, cap, collect, stage = {}) {
       out[key] = value;
     }
   }
-  // The LIVE pending permission request is the one thing a commander must keep when
-  // everything else is trimmed: without its `requestId`/`fingerprint`/operation the
-  // task stays `awaiting-permission` and nothing can be decided. It gets its OWN,
-  // generous caps rather than the skeleton's per-string cap, so the identity and the
-  // operation survive, and its completeness flags are carried VERBATIM so a shortened
-  // operation can never read as complete.
-  const pending = pendingPermissionsOf(task, path, collect);
-  if (pending !== undefined) out.permission = pending;
   const goal = verbatimDescription(task);
   if (goal !== null) {
     out.goalDescription = goal;
@@ -1793,7 +1747,7 @@ function skeletonize(task, path, cap, collect, stage = {}) {
   if (task.question?.pending !== null && typeof task.question?.pending === 'object') {
     out.question = boundQuestionBlock(task.question, `${path}.question`, collect, QUESTION_WIRE_BUDGET);
   }
-  out.truncation = { path, field: 'result', detail: 'only identity, state, routing, refusal, acceptance and the live pending permission request are shown' };
+  out.truncation = { path, field: 'result', detail: 'only identity, state, routing, refusal and acceptance are shown' };
   collect.push(out.truncation);
   return out;
 }
@@ -1924,183 +1878,6 @@ function omitNote(acceptance, path, collect, omitSummaryText = false) {
 }
 
 /**
- * The live pending permission request of one task, bounded but never skeletal.
- *
- * Only `state === 'pending'` qualifies: settled evidence is history and is the first
- * thing the bound gives up, while an outstanding request is the decision surface
- * itself. The per-field caps are fixed and generous (identity and fingerprint are
- * never cut; the argument blobs get their own cap), and `completeness` /
- * `argumentsComplete` / `allowBlocked` are copied unchanged so a shortened operation
- * cannot be presented as reviewable.
- *
- * Only FINAL cuts are recorded. The generic walk applies a small per-string cap to
- * every field, and then the decision surface is restored to its real value (or its
- * own 4000-character blob cap). A walk cut on a restored field no longer describes
- * the output — the walk once left `truncation.fields` naming a phantom cut on a
- * fully restored 1500-character operation — so the walk collects into a scratch list
- * and only the cuts that survive into the published block are reported.
- * `argumentsComplete: false` / `allowBlocked` still come from the engine, so a
- * genuinely shortened operation can never read as complete.
- * @param {object} task - task view.
- * @param {string} path - JSON path prefix for truncation records.
- * @param {object[]} collect - truncation records.
- * @returns {object | undefined} the bounded pending block, or undefined when none.
- */
-function pendingPermissionsOf(task, path, collect) {
-  const permission = task?.permission;
-  if (permission === null || typeof permission !== 'object') return undefined;
-  const pending = permission.pending;
-  if (pending === null || typeof pending !== 'object' || pending.state !== 'pending') return undefined;
-  const prefix = `${path}.permission.pending`;
-  // Provisional cuts, discarded: every field they touch is restored or re-cut below.
-  const scratched = [];
-  const out = { ...boundValue(pending, prefix, 512, scratched) };
-  // Restore the decision surface EXACTLY after the generic walk.
-  for (const key of ['requestId', 'taskId', 'toolName', 'callId', 'fingerprint', 'sessionId']) {
-    if (pending[key] !== undefined) out[key] = pending[key];
-  }
-  for (const key of PERMISSION_IDENTITY_KEYS) {
-    if (pending[key] !== undefined) out[key] = pending[key];
-  }
-  // The two blobs get their own cap, stated when it fires. This is the only cut for
-  // them, because the capped value is what is published. `arguments` uses the
-  // engine's own bound so this layer never re-cuts an operation the engine published
-  // whole; `reason` is the worker's claim, not the operation, and keeps a smaller cap.
-  for (const key of ['arguments', 'reason']) {
-    if (typeof pending[key] === 'string') {
-      const cap = key === 'arguments' ? PERMISSION_ARGUMENTS_CAP : PERMISSION_REASON_CAP;
-      out[key] = boundedText(pending[key], cap, `${prefix}.${key}`, collect);
-    }
-  }
-  // One identified: the provisional cap still applies to it, so the scratch list
-  // holds no final cut to forward. Report the exception explicitly instead of a cut,
-  // so the record explains why an unexpected field may be shorter than the original.
-  if (scratched.length > 0) {
-    collect.push({
-      path: `${path}.permission.pending`,
-      field: 'detail',
-      keptChars: 512,
-      detail: 'fields other than the decision surface are bounded to 512 characters each',
-    });
-  }
-  return { bridged: permission.bridged === true, waiting: true, pending: out };
-}
-
-/**
- * The keys of a pending permission request that a decision is bound to.
- *
- * A value under one of these keys is copied VERBATIM: cutting an identity would
- * make the request undecidable, and cutting the `completeness` flags would let a
- * shortened operation read as a decidable one — which is exactly the property the
- * per-call permission boundary depends on.
- */
-const PERMISSION_IDENTITY_KEYS = Object.freeze([
-  'requestId', 'taskId', 'sessionId', 'toolName', 'callId', 'state', 'completeness',
-  'argumentsComplete', 'allowBlocked', 'reasonSource', 'boundsApplied', 'omitted',
-  'requestedAccess', 'argumentKeys', 'argumentsRedacted', 'fingerprint', 'standingModeUnchanged',
-  'standingSandboxMode', 'requestSource', 'automaticApprovalBlock',
-]);
-
-/**
- * The blobs of a pending permission request, and the cap applied to each.
- *
- * `reason` is the worker's claim and `arguments` is the operation; both are prose
- * from a model, so both are bounded — but at a cap large enough for a real tool
- * call. When the cap fires, `boundsApplied` gains this server's own marker and
- * `argumentsComplete` is forced to `false` in {@link boundPermissionRequest}, so a
- * shortened operation is never presented as complete.
- *
- * The argument cap is the ENGINE's own bound, not a second, smaller number. A
- * smaller value here silently re-cut an operation the engine had already published
- * whole, which turned a complete, reviewable request into an unapprovable one at the
- * last layer before the host saw it — the exact failure the engine's own bound was
- * raised to remove. `reason` keeps its separate, smaller cap: it is a claim, never
- * the operation.
- */
-const PERMISSION_ARGUMENTS_CAP = LEGACY_PERMISSION_ARGUMENTS_CAP;
-const PERMISSION_REASON_CAP = 4_000;
-
-/**
- * Bound one pending permission request without ever making it look decidable when
- * it is not.
- *
- * The rule this encodes: `boundedJson` may shorten anything, but it may not change
- * the MEANING of the permission surface. Identity fields and the completeness flags
- * pass through untouched; the two prose blobs are capped, and a fired cap is
- * recorded in `boundsApplied` and reflected in `argumentsComplete: false` /
- * `allowBlocked`. The engine's own `completeness` label is left as it is (this
- * projection never upgrades `truncated` to `complete`), and no path here can set any
- * of those flags back to a permissive value.
- * @param {object} pending - pending permission record.
- * @param {string} path - JSON path for the truncation records.
- * @param {object[]} collect - truncation records.
- * @returns {object} bounded pending record.
- */
-function boundPermissionRequest(pending, path, collect) {
-  if (pending === null || typeof pending !== 'object' || Array.isArray(pending)) return pending ?? null;
-  const out = {};
-  const ownCuts = [];
-  for (const [key, value] of Object.entries(pending)) {
-    if (PERMISSION_IDENTITY_KEYS.includes(key)) {
-      out[key] = value;
-      continue;
-    }
-    if (key === 'arguments' || key === 'reason') {
-      if (typeof value !== 'string') {
-        out[key] = value;
-        continue;
-      }
-      const cap = key === 'arguments' ? PERMISSION_ARGUMENTS_CAP : PERMISSION_REASON_CAP;
-      if (value.length > cap) {
-        out[key] = boundedText(value, cap, `${path}.${key}`, collect);
-        ownCuts.push(key);
-      } else {
-        out[key] = value;
-      }
-      continue;
-    }
-    out[key] = boundValue(value, `${path}.${key}`, 512, collect);
-  }
-  if (ownCuts.length > 0) {
-    // Both flags are only ever made LESS permissive. `completeness` is downgraded
-    // because the published operation is no longer the whole one; `argumentsComplete`
-    // becomes false for the same reason; `allowBlocked` gains a reason when the
-    // engine had not already supplied one.
-    out.completeness = pending.completeness === 'complete' ? 'truncated' : (pending.completeness ?? 'truncated');
-    out.argumentsComplete = false;
-    if (out.allowBlocked === null || out.allowBlocked === undefined) {
-      out.allowBlocked = 'the operation was shortened by the tool-text bound, so an allow cannot be granted on it';
-    }
-    const applied = Array.isArray(pending.boundsApplied) ? pending.boundsApplied.slice() : [];
-    if (!applied.includes('mcp-text')) applied.push('mcp-text');
-    out.boundsApplied = applied;
-    collect.push({
-      path: `${path}`,
-      field: 'permission',
-      detail: 'the published operation was shortened by the tool-text bound; it remains marked unapprovable',
-    });
-  }
-  return out;
-}
-
-/**
- * Whether a pending operation, as it stands, can be decided `allow-once`.
- *
- * One place, one rule: the answer a host reads and the flag this server publishes
- * must agree, so the rule is a function rather than a duplicated expression.
- * @param {object} pendingOperation - pending operation (possibly bounded).
- * @returns {boolean} true only for a whole, unblocked operation.
- */
-export function isPermissionDecidable(pendingOperation) {
-  if (pendingOperation === null || typeof pendingOperation !== 'object') return false;
-  if (pendingOperation.state !== undefined && pendingOperation.state !== 'pending') return false;
-  if (pendingOperation.argumentsComplete !== true) return false;
-  if (pendingOperation.allowBlocked !== null && pendingOperation.allowBlocked !== undefined) return false;
-  if (pendingOperation.completeness !== undefined && pendingOperation.completeness !== 'complete') return false;
-  return true;
-}
-
-/**
  * Bound a leaf value for a skeleton.
  * @param {unknown} value - value.
  * @param {string} path - JSON path.
@@ -2116,55 +1893,8 @@ function boundValue(value, path, cap, collect) {
   }
   const out = {};
   for (const [key, item] of Object.entries(value)) {
-    // A pending permission request nested in ANY task-shaped record (a list answer,
-    // a skeletonised task) still has to be decidable, so it is bounded by its own
-    // rule rather than by the generic per-string cap. Recognising it here, at every
-    // depth, is what makes the guarantee hold for every tool answer and not only
-    // for the shapes this file happens to special-case.
-    if (key === 'permission' && item !== null && typeof item === 'object' && !Array.isArray(item)) {
-      out[key] = boundPermissionBlock(item, `${path}.permission`, collect);
-      continue;
-    }
     out[key] = boundValue(item, `${path}.${key}`, cap, collect);
   }
-  return out;
-}
-
-/**
- * Bound a task's permission block, preserving its live pending request.
- * @param {object} permission - permission block.
- * @param {string} path - JSON path.
- * @param {object[]} collect - truncation records.
- * @returns {object} bounded block.
- */
-function boundPermissionBlock(permission, path, collect) {
-  // A bare pending operation (the shape a wait answer publishes, and the shape the
-  // engine's `observeTask` contract describes) is bounded as a REQUEST, not as a
-  // block: recognising it by its own identity fields means the same rule applies
-  // however a particular answer happens to nest it.
-  if (typeof permission.requestId === 'string' && typeof permission.state === 'string'
-    && permission.state === 'pending') {
-    return boundPermissionRequest(permission, path, collect);
-  }
-  const out = {};
-  let preserved = false;
-  for (const [key, value] of Object.entries(permission)) {
-    if (key === 'pending' && value !== null && typeof value === 'object' && value.state === 'pending') {
-      out[key] = boundPermissionRequest(value, `${path}.pending`, collect);
-      preserved = true;
-      // A preserved request is DECISION MATERIAL, not history. It is restored the
-      // way the skeleton stage restores it: not reported as a cut merely because it
-      // was bounded on its own terms.
-      collect.push({
-        path: `${path}.pending`,
-        field: 'detail',
-        detail: 'the live pending request is carried in full except for its own blob caps, and stays marked unapprovable when shortened',
-      });
-      continue;
-    }
-    out[key] = boundValue(value, `${path}.${key}`, 512, collect);
-  }
-  if (preserved) out.waiting = true;
   return out;
 }
 
@@ -2197,10 +1927,6 @@ export function boundedJson(value) {
   if (fitsBound(value)) {
     const out = redactDeepStrings(value);
     if (out !== null && typeof out === 'object' && !Array.isArray(out)) {
-      if (out.permission !== undefined && out.permission !== null
-        && (out.reason === 'permission' || Object.hasOwn(out, 'permissionDecidable'))) {
-        out.permissionDecidable = isPermissionDecidable(out.permission);
-      }
       if (out.question !== undefined && out.question !== null
         && (out.reason === 'question' || Object.hasOwn(out, 'questionAnswerable'))) {
         out.questionAnswerable = isQuestionAnswerable(out.question);
@@ -2237,16 +1963,8 @@ export function boundedJson(value) {
       fullResultIncluded: false,
       fields: dedupeRecords(records),
     };
-    // A wait answer publishes `permissionDecidable`, and a bound may have shortened
-    // the operation it describes. Recomputing the flag from the PUBLISHED operation
-    // is what stops a cut operation from being advertised as decidable.
-    if (projected.permission !== undefined && projected.permission !== null) {
-      projected.permissionDecidable = isPermissionDecidable(projected.permission);
-    }
-    // The same rule for a question, and for the same reason: the flag must describe what
-    // was PUBLISHED. `boundQuestionBlock` either kept the questions whole or replaced them
-    // with an explicit omission, so this is derived from the surviving block, never from the
-    // pre-bound value.
+    // Recompute questionAnswerable from the published question block so a bounded
+    // answer never advertises an omitted question as answerable.
     if (projected.question !== undefined && projected.question !== null) {
       projected.questionAnswerable = isQuestionAnswerable(projected.question);
       projected.grantsAccess = false;
@@ -2258,35 +1976,17 @@ export function boundedJson(value) {
     if (text.length <= MAX_TOOL_TEXT_CHARS) return { text, isError: false };
   }
 
-  // The refusal path is reached only when nothing above fits. An answer that carries
-  // a LIVE pending permission request — or a DECISION RECEIPT — is different from any
-  // other oversized answer: dropping the request leaves the task paused and undecidable
-  // from what the host was told, and dropping the receipt makes a coordinator believe an
-  // authorization it applied never happened (or that it must be resent). So before
-  // refusing, the answer is reduced to those alone — with their blobs re-capped to
-  // whatever the bound leaves — and published under an explicit `permissionOnly` marker
-  // that states the rest was not included. When even this does not fit, the refusal below
-  // still carries the minimal receipt, so the refusal itself is never a lost decision.
+  // The refusal path is reached only when nothing above fits. Before refusing, preserve
+  // a live pending question or already-applied answerReceipt / failureAck facts so the
+  // coordinator never loses track of an applied answer or failure acknowledgment.
   const questionRescue = rescueQuestion(value, compact.length);
   if (questionRescue !== null) return questionRescue;
-  const rescue = permissionRescue(value, compact.length);
-  if (rescue !== null) {
-    // The first rung is the engine's own operation bound, so a request that the
-    // engine published WHOLE is rescued whole whenever it fits at all; only an answer
-    // that still does not fit steps down. Every rung below it re-cuts the operation
-    // and marks the request unapprovable.
-    for (const cap of [PERMISSION_ARGUMENTS_CAP, 4_000, 1_000, 400, 160, 0]) {
-      const text = rescue(cap);
-      if (text.length <= MAX_TOOL_TEXT_CHARS) return { text, isError: false };
-    }
-  }
+  const rescuedReceipt = rescueReceipt(value, compact.length);
+  if (rescuedReceipt !== null) return rescuedReceipt;
 
   // Nothing projected fits. The answer is refused as data, carrying the task
-  // identity when it can: the caller learns which task the content belonged to
-  // and why the result was not delivered, instead of receiving a cut fragment
-  // that looks like an answer. A decision receipt the refusal cannot carry in full
-  // is carried minimally, because "the answer did not fit" must never mean "the
-  // decision is lost".
+  // identity and any already-applied answerReceipt / failureAck minimally so
+  // "the answer did not fit" never means an applied answer or acknowledgment is lost.
   const identity = {};
   if (value?.task !== null && typeof value?.task === 'object' && !Array.isArray(value.task)) {
     if (value.task.taskId !== undefined) identity.taskId = truncateScalar(value.task.taskId);
@@ -2295,13 +1995,8 @@ export function boundedJson(value) {
   if (Array.isArray(value?.tasks)) {
     identity.tasks = value.tasks.slice(0, 5).map((task) => ({ taskId: truncateScalar(task?.taskId) }));
   }
-  const refusedReceipt = minimalReceipt(value?.decisionReceipt);
-  if (refusedReceipt !== null) identity.decisionReceipt = refusedReceipt;
   const refusedAnswer = minimalReceipt(value?.answerReceipt);
   if (refusedAnswer !== null) identity.answerReceipt = refusedAnswer;
-  // "The answer did not fit" must never mean "the acknowledgement is lost": the same
-  // rule the decision receipt obeys above applies to the ack verdict, which the engine
-  // has already acted on.
   const refusedAck = minimalFailureAck(value?.failureAck);
   if (refusedAck !== null) identity.failureAck = refusedAck;
   return refuseResult(
@@ -2363,7 +2058,6 @@ function minimalReceipt(receipt) {
     out.answersOmitted = true;
   }
   if (receipt.grantsAccess !== undefined) out.grantsAccess = receipt.grantsAccess === true;
-  if (receipt.rejectionFeedback !== undefined) out.rejectionFeedback = feedbackDeliveryFact(receipt.rejectionFeedback);
   // `applied` and `confirmation` are the whole point; if the source lacked one, the
   // omission is stated rather than filled with a guess.
   if (!('applied' in out) || !('confirmation' in out)) return null;
@@ -2371,7 +2065,7 @@ function minimalReceipt(receipt) {
   return out;
 }
 
-/** Keep the whole live question and both receipt identities when other result data is large. */
+/** Keep the whole live question and any applied receipt / ack verdict when other result data is large. */
 function rescueQuestion(value, fullTextChars) {
   if (value?.question === null || typeof value?.question !== 'object') return null;
   for (const budget of [QUESTION_WIRE_BUDGET, 0]) {
@@ -2394,10 +2088,8 @@ function rescueQuestion(value, fullTextChars) {
       grantsAccess: false,
       truncation: { truncated: true, fullResultIncluded: false, fullTextChars, boundChars: MAX_TOOL_TEXT_CHARS, fields: records },
     };
-    for (const key of ['decisionReceipt', 'answerReceipt']) {
-      const receipt = minimalReceipt(value[key]);
-      if (receipt !== null) payload[key] = receipt;
-    }
+    const answerReceipt = minimalReceipt(value.answerReceipt);
+    if (answerReceipt !== null) payload.answerReceipt = answerReceipt;
     // A long QUESTION answer can equally follow an applied acknowledgment: the rescue
     // must keep that verdict verbatim, or the host re-asks what already happened.
     const questionRescueAck = minimalFailureAck(value.failureAck);
@@ -2413,173 +2105,47 @@ function rescueQuestion(value, fullTextChars) {
 }
 
 /**
- * The short rejection-feedback DELIVERY FACT a decision receipt may carry.
- *
- * The full note text is already the worker's own message and is stored in history; repeating
- * it in every receipt would multiply the answer for no gain. What a receipt must state is
- * whether the reason actually reached the worker and, when it did not, why — the two fields
- * that make the delivery checkable instead of claimed.
- * @param {object | null} feedback - the settled `rejectionFeedback` record.
- * @returns {{ delivered: boolean, reason: string | null } | null} the short fact.
- */
-function feedbackDeliveryFact(feedback) {
-  if (feedback === null || typeof feedback !== 'object' || Array.isArray(feedback)) return null;
-  return {
-    delivered: feedback.delivered === true,
-    reason: typeof feedback.reason === 'string' ? feedback.reason : null,
-  };
-}
-
-/**
- * Build a last-resort projection that keeps the live pending permission request(s) of an
- * oversized answer — and the decision receipt, when the answer carries one.
- *
- * The ORDER is fixed and the caps are tried by the caller: identity first, then a
- * smaller operation blob. `completeness`/`argumentsComplete`/`allowBlocked` are
- * always carried as the engine states them (or downgraded by the capping), so a
- * shortened request still cannot be allowed.
- *
- * The receipt is projected by {@link minimalReceipt} for EVERY cap, including `cap === 0`:
- * a huge `grant` or `verified` blob can be dropped, but the receipt's identity and its
- * `applied`/`confirmation` survive, because this answer is the only place they exist.
+ * Last-resort projection when an oversized answer carries an already-applied
+ * `answerReceipt` or `failureAck`: drop the bulky body rather than losing the verdict.
  * @param {unknown} value - the answer that did not fit.
  * @param {number} fullTextChars - size of the original answer, for the record.
- * @returns {((cap: number) => string) | null} renderer, or null when the answer carries
- *   neither a live pending request nor a decision receipt.
+ * @returns {{ text: string, isError: boolean } | null} bounded receipt payload, or null.
  */
-function permissionRescue(value, fullTextChars) {
-  const entries = [];
-  const collectTask = (task, path) => {
-    const block = task?.permission;
-    const pending = block?.pending;
-    if (pending === null || typeof pending !== 'object' || pending.state !== 'pending') return;
-    entries.push({ path, taskId: task.taskId, state: task.state, phase: task.phase, block, pending });
-  };
-  if (value?.task !== null && typeof value?.task === 'object' && !Array.isArray(value.task)) collectTask(value.task, 'task');
-  if (Array.isArray(value?.tasks)) value.tasks.forEach((task, index) => collectTask(task, `tasks[${index}]`));
-  // A WAIT answer publishes the pending operation directly as `permission` rather
-  // than under `task.permission.pending`. It is the one shape where the whole point
-  // of the answer is the operation, so it earns the same rescue: shorten the
-  // operation, never drop it and never let it read as complete.
-  const bare = value?.permission;
-  if (bare !== null && typeof bare === 'object' && bare.state === 'pending' && typeof bare.requestId === 'string') {
-    entries.push({
-      path: 'permission', taskId: value.taskId, state: value.state, phase: value.phase, block: null, pending: bare, bare: true,
-    });
-  }
-  const receipt = minimalReceipt(value?.decisionReceipt);
+function rescueReceipt(value, fullTextChars) {
   const answerReceipt = minimalReceipt(value?.answerReceipt);
-  // The acknowledgment verdict is critical for the same reason a receipt is: the engine
-  // already acted on it, so a rescue that dropped it would report an applied confirmation
-  // as unknown. It is kept verbatim and counted as part of what "survived".
   const failureAck = minimalFailureAck(value?.failureAck);
-  if (entries.length === 0 && receipt === null && answerReceipt === null && failureAck === null) return null;
-  return (cap) => {
-    const records = [];
-    const render = (entry) => {
-      const pending = boundPermissionRequest(
-        cap === 0 ? { ...entry.pending, arguments: '', reason: '' } : entry.pending,
-        `${entry.path === 'permission' ? 'permission' : `${entry.path}.permission.pending`}`,
-        records,
-      );
-      if (cap === 0) {
-        pending.arguments = null;
-        pending.argumentsComplete = false;
-        pending.completeness = 'truncated';
-        pending.allowBlocked = pending.allowBlocked ?? 'the operation could not be included within the tool-text bound';
-        records.push({ path: 'permission.arguments', field: 'text', keptChars: 0, detail: 'the operation did not fit' });
-      } else if (cap < PERMISSION_ARGUMENTS_CAP && typeof pending.arguments === 'string' && pending.arguments.length > cap) {
-        pending.arguments = boundedText(pending.arguments, cap, 'permission.arguments', records);
-        pending.argumentsComplete = false;
-        pending.completeness = pending.completeness === 'complete' ? 'truncated' : pending.completeness;
-        pending.allowBlocked = pending.allowBlocked ?? 'the operation was shortened by the tool-text bound, so an allow cannot be granted on it';
-      }
-      return pending;
-    };
-    /** Attach the receipt(s) and the failure acknowledgment, with the omission stated where it happened. */
-    const withReceipt = (payload) => {
-      for (const [key, item] of [['decisionReceipt', receipt], ['answerReceipt', answerReceipt]]) {
-        if (item === null) continue;
-        records.push({ path: key, field: 'receipt', detail: 'identity and application facts retained; bulky evidence omitted' });
-        payload[key] = item;
-      }
-      // The ack verdict is a fact about what ALREADY happened at the producer. Losing it
-      // here made the host believe an applied confirmation was unknown (TB151-01), so it
-      // is carried verbatim at the same top-level place the normal answer publishes it.
-      if (failureAck !== null) {
-        records.push({ path: 'failureAck', field: 'ack', detail: 'the acknowledgment verdict is retained verbatim' });
-        payload.failureAck = failureAck;
-      }
-      return payload;
-    };
-    if (entries.length === 1 && entries[0].bare === true) {
-      const payload = withReceipt({
-        ok: value.ok,
-        ...(value.runId !== undefined ? { runId: value.runId } : {}),
-        ...(value.stage !== undefined ? { stage: value.stage } : {}),
-        ...(value.stageCount !== undefined ? { stageCount: value.stageCount } : {}),
-        ...(value.candidate !== undefined ? { candidate: value.candidate } : {}),
-        taskId: entries[0].taskId,
-        state: entries[0].state,
-        phase: entries[0].phase,
-        reason: value.reason,
-        actionable: true,
-        permission: render(entries[0]),
-        permissionDecidable: false,
-        truncation: truncationBlock(records, fullTextChars, entries),
-      });
-      return JSON.stringify(redactDeepStrings(payload));
-    }
-    if (entries.length === 0) {
-      // A RECEIPT-ONLY rescue: no live request survived to publish, but the decision must
-      // not vanish with the rest of the answer.
-      const payload = withReceipt({
-        ok: value.ok,
-        taskId: value.taskId ?? receipt?.taskId ?? answerReceipt?.taskId ?? null,
-        state: value.state ?? null,
-        phase: value.phase ?? null,
-        reason: value.reason ?? null,
-        actionable: true,
-        truncation: truncationBlock(records, fullTextChars, entries),
-      });
-      return JSON.stringify(redactDeepStrings(payload));
-    }
-    const tasks = entries.map((entry) => {
-      const pending = render(entry);
-      const block = { bridged: entry.block?.bridged === true, waiting: true, pending };
-      return {
-        taskId: entry.taskId,
-        state: entry.state,
-        phase: entry.phase,
-        permissionOnly: true,
-        permission: block,
-      };
-    });
-    const payload = withReceipt(entries.length === 1 && entries[0].path === 'task'
-      ? { ok: value.ok, task: tasks[0], truncation: truncationBlock(records, fullTextChars, entries) }
-      : { ok: value.ok, tasks, truncation: truncationBlock(records, fullTextChars, entries) });
-    return JSON.stringify(redactDeepStrings(payload));
+  if (answerReceipt === null && failureAck === null) return null;
+  const records = [];
+  const payload = {
+    ok: value.ok,
+    ...(value.runId !== undefined ? { runId: value.runId } : {}),
+    ...(value.stage !== undefined ? { stage: value.stage } : {}),
+    ...(value.stageCount !== undefined ? { stageCount: value.stageCount } : {}),
+    ...(value.candidate !== undefined ? { candidate: value.candidate } : {}),
+    taskId: value.taskId ?? value.task?.taskId ?? answerReceipt?.taskId ?? null,
+    state: value.state ?? value.task?.state ?? null,
+    phase: value.phase ?? value.task?.phase ?? null,
+    reason: value.reason ?? null,
+    actionable: typeof value.actionable === 'boolean' ? value.actionable : true,
   };
-}
-
-/**
- * The truncation record of a permission-only answer.
- * @param {object[]} records - per-field cuts.
- * @param {number} fullTextChars - size of the original answer.
- * @param {object[]} entries - the requests that survived.
- * @returns {object} truncation block.
- */
-function truncationBlock(records, fullTextChars, entries) {
-  return {
+  if (answerReceipt !== null) {
+    records.push({ path: 'answerReceipt', field: 'receipt', detail: 'identity and application facts retained; bulky evidence omitted' });
+    payload.answerReceipt = answerReceipt;
+  }
+  if (failureAck !== null) {
+    records.push({ path: 'failureAck', field: 'ack', detail: 'the acknowledgment verdict is retained verbatim' });
+    payload.failureAck = failureAck;
+  }
+  payload.truncation = {
     truncated: true,
-    reason: 'the answer exceeded the tool-text bound; only the live pending permission request(s) were returned',
+    reason: 'the answer exceeded the tool-text bound; only critical receipt and acknowledgment facts were retained',
     fullTextChars,
     boundChars: MAX_TOOL_TEXT_CHARS,
     fullResultIncluded: false,
-    permissionOnly: true,
-    tasksWithPendingPermission: entries.map((entry) => truncateScalar(entry.taskId)),
     fields: dedupeRecords(records),
   };
+  const text = JSON.stringify(redactDeepStrings(payload));
+  return text.length <= MAX_TOOL_TEXT_CHARS ? { text, isError: false } : null;
 }
 
 /**
@@ -2838,8 +2404,6 @@ export function createMcpServer(options) {
           };
           if (fitsBound(autoCompact)) result = autoCompact;
         }
-      } else if (name === 'delegate_permission_decide') {
-        result = await decidePermissionAnswer(payload, context);
       } else if (name === 'delegate_question_answer') {
         result = await answerQuestionCall(payload, context);
       } else if (name === 'delegate_metrics') {
@@ -3063,7 +2627,6 @@ export function createMcpServer(options) {
       now,
       sleep,
       correlation,
-      skipPermission: options.skipPermission,
       skipQuestion: options.skipQuestion,
       ...(ackFailureEventId === null ? {} : { ackFailureEventId }),
       // The loop reports its own accounting once, on every exit path, so a wait that
@@ -3094,161 +2657,6 @@ export function createMcpServer(options) {
       throw new McpError(result.error.code, result.error.message);
     }
     return { ok: true, ...result };
-  }
-
-  /**
-   * One `delegate_permission_decide` call.
-   *
-   * Two shapes, and the flag selects between them:
-   *
-   *  * **`waitAfterDecision` absent or `false` — the historical call, unchanged.** The
-   *    permission route's answer is returned verbatim, with no receipt and no added
-   *    field, so an existing client sees exactly what it saw in 1.4.2. Only the internal
-   *    census knows the call happened.
-   *  * **`waitAfterDecision: true` — decide, then continue in the SAME call.** The answer
-   *    is the flat wait shape a `delegate_wait` returns (`reason`/`state`/`permission`/
-   *    `task` at the top level, the whole redacted pending operation with its
-   *    `completeness`/`fingerprint`) plus a `decisionReceipt`. That shape is deliberate:
-   *    it is the shape `boundedJson` already protects, so a very large answer still keeps
-   *    the receipt AND the live request — `minimalReceipt` guarantees the identity and
-   *    `applied`/`confirmation` survive even the last-resort rescue, while a cut operation
-   *    is explicitly marked unapprovable rather than silently shortened.
-   *
-   * Five invariants, in order:
-   *
-   *  1. **The decision goes to the existing permission route, unchanged.** It is the only
-   *     thing that can apply it, and it re-validates ownership, the switch, the deadline,
-   *     the fingerprint and the completeness flags. It is sent FIRST and alone, so a
-   *     refused decision issues no other request and raises the same refusal code it always
-   *     did.
-   *  2. **`waitAfterDecision` never reaches the plane.** It is stripped here, at the MCP
-   *     boundary, and the decision route's existing unknown-field validation is the guard
-   *     for a caller that tries anyway. No route change is needed for this flag.
-   *  3. **`applied` is only claimed from matching evidence.** The receipt is built by
-   *     `decisionReceipt`, which requires the answer to name the SAME task, the SAME request
-   *     and the SAME operation the decision was bound to, plus a settled `state` and the
-   *     `outcome` this decision asked for. An answer that is `ok: false`, that lacks that
-   *     evidence, or that CONTRADICTS the decision is `applied: null` with
-   *     `confirmation: "unknown"` — never a fabricated `false` and never a silent
-   *     substitution of the quoted fingerprint — and it is refused and NOT continued.
-   *  4. **A new request is never inherited.** The shared wait loop skips an observation
-   *     that still describes the request this call decided, matching on requestId AND
-   *     fingerprint; anything else is answered as the new question it is.
-   *  5. **An applied decision is never unsaid.** If the follow-up wait then fails, is
-   *     cancelled or is interrupted, this call still SUCCEEDS with the receipt,
-   *     `reason: null` and a `waitError` block, instead of falling into the generic refusal
-   *     path that would replace the answer with a bare error and swallow the receipt.
-   * @param {object} payload - validated arguments (may carry `waitAfterDecision`).
-   * @param {{ signal?: AbortSignal }} context - per-request cancellation.
-   * @returns {Promise<object>} the permission answer, or the flat wait answer plus a receipt.
-   */
-  async function decidePermissionAnswer(payload, context) {
-    const { waitAfterDecision, ...decisionBody } = payload;
-    const receiptId = nextCorrelationId('decision');
-    let result;
-    try {
-      result = await callExecution('permission', decisionBody);
-    } catch (error) {
-      // Nothing was confirmed. Two cases, and they are NOT the same fact:
-      //
-      //  * the HARNESS answered with its own refusal code — the decision is definitely NOT
-      //    applied, which is the refusal every earlier client already handles;
-      //  * the call failed before an answer existed (transport, timeout, malformed body) —
-      //    whether it was applied is genuinely UNKNOWN, and that must never be reported as
-      //    a clean failure that invites a resend.
-      const code = typeof error?.code === 'string' ? error.code : 'MCP_CALL_FAILED';
-      const unconfirmed = UNCONFIRMED_DECISION_CODES.has(code);
-      const receipt = {
-        receiptId,
-        ...decisionReceipt({
-          taskId: decisionBody.taskId ?? null,
-          requestId: decisionBody.requestId ?? null,
-          decision: decisionBody.decision ?? null,
-          fingerprint: typeof decisionBody.fingerprint === 'string' ? decisionBody.fingerprint : null,
-          error: { code },
-          refusedByHarness: !unconfirmed,
-        }),
-      };
-      metrics.recordDecision({
-        receiptId,
-        taskId: receipt.taskId,
-        requestId: receipt.requestId,
-        decision: receipt.decision,
-        fingerprint: receipt.fingerprint,
-        applied: receipt.applied,
-        confirmation: receipt.confirmation,
-      });
-      // The historical protocol is unchanged: without the flag the refusal is rethrown
-      // exactly as before, with no added field.
-      if (waitAfterDecision !== true) throw error;
-      // With the flag, an UNCONFIRMED decision is still refused (nothing awaits it), but the
-      // refusal now CARRIES its identity so a coordinator can query the task by name instead
-      // of resending blindly. A harness refusal keeps its own code and its own shape.
-      if (!unconfirmed) throw error;
-      throw new McpError(code, `${error?.message ?? 'the decision could not be confirmed'} `
-        + '(unknown whether it was applied; read the task with delegate_result before sending it again)', {
-        details: { decisionReceipt: receipt },
-      });
-    }
-    const receipt = { receiptId, ...decisionReceipt({
-      taskId: decisionBody.taskId ?? null,
-      requestId: decisionBody.requestId ?? null,
-      decision: decisionBody.decision ?? null,
-      fingerprint: typeof decisionBody.fingerprint === 'string' ? decisionBody.fingerprint : null,
-      answer: result,
-    }) };
-    metrics.recordDecision({
-      receiptId,
-      taskId: receipt.taskId,
-      requestId: receipt.requestId,
-      decision: receipt.decision,
-      fingerprint: receipt.fingerprint,
-      applied: receipt.applied,
-      confirmation: receipt.confirmation,
-    });
-    if (waitAfterDecision !== true) return result;
-    // A decision that could not be CONFIRMED must never continue: the answer would look like
-    // a running task whose state nobody established. It is refused with its identity instead.
-    if (receipt.applied !== true) {
-      throw new McpError('MCP_DECISION_UNCONFIRMED',
-        `the decision was not confirmed by the harness (${receipt.reason ?? 'no usable confirmation evidence'}); `
-        + 'read the task with delegate_result before deciding whether to send it again',
-        { details: { decisionReceipt: receipt } });
-    }
-    // The same wait loop a plain `delegate_wait` uses: its default deadline, its 25-second
-    // observation bound, its heartbeat handling and its interruption classification. The
-    // ONLY addition is the rollover predicate.
-    let answer;
-    try {
-      answer = await waitAnswer({ taskId: receipt.taskId }, context, {
-        afterDecisionId: receipt.receiptId,
-        skipPermission: decidedRequestMatcher(receipt),
-      });
-    } catch (error) {
-      // The decision was ALREADY APPLIED. The general refusal path would replace this answer
-      // with a bare error and swallow the receipt, which is exactly how a coordinator loses
-      // track of an authorization that IS in force. So a follow-up failure — a transport
-      // error, an abort, a spent deadline — is reported WITH the receipt, and says plainly
-      // that only the waiting failed.
-      const code = typeof error?.code === 'string' ? error.code : 'MCP_CALL_FAILED';
-      const message = diagnostic(error?.message ?? String(error), 400) ?? 'the follow-up wait could not be completed';
-      logger?.warn?.('dsh-delegate-mcp: decision applied, follow-up wait ended', code);
-      return {
-        ok: true,
-        // A wait outcome, not a decision outcome: `reason: null` states that no task state was
-        // observed, so nothing can be read as "still running" or "finished".
-        reason: null,
-        taskId: receipt.taskId,
-        actionable: false,
-        terminal: false,
-        instruction: 'The decision WAS applied and stands — do not resend it. This call\'s follow-up wait '
-          + 'failed or was interrupted; the execution was NOT stopped, cancelled or reassigned. Keep the taskId '
-          + 'and call delegate_wait again on the SAME task to resume following it.',
-        waitError: { code, message, phase: 'follow-up-wait' },
-        decisionReceipt: receipt,
-      };
-    }
-    return { ...answer, decisionReceipt: receipt };
   }
 
   /**
