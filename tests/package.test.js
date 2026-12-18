@@ -87,6 +87,8 @@ const EXCLUDED_DIRS = new Set(['node_modules', '.git', '.cache', '.pnpm-store', 
 
 /** Path classes that must never reach a consumer. */
 const EXCLUDED_PATTERNS = [
+  /(^|\/)(benchmarks?|general-benchmark|taskbridge-benchmark|runs|baselines|fixtures-upstream)(\/|$)/iu,
+  /(^|\/)(bench\.mjs|RUNBOOK\.md|leaderboard\.(html|md))$/iu,
   /^tests\//u,
   // Root-level scratch probes (`.probe-leak.mjs`, ...) and any nested `.probe-*`.
   /(^|\/)\.probe[^/]*\.mjs$/u,

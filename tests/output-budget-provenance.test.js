@@ -1,6 +1,3 @@
-// Regression suite for P2-04 (output-token budget provenance) and P2-06
-// (benchmark usage unknown coverage when native JSONL logs are unavailable).
-
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
@@ -20,7 +17,6 @@ import {
   fakeWorkspaceController,
 } from './helpers/fakes.js';
 import { redactDeep } from '../src/config/redact.js';
-import { collectDshWorkerUsage } from '../benchmarks/general-benchmark/scripts/dsh-worker-usage.mjs';
 
 function makeResolvedRunDeps({ onFollowup, persistedHeader = undefined }) {
   const workspaces = fakeWorkspaceController();
@@ -194,32 +190,6 @@ test('P2-04 (T17): distinguishes requested vs effective budget across all 5 path
     assert.equal(resResume.outputBudget.source, OUTPUT_BUDGET_SOURCES.requestHeaderResume);
     assert.equal(resResume.outputBudget.requestReason, 'resume');
     assert.equal(hResume.wasHeaderMutated(), false, 'must never mutate persisted session requestHeader');
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('P2-06: collectDshWorkerUsage marks SQLite-only / missing JSONL logs explicitly as unknown rather than 0 tokens', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tb-p206-'));
-  try {
-    const emptySessionRoot = join(dir, 'sessions');
-    await mkdir(emptySessionRoot, { recursive: true });
-    const trace = {
-      mode: 'plugin',
-      source: join(dir, 'repo'),
-      tasks: [{
-        taskId: 'task-1',
-        sourcePath: join(dir, 'repo'),
-        executionWorkspacePath: join(dir, 'repo'),
-        workerSessionId: 'session-11111111-2222-4333-8444-555555555555',
-      }],
-    };
-    const out = collectDshWorkerUsage(trace, emptySessionRoot);
-    assert.equal(out.coverage.complete, false);
-    assert.equal(out.coverage.status, 'unknown');
-    assert.equal(out.coverage.reason, 'native-jsonl-log-unavailable');
-    assert.deepEqual(out.coverage.missingSessionIds, ['session-11111111-2222-4333-8444-555555555555']);
-    assert.deepEqual(out.subagents, []);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

@@ -63,6 +63,7 @@ export function validatePack(info, version, bytes) {
   const paths = new Set();
   for (const { path } of info.files) {
     if (paths.has(path) || path.includes('\\') || path.includes(':') || path.split('/').some(part => ['', '.', '..'].includes(part))
+      || /(^|\/)(benchmarks?|general-benchmark|taskbridge-benchmark|runs|baselines|fixtures-upstream|bench\.mjs|RUNBOOK\.md)(\/|$)/iu.test(path)
       || /^(snapshots|node_modules|tests|scripts|handoffs)\/|\.tgz(?:\.sha256)?$/iu.test(path)) {
       throw new Error('Unexpected package entry ' + path);
     }
