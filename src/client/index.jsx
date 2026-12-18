@@ -527,6 +527,7 @@ function PresetsCard({ store, snapshot }) {
   const [overridePath, setOverridePath] = useState('');
   const [overrideIsolation, setOverrideIsolation] = useState('');
   const [overrideSandboxMode, setOverrideSandboxMode] = useState('');
+  const [migratingProjectPath, setMigratingProjectPath] = useState('');
   const [overrideSetupCommand, setOverrideSetupCommand] = useState('');
   const [overrideJson, setOverrideJson] = useState('');
   const [overrideError, setOverrideError] = useState('');
@@ -690,52 +691,91 @@ function PresetsCard({ store, snapshot }) {
       </div>
 
       <h4>项目覆盖</h4>
-      <p className="dshdg-hint">按 Git 根目录设置。任务开始时锁定 Worker 和登记验收命令的执行权限。</p>
+      <p className="dshdg-hint">按 Git 根目录设置工作区放置、环境初始化和并发上限；日常无需配置权限档位。</p>
       {Object.keys(overrides).length === 0 ? <p className="dshdg-faint">还没有项目覆盖。</p> : (
         <div className="dshdg-list">
-          {Object.entries(overrides).map(([path, block]) => (
-            <div className="dshdg-item" key={path}>
-              <div className="dshdg-item-head">
-                <span className="dshdg-mono">{path}</span>
-                <span>{ISOLATION_LABELS[block.isolation] ?? '工作区模式：继承全局'}</span>
-                <span>{WORKER_SANDBOX_LABELS[block.sandboxMode] ?? '权限：继承全局'}</span>
-                <span className="dshdg-spacer" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingPath(path);
-                    setOverridePath(path);
-                    setOverrideIsolation(block.isolation ?? '');
-                    setOverrideSandboxMode(block.sandboxMode ?? '');
-                    setOverrideSetupCommand(block.setupCommand ?? '');
-                    const extra = {};
-                    if (block.worker?.maxParallelism != null) extra.worker = { maxParallelism: block.worker.maxParallelism };
-                    if (block.carryPaths !== undefined) extra.carryPaths = block.carryPaths;
-                    if (block.maxSlotsPerRepo !== undefined) extra.maxSlotsPerRepo = block.maxSlotsPerRepo;
-                    setOverrideJson(`${JSON.stringify(extra, null, 2)}\n`);
-                    setOverrideError('');
-                  }}
-                >
-                  编辑
-                </button>
-                <button
-                  type="button"
-                  className="dshdg-danger"
-                  onClick={() => {
-                    store.editDraft((current) => {
-                      const copy = { ...current.projectOverrides };
-                      delete copy[path];
-                      current.projectOverrides = copy;
-                    });
-                    if (editingPath === path) setEditingPath('');
-                  }}
-                >
-                  删除
-                </button>
+          {Object.entries(overrides).map(([path, block]) => {
+            const effectiveProjectSandbox = block.sandboxMode ?? executionOf(snapshot.settings).sandboxMode;
+            const isLegacyRestricted = block.sandboxMode === 'workspace-write';
+            const confirmingMigrate = migratingProjectPath === path;
+            return (
+              <div className="dshdg-item" key={path}>
+                <div className="dshdg-item-head">
+                  <span className="dshdg-mono">{path}</span>
+                  <span>{ISOLATION_LABELS[block.isolation] ?? '工作区模式：继承全局'}</span>
+                  <span>
+                    {effectiveProjectSandbox === 'workspace-write'
+                      ? '沿用工作区写入限制，超出范围的操作会被拒绝'
+                      : '由 DSH 自动审查，未通过的操作不会执行'}
+                  </span>
+                  <span className="dshdg-spacer" />
+                  {isLegacyRestricted ? (
+                    <button
+                      type="button"
+                      onClick={() => setMigratingProjectPath(confirmingMigrate ? '' : path)}
+                    >
+                      {confirmingMigrate ? '取消迁移' : '迁移至 DSH 自动审查'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingPath(path);
+                      setOverridePath(path);
+                      setOverrideIsolation(block.isolation ?? '');
+                      setOverrideSandboxMode(block.sandboxMode ?? '');
+                      setOverrideSetupCommand(block.setupCommand ?? '');
+                      const extra = {};
+                      if (block.worker?.maxParallelism != null) extra.worker = { maxParallelism: block.worker.maxParallelism };
+                      if (block.carryPaths !== undefined) extra.carryPaths = block.carryPaths;
+                      if (block.maxSlotsPerRepo !== undefined) extra.maxSlotsPerRepo = block.maxSlotsPerRepo;
+                      setOverrideJson(`${JSON.stringify(extra, null, 2)}\n`);
+                      setOverrideError('');
+                    }}
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    className="dshdg-danger"
+                    onClick={() => {
+                      store.editDraft((current) => {
+                        const copy = { ...current.projectOverrides };
+                        delete copy[path];
+                        current.projectOverrides = copy;
+                      });
+                      if (editingPath === path) setEditingPath('');
+                      if (migratingProjectPath === path) setMigratingProjectPath('');
+                    }}
+                  >
+                    删除
+                  </button>
+                </div>
+                {confirmingMigrate ? (
+                  <div className="dshdg-warn" data-dshdg-project-migrate-confirm={path}>
+                    <p>
+                      确认解除该项目（{path}）的工作区写入限制？迁移后将由 DSH 自动审查工具调用；审查通过后可使用本机完整权限，隔离工作区用于隔离代码变更。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        store.editDraft((current) => {
+                          const copy = { ...current.projectOverrides };
+                          const existing = copy[path] ?? {};
+                          copy[path] = { ...existing, sandboxMode: 'danger-full-access' };
+                          current.projectOverrides = copy;
+                        }, { immediate: true });
+                        setMigratingProjectPath('');
+                      }}
+                    >
+                      确认迁移该项目
+                    </button>
+                  </div>
+                ) : null}
+                <pre className="dshdg-pre">{boundedText(block, 4000)}</pre>
               </div>
-              <pre className="dshdg-pre">{boundedText(block, 4000)}</pre>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
       <Field
@@ -762,19 +802,12 @@ function PresetsCard({ store, snapshot }) {
           <option value="shared">原地直改</option>
         </select>
       </Field>
-      <Field label="执行权限" htmlFor="dshdg-override-sandbox-mode">
-        <select
-          id="dshdg-override-sandbox-mode"
-          value={overrideSandboxMode}
-          onChange={(event) => setOverrideSandboxMode(event.target.value)}
-        >
-          <option value="">继承全局</option>
-          <option value="workspace-write">工作区写入</option>
-          <option value="danger-full-access">完全权限</option>
-        </select>
-        {overrideSandboxMode === 'danger-full-access' && (
-          <p className="dshdg-hint">Worker 和验收命令可以使用当前登录账户的文件和网络权限。仅用于信任的项目。</p>
-        )}
+      <Field label="执行保护方式" htmlFor="dshdg-override-protection">
+        <p id="dshdg-override-protection" className="dshdg-hint">
+          {overrideSandboxMode === 'workspace-write'
+            ? '沿用工作区写入限制，超出范围的操作会被拒绝（保存其他项目字段时会自动保留该限制）。'
+            : '由 DSH 自动审查，未通过的操作不会执行；审查通过后可使用本机完整权限。'}
+        </p>
       </Field>
       <Field
         label="环境初始化命令（可选）"
@@ -1334,6 +1367,7 @@ function IsolationSettingsCard({ store, snapshot }) {
 
 /** @param {object} props @returns {object} the execution settings panel. */
 function ExecutionPanel({ store, snapshot }) {
+  const [confirmingGlobalMigrate, setConfirmingGlobalMigrate] = useState(false);
   const draft = snapshot.draft;
   const worker = draft?.worker ?? {};
   // There is no conversation-mode control any more: the policy is per submission
@@ -1415,17 +1449,63 @@ function ExecutionPanel({ store, snapshot }) {
         需要续接时由派工方在 <code>delegate_submit</code> 里带上 <code>continueFromTaskId</code>，
         指向要继续的那条任务历史。
       </p>
-      <Field label="全局 Worker 沙箱权限" htmlFor="dshdg-worker-sandbox-mode">
-        <select
-          id="dshdg-worker-sandbox-mode"
-          value={executionOf(snapshot.settings).sandboxMode}
-          disabled={snapshot.loading.save === true || snapshot.loading.execution === true}
-          onChange={(event) => { void store.executionSettings.setSandboxMode(event.target.value); }}
-        >
-          <option value="danger-full-access">完全权限（默认）</option>
-          <option value="workspace-write">工作区写入</option>
-        </select>
-      </Field>
+      <div className="dshdg-card" data-dshdg-native-protection="">
+        <h4>执行保护方式</h4>
+        {executionOf(snapshot.settings).sandboxMode === 'workspace-write' ? (
+          <>
+            <p className="dshdg-warn">
+              沿用工作区写入限制，超出范围的操作会被拒绝（隔离工作区与受限沙箱不兼容，老项目默认保持原地直改）。
+            </p>
+            <p className="dshdg-hint">
+              TaskBridge 2.0 已取消单次自动提权与宿主逐条工具审批；如需解除全局工作区写入限制并改用 DSH 自动审查，请确认影响后再执行迁移。
+            </p>
+            {confirmingGlobalMigrate ? (
+              <div className="dshdg-row">
+                <button
+                  type="button"
+                  className="dshdg-danger"
+                  disabled={snapshot.loading.save === true || snapshot.loading.execution === true}
+                  onClick={() => {
+                    setConfirmingGlobalMigrate(false);
+                    void store.executionSettings.setSandboxMode('danger-full-access');
+                  }}
+                >
+                  确认迁移至 DSH 自动审查
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setConfirmingGlobalMigrate(false); }}
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={snapshot.loading.save === true || snapshot.loading.execution === true}
+                onClick={() => { setConfirmingGlobalMigrate(true); }}
+              >
+                迁移全局限制至 DSH 自动审查
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <p className="dshdg-hint">
+              <strong>由 DSH 自动审查，未通过的操作不会执行。</strong>
+              {' '}审查通过后可使用本机完整权限，隔离工作区用于隔离代码变更。
+            </p>
+            <p className="dshdg-hint">
+              执行端审查依赖 DSH 实验组件（Auto Review），会增加模型请求和延迟，且可能误拒绝普通操作；
+              {snapshot.status === null
+                ? ' 当前运行时状态：正在检测 Auto Review 组件…'
+                : snapshot.status?.runtime?.autoReviewStatus === 'configurable'
+                  ? ' 当前运行时状态：Auto Review 可配置。'
+                  : ' 当前运行时状态：未检测到可用的 Auto Review 组件（启动任务前将阻止执行）。'}
+            </p>
+          </>
+        )}
+      </div>
       {projectPaths.size > 0 && (
         <Field label="查看项目生效设置" htmlFor="dshdg-effective-project">
           <select
@@ -1451,22 +1531,6 @@ function ExecutionPanel({ store, snapshot }) {
       <MonitoringCard store={store} snapshot={snapshot} />
       <IsolationSettingsCard store={store} snapshot={snapshot} />
       <AgentTeamsCard store={store} snapshot={snapshot} />
-      <div className="dshdg-card">
-        <label className="dshdg-row" htmlFor="dshdg-auto-approve-full-access">
-          <input
-            id="dshdg-auto-approve-full-access"
-            type="checkbox"
-            checked={executionOf(snapshot.settings).autoApproveFullAccess === true}
-            disabled={snapshot.loading.save === true || snapshot.loading.execution === true}
-            onChange={(event) => { void store.executionSettings.setAutoApproveFullAccess(event.target.checked); }}
-          />
-          <span>自动放行工作区写入模式的单次提权</span>
-        </label>
-        <p className="dshdg-hint">
-          默认开启。工作区写入模式下，符合权限策略的常规构建和测试可单次获得完全权限。
-          原生复核拒绝由派工方逐次确认。
-        </p>
-      </div>
       {served === null ? (
         <p className="dshdg-faint">宿主尚未回报实际生效值（模型目录不可用或尚未加载）。</p>
       ) : (
@@ -1962,12 +2026,33 @@ function TaskDetail({ store, task }) {
           <dd>{formatTime(pending.deadlineAt)}</dd>
         </dl>
       )}
-      {task.permission?.summary && <p className="dshdg-hint" title="只读规则在本地执行，不额外调用模型">
-        只读自动批准 {task.permission.summary.readAllowed ?? '—'} 次 · 本地拒绝 {task.permission.summary.policyRejected ?? '—'} 次 · 宿主决策 {task.permission.summary.commanderDecided ?? '—'} 次
-      </p>}
+      {(task.execution?.nativeReview ?? task.permission?.nativeReview) ? (() => {
+        const nr = task.execution?.nativeReview ?? task.permission?.nativeReview;
+        return (
+          <p className="dshdg-hint" data-dshdg-native-review-summary="">
+            {nr.autoReview ? '执行端审查：DSH Auto Review (auto + never)' : `执行端保护：${nr.mode ?? 'workspace-write'} + never`}
+            {` · 审查拒绝 ${nr.autoReviewDenied ?? 0} 次 · 复核失败 ${nr.autoReviewFailed ?? 0} 次`}
+            {nr.drifted ? ` · 策略漂移中断（${nr.driftReason ?? 'policy-drift'}）` : ''}
+          </p>
+        );
+      })() : null}
+      {task.decisions && task.decisions.totalCount > 0 ? (
+        <p className="dshdg-hint" data-dshdg-decision-summary="">
+          宿主决策记录：总计 {task.decisions.totalCount} 条 · 待处理 {task.decisions.openCount ?? 0} 条
+          {task.decisions.unknownCount > 0 ? ` · 状态未知需核实 ${task.decisions.unknownCount} 条` : ''}
+          {task.decisions.corrupted ? ' · 待办文件损坏（已阻断自动并入）' : ''}
+        </p>
+      ) : null}
+      {task.scopeEvaluation ? (
+        <p className="dshdg-hint" data-dshdg-scope-evaluation="">
+          文件范围核查：{task.scopeEvaluation.mode === 'manual-review-only'
+            ? '仅人工核对范围'
+            : (task.scopeEvaluation.passed === true ? '在声明范围内' : `需宿主处理（${task.scopeEvaluation.status}）`)}
+        </p>
+      ) : null}
       {evidence.length === 0 ? null : (
         <>
-          <h4>授权决定记录</h4>
+          <h4>历史旧版审批记录（只读）</h4>
           <ul className="dshdg-mono">
             {evidence.slice().reverse().map((entry) => (
               <li key={entry.requestId}>
@@ -1983,8 +2068,7 @@ function TaskDetail({ store, task }) {
         </>
       )}
       <p className="dshdg-hint">
-        单次授权仅覆盖记录中的调用。TaskBridge 按执行设置自动放行符合条件的完全权限申请，并在这里保留记录。
-        需要逐次审批时，由派工方通过 <code>delegate_permission_decide</code> 处理。
+        普通工具风险由 DSH 在执行端独立判断，本界面不提供 Worker 逐调用审批按钮；任务需要宿主决策时由派工宿主通过问答与决策待办处理。
       </p>
 
       <p className="dshdg-hint">

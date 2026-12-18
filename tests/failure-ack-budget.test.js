@@ -18,7 +18,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { PERMISSION_BOUNDS, PermissionBridge } from '../src/runtime/permissions.js';
 import { QuestionBridge } from '../src/runtime/questions.js';
 import { TaskMonitor } from '../src/jobs/activity.js';
 import {
@@ -57,28 +56,26 @@ function deliveredFailure() {
 }
 
 /**
- * A long but VALID and COMPLETE pending permission operation.
- *
- * The command text is inert data (a quoted echo); nothing executes it. It is sized so
- * the published answer can only fit through the rescue path.
- * @param {object} bridge - permission bridge.
+ * A long synthetic legacy permission payload (kept to verify MCP boundedJson
+ * rescue never drops failureAck even if an oversized permission block arrives).
  * @param {string} taskId - owning task.
  * @param {number} repeats - backslash-quote repetitions (sizes the command).
- * @returns {object} the production public pending view.
+ * @returns {object} legacy pending view shape.
  */
-function longPending(bridge, taskId, repeats) {
+function longPending(taskId, repeats) {
   const command = `Write-Output '${'\\"'.repeat(repeats)}'`;
-  return bridge.publicView(bridge.createPending(
-    { reason: 'fixture request' },
-    {
-      name: 'pwsh',
-      callId: 'pending-call',
-      turn: 1,
-      step: 1,
-      seq: 1,
-      argumentsText: JSON.stringify({ command, sandbox_permissions: 'danger-full-access' }),
-    },
-  ));
+  return {
+    requestId: `permission-${taskId}-1`,
+    taskId,
+    callId: 'pending-call',
+    toolName: 'pwsh',
+    state: 'pending',
+    completeness: 'complete',
+    argumentsComplete: true,
+    fingerprint: 'a'.repeat(64),
+    reason: 'fixture request',
+    arguments: { command, sandbox_permissions: 'danger-full-access' },
+  };
 }
 
 /**
@@ -206,17 +203,16 @@ async function runWait(options) {
 
 test('TB151-01: a LONG permission answer keeps the already-applied failureAck, and the short control is unchanged', async () => {
   const { now, task, monitor } = deliveredFailure();
-  const bridge = new PermissionBridge({ taskId: task.taskId, connectionId: 'audit', sessionId: 'session-tb151' });
   try {
     const delivered = await monitor.observe({ waitMs: 1 });
     const eventId = delivered.failure.eventId;
-    const pendingLong = longPending(bridge, task.taskId, 3500);
-    assert.equal(pendingLong.argumentsComplete, true, 'the production projection keeps the operation complete');
+    const pendingLong = longPending(task.taskId, 10_000);
+    assert.equal(pendingLong.argumentsComplete, true, 'the synthetic projection keeps the operation complete');
 
     const long = await runWait({ task, monitor, permission: pendingLong, ackFailureEventId: eventId, now });
     assert.equal(long.monitorAck.acknowledged, true, 'the engine really applied the acknowledgement');
     assert.ok(long.text.length <= MAX_TOOL_TEXT_CHARS, `the answer fits the bound (${long.text.length})`);
-    assert.equal(long.text.length > 2000, true, 'the answer is genuinely a long rescue, not the short path');
+    assert.equal(long.body.truncation?.truncated, true, 'the answer is genuinely a long rescue, not the short path');
     assert.deepEqual(
       long.body.failureAck,
       { acknowledged: true, eventId, reason: null },
@@ -231,12 +227,11 @@ test('TB151-01: a LONG permission answer keeps the already-applied failureAck, a
 
     // The SHORT control: same acknowledgement, small operation, normal path.
     const shortCase = deliveredFailure();
-    const bridge2 = new PermissionBridge({ taskId: shortCase.task.taskId, connectionId: 'audit', sessionId: 'session-tb151' });
     const delivered2 = await shortCase.monitor.observe({ waitMs: 1 });
     const short = await runWait({
       task: shortCase.task,
       monitor: shortCase.monitor,
-      permission: longPending(bridge2, shortCase.task.taskId, 1),
+      permission: longPending(shortCase.task.taskId, 1),
       ackFailureEventId: delivered2.failure.eventId,
       now: shortCase.now,
     });
@@ -245,20 +240,17 @@ test('TB151-01: a LONG permission answer keeps the already-applied failureAck, a
       { acknowledged: true, eventId: delivered2.failure.eventId, reason: null },
       'the short control keeps the receipt (unchanged behaviour)',
     );
-    bridge2.dispose();
     shortCase.monitor.dispose();
   } finally {
     monitor.dispose();
-    bridge.dispose();
   }
 });
 
 test('TB151-01: a REFUSED ack is kept verbatim through the long-permission rescue, never rewritten as success', async () => {
   const { now, task, monitor } = deliveredFailure();
-  const bridge = new PermissionBridge({ taskId: task.taskId, connectionId: 'audit', sessionId: 'session-tb151' });
   try {
     const delivered = await monitor.observe({ waitMs: 1 });
-    const pendingLong = longPending(bridge, task.taskId, 3500);
+    const pendingLong = longPending(task.taskId, 10_000);
     const long = await runWait({ task, monitor, permission: pendingLong, ackFailureEventId: 'deadbeefdeadbeef', now });
     assert.equal(long.monitorAck.acknowledged, false);
     assert.deepEqual(
@@ -271,7 +263,6 @@ test('TB151-01: a REFUSED ack is kept verbatim through the long-permission rescu
     assert.equal(stillPending.eventId, delivered.failure.eventId);
   } finally {
     monitor.dispose();
-    bridge.dispose();
   }
 });
 
@@ -334,8 +325,6 @@ test('TB151-01: a long question answer produced by the LEGAL QuestionBridge keep
 // future change to them re-opens the question.
 test('TB151-01: the production bounds this refusal analysis refers to are recorded', () => {
   assert.equal(MAX_TOOL_TEXT_CHARS, 20_000, 'the tool-text bound the analysis refers to');
-  assert.equal(PERMISSION_BOUNDS.argumentsChars, 16_384,
-    'the engine argument bound the analysis refers to');
 });
 
 // ---------------------------------------------------------------------------

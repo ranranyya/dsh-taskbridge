@@ -116,7 +116,8 @@ test('buildWorkerPrompt uses the current sandbox mode in initial and continuatio
   });
   assert.match(sharedCont, /Preserve existing uncommitted changes and unrelated files/u);
   assert.doesNotMatch(first, /--basetemp=\.pytest_tmp/u, 'Windows-ineffective pytest --basetemp advice must be removed');
-  assert.match(first, /confirmed restriction.*single-call escalation/u);
+  assert.match(first, /Stay in the workspace-write sandbox \(`never` stance; escalations reject\)/u);
+  assert.match(first, /Never ask for command approval or circumvent a native tool refusal/u);
 });
 
 // ---------------------------------------------------------------------------
@@ -561,8 +562,7 @@ test('createMcpServer honours defaultWaitSeconds across delegate_wait, waitAfter
   assert.equal(bodyWait.actionable, false);
   assert.equal(clock - start1, 150_000);
 
-  // 2) delegate_permission_decide with waitAfterDecision: true also soft-returns at 150s
-  const start2 = clock;
+  // 2) Retired delegate_permission_decide returns PERMISSION_CHANNEL_RETIRED without waiting
   const resPerm = await server.handle({
     jsonrpc: '2.0',
     id: 3,
@@ -579,10 +579,8 @@ test('createMcpServer honours defaultWaitSeconds across delegate_wait, waitAfter
     },
   });
   const bodyPerm = JSON.parse(resPerm.result.content[0].text);
-  assert.equal(bodyPerm.ok, true);
-  assert.equal(bodyPerm.reason, 'wait-limit');
-  assert.equal(bodyPerm.decisionReceipt?.applied, true);
-  assert.equal(clock - start2, 150_000);
+  assert.equal(bodyPerm.ok, false);
+  assert.equal(bodyPerm.error.code, 'PERMISSION_CHANNEL_RETIRED');
 
   // 3) delegate_question_answer with waitAfterAnswer: true also soft-returns at 150s
   const start3 = clock;

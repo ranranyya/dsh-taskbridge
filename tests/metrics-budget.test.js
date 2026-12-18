@@ -104,22 +104,12 @@ async function longSessionFixture(options = {}) {
   };
 
   for (let index = 0; index < decisions; index += 1) {
-    // A LEGAL fingerprint: the deterministic test value
-    // `sha256:` + a 64-hex lowercase string, unique per decision. It is a
-    // well-formed sha256-format test value, not a digest of anything.
-    const fingerprint = `sha256:${index.toString(16).padStart(64, '0')}`;
-    const answer = await call('delegate_permission_decide', {
+    const answer = await call('delegate_question_answer', {
       taskId: 'task-long',
-      requestId: `permission-task-long-${index + 1}`,
-      decision: index % 2 === 0 ? 'allow-once' : 'reject',
-      fingerprint,
+      requestId: `question-task-long-d-${index + 1}`,
+      answers: [{ id: 'q1', selected: [index % 2 === 0 ? 'keep-scope' : 'stop'] }],
     }, `dec-${index}`);
-    // Every decision call must succeed against the scripted harness (the census is
-    // only meaningful if the production path really confirmed each decision). The
-    // per-call receipt is published only on the waitAfterDecision form, so the
-    // applied outcome is asserted through the census below, which counts exactly
-    // what the production receipt path recorded.
-    assert.equal(answer.body.ok, true, `decision ${index} must be answered ok`);
+    assert.equal(answer.body.ok, true, `question answer ${index} must be answered ok`);
   }
   for (let index = 0; index < questions; index += 1) {
     await call('delegate_question_answer', {
@@ -148,14 +138,12 @@ test('metrics-budget: a 200-wait 200-decision session still answers delegate_met
   // refused both ZERO — the per-call receipt is published only on the
   // `waitAfterDecision` form, so no per-call receipt is asserted here.
   assert.equal(body.metrics.waits.count, 200);
-  assert.equal(body.metrics.decisions.count, 200);
-  assert.equal(body.metrics.decisions.applied, 200);
-  assert.equal(body.metrics.decisions.unknown, 0);
-  assert.equal(body.metrics.decisions.refused, 0);
-  assert.equal(body.metrics.decisions.allowed, 100);
-  assert.equal(body.metrics.decisions.rejected, 100);
+  assert.equal(body.metrics.questionAnswers.count, 200);
+  assert.equal(body.metrics.questionAnswers.applied, 200);
+  assert.equal(body.metrics.questionAnswers.unknown, 0);
+  assert.equal(body.metrics.questionAnswers.refused, 0);
   assert.equal(body.metrics.tools.delegate_wait, 200);
-  assert.equal(body.metrics.tools.delegate_permission_decide, 200);
+  assert.equal(body.metrics.tools.delegate_question_answer, 200);
 
   // The host facts this process cannot observe are still honest.
   assert.equal(body.metrics.hostObservability.hostTokenUsage, 'not-integrated');
@@ -188,14 +176,13 @@ test('metrics-budget: a 200-wait 200-decision session still answers delegate_met
   assert.equal(recentDecisions.length, 8);
   assert.deepEqual(
     recentDecisions.map((entry) => entry.requestId),
-    Array.from({ length: 8 }, (_, i) => `permission-task-long-${193 + i}`),
-    'the last 8 decisions, newest last, are exactly the tail of the history',
+    Array.from({ length: 8 }, (_, i) => `question-task-long-d-${193 + i}`),
+    'the last 8 question answers, newest last, are exactly the tail of the history',
   );
-  recentDecisions.forEach((entry, index) => {
+  recentDecisions.forEach((entry) => {
     assert.equal(entry.taskId, 'task-long');
-    assert.equal(entry.decision, (192 + index) % 2 === 0 ? 'allow-once' : 'reject',
-      'the newest samples are the tail of the 200-decision loop, alternating as it did');
-    assert.equal(entry.applied, true, 'every kept decision was confirmed applied');
+    assert.equal(entry.decision, QUESTION_ANSWER_KIND);
+    assert.equal(entry.applied, true, 'every kept answer was confirmed applied');
   });
   // The last wait sample is the NEWEST wait: the 200-wait loop ran after the
   // decision loop with per-call task ids task-wait-1..200, so the 8 kept samples
@@ -228,22 +215,14 @@ test('metrics-budget: question answers share the sample axis, so the omitted sta
   assert.equal(body.ok, true);
   assert.ok(Buffer.byteLength(text, 'utf8') <= MAX_TOOL_TEXT_CHARS);
 
-  assert.equal(body.metrics.decisions.count, 3);
-  assert.equal(body.metrics.decisions.applied, 3);
-  assert.equal(body.metrics.questionAnswers.count, 5, 'the question answers are counted on their own axis');
+  assert.equal(body.metrics.questionAnswers.count, 8, 'the question answers are counted on their own axis');
   assert.equal(body.metrics.waits.count, 2);
 
-  // The shared sample holds the newest entries of BOTH kinds, and the omitted
-  // statement covers the full recorded history minus what is shown.
+  // The shared sample holds the newest entries, and the omitted statement covers
+  // the full recorded history minus what is shown.
   const recentDecisions = body.metrics.correlation.recentDecisions;
-  assert.equal(recentDecisions.length, 8, 'the sample holds decisions AND question answers');
+  assert.equal(recentDecisions.length, 8);
   const decisionsInSample = recentDecisions.filter((entry) => entry.decision === QUESTION_ANSWER_KIND).length;
-  assert.equal(decisionsInSample, 5, 'the newest 5 question answers are all in the sample');
-  assert.equal(recentDecisions.filter((entry) => entry.decision !== QUESTION_ANSWER_KIND).length, 3);
-  const omitted = body.metrics.correlation.omitted;
-  assert.equal(omitted.waits, 2 - body.metrics.correlation.recentWaits.length,
-    'wait omissions: recorded waits minus displayed');
-  assert.equal(omitted.decisions, (3 + 5) - 8, 'decision omissions: (decisions + questionAnswers) minus displayed');
-  assert.equal(omitted.waits === 0 && omitted.decisions === 0, true,
-    'a short session shows everything: zero omissions, honestly stated');
+  assert.equal(decisionsInSample, 8);
+  assert.equal(body.metrics.correlation.omitted.decisions, 0);
 });

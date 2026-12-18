@@ -40,6 +40,7 @@ import { SettingsService } from './config/settings.js';
 import { bindAllowsExternalConnections } from './auth/fence.js';
 import { JobEngine } from './jobs/engine.js';
 import { HistoryStore } from './jobs/history.js';
+import { DecisionStore } from './jobs/decision-store.js';
 import { ExecutionControl } from './jobs/execution-control.js';
 import { PlanStore } from './jobs/plan-store.js';
 import { TaskDisplayStore } from './jobs/task-display.js';
@@ -67,11 +68,13 @@ import { RunCoordinator } from './jobs/run-coordinator.js';
 import { resolveCodexActionSeam } from './codex/seam.js';
 import { createClaudeCodeIntegration } from './claude-code/installer.js';
 import { resolveAntigravityActionSeam } from './antigravity/seam.js';
-import { configureDelegatedSession, policyServicesOf } from './runtime/sandbox.js';
-import { PermissionBridge, PERMISSION_DEFAULT_TIMEOUT_MS } from './runtime/permissions.js';
+import {
+  configureDelegatedSession,
+  inspectNativeApprovalCapabilities,
+  policyServicesOf,
+} from './runtime/sandbox.js';
 import { QuestionBridge } from './runtime/questions.js';
-import { redactText, isSecretKey } from './config/redact.js';
-import { approvalFeedbackMessage } from './runtime/agent-runner.js';
+import { redactText } from './config/redact.js';
 import { reportedVersion } from './version.js';
 
 /** Stable Cordis plugin name; also the settings/document namespace. */
@@ -163,6 +166,7 @@ export async function apply(ctx, config = {}) {
   const providerRegistry = createProviderRegistry({ llm: ctx.llm, adapter });
 
   const history = new HistoryStore(dataDir);
+  const decisions = new DecisionStore(dataDir, { logger });
   const plans = new PlanStore(dataDir);
   const taskDisplay = new TaskDisplayStore(dataDir);
   // The task-thread identity map: task id -> the DSH Workspace/Session that task
@@ -224,6 +228,7 @@ export async function apply(ctx, config = {}) {
     runGit,
     ensureWorkspaceAcl: ensureWindowsWorkspaceWriteOwner,
     history,
+    decisions,
     executionControl: new ExecutionControl(dataDir),
     getSandbox: () => ctx.get('sandbox', false),
     plans,
@@ -254,17 +259,9 @@ export async function apply(ctx, config = {}) {
     // and refuses the run when either cannot answer. Read per run, never at
     // activation: a service composed later must still be observed.
     policyServices: () => policyServicesOf(ctx),
-    // The per-call permission bridge factory. It produces a bridge only when this
-    // harness can actually service an approval request: a live `ctx.approval` with
-    // a callable `request()`, which is the seam the native tools ask through. When
-    // that seam is absent the factory returns null, the engine offers no bridge,
-    // and every worker run keeps the original fail-closed `never` stance — this
-    // plugin must never install an `ask` it cannot answer.
-    permissionBridge: createPermissionBridgeFactory({
-      getApprovalService: () => readOptionalApprovalService(ctx),
-      autoApproveFullAccess: () => settings.autoApproveFullAccess,
-      logger,
-    }),
+    // Per-call host permission bridge is retired in TaskBridge 2.0; routine tool risk
+    // is handled natively by DSH Auto Review + `never` approval policy.
+    permissionBridge: null,
     // The ordinary-question bridge factory. It does NOT depend on the approval service:
     // asking a question is not granting anything, so a run keeps its fail-closed `never`
     // approval stance and may still ask. A question is only surfaced when the harness
@@ -397,6 +394,13 @@ export async function apply(ctx, config = {}) {
   deps.adapterSnapshot = () => adapter.snapshot();
   deps.probeModel = (route, options) => probeModel(deps, route, options ?? {});
 
+  const decisionRecovery = await decisions.loadOnStartup().catch((error) => {
+    logger?.warn?.(`dsh-delegate: decision recovery encountered an issue (${diagnostic(error?.message ?? error, 200)})`);
+    return null;
+  });
+  if (decisionRecovery && (decisionRecovery.offlineCount > 0 || decisionRecovery.unknownCount > 0 || decisionRecovery.corruptedCount > 0)) {
+    logger?.info?.(`dsh-delegate: recovered decisions (offline=${decisionRecovery.offlineCount}, unknown=${decisionRecovery.unknownCount}, corrupted=${decisionRecovery.corruptedCount})`);
+  }
   const engine = new JobEngine(deps);
   deps.engine = engine;
   deps.reviewerCapabilities = new RunReviewerCapabilities();
@@ -406,39 +410,38 @@ export async function apply(ctx, config = {}) {
     'runtime', 'primary-runtime', 'runtime.json'), 'utf8')
     .then(text => JSON.parse(text).desktopVersion).catch(() => null);
   let hostPort = null;
-  deps.describeRuntime = () => ({
-    hostPort,
-    desktopVersion: typeof desktopVersion === 'string' && /^\d+\.\d+\.\d+[a-z0-9.-]*$/iu.test(desktopVersion)
-      ? desktopVersion : null,
-    hostTransport: 'authenticated-loopback',
-    hostIntegrations: ['codex', 'antigravity', 'claude-code'],
-    approvalAvailable: readOptionalApprovalService(ctx) !== null,
-    sandboxPolicyAvailable: typeof policyServicesOf(ctx).sandboxPolicy?.resolve === 'function',
-    plugin: name,
-    version: pluginVersion,
-    schemaVersion: SCHEMA_VERSION,
-    // Facts an operator needs to reason about exposure. Never a secret.
-    protocol: ctx.webServer?.protocol ?? 'http:',
-    bind: ctx.webServer?.host ?? null,
-    port: ctx.webServer?.port ?? null,
-    executionPlane: EXECUTION_PREFIX,
-    executionPlaneLocalOnly: ctx.webServer?.host === '127.0.0.1',
-    credentialSeam: credentialsService === null ? 'unavailable' : 'available',
-    presetRegistry: agentPresets === null ? 'unavailable' : 'available',
-    // Whether this harness can group a run into a DSH Workspace and create the
-    // session inside it. Reported so an operator can tell a configuration problem
-    // from a missing native service before dispatching. Read at report time, so a
-    // controller composed after activation is reported as available instead of
-    // being described by the load-time snapshot.
-    workspaceController: deps.workspaces?.current === null ? 'unavailable' : 'available',
-    sessionController: deps.sessionController?.current === null ? 'unavailable' : 'available',
-    // The conversation rule, not a stored setting: a new submission starts a new DSH
-    // conversation, and a follow-up continues only the task named by
-    // `continueFromTaskId`. Reported so an operator can see that there is no longer
-    // a directory-level mode to configure.
-    conversation: 'per-task',
-    conversationContinuation: 'continueFromTaskId',
-  });
+  deps.describeRuntime = () => {
+    const nativeApproval = inspectNativeApprovalCapabilities(ctx);
+    return {
+      hostPort,
+      desktopVersion: typeof desktopVersion === 'string' && /^\d+\.\d+\.\d+[a-z0-9.-]*$/iu.test(desktopVersion)
+        ? desktopVersion : null,
+      hostTransport: 'authenticated-loopback',
+      hostIntegrations: ['codex', 'antigravity', 'claude-code'],
+      capabilityVersion: '2.0',
+      approvalPath: 'dsh-native-auto-review',
+      approvalAvailable: nativeApproval.approvalAvailable,
+      sandboxPolicyAvailable: nativeApproval.sandboxPolicyAvailable,
+      permissionPresetsAvailable: nativeApproval.permissionPresetsAvailable,
+      autoPresetAvailable: nativeApproval.autoPresetAvailable,
+      autoReviewStatus: nativeApproval.autoStatus,
+      userQuestionsAvailable: nativeApproval.userQuestionsAvailable,
+      plugin: name,
+      version: pluginVersion,
+      schemaVersion: SCHEMA_VERSION,
+      protocol: ctx.webServer?.protocol ?? 'http:',
+      bind: ctx.webServer?.host ?? null,
+      port: ctx.webServer?.port ?? null,
+      executionPlane: EXECUTION_PREFIX,
+      executionPlaneLocalOnly: ctx.webServer?.host === '127.0.0.1',
+      credentialSeam: credentialsService === null ? 'unavailable' : 'available',
+      presetRegistry: agentPresets === null ? 'unavailable' : 'available',
+      workspaceController: deps.workspaces?.current === null ? 'unavailable' : 'available',
+      sessionController: deps.sessionController?.current === null ? 'unavailable' : 'available',
+      conversation: 'per-task',
+      conversationContinuation: 'continueFromTaskId',
+    };
+  };
 
   // ---- user plane: authenticated DSH settings and task controls --------------
   const userRoutes = wrapUserPlaneRoutes(deps);
@@ -497,6 +500,7 @@ export async function apply(ctx, config = {}) {
     // History is flushed before the store is closed so a task that finished during
     // teardown is still durable. The session map is flushed on the same terms.
     await history.dispose();
+    decisions.dispose();
     await plans.dispose();
     await sessionStore.dispose();
     providerRegistry.dispose();
@@ -513,6 +517,7 @@ export async function apply(ctx, config = {}) {
     engine,
     locks,
     history,
+    decisions,
     plans,
     sessionStore,
     providerRegistry,
@@ -614,83 +619,6 @@ export async function apply(ctx, config = {}) {
  */
 
 /**
- * Read the native approval service without turning absence into a throw.
- *
- * The bridge is offered only when this service exists AND exposes `request()`,
- * because that call is the seam a native tool uses to ask. A service that is
- * present but cannot be asked through (a half-composed or replaced approval
- * runtime) is treated as absent, so the run keeps the deterministic `never`
- * stance instead of installing an `ask` nobody services.
- * @param {object} ctx - plugin context.
- * @returns {object | null} the approval service, or null.
- */
-function readOptionalApprovalService(ctx) {
-  if (ctx === null || ctx === undefined || typeof ctx.get !== 'function') return null;
-  let service;
-  try {
-    service = ctx.get('approval', false) ?? null;
-  } catch {
-    return null;
-  }
-  if (service === null || typeof service !== 'object' || typeof service.request !== 'function') return null;
-  return service;
-}
-
-/**
- * Build the per-run permission bridge factory the job engine calls.
- *
- * The factory returns a bridge ONLY when the deployment can service the request it
- * would surface: the native approval seam must be composed and askable. It returns
- * `null` otherwise, which the engine treats as "this run is not bridged" — the
- * stance stays `never` and nothing about the run changes.
- *
- * The bridge it returns carries:
- *
- *  * the task and connection identity the commander's decision is checked against;
- *  * the deployment's own redaction (`redactText`), so no argument value or asker
- *    claim can publish a credential;
- *  * a per-request deadline of {@link PERMISSION_DEFAULT_TIMEOUT_MS} — a fixed,
- *    documented bound, never an infinite wait;
- *  * the observers the ENGINE owns (it records the phase and accounts the wait),
- *    supplied by the engine's own call so this factory holds no task state.
- * @param {object} options - `getApprovalService` (live accessor), `logger`.
- * @returns {(request: object) => object | null} factory.
- */
-function createPermissionBridgeFactory(options) {
-  return function permissionBridge(request) {
-    const approval = typeof options?.getApprovalService === 'function' ? options.getApprovalService() : null;
-    if (approval === null) return null;
-    try {
-      return new PermissionBridge({
-        taskId: request?.taskId,
-        connectionId: request?.connectionId,
-        workspacePath: request?.workspacePath ?? null,
-        standingSandboxMode: request?.standingSandboxMode,
-        snapshotInputs: request?.snapshotInputs,
-        autoApproveFullAccess: options?.autoApproveFullAccess,
-        timeoutMs: PERMISSION_DEFAULT_TIMEOUT_MS,
-        // BOTH halves of redaction: the scalar patterns AND the key-aware predicate.
-        // The second one is what stops `{"apiKey":"…"}` being published verbatim,
-        // because that secret carries no credential-shaped TEXT at all.
-        redact: (text) => redactText(text),
-        isSecretKey,
-        // The REAL native message factory. Without it the bridge would fall back to a
-        // locally built object, and the note reaching the worker would be a look-alike
-        // rather than a message the native inbox normalised.
-        createUserMessage: approvalFeedbackMessage,
-        onPending: request?.onPending,
-        onSettled: request?.onSettled,
-        onBlocked: request?.onBlocked,
-        logger: options?.logger ?? null,
-      });
-    } catch (error) {
-      options?.logger?.warn?.('dsh-delegate: the permission bridge could not be constructed', String(error?.code ?? ''));
-      return null;
-    }
-  };
-}
-
-/**
  * Whether this harness composes the native user-questions seam.
  *
  * Read live, per run, through the non-strict accessor: DSH may compose
@@ -727,6 +655,7 @@ function createQuestionBridgeFactory(options) {
       return new QuestionBridge({
         taskId: request?.taskId,
         connectionId: request?.connectionId,
+        onBeforePending: request?.onBeforePending,
         onPending: request?.onPending,
         onSettled: request?.onSettled,
         logger: options?.logger ?? null,

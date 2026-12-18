@@ -15,7 +15,7 @@ import { JobEngine, JOB_CODES, TASK_STATES } from '../src/jobs/engine.js';
 import { PlanStore } from '../src/jobs/plan-store.js';
 import { RunCoordinator } from '../src/jobs/run-coordinator.js';
 import { ExecutionControl, executionIdentity } from '../src/jobs/execution-control.js';
-import { captureBaselineConfigSnapshot } from '../src/runtime/permission-policy.js';
+import { captureBaselineConfigSnapshot } from '../src/runtime/verification-policy.js';
 import { normalizeVerificationPlan } from '../src/runtime/verification.js';
 import { captureContentSnapshot } from '../src/workspace/audit.js';
 import { PLACEMENT_CODES } from '../src/workspace/placement/index.js';

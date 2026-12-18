@@ -133,6 +133,11 @@ export interface DelegateSubmitRequest {
     [field: string]: unknown;
   };
   agentTeams?: boolean;
+  taskScope?: {
+    revision: number;
+    writeRoots?: string[];
+    protectedPaths?: string[];
+  };
 }
 
 export interface DelegatePlanNode {
@@ -896,6 +901,11 @@ export interface DelegateObservation {
   questionAnswerable?: boolean;
   /** Present only on a `question` answer: always `false`, restated where it matters. */
   grantsAccess?: false;
+  /** Durable host decision metadata attached when an open decision is blocking or waiting. */
+  decisionRequired?: boolean;
+  decisionId?: string;
+  decisionRevision?: number;
+  answerable?: boolean;
   /**
    * Present only when `reason` is `attention` AND the reminder is about repeated
    * failures rather than silence. `null`/absent for an ordinary silence report, which

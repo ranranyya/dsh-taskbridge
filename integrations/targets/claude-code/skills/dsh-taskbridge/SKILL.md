@@ -25,9 +25,10 @@ patchDigest until nextPage is null. Missing or withheld evidence requires indepe
    Read the actual placement. Shared writes directly to SOURCE under an exclusive lease.
 3. Wait on a single delegate_wait chain. On wait-limit silently renew the same ID.
    A background call is still active. Do not poll result, logs or start parallel waiters.
-   If disconnected, restore the same ID. On permission or question read the exact pending
-   operation, use delegate_permission_decide or delegate_question_answer for that event,
-   and resume. Escalate when authority is missing. Cancel only on explicit instruction.
+   If disconnected, restore the same ID. Routine tool risk is handled natively by DSH Auto Review;
+   on `question` answer in-scope clarifications with `delegate_question_answer`, and use
+   `delegate_decision` for offline decisions or stopping a round before expanding scope. Escalate
+   when authority is missing. Cancel only on explicit instruction.
 4. At delivery call delegate_result with includeDiff: true. Inspect the sealed Store diff,
    check outputs and actual changes against the original criteria. Never read a reused slot.
    Record concrete blockers with delegate_review changes-requested, consolidate rework via

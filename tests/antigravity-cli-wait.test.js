@@ -334,7 +334,7 @@ test('startup preserves a split MCP and wait installation until explicit repair'
   }
 });
 
-test('buildWorkerPrompt omits Windows-ineffective pytest --basetemp advice and guides single-call sandbox escalation', () => {
+test('buildWorkerPrompt omits Windows-ineffective pytest --basetemp advice and enforces native sandbox never stance', () => {
   const prompt = buildWorkerPrompt({
     taskId: 't-tmp',
     prompt: 'Fix tests',
@@ -342,8 +342,8 @@ test('buildWorkerPrompt omits Windows-ineffective pytest --basetemp advice and g
     isolation: 'shared',
   });
   assert.doesNotMatch(prompt, /pytest --basetemp=\.pytest_tmp/u);
-  assert.match(prompt, /confirmed restriction/u);
-  assert.match(prompt, /single-call escalation/u);
+  assert.match(prompt, /never/u);
+  assert.match(prompt, /workspace-write sandbox/u);
 });
 
 test('delegate_result preserves worker final delivery summary and reported blockers under truncation', async () => {

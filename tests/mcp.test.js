@@ -92,8 +92,8 @@ function fixture(options = {}) {
  */
 const EXPECTED_TOOLS = [
   'delegate_cancel',
+  'delegate_decision',
   'delegate_metrics',
-  'delegate_permission_decide',
   'delegate_plan',
   'delegate_preflight',
   // Answers an ordinary question a worker asked. It is not an approval and grants
@@ -119,28 +119,22 @@ test('the MCP surface exposes exactly eleven bounded tools and no control-plane 
       assert.equal(tool.name.includes(forbidden), false, `${tool.name} must not name a control-plane action`);
     }
   }
-  // The one tool whose job is to answer a question must be readable as exactly
-  // that: it decides a PENDING PER-CALL request, and its schema accepts nothing
-  // that could widen anything (no mode, no policy, no isolation, no grant). The one
-  // addition is the optional `waitAfterDecision` control flag: it tells THIS server to
-  // keep following the task, is stripped before the plane, and cannot widen an allow.
-  const decide = TOOLS.find((tool) => tool.name === 'delegate_permission_decide');
-  assert.ok(decide !== undefined);
-  assert.deepEqual(
-    Object.keys(decide.inputSchema.properties).sort(),
-    ['decision', 'fingerprint', 'reason', 'requestId', 'scope', 'taskId', 'waitAfterDecision'],
-  );
-  assert.equal(decide.inputSchema.properties.waitAfterDecision.type, 'boolean');
-  assert.deepEqual(decide.inputSchema.properties.decision.enum, ['allow-once', 'reject']);
-  assert.deepEqual(decide.inputSchema.required, ['taskId', 'requestId', 'decision']);
-  assert.equal(decide.inputSchema.additionalProperties, false);
+  // `delegate_decision` handles low-frequency offline decision discovery & settlement
+  // without executing commands, modifying grants, or approving tool calls.
+  const decisionTool = TOOLS.find((tool) => tool.name === 'delegate_decision');
+  assert.ok(decisionTool !== undefined);
+  assert.deepEqual(decisionTool.inputSchema.properties.action.enum, ['list', 'get', 'resolve']);
+  assert.deepEqual(decisionTool.inputSchema.required, ['action']);
+  assert.equal(decisionTool.inputSchema.additionalProperties, false);
+  // The retired per-call permission tool is no longer in the advertised catalog.
+  assert.equal(TOOLS.find((tool) => tool.name === 'delegate_permission_decide'), undefined);
   // The QUESTION answer's schema is equally closed, and it deliberately has no field
   // that could grant anything: no decision verb, no sandbox mode, no grant, no policy.
   const answer = TOOLS.find((tool) => tool.name === 'delegate_question_answer');
   assert.ok(answer !== undefined);
   assert.deepEqual(
     Object.keys(answer.inputSchema.properties).sort(),
-    ['answers', 'requestId', 'taskId', 'waitAfterAnswer'],
+    ['answers', 'decisionId', 'idempotencyKey', 'requestId', 'revision', 'taskId', 'waitAfterAnswer'],
   );
   assert.equal(answer.inputSchema.properties.waitAfterAnswer.type, 'boolean');
   assert.deepEqual(answer.inputSchema.required, ['taskId', 'requestId', 'answers']);
@@ -202,8 +196,8 @@ test('every tool carries accurate MCP annotations, and the long wait is not anno
   assert.equal(byName.get('delegate_submit').idempotentHint, false, 'submitting twice creates two tasks');
   assert.equal(byName.get('delegate_cancel').readOnlyHint, false);
   assert.equal(byName.get('delegate_cancel').destructiveHint, true);
-  assert.equal(byName.get('delegate_permission_decide').readOnlyHint, false);
-  assert.equal(byName.get('delegate_permission_decide').idempotentHint, false, 'a decision is single-use');
+  assert.equal(byName.get('delegate_decision').readOnlyHint, false);
+  assert.equal(byName.get('delegate_decision').destructiveHint, false);
   // Answering a question settles one paused call and is single-use, and it is NOT
   // destructive: nothing is stopped, and no grant is revoked or created.
   assert.equal(byName.get('delegate_question_answer').readOnlyHint, false);
@@ -221,8 +215,8 @@ test('every tool carries accurate MCP annotations, and the long wait is not anno
       ['delegate_result', true],
       ['delegate_wait', false],
       ['delegate_cancel', false],
-      ['delegate_permission_decide', false],
       ['delegate_question_answer', false],
+      ['delegate_decision', false],
       ['delegate_review', false],
       ['delegate_plan', false],
       ['delegate_preflight', true],
@@ -251,11 +245,9 @@ test('each tool reaches exactly its own execution-plane route', async () => {
       { workspacePath: 'C:\\w', prompt: 'go' }],
     ['delegate_result', { taskId: 't1' }, 'result', { taskId: 't1' }],
     ['delegate_cancel', { taskId: 't1' }, 'cancel', { taskId: 't1' }],
-    ['delegate_permission_decide', { taskId: 't1', requestId: 'permission-t1-1', decision: 'allow-once' }, 'permission',
-      { taskId: 't1', requestId: 'permission-t1-1', decision: 'allow-once' }],
-    ['delegate_permission_decide', { taskId: 't1', requestId: 'permission-t1-1', decision: 'reject', reason: 'no',
-      fingerprint: 'sha256:abc' }, 'permission',
-    { taskId: 't1', requestId: 'permission-t1-1', decision: 'reject', reason: 'no', fingerprint: 'sha256:abc' }],
+    ['delegate_decision', { action: 'list' }, 'decision', { action: 'list' }],
+    ['delegate_decision', { action: 'resolve', taskId: 't1', decisionId: 'dec-1', revision: 1, resolution: 'record_decision', note: 'handled' }, 'decision',
+      { action: 'resolve', taskId: 't1', decisionId: 'dec-1', revision: 1, resolution: 'record_decision', note: 'handled' }],
     ['delegate_review', { taskId: 't1', decision: 'accepted', note: 'reviewed' }, 'review',
       { taskId: 't1', decision: 'accepted', note: 'reviewed' }],
     ['delegate_plan', { action: 'list' }, 'plan', { action: 'list' }],

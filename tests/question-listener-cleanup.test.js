@@ -15,7 +15,6 @@ import assert from 'node:assert/strict';
 import { Context } from '@deepseek-ai/cordis';
 
 import { QuestionBridge } from '../src/runtime/questions.js';
-import { PermissionBridge } from '../src/runtime/permissions.js';
 import { RUN_CODES, runAgent } from '../src/runtime/agent-runner.js';
 import { fakeAgentPresets, fakeAgents, fakeSessionController, fakeWorkspaceController, nativePolicyServices } from './helpers/fakes.js';
 
@@ -57,10 +56,13 @@ async function runnerDeps() {
     if (agent === undefined || agent === null) return found;
     if (contexts.has(agent)) return found;
     created += 1;
-    // The two things the question bridge needs and the fake registry does not provide: a
-    // stable Session `id`, and a readable `eventAt` log holding the live question call.
-    const log = questionSession(`call-${created}`);
-    agent.session = { ...agent.session, id: log.id, seq: log.seq, eventAt: log.eventAt };
+    // The two things the question bridge needs: a stable Session `id` matching the header,
+    // and a live `ask_user_question` tool call appended to the REAL Session log so native
+    // policy projections (`sandbox/mode`, `approval/policy`) keep reading back accurately.
+    const callId = `call-${created}`;
+    agent.session.id = agent.session.header?.id ?? `session-${callId}`;
+    agent.session.append('turn/start', { turn: 1 });
+    agent.session.append('tool/call', { callId, name: 'ask_user_question', arguments: '{}', turn: 1, step: 1 });
     contexts.set(agent, agent.ctx);
     return found;
   };
@@ -101,16 +103,14 @@ function questionListeners(ctx) {
  */
 async function runWithQuestionBridge(deps, options = {}) {
   const bridge = new QuestionBridge({ taskId: `task-${Math.random().toString(16).slice(2)}` });
-  const permissionBridge = new PermissionBridge({ taskId: 'task-permission' });
   return await runAgent(deps, {
     prompt: options.prompt ?? 'do the delegated thing',
     cwd: CWD,
     selection: SELECTION,
     timeoutMs: 5_000,
     delegated: true,
-    permissionBridge,
     questionBridge: bridge,
-  }).then((result) => ({ result, bridge, permissionBridge }));
+  }).then((result) => ({ result, bridge }));
 }
 
 test('a COMPLETED run removes its question answerer, so the conversation gets its own back', async () => {
@@ -210,7 +210,6 @@ test('a context that cannot register a listener is a REFUSAL, not a silent empty
     selection: SELECTION,
     timeoutMs: 5_000,
     delegated: true,
-    permissionBridge: new PermissionBridge({ taskId: 'task-permission-noctx' }),
     questionBridge: new QuestionBridge({ taskId: 'task-no-ctx' }),
   }).catch((error) => error);
   assert.ok(failure instanceof Error, 'the run was refused');

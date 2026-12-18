@@ -60,7 +60,9 @@ import { resolveRoute } from '../model/routing.js';
 import { PROVIDER_SET_CODES, managedProvidersOf } from '../model/providers.js';
 import { RUN_OUTCOMES, RunError, SessionPlacementRefusal, diagnostic, runAgent } from '../runtime/agent-runner.js';
 import { inspectWorkspaceNativeActivity } from '../runtime/native-resume-guard.js';
-import { PermissionBridge, PermissionError, PERMISSION_CODES } from '../runtime/permissions.js';
+// Legacy per-call permission approval is retired in TaskBridge 2.0; native DSH Auto Review
+// handles routine tool risk without host wakeups.
+const PERMISSION_CHANNEL_RETIRED = 'PERMISSION_CHANNEL_RETIRED';
 import { QuestionBridge, QuestionError, QUESTION_CODES } from '../runtime/questions.js';
 import { rememberSession, SESSION_CODES } from '../runtime/session-placement.js';
 import {
@@ -94,11 +96,23 @@ import {
 import { TASK_DESCRIPTION_FIELDS, canonicalTaskDescription } from './task-descriptions.js';
 import { executionIdentity, managedLeaseOwner, VERIFIED_OWNER, REQUEST_RETENTION_MS, validExecutionId } from './execution-control.js';
 import { deferProviderProbe, isProviderBlocked } from '../runtime/provider-failure.js';
-import { captureBaselineConfigSnapshot } from '../runtime/permission-policy.js';
+import { captureBaselineConfigSnapshot } from '../runtime/verification-policy.js';
 import {
   canVerifyOnHost, executeHostVerificationPlan, executeVerificationPlan, normalizeVerificationPlan,
   validateVerificationPlanPolicy, verificationEnvironmentFor,
 } from '../runtime/verification.js';
+import {
+  DecisionStore,
+  DecisionStoreError,
+  DECISION_CODES,
+  DECISION_STATUSES,
+} from './decision-store.js';
+import {
+  normalizeTaskScope,
+  evaluateTaskScope,
+  TaskScopeError,
+  TASK_SCOPE_CODES,
+} from '../workspace/task-scope.js';
 
 /** Task lifecycle states. `awaiting-host-review` is terminal for this plugin. */
 /** Server-internal marker proving a task was submitted by RunCoordinator, not an external caller. */
@@ -191,6 +205,9 @@ export const JOB_CODES = Object.freeze({
   boundaryViolation: PLACEMENT_CODES.boundaryViolation,
   isolationRequiresFullAccess: PLACEMENT_CODES.isolationRequiresFullAccess,
   slotUnavailable: PLACEMENT_CODES.slotUnavailable,
+  decisionBlocking: 'JOB_DECISION_BLOCKING',
+  taskScopeInvalid: TASK_SCOPE_CODES.invalid,
+  taskScopeViolation: TASK_SCOPE_CODES.violation,
 });
 
 /**
@@ -419,6 +436,11 @@ export class JobEngine {
     // The history store projects durable task evidence and marks interrupted
     // records on startup.
     this.history = deps?.history ?? null;
+    this.decisions = deps?.decisions ?? (
+      typeof deps?.dataDir === 'string' && deps.dataDir.trim() !== ''
+        ? new DecisionStore(deps.dataDir, { now: () => this.clock(), logger: deps?.logger })
+        : null
+    );
     this.executionControl = deps?.executionControl ?? null;
     this.submissions = new Map();
     this.pausedRuns = new Map();
@@ -923,6 +945,15 @@ export class JobEngine {
         unit: goal.refusal.unit,
       });
     }
+    let taskScope = null;
+    try {
+      taskScope = normalizeTaskScope(request?.taskScope);
+    } catch (error) {
+      if (error instanceof TaskScopeError) {
+        throw new JobError(JOB_CODES.taskScopeInvalid, error.message, error.details);
+      }
+      throw error;
+    }
 
     const owner = request?.[VERIFIED_OWNER] ?? 'local-mcp';
     if (request?.runId !== undefined) await this.assertRunActive(owner, request.runId);
@@ -953,6 +984,8 @@ export class JobEngine {
     task.planNodeId = planNodeId === '' ? null : planNodeId;
     task.parentNodeId = parentNodeId === '' ? null : parentNodeId;
     task.goalDescription = goal.value;
+    task.taskScope = taskScope;
+    task.scopeEvaluation = null;
     this.tasks.set(task.taskId, task);
     this.prune();
 
@@ -1016,6 +1049,8 @@ export class JobEngine {
       planNodeId: null,
       parentNodeId: null,
       goalDescription: null,
+      taskScope: null,
+      scopeEvaluation: null,
       connectionId: null,
       sourcePath: null,
       executionPath: null,
@@ -3157,6 +3192,27 @@ export class JobEngine {
       bridge = factory({
         taskId: task.taskId,
         connectionId: task.connectionId,
+        onBeforePending: async (view) => {
+          if (this.decisions === null) return null;
+          const saved = await this.decisions.registerLiveDecision({
+            taskId: task.taskId,
+            connectionId: task.connectionId ?? 'local-mcp',
+            runId: task.runId ?? null,
+            nodeId: task.planNodeId ?? null,
+            requestId: view.requestId,
+            sessionId: view.sessionId ?? null,
+            callId: view.callId ?? null,
+            repoId: task.placement?.repoId ?? null,
+            scopeRevision: task.taskScope?.revision ?? null,
+            questions: view.questions,
+            liveDeadlineAt: view.deadlineAt ?? null,
+          });
+          return {
+            decisionId: saved.decisionId,
+            revision: saved.revision,
+            category: saved.category,
+          };
+        },
         onPending: (view) => this.onQuestionPending(task, view),
         onSettled: (entry) => this.onQuestionSettled(task, entry),
       });
@@ -3191,6 +3247,8 @@ export class JobEngine {
 
   /**
    * Record one settled question set and account for the time spent waiting.
+   * When a live question expires, it transitions to `pending_offline` and stops
+   * the active round so execution slots are released without losing the decision.
    * @param {object} task - the task the question belonged to.
    * @param {object} entry - the bridge's bounded settled view.
    * @returns {void}
@@ -3206,6 +3264,31 @@ export class JobEngine {
     if (entry !== null && entry !== undefined) {
       task.question.evidence.push(entry);
       if (task.question.evidence.length > 8) task.question.evidence.shift();
+    }
+    if (this.decisions !== null && entry && entry.state !== 'answered') {
+      const explicitCancel = entry.state === 'cancelled'
+        && (task.cancelRequested === true || task.cancelledBy === 'user' || task.cancelledBy === 'delegation-disabled');
+      const targetStatus = explicitCancel ? DECISION_STATUSES.cancelled : DECISION_STATUSES.pendingOffline;
+      const reason = entry.state === 'expired'
+        ? 'live-timeout'
+        : (entry.reason ?? entry.state);
+      const transitionPromise = this.decisions.transitionLiveDecision({
+        taskId: task.taskId,
+        decisionId: entry.decisionId ?? undefined,
+        requestId: entry.requestId ?? undefined,
+        targetStatus,
+        reason,
+        resolvedBy: task.cancelledBy ?? 'system',
+      }).catch((err) => {
+        this.deps?.logger?.warn?.('dsh-delegate: failed to transition decision state', err?.code ?? '');
+      });
+      if (!Array.isArray(task.pendingDecisionOps)) task.pendingDecisionOps = [];
+      task.pendingDecisionOps.push(transitionPromise);
+      if (entry.state === 'expired' && !TERMINAL.has(task.state)) {
+        // Timeout preserves the question offline, stops the old round, and releases
+        // the active worker slot instead of continuing or auto-approving.
+        this.abortTask(task, 'question-timeout');
+      }
     }
     // Back to execution, never to a new state: an answered question and an abandoned one
     // both leave the task `running` until the run itself reaches an outcome.
@@ -3370,54 +3453,12 @@ export class JobEngine {
    * @returns {object} bounded result: `{ task, permission, hostAcceptance: null }`.
    * @throws {JobError} on any refusal.
    */
-  decidePermission(request) {
-    const connectionId = typeof request?.connectionId === 'string' ? request.connectionId : null;
-    if (connectionId === null) {
-      // No verified identity means no ownership proof, which is the same answer an
-      // unknown task gets — never a discovery oracle.
-      throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', {});
-    }
-    const taskId = typeof request?.taskId === 'string' ? request.taskId.trim() : '';
-    if (taskId === '') {
-      throw new JobError(PERMISSION_CODES.invalid, 'taskId is required', { field: 'taskId' });
-    }
-    const task = this.tasks.get(taskId);
-    if (task === undefined || task.connectionId !== connectionId) {
-      throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', { taskId });
-    }
-    if (TERMINAL.has(task.state)) {
-      throw new JobError(PERMISSION_CODES.notPending, 'this task has already ended; its pending request is history only', {
-        taskId,
-        state: task.state,
-      });
-    }
-    // The authorization is re-checked at the decision, not only at submission: an
-    // operator who closed the switch between the ask
-    // and the decision must not have a live decision applied afterwards.
-    if (this.posture().authorized !== true) {
-      throw new JobError(JOB_CODES.notAuthorized, 'delegation is no longer authorized, so no decision may be applied', {});
-    }
-    this.assertLive(task, 'permission-decide');
-    const bridge = task.permission.bridge;
-    if (bridge === null || bridge === undefined || typeof bridge.decide !== 'function') {
-      throw new JobError(PERMISSION_CODES.notFound, 'this task has no pending permission request', { taskId });
-    }
-    let settled;
-    try {
-      settled = bridge.decide({
-        requestId: request?.requestId,
-        decision: request?.decision,
-        reason: request?.reason,
-        ...(request?.fingerprint === undefined ? {} : { fingerprint: request.fingerprint }),
-        ...(request?.scope === undefined ? {} : { scope: request.scope }),
-      });
-    } catch (error) {
-      if (error instanceof PermissionError) {
-        throw new JobError(error.code, error.message, error.details);
-      }
-      throw error;
-    }
-    return { task: this.view(task), permission: settled, hostAcceptance: null };
+  decidePermission(_request) {
+    throw new JobError(
+      PERMISSION_CHANNEL_RETIRED,
+      'per-call host permission approval has been retired in TaskBridge 2.0; routine tool risk is handled natively by DSH Auto Review, and host decisions use delegate_question_answer or delegate_decision',
+      { retired: true, grantsAccess: false },
+    );
   }
 
   /**
@@ -3450,6 +3491,9 @@ export class JobEngine {
     if (task === undefined || task.connectionId !== connectionId) {
       throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', { taskId });
     }
+    if (this.decisions !== null) {
+      return this.decideQuestionDurable(task, request);
+    }
     if (TERMINAL.has(task.state)) {
       throw new JobError(QUESTION_CODES.questionSettled,
         'this task has already ended; its pending question is history only', { taskId, state: task.state });
@@ -3474,8 +3518,282 @@ export class JobEngine {
     return {
       task: this.view(task),
       question: task.question.pending === null ? this.questionView(task) : redactDeep(task.question.pending),
-      answer: receipt,
+      answer: { ...receipt, applied: true },
       // Explicit: answering a question is never an approval of anything.
+      hostAcceptance: null,
+    };
+  }
+
+  async decideQuestionDurable(task, request) {
+    const connectionId = request.connectionId;
+    const taskId = task.taskId;
+    const requestId = typeof request?.requestId === 'string' ? request.requestId.trim() : '';
+    const decisionId = typeof request?.decisionId === 'string' ? request.decisionId.trim() : '';
+    const expectedRevision = request?.revision ?? request?.expectedRevision;
+    const idempotencyKey = typeof request?.idempotencyKey === 'string' ? request.idempotencyKey.trim() : undefined;
+
+    if (TERMINAL.has(task.state)) {
+      // Allow idempotent replay even if task has already ended after a previously applied answer.
+      if (idempotencyKey) {
+        try {
+          const check = await this.decisions.beginLiveAnswer({
+            taskId,
+            connectionId,
+            decisionId: decisionId || undefined,
+            requestId: requestId || undefined,
+            expectedRevision,
+            idempotencyKey,
+            answers: request?.answers,
+          });
+          if (check.idempotent === true) {
+            return {
+              task: this.view(task),
+              question: this.questionView(task),
+              decision: check.record,
+              answer: {
+                requestId: check.record.requestId,
+                decisionId: check.record.decisionId,
+                revision: check.record.revision,
+                taskId,
+                callId: check.record.callId,
+                applied: check.record.receipt?.nativeEvidence?.applied === true,
+                idempotent: true,
+              },
+              hostAcceptance: null,
+            };
+          }
+        } catch (err) {
+          if (err instanceof DecisionStoreError && (err.code === DECISION_CODES.offlineOnly || err.code === DECISION_CODES.stateUnknown)) {
+            throw new JobError(err.code, err.message, err.details);
+          }
+        }
+      }
+      throw new JobError(QUESTION_CODES.questionSettled,
+        'this task has already ended; its pending question is history only', { taskId, state: task.state });
+    }
+    if (this.posture().authorized !== true) {
+      throw new JobError(JOB_CODES.notAuthorized, 'delegation is no longer authorized, so no answer may be applied', {});
+    }
+    this.assertLive(task, 'question-decide');
+
+    const answerSummary = Array.isArray(request?.answers)
+      ? request.answers.map((a) => [a?.id, ...(Array.isArray(a?.selected) ? a.selected : []), a?.custom].filter(Boolean).join(':')).join('; ')
+      : '';
+
+    let locked = null;
+    try {
+      locked = await this.decisions.beginLiveAnswer({
+        taskId,
+        connectionId,
+        decisionId: decisionId || undefined,
+        requestId: requestId || undefined,
+        expectedRevision,
+        idempotencyKey,
+        answers: request?.answers,
+        answerSummary,
+      });
+    } catch (error) {
+      if (error instanceof DecisionStoreError) {
+        if (error.code === DECISION_CODES.notFound) {
+          // Fall back to direct bridge check if no persisted decision exists (legacy in-flight case).
+          locked = null;
+        } else {
+          throw new JobError(error.code, error.message, error.details);
+        }
+      } else {
+        throw error;
+      }
+    }
+
+    if (locked?.idempotent === true) {
+      return {
+        task: this.view(task),
+        question: task.question.pending === null ? this.questionView(task) : redactDeep(task.question.pending),
+        decision: locked.record,
+        answer: {
+          requestId: locked.record.requestId,
+          decisionId: locked.record.decisionId,
+          revision: locked.record.revision,
+          taskId,
+          callId: locked.record.callId,
+          applied: locked.record.receipt?.nativeEvidence?.applied === true,
+          idempotent: true,
+        },
+        hostAcceptance: null,
+      };
+    }
+
+    const bridge = task.question?.bridge ?? null;
+    if (bridge === null || bridge === undefined || typeof bridge.decide !== 'function') {
+      if (locked?.record) {
+        await this.decisions.commitLiveAnswer({
+          taskId,
+          decisionId: locked.record.decisionId,
+          outcome: 'offline',
+          reason: 'question-bridge-unavailable',
+        }).catch(() => {});
+      }
+      throw new JobError(QUESTION_CODES.notPending, 'this task has no pending question', { taskId });
+    }
+
+    let receipt;
+    try {
+      receipt = bridge.decide({
+        requestId: requestId || locked?.record?.requestId,
+        answers: request?.answers,
+      });
+    } catch (error) {
+      if (locked?.record) {
+        const outcome = error instanceof QuestionError && error.code === QUESTION_CODES.answerInvalid
+          ? 'reopen_pending_live'
+          : (error instanceof QuestionError && (error.code === QUESTION_CODES.callGone || error.code === QUESTION_CODES.expired)
+            ? 'offline'
+            : 'unknown');
+        await this.decisions.commitLiveAnswer({
+          taskId,
+          decisionId: locked.record.decisionId,
+          outcome,
+          reason: error?.code ?? 'bridge-error',
+        }).catch(() => {});
+      }
+      if (error instanceof QuestionError) {
+        throw new JobError(error.code, error.message, error.details);
+      }
+      throw error;
+    }
+
+    let committed = locked?.record ?? null;
+    if (locked?.record) {
+      committed = await this.decisions.commitLiveAnswer({
+        taskId,
+        decisionId: locked.record.decisionId,
+        outcome: 'applied',
+        callId: receipt.callId,
+        nativeEvidence: { applied: true, answeredAt: receipt.answeredAt },
+      });
+    }
+    return {
+      task: this.view(task),
+      question: task.question.pending === null ? this.questionView(task) : redactDeep(task.question.pending),
+      ...(committed ? { decision: committed } : {}),
+      answer: {
+        ...receipt,
+        ...(committed ? { decisionId: committed.decisionId, revision: committed.revision } : {}),
+        applied: true,
+      },
+      hostAcceptance: null,
+    };
+  }
+
+  /**
+   * List open (or all) durable host decisions visible to one authenticated connection.
+   */
+  listDecisions(connectionId, options = {}) {
+    if (typeof connectionId !== 'string' || connectionId.trim() === '') return [];
+    if (this.decisions === null) return [];
+    return this.decisions.listForConnection(connectionId, options);
+  }
+
+  /**
+   * Count open durable host decisions for one authenticated connection.
+   */
+  openDecisionCount(connectionId) {
+    if (typeof connectionId !== 'string' || connectionId.trim() === '') return 0;
+    if (this.decisions === null) return 0;
+    return this.decisions.countOpenForConnection(connectionId);
+  }
+
+  /**
+   * Read full decision details for one task owned by `connectionId`.
+   */
+  getDecision(connectionId, taskId, options = {}) {
+    if (typeof connectionId !== 'string' || connectionId.trim() === '') {
+      throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', {});
+    }
+    const cleanTaskId = typeof taskId === 'string' ? taskId.trim() : '';
+    if (cleanTaskId === '') {
+      throw new JobError(DECISION_CODES.invalid, 'taskId is required', { field: 'taskId' });
+    }
+    if (this.decisions === null) {
+      throw new JobError(DECISION_CODES.notFound, 'decision store is unavailable', { taskId: cleanTaskId });
+    }
+    try {
+      const result = this.decisions.getForTask(connectionId, cleanTaskId, options);
+      if (result === null) {
+        throw new JobError(JOB_CODES.taskNotFound, 'no such task or decision for this connection', { taskId: cleanTaskId });
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof DecisionStoreError) {
+        throw new JobError(error.code, error.message, error.details);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Resolve an offline decision, or stop an active round before redispatch/termination.
+   * Never executes shell commands, modifies project authorization, or triggers promotion.
+   */
+  async resolveDecision(request) {
+    const connectionId = typeof request?.connectionId === 'string' ? request.connectionId : null;
+    if (connectionId === null) {
+      throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', {});
+    }
+    const taskId = typeof request?.taskId === 'string' ? request.taskId.trim() : '';
+    const decisionId = typeof request?.decisionId === 'string' ? request.decisionId.trim() : '';
+    const action = typeof request?.action === 'string' ? request.action.trim() : '';
+    if (!taskId || !decisionId || !action) {
+      throw new JobError(DECISION_CODES.invalid, 'taskId, decisionId, and action are required');
+    }
+    if (this.decisions === null) {
+      throw new JobError(DECISION_CODES.notFound, 'decision store is unavailable', { taskId });
+    }
+
+    const liveTask = this.tasks.get(taskId);
+    if (liveTask !== undefined && liveTask.connectionId !== connectionId) {
+      throw new JobError(JOB_CODES.taskNotFound, 'no such task for this connection', { taskId });
+    }
+
+    // For stop_for_redispatch / terminate on a live task: stop the old round FIRST and
+    // wait for native execution to settle before settling the decision record.
+    let stoppedLiveRound = false;
+    if (liveTask !== undefined && !TERMINAL.has(liveTask.state)
+      && (action === 'stop_for_redispatch' || action === 'terminate')) {
+      this.abortTask(liveTask, action === 'terminate' ? 'decision-terminate' : 'decision-redispatch');
+      await Promise.race([
+        liveTask.settled,
+        new Promise((resolvePromise) => { setTimeout(resolvePromise, SETTLE_TIMEOUT_MS).unref?.(); }),
+      ]);
+      stoppedLiveRound = !liveTask.native.started || liveTask.native.settled === true;
+    }
+
+    let settled;
+    try {
+      settled = await this.decisions.resolveDecision({
+        taskId,
+        connectionId,
+        decisionId,
+        action,
+        expectedRevision: request?.revision ?? request?.expectedRevision,
+        note: request?.note,
+        nonBlockingReason: request?.nonBlockingReason,
+        idempotencyKey: request?.idempotencyKey,
+        followUpTaskId: request?.followUpTaskId,
+        keepOffline: request?.keepOffline === true,
+      });
+    } catch (error) {
+      if (error instanceof DecisionStoreError) {
+        throw new JobError(error.code, error.message, error.details);
+      }
+      throw error;
+    }
+
+    return {
+      decision: settled.record,
+      idempotent: settled.idempotent === true,
+      ...(stoppedLiveRound ? { stoppedLiveRound: true } : {}),
+      ...(liveTask ? { task: this.view(liveTask) } : {}),
       hostAcceptance: null,
     };
   }
@@ -4031,16 +4349,15 @@ export class JobEngine {
         activeTaskCommandGrants: 0,
       });
     return {
-      bridged: task.permission?.bridge !== null && task.permission?.bridge !== undefined,
+      bridged: false,
       waiting: pending !== null,
       pending,
       evidence: Array.isArray(task.permission?.evidence) ? task.permission.evidence : [],
       summary,
+      ...(task.execution?.nativeReview ? { nativeReview: task.execution.nativeReview } : {}),
       pausedExecutionMs: task.permission?.pausedExecutionMs ?? 0,
-      // Stated on every view, because it is the property the whole feature turns
-      // on: a decision applies to one call and never to the standing policy.
       standingSandboxMode: task.effective?.worker?.sandboxMode ?? WORKSPACE_WRITE_SANDBOX_MODE,
-      grantScope: 'single-call',
+      grantScope: 'dsh-native-auto-review',
     };
   }
 
@@ -4108,6 +4425,9 @@ export class JobEngine {
     // created just before the runner call, so normally none) is disposed here too.
     this.releasePermissionBridge(task, 'dispose');
     this.releaseQuestionBridge(task, 'dispose');
+    if (Array.isArray(task.pendingDecisionOps) && task.pendingDecisionOps.length > 0) {
+      await Promise.allSettled(task.pendingDecisionOps);
+    }
     task.endedAt = task.endedAt ?? Date.now();
     // A preflight that ran out of budget is a timeout, not a cancellation: it is
     // the same budget the run itself would have failed on, and reporting it as
@@ -4297,6 +4617,7 @@ export class JobEngine {
         envSetupRequired: task.placement?.envSetupRequired === true,
         envSetupReason: task.placement?.envSetupReason ?? null,
         changedLockFiles: task.placement?.changedLockFiles ?? [],
+        taskScope: task.taskScope,
         continuation: task.continueFromTaskId !== null,
         continueFromTaskId: task.continueFromTaskId,
       });
@@ -4318,11 +4639,9 @@ export class JobEngine {
       // policy stance is installed for. A bridge is offered only when this
       // deployment can surface its requests to a commander at all; when it cannot,
       // the run keeps the fail-closed `never` stance and nothing about it changes.
-      const bridge = this.createPermissionBridge(task);
-      task.permission.bridge = bridge;
-      // The question bridge is its own surface, created the same way and for the same
-      // reason: the runner arms it in the run's setup so the native answerer exists
-      // before the prompt, and the engine records the wait here.
+      // Per-call permission bridge is retired in TaskBridge 2.0; native DSH Auto Review
+      // handles routine tool risk under the `never` approval stance.
+      task.permission.bridge = null;
       const questionBridge = this.createQuestionBridge(task);
       task.question.bridge = questionBridge;
       // `started` means "this task called the runner", not "the executor is
@@ -4365,13 +4684,10 @@ export class JobEngine {
         slotId: task.placement?.slotId ?? null,
         // The runner verifies the frozen task policy against the native session.
         sandboxMode: task.effective.worker.sandboxMode,
+        placementMode: task.effective?.worker?.isolation ?? 'shared',
         delegated: true,
-        // The per-call approval answerer for THIS task's own Agent: armed in the
-        // run's setup, scanned by the engine before it is offered here, and
-        // disposed when the run ends. `null` keeps the deterministic `never` stance.
-        ...(bridge === null ? {} : { permissionBridge: bridge }),
         // The ordinary-question answerer for THIS task's own Agent. Independent of the
-        // approval bridge: a `never` approval stance still lets the worker ask a
+        // approval stance: a `never` approval stance still lets the worker ask a
         // question, and answering one grants nothing.
         ...(questionBridge === null ? {} : { questionBridge }),
         configureDelegatedSession: this.deps.configureDelegatedSession,
@@ -4450,9 +4766,8 @@ export class JobEngine {
         // armed bridge was the answerer behind it. Recorded per run so "did this
         // task ask, or did it reject without asking" is answerable from the record.
         approval: run.approval ?? null,
-        // The Agent Teams outcome: what the commander asked for and whether DSH's own
-        // service confirmed it on this run's Session. `null` for a task that made no
-        // choice, so "not asked" and "asked but unapplied" stay distinguishable.
+        ...(run.nativeReview ? { nativeReview: run.nativeReview } : {}),
+        ...(run.policyErrorCode ? { policyErrorCode: run.policyErrorCode } : {}),
         team: run.team ?? null,
         ...(run.toolIsolation ? { toolIsolation: run.toolIsolation } : {}),
         // Where the conversation landed. Reported per run so an operator can tell a
@@ -4639,9 +4954,11 @@ export class JobEngine {
           task.endedAt = Date.now();
           return;
         }
-        const code = budgetExhausted
-          ? JOB_CODES.outputTruncated
-          : (reported ? JOB_CODES.executionFailed : JOB_CODES.noOutput);
+        const code = run.policyErrorCode
+          ? run.policyErrorCode
+          : (budgetExhausted
+            ? JOB_CODES.outputTruncated
+            : (reported ? JOB_CODES.executionFailed : JOB_CODES.noOutput));
         task.error = {
           code,
           message: budgetExhausted
@@ -4657,6 +4974,47 @@ export class JobEngine {
 
       if (task.placement?.mode === 'isolated') {
         await this.placementFor('isolated').markEnvReadyAfterDelivery(task).catch(() => {});
+      }
+      // Evaluate optional machine-checked taskScope against observed changes before
+      // entering `awaiting-host-review`. Missing taskScope is reported as manual-review-only.
+      const hasReliableBaseline = !task.diff?.error && (
+        (task.placement?.mode === 'isolated' && Boolean(task.placement?.base))
+        || (task.baseline !== null && task.baseline !== undefined)
+      );
+      task.scopeEvaluation = evaluateTaskScope({
+        taskScope: task.taskScope,
+        executionPath: task.executionPath,
+        changedFiles: Array.isArray(task.diff?.files) ? task.diff.files : [],
+        changes: Array.isArray(task.diff?.changes) ? task.diff.changes : [],
+        untrackedFiles: Array.isArray(task.diff?.untrackedFiles) ? task.diff.untrackedFiles : [],
+        hasReliableBaseline,
+        truncated: task.diff?.filesTruncated === true || task.diff?.truncated === true,
+        placementMode: task.placement?.mode ?? task.effective?.worker?.isolation ?? 'shared',
+        preexistingDirtyPaths: Array.isArray(task.baseline?.preexistingPaths) ? task.baseline.preexistingPaths : [],
+      });
+      // Persist delivery handoff `needsHostDecision` items into the durable DecisionStore
+      // with deduplication so acceptance & managed-run advancement share one source of truth.
+      if (this.decisions !== null && Array.isArray(task.execution?.handoff?.needsHostDecision)
+        && task.execution.handoff.needsHostDecision.length > 0) {
+        const handoffSource = task.execution.handoff.source === 'tool' ? 'delivery-handoff' : 'delivery-text';
+        for (const item of task.execution.handoff.needsHostDecision) {
+          const text = typeof item === 'string' ? item.trim() : '';
+          await this.decisions.registerOfflineDecision({
+            taskId: task.taskId,
+            connectionId: task.connectionId ?? 'local-mcp',
+            runId: task.runId ?? null,
+            nodeId: task.planNodeId ?? null,
+            source: handoffSource,
+            repoId: task.placement?.repoId ?? null,
+            scopeRevision: task.taskScope?.revision ?? null,
+            candidateDigest: task.diff?.candidate?.digest ?? null,
+            summary: text || null,
+            verificationRequired: text === '' || text.includes('[redacted]') || text.endsWith('…'),
+            offlineReason: handoffSource,
+          }).catch((err) => {
+            this.deps?.logger?.warn?.('dsh-delegate: failed to persist delivery handoff decision', err?.code ?? '');
+          });
+        }
       }
       task.state = TASK_STATES.awaitingHostReview;
       task.phase = 'awaiting-host-review';
@@ -5118,6 +5476,36 @@ export class JobEngine {
           throw new JobError('JOB_RUN_FINAL_REVIEW_REQUIRED', 'managed run final-review guardrail is unavailable');
         }
         if (!recovered) await this.deps.runCoordinator?.assertReviewAllowed(current);
+
+        // Unified TaskBridge 2.0 acceptance blocking gate:
+        // Block acceptance/promotion while any open/unknown/corrupted decision remains,
+        // or when a declared `taskScope` failed or requires manual verification.
+        // Recovery of an already-applying/applied isolated promotion transaction is preserved.
+        if (!recovered && this.decisions !== null) {
+          const blocking = this.decisions.blockingStatusForTask(current.taskId);
+          if (blocking.blocked) {
+            throw new JobError(
+              JOB_CODES.decisionBlocking,
+              `cannot accept task while unresolved host decisions remain: ${blocking.reasons.join('; ')}`,
+              {
+                taskId: current.taskId,
+                corrupted: blocking.corrupted,
+                openDecisions: blocking.openDecisions,
+                unknownDecisions: blocking.unknownDecisions,
+              },
+            );
+          }
+        }
+        if (!recovered && current?.scopeEvaluation?.blocking === true) {
+          throw new JobError(
+            JOB_CODES.taskScopeViolation,
+            `task changes violate declared taskScope or require manual scope verification (${current.scopeEvaluation.status})`,
+            {
+              taskId: current.taskId,
+              scopeEvaluation: current.scopeEvaluation,
+            },
+          );
+        }
 
         // §8.2 Boundary violation gate: hard violations reject acceptance unless explicitly acknowledged.
         if (isIsolated) {
@@ -6125,6 +6513,29 @@ export class JobEngine {
           ? null
           : redactDeep(task.question.pending))
         : null,
+      ...(() => {
+        if (this.decisions === null || !task?.taskId) return {};
+        const blocking = this.decisions.blockingStatusForTask(task.taskId);
+        if (!blocking.blocked) return {};
+        const top = blocking.openDecisions[0] ?? null;
+        if (reason === OBSERVE_TASK_REASONS.question && top?.status === DECISION_STATUSES.pendingLive) {
+          return {
+            decisionRequired: true,
+            decisionId: top.decisionId,
+            decisionRevision: top.revision,
+            answerable: top.answerable === true,
+          };
+        }
+        if (terminalReason(task) !== null || reason === OBSERVE_TASK_REASONS.attention) {
+          return {
+            decisionRequired: true,
+            ...(top ? { decisionId: top.decisionId, decisionRevision: top.revision } : {}),
+            answerable: false,
+            ...(blocking.corrupted ? { decisionCorrupted: true } : {}),
+          };
+        }
+        return {};
+      })(),
       // The typed, bounded diagnostic for a repeated-failure reminder. It is the only
       // thing that distinguishes that reminder from an ordinary silence report, whose
       // own diagnostic is `selfCheck`. Its `eventId` is the identity the receiver
@@ -6271,6 +6682,9 @@ export class JobEngine {
     // answer a request that outlived the run it belonged to.
     this.releasePermissionBridge(task, 'dispose');
     this.releaseQuestionBridge(task, 'dispose');
+    if (Array.isArray(task.pendingDecisionOps) && task.pendingDecisionOps.length > 0) {
+      await Promise.allSettled(task.pendingDecisionOps);
+    }
     // The monitor is stopped BEFORE the record is persisted, so no observation can
     // still be waiting on a run that has already ended. The summary survives on the
     // task, so the stored view still says how much activity there was.
@@ -7088,6 +7502,9 @@ export class JobEngine {
       // ordinary task view can show "still working, last activity 12s ago" without
       // becoming a second transcript.
       activity: this.activityView(task),
+      ...(task.taskScope ? { taskScope: task.taskScope } : {}),
+      ...(task.scopeEvaluation ? { scopeEvaluation: task.scopeEvaluation } : {}),
+      ...(this.decisions !== null ? { decisions: this.decisions.taskDecisionSummary(task.taskId) } : {}),
       hostAcceptance: task.hostAcceptance,
       // Where the review decision is in its durable write: `none`, `saving`, `saved`,
       // `failed` or `timed-out`. Stated as its own field so a reader can tell "no decision"

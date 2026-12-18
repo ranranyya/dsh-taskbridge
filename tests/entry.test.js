@@ -287,45 +287,16 @@ test('apply wires only the record entry: no workspace-region view and no managed
   }
 });
 
-test('production permission bridge reads the saved approval setting for requests on an active task', async (t) => {
-  const { Session, SessionId } = await import('./helpers/native-session.js');
+test('production plugin retires permissionBridge and reports native Auto Review capabilities', async (t) => {
   const { cleanup } = await import('./helpers/fakes.js');
-  const handle = await applyWithRealRuntime({ approval: { request() {} } });
+  const handle = await applyWithRealRuntime({ approval: { request() {}, effectivePolicy: () => 'never' } });
   t.after(() => cleanup(handle.directory));
   const { deps } = handle.published;
-  const pending = [];
-  const bridge = deps.permissionBridge({
-    taskId: 'entry-approval',
-    workspacePath: handle.directory,
-    connectionId: 'local-mcp',
-    onPending: (view) => pending.push(view),
-  });
-  t.after(() => bridge.dispose());
-  const id = SessionId('session-entry-approval');
-  const session = Session.create(id, [], {
-    version: 4, id, createdAt: Date.now(), cwd: handle.directory, isSeeded: false,
-  });
-  const agent = { session };
-  bridge.arm(agent);
-  const request = (turn) => {
-    const callId = `call-${turn}`;
-    session.append('turn/start', { turn });
-    session.append('tool/call', { turn, step: 1, callId, name: 'pwsh', arguments: JSON.stringify({
-      command: 'npm.cmd test', sandbox_permissions: 'danger-full-access',
-    }) });
-    return bridge.answer({ agent, callId, toolName: 'pwsh', reason: 'escalate sandbox to danger-full-access: test runner' });
-  };
-
-  assert.equal(await request(1), 'allowed-once');
-  session.append('turn/end', { turn: 1, reason: 'stop' });
-  assert.equal(pending.length, 0);
-  await deps.settings.setExecution({ autoApproveFullAccess: false });
-
-  const manual = request(2);
-  assert.equal(pending.length, 1);
-  bridge.decide({ requestId: pending[0].requestId, decision: 'reject', reason: 'manual review' });
-  assert.equal(await manual, 'rejected');
-  session.append('turn/end', { turn: 2, reason: 'stop' });
+  assert.equal(deps.permissionBridge, null);
+  const runtime = deps.describeRuntime();
+  assert.equal(runtime.capabilityVersion, '2.0');
+  assert.equal(runtime.approvalPath, 'dsh-native-auto-review');
+  assert.equal(runtime.autoReviewStatus, 'unavailable');
 });
 
 test('plugin startup migrates exact shipped Codex agents to native skill and leaves unknown files alone', async () => {

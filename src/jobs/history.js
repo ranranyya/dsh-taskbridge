@@ -833,6 +833,36 @@ function projectView(view, maxEntryBytes, options = {}) {
     activity: activityView(view.activity),
     error: errorView(view.error, ctx),
     cancelledBy: label(view.cancelledBy),
+    ...(isPlainObject(view.taskScope) && Number.isInteger(view.taskScope.revision) ? {
+      taskScope: {
+        revision: view.taskScope.revision,
+        writeRoots: Array.isArray(view.taskScope.writeRoots) ? view.taskScope.writeRoots.slice(0, 64).filter((p) => typeof p === 'string') : [],
+        protectedPaths: Array.isArray(view.taskScope.protectedPaths) ? view.taskScope.protectedPaths.slice(0, 64).filter((p) => typeof p === 'string') : [],
+      },
+    } : {}),
+    ...(isPlainObject(view.scopeEvaluation) && typeof view.scopeEvaluation.status === 'string' ? {
+      scopeEvaluation: {
+        mode: label(view.scopeEvaluation.mode),
+        checked: view.scopeEvaluation.checked === true,
+        passed: typeof view.scopeEvaluation.passed === 'boolean' ? view.scopeEvaluation.passed : null,
+        blocking: view.scopeEvaluation.blocking === true,
+        status: label(view.scopeEvaluation.status),
+        ...(typeof view.scopeEvaluation.label === 'string' ? { label: label(view.scopeEvaluation.label) } : {}),
+        ...(Number.isInteger(view.scopeEvaluation.revision) ? { revision: view.scopeEvaluation.revision } : {}),
+        violations: Array.isArray(view.scopeEvaluation.violations) ? view.scopeEvaluation.violations.slice(0, 32) : [],
+        manualReviewReasons: Array.isArray(view.scopeEvaluation.manualReviewReasons) ? view.scopeEvaluation.manualReviewReasons.slice(0, 16) : [],
+        ambiguousDirtyPaths: Array.isArray(view.scopeEvaluation.ambiguousDirtyPaths) ? view.scopeEvaluation.ambiguousDirtyPaths.slice(0, 32) : [],
+      },
+    } : {}),
+    ...(isPlainObject(view.decisions) ? {
+      decisions: {
+        blocked: view.decisions.blocked === true,
+        corrupted: view.decisions.corrupted === true,
+        openCount: count(view.decisions.openCount),
+        unknownCount: count(view.decisions.unknownCount),
+        totalCount: count(view.decisions.totalCount),
+      },
+    } : {}),
     hostAcceptance: acceptance,
     ...(acceptance?.accepted === true && view.sourceSync?.applied === true
       && ['synced', 'already-synced', 'no-changes'].includes(view.sourceSync.reason)
@@ -1346,6 +1376,20 @@ function executionView(value, ctx) {
     turnEnd: isPlainObject(value.turnEnd) ? { reason: label(value.turnEnd.reason) } : null,
     conversation: conversationView(value.conversation),
     ...(verification === undefined ? {} : { verification }),
+    ...(isPlainObject(value.nativeReview) ? {
+      nativeReview: {
+        mode: label(value.nativeReview.mode),
+        preset: label(value.nativeReview.preset),
+        approvalPolicy: label(value.nativeReview.approvalPolicy),
+        autoReview: value.nativeReview.autoReview === true,
+        autoReviewDenied: count(value.nativeReview.autoReviewDenied) ?? 0,
+        autoReviewFailed: count(value.nativeReview.autoReviewFailed) ?? 0,
+        ptcBlockedCount: count(value.nativeReview.ptcBlockedCount) ?? 0,
+        drifted: value.nativeReview.drifted === true,
+        ...(value.nativeReview.driftReason ? { driftReason: label(value.nativeReview.driftReason) } : {}),
+        reusable: value.nativeReview.reusable !== false,
+      },
+    } : {}),
     cancelCause: label(value.cancelCause),
     error: typeof value.error === 'string'
       ? text(value.error, ctx, 'execution.error', MAX_MESSAGE_CHARS)

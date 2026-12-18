@@ -39,6 +39,7 @@ export const TASKBRIDGE_HOST_TOOL_RAW_NAMES = Object.freeze([
   'delegate_cancel',
   'delegate_permission_decide',
   'delegate_question_answer',
+  'delegate_decision',
   'delegate_review',
   'delegate_plan',
   'delegate_preflight',

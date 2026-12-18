@@ -6,7 +6,7 @@ import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { diagnostic, isSensitivePath } from '../config/redact.js';
 import { isOnlyNodeTestHookSpawnEperm, isOnlyNodeTestSpawnEperm } from '../jobs/activity.js';
 import { isInside } from '../workspace/locks.js';
-import { inspectVerificationCommand } from './permission-policy.js';
+import { inspectVerificationCommand } from './verification-policy.js';
 
 const CHECK_LIMIT = 5;
 const OUTPUT_LIMIT = 64 * 1024;

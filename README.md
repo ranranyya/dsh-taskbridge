@@ -276,7 +276,7 @@ The configuration UI mounts at `plugins.bundle.config` under **Plugins → Insta
 
 ### 4. MCP (`stdio`) Surface & Continuation Rules
 
-`bin/dsh-delegate-mcp.js` (`dsh-delegate-mcp` / `dsh-taskbridge-mcp`) exposes 11 bounded tools: `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_permission_decide`, `delegate_question_answer`, `delegate_review`, `delegate_plan`, and `delegate_metrics`.
+`bin/dsh-delegate-mcp.js` (`dsh-delegate-mcp` / `dsh-taskbridge-mcp`) exposes 11 bounded tools: `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_question_answer`, `delegate_decision`, `delegate_review`, `delegate_plan`, and `delegate_metrics` (the legacy `delegate_permission_decide` tool is retired and returns `PERMISSION_CHANNEL_RETIRED`).
 
 - **Loopback discovery:** Connects to DSH over loopback via `$DSH_HOME/data/dsh-delegate/runtime-endpoint.json` (re-read before every tool call, surviving DSH port changes across restarts without editing host configs).
 - **Session continuation (`continueFromTaskId`):** Omitting `continueFromTaskId` always opens a fresh DSH Session. A continuation requires the same authenticated `connectionId` (`local-mcp` for local stdio), source repository and a continuable parent. For an isolated task, the Store supplies the parent candidate if its slot has been reused. To resume a shared task after switching modes, explicitly select `shared`.
@@ -303,11 +303,11 @@ node bin/dsh-delegate-codex-agent.js remove    # Remove plugin-managed entries o
 
 ## 7.1 Worker Session Permissions (0.1.12+ for DSH 0.2.2)
 
-Before delivering a prompt, TaskBridge applies native DSH session permissions and verifies read-back through DSH's own services:
+Before delivering a prompt, TaskBridge applies native DSH session policy and verifies read-back through DSH's own services (upgraded in 2.0 to native DSH Auto Review + durable host task decisions):
 
-- The Worker defaults to `danger-full-access`. Desktop supports a global `workspace-write` option and a three-state project override. Full access requires a bound native approval bridge and verified `ask` policy.
-- Both `sandbox/mode` and `approval/policy` events are read back via `ctx.sandboxPolicy.resolve({ session })` and `ctx.approval.effectivePolicy(session)` before prompt delivery, failing closed with `RUN_SANDBOX_POLICY_UNAVAILABLE` or `RUN_PERMISSION_BRIDGE_UNAVAILABLE` on any mismatch.
-- `allow-once` via `delegate_permission_decide` requires an exact match against the complete, untruncated `tool/call` argument fingerprint in the Session log and applies strictly to that single invocation. See [`docs/worker-permissions.md`](./docs/worker-permissions.md).
+- **Native DSH Auto Review (`auto` + `never`):** By default (`danger-full-access` in isolated or shared mode), TaskBridge selects DSH's native `auto` permission preset (`permissionPresets.set(session, 'auto')`), pins `approval/policy` to `'never'`, reads back all four facts (`current === 'auto'`, `sandboxPolicy.mode === 'danger-full-access'`, `workspaceRoot`, `approval === 'never'`), and arms a constant-time runtime policy guard (`permission-presets/catalog-changed` + prepended `tools/pre-execute`). Bare `danger-full-access + never` without verified Auto Review is refused (`RUN_AUTO_REVIEW_UNAVAILABLE`), and legacy per-call `delegate_permission_decide` / `POST /tasks/permission` is retired (`410 PERMISSION_CHANNEL_RETIRED`).
+- **Restricted legacy projects (`workspace-write` + `never`):** Projects retaining a legacy `workspace-write` ceiling stay on `workspace-write + never` until explicitly migrated; ordinary UI saves never silently clear the restriction.
+- **Durable Host Decisions & Optional `taskScope`:** Worker task questions (`ask_user_question`) and delivery `needsHostDecision` items persist durably in `<dataDir>/decisions/` and are answered via `delegate_question_answer` (live) or `delegate_decision` (`list`/`get`/`resolve`). Unresolved/corrupted decisions and declared `taskScope` violations block `delegate_review(accepted)` and promotion. See [`docs/worker-permissions.md`](./docs/worker-permissions.md).
 
 ### 8. Upgrade, Rollback & Development
 

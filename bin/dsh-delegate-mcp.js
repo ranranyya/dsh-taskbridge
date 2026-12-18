@@ -116,6 +116,8 @@ const ROUTES = Object.freeze({
   // exactly `/tasks/question`, and a name-to-path guess would 404 on the one call that
   // resumes a worker paused on a human question.
   question: Object.freeze({ method: 'POST', path: '/tasks/question' }),
+  // Durable decision inbox discovery & offline resolution.
+  decision: Object.freeze({ method: 'POST', path: '/decisions' }),
   // The commander's delivery review. Spelled out like every other route: the plane
   // registers exactly `/tasks/review`, so a missing entry here refused the one call that
   // records `hostAcceptance` with `MCP_ROUTE_UNMAPPED` before any request was sent.

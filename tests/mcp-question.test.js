@@ -86,7 +86,10 @@ const ANSWER = { taskId: 'task-1', requestId: 'question-task-1-1', answers: [{ i
 test('delegate_question_answer declares a closed schema with no field that could grant access', () => {
   const tool = TOOLS.find((entry) => entry.name === 'delegate_question_answer');
   assert.ok(tool !== undefined);
-  assert.deepEqual(Object.keys(tool.inputSchema.properties), ['taskId', 'requestId', 'answers', 'waitAfterAnswer']);
+  assert.deepEqual(
+    Object.keys(tool.inputSchema.properties),
+    ['taskId', 'requestId', 'decisionId', 'revision', 'idempotencyKey', 'answers', 'waitAfterAnswer'],
+  );
   assert.deepEqual(tool.inputSchema.required, ['taskId', 'requestId', 'answers']);
   assert.equal(tool.inputSchema.additionalProperties, false);
   // The MCP-only flag is stripped at this boundary and never reaches the plane.
@@ -95,8 +98,7 @@ test('delegate_question_answer declares a closed schema with no field that could
   assert.equal(tool.annotations.readOnlyHint, false);
   assert.equal(tool.annotations.destructiveHint, false);
   // The description must not read like an approval.
-  assert.match(tool.description, /does NOT grant access/u);
-  assert.match(tool.description, /not an approval/u);
+  assert.match(tool.description, /grants no access/u);
 });
 
 test('without waitAfterAnswer the route reply is returned verbatim', async () => {

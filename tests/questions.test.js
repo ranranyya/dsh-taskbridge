@@ -454,7 +454,7 @@ test('an approval-intent question is REFUSED promptly with its own code, never a
   }).catch((error) => error);
   assert.ok(failure instanceof QuestionError);
   assert.equal(failure.code, QUESTION_CODES.approvalIntent);
-  assert.equal(failure.details.channel, 'permission');
+  assert.match(failure.details.hint, /native DSH review/u);
   assert.equal(bridge.pendingView(), null);
 });
 

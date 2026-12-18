@@ -15,7 +15,7 @@ description: >-
 
 Open [the reference]({{CODEX_REFERENCE_FILE}}) BEFORE acting on
 multi-stage or `start-run` planning, a dirty source, an explicit teams choice, task continuation,
-scratch-file cleanup, `permission`, `question`, `attention`, `failed`, `cancelled`, `interrupted`,
+scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`,
 client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
 
 {{CORE:01-activation-and-redlines:codex}}
@@ -64,10 +64,10 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
   `functions.wait` on the same `cell_id` with the same long `yield_time_ms` (1200000).
 
 {{CORE:03-dispatch-state-machine:codex-wait-reasons:entry}}
-- `permission` / `question` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
+- `question` / `decisionRequired` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
   receipt recovery (`waitError` / `confirmation: "unknown"`): **open and read the complete matching
   section in [the reference]({{CODEX_REFERENCE_FILE}}) BEFORE calling the tool** (the reference carries the exact
-  `delegate_permission_decide` / `delegate_question_answer` templates, `fingerprint` / `waitAfter*`
+  `delegate_question_answer` / `delegate_decision` templates, revision / `waitAfterAnswer`
   rules, and recovery steps). Use its control section for an explicit stop/inspect request during a
   blocking wait.
 

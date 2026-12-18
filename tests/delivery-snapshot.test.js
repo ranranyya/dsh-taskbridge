@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdir, writeFile, readFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { captureContentSnapshot, compareContentSnapshots, createGitRunner } from '../src/workspace/audit.js';
-import { captureBaselineConfigSnapshot } from '../src/runtime/permission-policy.js';
+import { captureBaselineConfigSnapshot } from '../src/runtime/verification-policy.js';
 import { canVerifyOnHost, executeVerificationPlan, normalizeVerificationPlan } from '../src/runtime/verification.js';
 import { cleanup, makeTempDir } from './helpers/fakes.js';
 

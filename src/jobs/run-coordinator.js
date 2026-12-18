@@ -959,6 +959,38 @@ export class RunCoordinator {
         if (stored?.state !== 'awaiting-host-review' || checks?.status !== 'passed' || !candidate || checks.snapshot !== candidate) {
           throw error('VERIFICATION_UNCONFIRMED', stored?.error?.code ?? stored?.phase ?? 'verified delivery missing');
         }
+        // TaskBridge 2.0: block stage advancement and final review while any open/unknown/corrupted
+        // host decision remains or declared taskScope failed/requires manual verification.
+        const decisionBlocking = this.engine.decisions?.blockingStatusForTask?.(run.taskId) ?? null;
+        if (decisionBlocking?.blocked === true) {
+          const topDecision = decisionBlocking.openDecisions[0] ?? null;
+          await this.save(key, {
+            status: 'blocked',
+            candidate,
+            block: {
+              code: 'JOB_DECISION_BLOCKING',
+              message: `stage blocked by unresolved host decision(s): ${decisionBlocking.reasons.join('; ')}`,
+              taskId: run.taskId,
+              decisionRequired: true,
+              ...(topDecision ? { decisionId: topDecision.decisionId, decisionRevision: topDecision.revision } : {}),
+              corrupted: decisionBlocking.corrupted === true,
+            },
+          }, { expectedVersion: stageVersion });
+          return;
+        }
+        if (stored?.scopeEvaluation?.blocking === true) {
+          await this.save(key, {
+            status: 'blocked',
+            candidate,
+            block: {
+              code: 'TASK_SCOPE_VIOLATION',
+              message: `stage blocked by taskScope check (${stored.scopeEvaluation.status})`,
+              taskId: run.taskId,
+              scopeEvaluation: stored.scopeEvaluation,
+            },
+          }, { expectedVersion: stageVersion });
+          return;
+        }
         const last = run.index === run.stages.length - 1;
         const finalMode = finalModeOf(run);
         const now = this.now();
@@ -1748,7 +1780,8 @@ export class RunCoordinator {
               pendingAck = null;
             }
             if (TASK_EVENTS.has(observation.reason)) {
-              const { task, reason, permission, question, failure, checkpoint, progress } = observation;
+              const { task, reason, permission, question, failure, checkpoint, progress,
+                decisionRequired, decisionId, decisionRevision, answerable } = observation;
               return attachAck({
                 ...receiptOf(run),
                 reason,
@@ -1760,6 +1793,12 @@ export class RunCoordinator {
                 failure,
                 checkpoint,
                 progress,
+                ...(decisionRequired === true ? {
+                  decisionRequired: true,
+                  ...(decisionId ? { decisionId } : {}),
+                  ...(Number.isInteger(decisionRevision) ? { decisionRevision } : {}),
+                  ...(typeof answerable === 'boolean' ? { answerable } : {}),
+                } : {}),
               });
             }
             if (observation.reason === 'heartbeat') break;
@@ -2135,6 +2174,13 @@ export class RunCoordinator {
     }
     if (run.status !== 'ready' || run.taskId !== record.taskId || run.candidate !== record.diff?.candidate?.digest) {
       throw error('FINAL_REVIEW_REQUIRED', 'this run has not reached final review for this candidate');
+    }
+    const decisionBlocking = this.engine.decisions?.blockingStatusForTask?.(record.taskId) ?? null;
+    if (decisionBlocking?.blocked === true) {
+      throw error('DECISION_BLOCKING', `cannot accept managed run while unresolved host decisions remain: ${decisionBlocking.reasons.join('; ')}`);
+    }
+    if (record?.scopeEvaluation?.blocking === true) {
+      throw error('TASK_SCOPE_VIOLATION', `cannot accept managed run with taskScope violation (${record.scopeEvaluation.status})`);
     }
     return run?.stages?.[run.index]?.checks;
   }

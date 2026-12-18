@@ -47,6 +47,17 @@ export function buildWorkerPrompt(input) {
     lines.push(JSON.stringify(input.stageAcceptanceCriteria));
     lines.push('');
   }
+  if (input.taskScope && typeof input.taskScope === 'object') {
+    lines.push(`## Machine-checked task scope (revision ${input.taskScope.revision})`);
+    if (Array.isArray(input.taskScope.writeRoots) && input.taskScope.writeRoots.length > 0) {
+      lines.push(`- Allowed writeRoots: ${input.taskScope.writeRoots.join(', ')}`);
+    }
+    if (Array.isArray(input.taskScope.protectedPaths) && input.taskScope.protectedPaths.length > 0) {
+      lines.push(`- Protected paths (do not modify): ${input.taskScope.protectedPaths.join(', ')}`);
+    }
+    lines.push('- Pause BEFORE editing outside writeRoots or touching protectedPaths; ask the host or stop and report needsHostDecision.');
+    lines.push('');
+  }
   lines.push('## Working rules');
   lines.push('Worker sandbox for this task: ' + sandboxMode + '.');
   if (input.isolation === 'isolated' && typeof input.workspacePath === 'string' && input.workspacePath !== '') {
@@ -74,7 +85,8 @@ export function buildWorkerPrompt(input) {
       `- Conflict resolution continuation: this slot was checked out from the latest source state and overlaid with three-way merge markers${conflictPaths.length > 0 ? ` (${conflictPaths.join(', ')})` : ''}. Resolve all conflict markers while preserving the user's concurrent edits and newly added files.`,
     );
   }
-  lines.push('- Follow the plan and make routine choices within scope; report premise conflicts to the host before changing course.');
+  lines.push('- Follow the plan within scope; pause BEFORE crossing task scope, changing public APIs/plans, or making user choices. Use `ask_user_question` (native fields: concise question, `detail` with impact/recommendation, concrete options) or stop and report via `submit_delivery_report.needsHostDecision`.');
+  lines.push('- Never ask for command approval or circumvent a native tool refusal via command rewrites or subprocesses.');
   lines.push('- Prefer native file/search/edit tools and workspace-relative paths. Keep deliverable edits inside the workspace above. Use only a runtime-permitted OS temporary directory for scratch scripts, probes, caches and logs.');
   lines.push('- Keep code reading and search inside the assigned workspace: do not inspect, search, or copy external repos, sibling checkouts, or parent/cache dirs unless explicitly instructed (only use explicitly provided paths or tool binaries).');
   if (process.platform === 'win32' && sandboxMode === WORKSPACE_WRITE_SANDBOX_MODE) {
@@ -97,9 +109,9 @@ export function buildWorkerPrompt(input) {
   lines.push('- Preserve the original test command, output and process exit code. Run final verification as one standalone shell call (no `|`, `;`, `&&`, `Select-Object`, `Write-Output`, or trailing `git status`). Report actual checks, exit codes, counts, errors, and any leftover scratch files.');
   lines.push('- Fix failures within the task scope. Report verified baseline or dependency problems, environment blocks, and native refusals. Avoid unproductive retries.');
   if (sandboxMode === FULL_WORKER_SANDBOX_MODE) {
-    lines.push('- Run project checks directly with the standing mode shown above. Report the exact native refusal if a tool asks for review.');
+    lines.push('- Run checks directly under native DSH review; on denial use an authorized alternative or report the blocker.');
   } else {
-    lines.push('- Use the standing sandbox first. For sandbox pipe or IPC failures, try the test runner’s single-process mode where available. For a confirmed restriction, request at most one single-call escalation for the original bounded project command and cite the error. Use native tools for file and log reads.');
+    lines.push('- Stay in the workspace-write sandbox (`never` stance; escalations reject). Try single-process mode for pipe/IPC limits or report the blocker.');
   }
   lines.push('');
   lines.push('## Completion');

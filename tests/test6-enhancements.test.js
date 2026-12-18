@@ -26,7 +26,8 @@ import { createGitRunner } from '../src/workspace/audit.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import { SettingsService } from '../src/config/settings.js';
 import { SessionStore } from '../src/runtime/session-placement.js';
-import { PermissionBridge, PERMISSION_CODES } from '../src/runtime/permissions.js';
+import { DecisionStore, DECISION_CODES } from '../src/jobs/decision-store.js';
+import { QuestionBridge } from '../src/runtime/questions.js';
 import { buildWorkerPrompt } from '../src/runtime/worker-prompt.js';
 import { providerFailureOf } from '../src/runtime/provider-failure.js';
 import { createMcpServer } from '../src/mcp/server.js';
@@ -65,7 +66,7 @@ async function initGitRepo(dir, files = {}) {
   return git;
 }
 
-async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox, parentDir, managedRun, permissionBridge }) {
+async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox, parentDir, managedRun, questionBridge }) {
   const root = parentDir ? await mkdtemp(join(await realpath(parentDir), 'taskbridge-host-verification-')) : await makeTempDir();
   const dataDir = join(root, 'data');
   await mkdir(dataDir, { recursive: true });
@@ -78,6 +79,8 @@ async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox,
   const engineSettings = typeof wrapSettings === 'function' ? wrapSettings(settings) : settings;
   const history = new HistoryStore(dataDir);
   const plans = new PlanStore(dataDir);
+  const decisions = new DecisionStore(dataDir);
+  await decisions.loadOnStartup();
   const sessionStore = new SessionStore(dataDir);
   const workspaces = fakeWorkspaceController();
   const baseSessions = fakeSessionController({ workspaces });
@@ -88,7 +91,7 @@ async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox,
       if (resolved.agent && !resolved.agent._test6Wrapped) {
         resolved.agent._test6Wrapped = true;
         const agent = resolved.agent;
-        if (permissionBridge) agent.session.id = agent.session.header.id;
+        if (questionBridge) agent.session.id = agent.session.header.id;
         agent.followup = (message) => {
           agent.followups.push(message);
           agent.turns.push(message);
@@ -143,7 +146,8 @@ async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox,
     workspaces,
     sessionController,
     policyServices: () => defaultPolicyServices,
-    permissionBridge,
+    decisions,
+    ...(questionBridge ? { questionBridge } : {}),
     getSandbox: () => sandbox,
     ...(managedRun ? { executionControl: new ExecutionControl(dataDir) } : {}),
   };
@@ -167,7 +171,6 @@ const FIXTURE_DELIVERY = "module.exports = 'after';\n";
 test('workspace opt-in applies to the worker and its registered check without upgrading an earlier session', async (t) => {
   const modes = [];
   const fx = await createSharedEngineFixture({
-    permissionBridge: (request) => new PermissionBridge(request),
     files: {
       'package.json': JSON.stringify({ scripts: { 'pre-commit': 'node --test suite.test.cjs' } }),
       'suite.test.cjs': "const test = require('node:test');\n"
@@ -209,63 +212,110 @@ test('workspace opt-in applies to the worker and its registered check without up
   assert.equal(modes.at(-1), 'workspace-write');
 });
 
-test('a workspace-bound native approval can wake the host and resume through MCP', { timeout: 15_000 }, async (t) => {
-  const outcomes = [];
+test('a workspace-bound native question wakes the host and resumes through MCP while retired permission route returns 410', { timeout: 15_000 }, async (t) => {
+  const answersReceived = [];
   const fx = await createSharedEngineFixture({
-    permissionBridge: (request) => new PermissionBridge(request),
+    questionBridge: (request) => new QuestionBridge(request),
     onTurn({ agent }) {
       const { session } = agent;
-      const approval = agent.listeners.find(({ event }) => event === 'approval/request').listener;
+      const askListener = agent.listeners.find(({ event }) => event === 'user-questions/request').listener;
       session.append('turn/start', { turn: 1 });
-      const ask = (callId) => {
-        session.append('tool/call', { callId, turn: 1, step: 1, name: 'pwsh',
-          arguments: JSON.stringify({ command: 'custom-verifier check', sandbox_permissions: 'danger-full-access' }) });
-        return approval({ agent, callId, toolName: 'pwsh',
-          reason: 'escalate sandbox to danger-full-access: project test needs subprocesses' }, async () => 'unavailable');
+      session.append('tool/call', {
+        callId: 'q-call-1',
+        turn: 1,
+        step: 1,
+        name: 'ask_user_question',
+        arguments: '{}',
+      });
+      return {
+        wait: (async () => {
+          const reply = await askListener({
+            agent,
+            callId: 'q-call-1',
+            questions: [{
+              id: 'scope-choice',
+              question: 'Should we keep the legacy export alias?',
+              detail: 'Removing it may affect downstream consumers.',
+              options: [
+                { label: 'Keep alias', description: 'Preserve backwards compatibility' },
+                { label: 'Drop alias', description: 'Use only the new export' },
+              ],
+              multiSelect: false,
+            }],
+          }, async () => ({ status: 'cancelled' }));
+          answersReceived.push(reply);
+          session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+        })(),
       };
-      return { wait: (async () => {
-        outcomes.push(await ask('initial'));
-        outcomes.push(await ask('rerun'));
-        session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
-      })() };
     },
   });
-  t.after(() => cleanup(fx.root));
+  t.after(async () => {
+    await fx.engine.dispose();
+    await cleanup(fx.root);
+  });
   const endpoint = createServer(createExecutionHandler({ engine: fx.engine }));
   await new Promise((resolve) => endpoint.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise((resolve) => endpoint.close(resolve)));
   const server = createMcpServer({
     async callExecution(route, payload) {
-      assert.ok(['observe', 'permission'].includes(route), route);
-      const response = await fetch(`http://127.0.0.1:${endpoint.address().port}${EXECUTION_PREFIX}/tasks/${route}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      const pathMap = {
+        observe: '/tasks/observe',
+        question: '/tasks/question',
+        permission: '/tasks/permission',
+        decisions: '/decisions',
+      };
+      const response = await fetch(`http://127.0.0.1:${endpoint.address().port}${EXECUTION_PREFIX}${pathMap[route]}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
       });
-      assert.equal(response.status, 200);
-      return await response.json();
+      const data = await response.json();
+      if (!response.ok) {
+        const err = new Error(data.error?.message ?? 'request failed');
+        err.code = data.error?.code ?? 'HTTP_ERROR';
+        throw err;
+      }
+      return data;
     },
   });
   const { taskId } = await fx.engine.start({ connectionId: 'local-mcp', workspacePath: fx.sourcePath, prompt: 'verify' });
   await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   const call = async (id, name, args) => {
     const reply = await server.handle({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } });
-    assert.notEqual(reply.result.isError, true, reply.result.content[0].text);
-    return JSON.parse(reply.result.content[0].text);
+    return { isError: reply.result.isError === true, body: JSON.parse(reply.result.content[0].text) };
   };
-  const pending = await call(2, 'delegate_wait', { taskId, waitSeconds: 4 });
-  assert.equal(pending.reason, 'permission',
-    JSON.stringify({ outcomes, permission: fx.engine.get(taskId, { connectionId: 'local-mcp' })?.permission }));
-  assert.equal(pending.permission.argumentsComplete, true);
-  assert.equal(pending.permission.standingSandboxMode, 'workspace-write');
-  assert.equal(pending.permission.requestSource, 'native-sandbox-escalation');
-  const resumed = await call(3, 'delegate_permission_decide', {
-    taskId, requestId: pending.permission.requestId, fingerprint: pending.permission.fingerprint,
-    decision: 'allow-once', scope: 'task-command', waitAfterDecision: true,
+  const pendingRes = await call(2, 'delegate_wait', { taskId, waitSeconds: 4 });
+  assert.equal(pendingRes.isError, false, JSON.stringify(pendingRes.body));
+  const pending = pendingRes.body;
+  assert.equal(pending.reason, 'question', JSON.stringify(pending));
+  assert.equal(pending.decisionRequired, true);
+  assert.ok(typeof pending.decisionId === 'string' && pending.decisionId.length > 0);
+  assert.equal(pending.grantsAccess, false);
+
+  const retired = await call(3, 'delegate_permission_decide', {
+    taskId,
+    requestId: 'permission-legacy-1',
+    decision: 'allow-once',
   });
-  assert.equal(resumed.reason, 'ready');
-  assert.equal(resumed.decisionReceipt.applied, true);
-  assert.equal(resumed.decisionReceipt.scope, 'task-command');
-  assert.deepEqual(outcomes, ['allowed-once', 'allowed-once']);
-  assert.equal((await fx.waitReady(taskId)).permission.summary.taskCommandReused, 1);
+  assert.equal(retired.isError, true);
+  assert.equal(retired.body.error.code, 'PERMISSION_CHANNEL_RETIRED');
+
+  const resumedRes = await call(4, 'delegate_question_answer', {
+    taskId,
+    requestId: pending.question.requestId,
+    decisionId: pending.decisionId,
+    revision: pending.decisionRevision,
+    answers: [{ id: 'scope-choice', selected: ['Keep alias'] }],
+    waitAfterAnswer: true,
+  });
+  assert.equal(resumedRes.isError, false, JSON.stringify(resumedRes.body));
+  assert.equal(resumedRes.body.reason, 'ready');
+  assert.equal(resumedRes.body.answerReceipt.applied, true);
+  assert.equal(answersReceived.length, 1);
+  assert.deepEqual(answersReceived[0].answers[0].selected, ['Keep alias']);
+  const settled = await fx.waitReady(taskId);
+  assert.equal(settled.state, 'awaiting-host-review');
+  assert.equal(settled.decisions.openCount, 0);
 });
 
 async function verificationFixture(t, { expectedValue = 'after', wrapCheck, afterTest = '', managedRun, simulateAclFailure = false } = {}) {
@@ -917,71 +967,72 @@ test('usage receipt deduplicates native response usage and uses trusted cumulati
   }
 });
 
-test('a preview task-command approval is single-use, including for identical overwriting calls', async () => {
-  const cwd = process.platform === 'win32' ? 'C:\\work\\fixture' : '/work/fixture';
-  const sessionId = SessionId('session-preview-permission');
-  const session = Session.create(sessionId, [], {
-    version: 4,
-    id: sessionId,
-    createdAt: Date.now(),
-    cwd,
-    isSeeded: false,
-  });
-  const agent = { id: 'agent-permission', session };
-  const pendingEvents = [];
-  const bridge = new PermissionBridge({
-    taskId: 'task-preview-permission',
+test('a durable task decision enforces CAS revision matching and idempotent single-apply semantics', async (t) => {
+  const dir = await makeTempDir();
+  t.after(() => cleanup(dir));
+  const store = new DecisionStore(dir);
+  await store.loadOnStartup();
+  const { record: created } = await store.registerOfflineDecision({
+    taskId: 'task-decision-cas',
     connectionId: 'local-mcp',
-    onPending: (view) => pendingEvents.push(view),
+    source: 'delivery-handoff',
+    category: 'scope_change',
+    summary: 'Need host confirmation before updating public schema',
   });
-  bridge.arm(agent);
+  assert.equal(created.status, 'pending_offline');
+  assert.equal(created.revision, 1);
 
-  const ask = (turn, command) => {
-    const callId = `call-${turn}`;
-    session.append('turn/start', { turn });
-    session.append('tool/call', {
-      turn,
-      step: 1,
-      callId,
-      name: 'shell',
-      arguments: JSON.stringify({ command, cwd }),
-    });
-    return bridge.answer({ agent, toolName: 'shell', callId, reason: 'fixture approval only' });
-  };
-  const closeTurn = (turn) => session.append('turn/end', { turn, reason: 'stop' });
+  await assert.rejects(
+    store.resolveDecision({
+      taskId: 'task-decision-cas',
+      decisionId: created.decisionId,
+      connectionId: 'local-mcp',
+      expectedRevision: 99,
+      action: 'record_decision',
+      note: 'Keep v1 schema',
+    }),
+    { code: DECISION_CODES.conflict },
+  );
 
-  try {
-    const command = 'Copy-Item fixture.txt copied.txt -Force';
-    const first = ask(1, command);
-    const initial = bridge.pendingView();
-    assert.throws(() => bridge.decide({
-      requestId: initial.requestId,
-      decision: 'allow-once',
-      scope: 'task-command',
-      fingerprint: 'wrong-fingerprint',
-    }), { code: PERMISSION_CODES.changed });
-    const receipt = bridge.decide({
-      requestId: initial.requestId,
-      decision: 'allow-once',
-      scope: 'task-command',
-      fingerprint: initial.fingerprint,
-    });
-    assert.equal(await first, 'allowed-once');
-    assert.equal(receipt.verified.scope, 'once');
-    assert.equal(receipt.grant.reusable, false);
-    closeTurn(1);
+  const { record: resolved, idempotent: firstIdem } = await store.resolveDecision({
+    taskId: 'task-decision-cas',
+    decisionId: created.decisionId,
+    connectionId: 'local-mcp',
+    expectedRevision: created.revision,
+    action: 'record_decision',
+    note: 'Keep v1 schema',
+    idempotencyKey: 'key-1',
+  });
+  assert.equal(firstIdem, false);
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.revision, 2);
 
-    const repeat = ask(2, command);
-    assert.equal(pendingEvents.length, 2);
-    const next = bridge.pendingView();
-    assert.notEqual(next.requestId, initial.requestId);
-    assert.equal(next.fingerprint, initial.fingerprint);
-    bridge.decide({ requestId: next.requestId, decision: 'reject' });
-    assert.equal(await repeat, 'rejected');
-    closeTurn(2);
-  } finally {
-    bridge.dispose();
-  }
+  // Replay with the same idempotencyKey returns the exact settled record without re-applying.
+  const { record: replayed, idempotent: secondIdem } = await store.resolveDecision({
+    taskId: 'task-decision-cas',
+    decisionId: created.decisionId,
+    connectionId: 'local-mcp',
+    expectedRevision: created.revision,
+    action: 'record_decision',
+    note: 'Keep v1 schema',
+    idempotencyKey: 'key-1',
+  });
+  assert.equal(secondIdem, true);
+  assert.equal(replayed.revision, 2);
+  assert.equal(replayed.resolution.note, 'Keep v1 schema');
+
+  // A different mutation on the already-resolved decision is rejected.
+  await assert.rejects(
+    store.resolveDecision({
+      taskId: 'task-decision-cas',
+      decisionId: created.decisionId,
+      connectionId: 'local-mcp',
+      expectedRevision: 2,
+      action: 'terminate',
+    }),
+    { code: DECISION_CODES.alreadySettled },
+  );
+  store.dispose();
 });
 
 test('MCP delegate_submit supports autoPreflight + wait, preserves submitReceipt on waitError, and delegate_result supports includeDiff: false', async () => {
@@ -1226,8 +1277,9 @@ test('worker-prompt, layered rules, and Antigravity test5 upgrade recognition al
   const codex = codexRuleText().replace(/\s+/gu, ' ');
   assert.match(codex, /PREFLIGHT_DIRTY_REPOSITORY/u);
   assert.doesNotMatch(codex, /reuseWorktreeFromTaskId/u);
-  assert.match(codex, /fingerprint/u);
-  assert.match(codex, /task-command/u);
+  assert.match(codex, /delegate_decision/u);
+  assert.match(codex, /delegate_question_answer/u);
+  assert.doesNotMatch(codex, /mcp__dsh_delegate__delegate_permission_decide/u);
   assert.match(codex, /includeDiff: false/u);
   assert.match(codex, /Do NOT invent adversarial out-of-spec fuzz probes/u);
   assert.match(codex, /returns `submitted: true` with `waitError`/u);
@@ -1436,7 +1488,6 @@ test('providerFailureOf extracts clean recoveryHint from WorkBuddy JSON 503 and 
 test('reverifyDelivery uses host execution only when standing full-access, current override, and registered plan all match', async (t) => {
   let confineCalls = 0;
   const fx = await createSharedEngineFixture({
-    permissionBridge: (request) => new PermissionBridge(request),
     files: {
       'value.cjs': FIXTURE_SOURCE,
       'value.test.cjs': "const test = require('node:test');\nconst assert = require('node:assert/strict');\n"

@@ -1,4 +1,19 @@
-# Worker session permissions (1.9.6; historical 1.0.0–1.6.0 audits retained)
+# Worker session permissions (2.0 Native Auto Review; historical 1.0.0–1.9.6 audits retained)
+
+## TaskBridge 2.0: DSH Native Auto Review & Durable Host Decisions
+
+In TaskBridge 2.0, routine per-tool risk decisions are delegated to **DSH native Auto Review** (`@deepseek-ai/dsh-experimental-auto-review` via `ctx.permissionPresets`) combined with the deterministic `never` approval stance (`ctx.approval`):
+
+- **Default (`danger-full-access`, isolated or shared)**: TaskBridge subscribes to `permission-presets/catalog-changed`, verifies `auto` is present in `permissionPresets.catalog()`, selects `permissionPresets.set(session, 'auto')`, pins `approval/policy` to `'never'`, and reads back all four facts (`current(session) === 'auto'`, `sandboxPolicy.resolve({ session }).mode === 'danger-full-access'`, matching `workspaceRoot`, and `approval === 'never'`). Bare `danger-full-access + never` without verified `auto` is refused.
+- **Restricted legacy projects (`workspace-write` in shared mode)**: TaskBridge preserves the `workspace-write` + `never` ceiling without automatic escalation or silent widening. Operators who want to lift a legacy project's restriction use the explicit confirmation-gated migration action in project settings.
+- **Runtime protection & coverage**: A constant-time `tools/pre-execute` guard blocks unreviewed outer PTC `run_code`, freezes and halts execution on Auto Review hot-unload or policy drift with zero unprotected tool calls, counts `AUTO_REVIEW_DENIED` while letting the worker continue authorized work, and halts the round on `AUTO_REVIEW_FAILED` without falling back to bare full access.
+- **Retired per-call approval**: `delegate_permission_decide` is removed from the active MCP tool catalog; legacy calls and `POST /tasks/permission` return `PERMISSION_CHANNEL_RETIRED` without granting access or redirecting to question answering.
+- **Task decisions & `taskScope`**: Genuine scope, plan, clarification, user-choice, or blocked decisions use `ask_user_question` (persisted in `<dataDir>/decisions/` BEFORE publication) and `delegate_question_answer`, with offline discovery/resolution via `delegate_decision` (`list` / `get` / `resolve`). Unresolved decisions, `unknown` delivery states, or `taskScope` violations block acceptance and isolated promotion server-side.
+- **Cost & experimental constraints**: DSH Auto Review is an experimental DSH component that adds model calls and latency and may occasionally deny benign commands; restricted `workspace-write` legacy projects no longer auto-escalate.
+
+---
+
+## Historical 1.9.6 / pre-2.0 contract (retained for reference)
 
 New Worker tasks default to DSH **danger-full-access**. In Desktop, set the global Worker sandbox to **Full access** or **Workspace write**, then choose an explicit mode or inheritance for each Git root. Admission freezes the task mode. Continuations and managed stages use the lower of current settings and the parent task or run ceiling. Records without a mode use the workspace-write ceiling.
 

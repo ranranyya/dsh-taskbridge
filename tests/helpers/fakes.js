@@ -76,12 +76,56 @@ export async function nativePolicyServices(services = {}) {
     await sandboxPolicy[Service.init]();
     await approval[Service.init]();
   }
+  const presetBySession = new WeakMap();
+  const permissionPresets = {
+    catalog() {
+      return {
+        options: [
+          { value: 'workspace-write', name: 'Workspace write' },
+          { value: 'danger-full-access', name: 'Full access' },
+          { value: 'auto', name: 'Auto' },
+        ],
+        defaultOptions: [
+          { value: 'workspace-write', name: 'Workspace write' },
+          { value: 'danger-full-access', name: 'Full access' },
+        ],
+        defaultPreset: 'workspace-write',
+      };
+    },
+    set(session, name) {
+      if (!['workspace-write', 'danger-full-access', 'auto'].includes(name)) {
+        throw new Error(`permission: unknown preset "${name}"`);
+      }
+      presetBySession.set(session, name);
+      if (name === 'auto') {
+        session.append('sandbox/mode', { mode: 'danger-full-access' });
+        session.append('approval/policy', { policy: 'ask' });
+      } else if (name === 'danger-full-access') {
+        session.append('sandbox/mode', { mode: 'danger-full-access' });
+        session.append('approval/policy', { policy: 'never' });
+      } else {
+        session.append('sandbox/mode', { mode: 'workspace-write' });
+        session.append('approval/policy', { policy: 'ask' });
+      }
+    },
+    current(session) {
+      const sb = sandboxPolicy.resolve({ session })?.mode;
+      const ap = typeof approval.effectivePolicy === 'function' ? approval.effectivePolicy(session) : approval.overrideOf?.(session);
+      const stored = presetBySession.get(session) ?? null;
+      if (stored === 'auto' && sb === 'danger-full-access' && (ap === 'ask' || ap === 'never')) return 'auto';
+      if (sb === 'danger-full-access' && ap === 'never') return 'danger-full-access';
+      if (sb === 'workspace-write' && ap === 'ask') return 'workspace-write';
+      return 'custom';
+    },
+  };
   return {
     // `sessionProjections` is attached because it is the registry the sandbox
     // service folds through, not a service the plugin itself consumes.
     sessionProjections: registry,
     sandboxPolicy: services.sandboxPolicy === undefined ? sandboxPolicy : services.sandboxPolicy,
     approval: services.approval === undefined ? approval : services.approval,
+    permissionPresets: services.permissionPresets === undefined ? permissionPresets : services.permissionPresets,
+    ctx,
     // The DSH Agent Teams service is optional by design: a harness that does not compose
     // it reports `undefined`, which is exactly the "requested but unavailable" case. A
     // test may pass a recording double under `services.agentTeams`.

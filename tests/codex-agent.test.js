@@ -190,7 +190,7 @@ test('the shipped companion drives delegate_wait and never polls delegate_result
   assert.doesNotMatch(template, /poll `delegate_result` for that\s+same task until terminal/u);
   assert.doesNotMatch(template, /Keep polling the SAME task/u);
   // Every actionable reason is named with its policy.
-  for (const reason of ['heartbeat', 'attention', 'permission', 'ready', 'failed', 'cancelled', 'interrupted', 'wait-limit']) {
+  for (const reason of ['heartbeat', 'attention', 'question', 'ready', 'failed', 'cancelled', 'interrupted', 'wait-limit']) {
     assert.match(template, new RegExp(`\`${reason}\``, 'u'), `the template must state the ${reason} policy`);
   }
   // Heartbeat is internal: it must not be described as something to act on.
@@ -251,8 +251,8 @@ test('the shipped companion keeps its activation and safety rules unchanged', ()
     'ACTIVATION (check this before anything else)',
     'delegate_preflight',
     'Never open the switch yourself',
-    'delegate_permission_decide',
-    'fingerprint',
+    'delegate_question_answer',
+    'delegate_decision',
     'REVIEW BOUNDARY',
   ]) {
     assert.ok(template.includes(anchor), `the template must still contain ${anchor}`);
@@ -293,24 +293,14 @@ test('the shipped companion states the normal wait contract: omit waitSeconds, s
   assert.match(template, /an inspection the operator explicitly asked for/u);
 });
 
-test('the shipped companion prefers waitAfterDecision and forbids inheriting the previous allow', () => {
+test('the shipped companion prefers waitAfterAnswer and uses delegate_decision for scope changes/offline items', () => {
   const shipped = shippedAgentText();
-  // The one-call path is named, with the fallback for clients that lack the flag.
-  assert.match(shipped, /`waitAfterDecision: true`/u);
-  assert.match(shipped, /decide first and then call `delegate_wait` on the SAME task/u);
-  // The receipt states WHICH evidence makes an allow applied, and never claims more than that.
-  assert.match(shipped, /`applied: true` is claimed ONLY when the harness confirmed\s+the SAME task/u);
-  // An applied decision whose FOLLOW-UP WAIT failed is a success with a waitError, not a failure.
-  assert.match(shipped, /which means the DECISION SUCCEEDED and only the FOLLOWING WAIT\s+failed/u);
-  assert.match(shipped, /never send the decision\s+again/u);
-  assert.match(shipped, /never cancel or reassign the task/u);
-  // An unconfirmed decision is never retried, and the refusal names where its identity is.
-  assert.match(shipped, /`applied: null` with `confirmation: "unknown"` means nothing was\s+established/u);
-  assert.match(shipped, /error\.details\.decisionReceipt/u);
-  assert.match(shipped, /read the task\s+with `delegate_result` before sending anything again/u);
-  assert.match(shipped, /never resend automatically/u);
-  // A new request is a new question, and the one just decided is never re-asked.
-  assert.match(shipped, /the request you just decided is never re-asked/u);
+  assert.match(shipped, /waitAfterAnswer: true/u);
+  assert.match(shipped, /delegate_decision/u);
+  assert.match(shipped, /stop_for_redispatch/u);
+  assert.match(shipped, /grantsAccess.*always false/u);
+  assert.match(shipped, /confirmation: "unknown"/u);
+  assert.match(shipped, /never resend it, resume with `delegate_wait`/u);
 });
 
 test('the shipped companion names the five different expiry and reminder kinds, and never promises a wake-up', () => {

@@ -383,10 +383,8 @@ dsh --profile web
 
 包内可执行文件 `bin/dsh-delegate-mcp.js`（bin 名 `dsh-delegate-mcp`）实现了十一个工具：
 `delegate_status` / `delegate_preflight` / `delegate_submit` / `delegate_wait` / `delegate_result` / `delegate_cancel` /
-`delegate_permission_decide` / `delegate_question_answer` / `delegate_review` / `delegate_plan` / `delegate_metrics`。
-它**不提供**授权、配置写入或凭据读写工具。`delegate_permission_decide` 是唯一一条窄例外：
-它只能回答一个**已经挂起**的「单次调用授权请求」，给 `allow-once` 或 `reject`。
-默认 `scope: "once"`，只放行本次调用。符合条件的非破坏性命令可以用 `scope: "task-command"` 在同一任务内复用授权，引用脚本或配置的指纹变化后须重新审批。
+`delegate_question_answer` / `delegate_decision` / `delegate_review` / `delegate_plan` / `delegate_metrics`。
+它**不提供**授权、配置写入或凭据读写工具；旧版逐次审批工具 `delegate_permission_decide` 已在 2.0 退役（返回 `PERMISSION_CHANNEL_RETIRED`），常规工具风险审查完全交由 DSH 原生 Auto Review（`auto` + `never`）承接。`delegate_question_answer` 仅回答正在等待的业务/范围/设计问题，`delegate_decision` 仅用于低频离线决策收件箱（`list`/`get`/`resolve`），两者均**不授予**任何工具或沙箱权限。
 
 `delegate_review` 只记录已交付任务的宿主审查结论。宿主端检查结果和验证证据后，传入
 `decision: "accepted"` 或 `"changes-requested"` 与简短 `note`；任务页显示“审查通过”或“需要修正”。
@@ -412,9 +410,9 @@ dsh --profile web
 - 默认发现路径使用 `DSH_HOME`，未设置时为 `~/.dsh`。若 DSH 和 MCP 宿主使用不同的 DSH_HOME，
   可通过 `DSH_DELEGATE_DISCOVERY_FILE` 指向该发现文件。`DSH_DELEGATE_BASE_URL` 仅作为手动固定地址覆盖。
 - 工具共 11 个：`delegate_status`、`delegate_preflight`、`delegate_submit`、`delegate_wait`、`delegate_result`、
-  `delegate_cancel`、`delegate_permission_decide`、`delegate_question_answer`、`delegate_review`、`delegate_plan` 与 `delegate_metrics`。
-- 开关关闭时，`delegate_submit` 与 `delegate_permission_decide` 返回 `DELEGATION_DISABLED`；状态、
-  预检、结果和取消工具仍可使用。`delegate_preflight` 只读取工作区事实，不创建任何东西，因此不受
+  `delegate_cancel`、`delegate_question_answer`、`delegate_decision`、`delegate_review`、`delegate_plan` 与 `delegate_metrics`。
+- 开关关闭时，`delegate_submit` 返回 `DELEGATION_DISABLED`；状态、
+  预检、结果、决策查询/处理和取消工具仍可使用。`delegate_preflight` 只读取工作区事实，不创建任何东西，因此不受
   开关和并发上限限制。
 
 **任务会话与跟进（`continueFromTaskId`）**：`delegate_submit` 有一个可选字段
@@ -466,7 +464,7 @@ Codex 支持一键安装集成。**「Codex 集成」**分页提供一个明确�
 2. 在 `CODEX_HOME/config.toml` 里登记本包自带的 stdio MCP 服务
    `mcp_servers.dsh-delegate`（含 `tool_timeout_sec = 3660`），让当前 Codex 会话直接使用全套 11 个 `delegate_*` 工具
    （`delegate_status` / `delegate_preflight` / `delegate_submit` / `delegate_wait` / `delegate_result` /
-   `delegate_cancel` / `delegate_permission_decide` / `delegate_question_answer` / `delegate_review` /
+   `delegate_cancel` / `delegate_question_answer` / `delegate_decision` / `delegate_review` /
    `delegate_plan` / `delegate_metrics`）。
 
 需要说明的边界（分页里也有同样的提示）：
@@ -567,37 +565,16 @@ node bin/dsh-delegate-codex-agent.js remove    # 只删除插件托管项
 
 详见 `docs/worker-permissions.md`。
 
-## 7.2 逐次调用授权桥（1.0.0）
+## 7.2 执行端原生审批与宿主任务决策机制（2.0，原逐次调用授权桥已退役）
 
 > 安装或升级本插件后，若 MCP 宿主已保持旧会话，请重连 MCP 或新开会话以刷新工具清单。
 
-worker 请求把**某一次调用**的沙箱权限提升时，那次调用会暂停执行，请求出现在
-`delegate_result` 的 `permission.pending` 里：任务状态仍是 `running`，阶段为
-`awaiting-permission` —— 既不失败，也不算执行完成，工作区锁与并发槽位仍归该任务。本机宿主端
-通过 `delegate_permission_decide` 给出 `allow-once`（仅这一次调用可继续）或 `reject`。
+TaskBridge 2.0 将常规工具风险审查完全交由 DSH 原生能力承接，并把“是否允许执行某条命令”与“是否同意业务/范围/设计方向变更”彻底分离：
 
-- **绑定**：任务、Session、工具名、一次性 `requestId`、原生 `callId`，以及对**真实参数**的
-  精确指纹。真实参数从 Session 日志的 `tool/call` 事件按 `callId` 读取，**不是** worker 自己
-  写的理由；那段理由会作为「工作进程的说法」单独标注，不参与决定。
-- **不是授权扩张**：它不能创建或扩大任何账号/工作区/跨任务或长期会话授权，不能修改设置、凭据、本机开关、
-  提供方、模型、推理强度或隔离方式。常驻模式在任务准入时冻结。
-- 默认 `scope: "once"` 的 `allow-once` 仅放行附有当前参数指纹的一次调用。符合条件的 `scope: "task-command"` 可在同一任务内复用。
-- **允许的代价**：`allow-once` 必须同时满足——报出该请求的精确 `fingerprint`；发布的参数是
-  **完整**的（`permission.pending.completeness` 为 `complete`，没有被任何上限截断）；决定时
-  重新读取 Session 日志中同一位置的 `tool/call` 且内容逐字节一致；该调用所在回合仍然打开。
-  任一项不满足就拒绝这次允许（`PERMISSION_EVIDENCE_INCOMPLETE` / `PERMISSION_REQUEST_CHANGED`）。
-  `reject` 不需要指纹也不需要完整证据，因为拒绝永远安全。
-- **诚实的边界**：该工具**不在** worker 原生声明的工具目录里，所以 worker 的模型不会被交给它
-  ——这是一条**工具面限制**。它**不代表**同一操作系统用户下的任意 shell 进程无法直接调用那个
-  共享的本地 MCP 端点。开关模式刻意只用一个共享的 `local-mcp` 身份、不签发用户令牌，因此本机
-  进程可以自称宿主端；本契约不依赖任何调用方自称的角色。
-- **等待不占用执行超时**：等待期间执行截止时间被**真正暂停**（计时器解除、已用时间结算），所以
-  一次比剩余预算更长的等待不会让任务超时；恢复后按剩余预算重新计时。请求自己另有固定上限
-  （默认 10 分钟，上限 30 分钟）。取消、关闭开关、撤销、Agent 释放、插件卸载和该上限都会结算等待
-  并把计时器/监听器复原；重启后不会把任何已存的决定重放成新的允许。
-- **诚实的限制**：开关模式刻意使用同一个 `local-mcp` 连接身份，所以本插件**不**声称能对抗同一
-  操作系统用户下的任意本地代码。决定只作用于调用者自己这个连接名下的任务（别人的任务按
-  「不存在」处理），但这不构成进程级安全边界。
+- **默认路径（DSH 原生 Auto Review：`auto` + `never`）**：启动委派前通过 `permissionPresets.set(session, 'auto')` 选中原生自动审查，并将 `approval/policy` 固定为 `'never'`，四项回读（`current === 'auto'`、`sandboxPolicy.mode === 'danger-full-access'`、`workspaceRoot` 与 `approval === 'never'`）全部成立才允许运行，否则 fail-closed 拒绝（`RUN_AUTO_REVIEW_UNAVAILABLE`），绝不放行裸 `danger-full-access + never`。运行期挂接热卸载/漂移与未审查 PTC `run_code` 常量时间守卫。
+- **受限历史项目（`workspace-write` + `never`）**：保留原有工作区写入上限，超出范围的操作确定性拒绝；UI 保存普通配置时不会静默覆盖隐藏的旧限制，只有显式确认迁移后才会切到默认保护模式。
+- **旧逐次调用授权桥退役**：`delegate_permission_decide` 已从 MCP 工具目录移除，旧 `POST /tasks/permission` 明确返回 `410 PERMISSION_CHANNEL_RETIRED`，既不放行也不改写为提问；历史任务里的 `permission.evidence` 仅作只读历史记录保留。
+- **持久化宿主任务决策闭环与可选 `taskScope`**：worker 提出业务/范围/设计问题（`ask_user_question`）或交付时提交 `needsHostDecision`，均先落盘至 `<dataDir>/decisions/`；在线等待期间宿主通过 `delegate_question_answer` 回复，超时或重启后自动转为 `pending_offline` 并经 `delegate_decision`（`list`/`get`/`resolve`）显式处理。未处理或损坏的决策记录，以及显式声明 `taskScope` 时的越界改动，都会硬阻断 `delegate_review(accepted)` 与隔离模式回写。
 
 细节与原生 API 依据见 `docs/worker-permissions.md`。
 
@@ -752,10 +729,8 @@ dsh plugin --profile web remove dsh-taskbridge
 - **按实际接口工作**：1.4.2 起不按 DSH 版本号筛选。若宿主缺少所需模型路由、审批等接口，相关操作仍会报告具体能力不足；默认通用不表示所有宿主版本都已做过端到端实测。旧插件包仍保留它们自己的声明，遇到旧版兼容性提示应先升级插件。
 - **本机开关不是进程身份认证**：开关开启时，能连接本机 DSH 端口的同机进程可以提交任务。
   不要在不可信的本机环境中开启；它不能防御同账号的恶意进程。
-- **逐次授权桥同样不是进程级边界**：开关模式刻意只用一个 `local-mcp` 连接身份，所以
-  `delegate_permission_decide` 的调用者身份就是那个共享身份。决定只会作用于**调用者自己这个
-  连接名下的任务**（别人的任务按"不存在"处理，无法借此试探其他任务），但本插件**不声称**能
-  对抗同一操作系统用户下的任意本地代码。桥不引入新的令牌、签名或角色标签。
+- **决策与提问通道同样不是进程级边界**：开关模式刻意按宿主连接身份做隔离（别人的任务与决策按
+  "不存在"处理，无法借此试探其他任务），`delegate_question_answer` 与 `delegate_decision` 均不授予工具或沙箱权限，但本插件**不声称**能对抗同一操作系统用户下的任意本地代码。
 - **静默监控不是进度模型**：插件不计算完成百分比，不预测剩余时间，也不读取代码内容来判断
   “是否在推进”。它只看执行器是否真的产生了事件。一次 `attention` 是提示，不是结论；
   一个非常安静但确实在工作的长步骤，也可能到达提醒阈值。

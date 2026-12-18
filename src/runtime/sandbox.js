@@ -1,93 +1,64 @@
-// Per-task DSH policy for delegated worker sessions.
+// Per-task DSH native approval and sandbox policy for delegated worker sessions.
 //
-// A worker must be able to modify its own workspace. DSH keeps that fact in the
-// Session event log: `sandbox/mode` is folded by `ctx.sandboxPolicy` and
-// `approval/policy` is folded by `ctx.approval`. Writing the events is therefore
-// only half the job — the two services that read them back are what actually
-// make a run confined, so this module installs the policy through the official
-// writers and then READS IT BACK through the resolving services:
+// TaskBridge 2.0 delegates routine per-tool risk decisions to DSH's native
+// `permissionPresets` (`auto`) + `approval` (`never`) pipeline instead of
+// running a host-mediated approval bridge:
 //
-//   * `ctx.sandboxPolicy.resolve({ session })` must answer the requested mode and
-//     the Session's own workspace root, and
-//   * `ctx.approval.effectivePolicy(session)` must answer the requested stance,
-//     and an escalation asked by that session must actually be rejected without
-//     reaching an approval answerer when no bridge is armed (a `never` session
-//     rejects deterministically).
+//  1. `danger-full-access` (isolated or shared):
+//     - Subscribe `permission-presets/catalog-changed`, then verify `auto` is live
+//       in `permissionPresets.catalog()`.
+//     - Select `auto` via `permissionPresets.set(session, 'auto')`, then pin
+//       `approval/policy` to `'never'` so reviewer denials stay final without
+//       interactive prompts or Desktop popups.
+//     - Read back ALL FOUR facts: `permissionPresets.current(session) === 'auto'`,
+//       `sandboxPolicy.resolve({ session }).mode === 'danger-full-access'`,
+//       matching `workspaceRoot`, and `approval` policy === `'never'`.
+//     - Bare `danger-full-access + never` WITHOUT verified `auto` is REFUSED.
 //
-// Any of these being unavailable, refusing, or disagreeing with what was written
-// is a fail-closed refusal raised BEFORE the prompt is delivered
-// ({@link SANDBOX_CODES}). Appending the events and hoping is exactly the failure
-// mode this contract removes: a session that carries the events but is not
-// actually confined would be reported as protected while it was not.
+//  2. `workspace-write` (restricted legacy project in shared mode):
+//     - Install `sandbox/mode: 'workspace-write'` and `approval/policy: 'never'`,
+//       then read back both facts. Escalations reject deterministically.
 //
-// ## The approval stance now has two values, and exactly one of them is per-run
-//
-// `never` remains the stance of every run WITHOUT a permission bridge, which is
-// still the default and still the fail-closed answer: nothing in DSH can prompt
-// this plugin, so an escalation is refused immediately and the worker is told so.
-//
-// `ask` is installed for ONE run, and only when that run hands over an ARMED
-// bridge ({@link ./permissions.js}) bound to the Agent being driven. The bridge is
-// the answerer: `ctx.approval.request()` dispatches `approval/request` as an
-// agent-scoped waterfall, the bridge decides whether the request is its own, and
-// the commander decides `allow-once`/`reject` out of band. The standing sandbox
-// mode is selected before the run and is independent of any per-call answer.
-//
-// The two facts are verified together, and a bridge that is present but not armed
-// is treated as NO bridge (the run keeps `never`) rather than as a promise to
-// answer a question this plugin cannot see.
-//
-// Every value set here is per Session and per run: a continuation re-applies it,
-// so a resumed thread converges on the current delegate contract instead of
-// inheriting an older, possibly interactive policy. Nothing here touches the
-// operator's ordinary sessions or the read-only review composition, because it is
-// only ever called for a delegated worker run.
+//  3. Runtime constant-time guard (`armDelegatedPolicyGuard`):
+//     - Subscribes to `permission-presets/catalog-changed` and prepends a
+//       `tools/pre-execute` guard scoped strictly to tracked delegated agents
+//       (and their child subagents).
+//     - Blocks unreviewed outer PTC `run_code` calls, freezes and cancels on
+//       hot-unload or policy drift before any unprotected tool can execute,
+//       counts `AUTO_REVIEW_DENIED` vs aborts on `AUTO_REVIEW_FAILED`, and
+//       fails closed if any downstream gate emits `ask`.
 
 import { sameSessionPath } from './session-placement.js';
 import { FULL_WORKER_SANDBOX_MODE, WORKER_SANDBOX_MODES, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 
-/** Stable delegated-session policy values. */
+export const AUTO_PRESET = 'auto';
 export const DELEGATE_SANDBOX_MODE = WORKSPACE_WRITE_SANDBOX_MODE;
-/** The stance of a delegated run with NO permission bridge: deterministic rejection. */
 export const DELEGATE_APPROVAL_POLICY = 'never';
-/** The stance of a delegated run whose ARMED bridge answers its own requests. */
-export const DELEGATE_BRIDGED_APPROVAL_POLICY = 'ask';
 
-/** Refusal codes for a worker session that cannot be made safe to drive. */
 export const SANDBOX_CODES = Object.freeze({
   unavailable: 'RUN_SANDBOX_POLICY_UNAVAILABLE',
+  autoReviewUnavailable: 'RUN_AUTO_REVIEW_UNAVAILABLE',
+  autoReviewDrift: 'AUTO_REVIEW_DRIFT',
+  autoReviewFailed: 'AUTO_REVIEW_FAILED',
+  ptcUnsupported: 'RUN_PTC_UNSUPPORTED',
 });
 
-/**
- * Stable reasons carried in `details.reason`.
- *
- * They are fixed strings chosen by this module — never a caller-supplied value —
- * so an operator can tell which capability was missing without reading a raw
- * upstream error into a job record.
- */
 const REASONS = Object.freeze({
   noSession: 'session.append unavailable',
   noPolicyService: 'sandbox policy service unavailable',
   noApprovalService: 'approval service unavailable',
+  noPermissionPresets: 'permission presets service unavailable',
+  autoPresetUnavailable: 'DSH Auto Review preset is not available in permission presets catalog',
   writeRejected: 'policy event rejected',
   sandboxUnreadable: 'sandbox policy could not be read back',
   approvalUnreadable: 'approval policy could not be read back',
+  presetUnreadable: 'permission preset could not be read back',
   sandboxMismatch: 'sandbox policy read back disagrees',
   approvalMismatch: 'approval policy read back disagrees',
-  // A bridge was handed over but is not usable as the answerer for THIS Agent: it
-  // is unarmed, disposed, or bound to another conversation. Such a bridge is not
-  // a promise this plugin can keep, so the run keeps the deterministic `never`
-  // stance instead of installing an `ask` nobody services.
-  bridgeUnarmed: 'the permission bridge is not armed for this session',
+  presetMismatch: 'permission preset did not resolve as auto',
 });
 
-/** Raised before a delegated prompt when its session policy cannot be installed. */
 export class SandboxPolicyError extends Error {
-  /**
-   * @param {string} code - stable machine code.
-   * @param {string} message - bounded operator-facing explanation.
-   * @param {object} [details] - non-secret facts.
-   */
   constructor(code, message, details = {}) {
     super(message);
     this.name = 'SandboxPolicyError';
@@ -97,80 +68,83 @@ export class SandboxPolicyError extends Error {
 }
 
 /**
- * The two native services that own a Session's policy.
- *
- * Both are read live on every call (`ctx.get(name, false)`), for the same reason
- * the placement controllers are: DSH may compose a service after this plugin
- * activated, and a load-time snapshot would refuse every run forever on a harness
- * that composed it moments later.
- * @param {object} ctx - plugin context.
- * @returns {{ sandboxPolicy: object | null, approval: object | null }} the live services, or null.
+ * Live accessor for DSH policy & runtime services.
+ * Read per run so services composed after plugin activation are observed.
  */
 export function policyServicesOf(ctx) {
   return {
     sandboxPolicy: readOptionalService(ctx, 'sandboxPolicy'),
     approval: readOptionalService(ctx, 'approval'),
-    // The DSH Agent Teams service (the feature behind the model menu's 「Use Agent Teams」
-    // switch). Read live like the others: a composition may mount it after this plugin
-    // activated, and its ABSENCE must be reported as "not available" rather than
-    // silently turning a requested team run into an ordinary one.
+    permissionPresets: readOptionalService(ctx, 'permissionPresets'),
     agentTeams: readOptionalService(ctx, 'agentTeams'),
+    userQuestions: readOptionalService(ctx, 'userQuestions'),
+    tools: readOptionalService(ctx, 'tools'),
+    ctx: ctx ?? null,
   };
 }
 
-/**
- * Read one optional native service without turning absence into a throw.
- * @param {object} ctx - plugin context.
- * @param {string} name - service name.
- * @returns {object | null} the service, or null when absent or unreadable.
- */
 function readOptionalService(ctx, name) {
   if (ctx === null || ctx === undefined || typeof ctx.get !== 'function') return null;
   try {
     return ctx.get(name, false) ?? null;
   } catch {
-    // An unreadable service is an ABSENT service: the run is then refused with
-    // `RUN_SANDBOX_POLICY_UNAVAILABLE` instead of surfacing a property error.
     return null;
   }
 }
 
-/**
- * The Session a delegated run's policy belongs to.
- *
- * A live native Agent carries its Session; a Session passed directly is accepted
- * too, so a caller that already resolved one does not have to re-wrap it.
- * @param {object} agentOrSession - native Agent or Session.
- * @returns {object | null} the Session, or null.
- */
 function sessionOf(agentOrSession) {
   const candidate = agentOrSession?.session ?? agentOrSession ?? null;
   if (candidate === null || typeof candidate !== 'object') return null;
   return typeof candidate.append === 'function' ? candidate : null;
 }
 
+function catalogHasAuto(permissionPresets) {
+  if (!permissionPresets || typeof permissionPresets.catalog !== 'function') return false;
+  try {
+    const cat = permissionPresets.catalog();
+    return Array.isArray(cat?.options) && cat.options.some((opt) => opt?.value === AUTO_PRESET);
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Install the delegate policy for one worker Session and prove it took effect.
+ * Read-only capability inspection for preflight/status.
+ * Never mutates settings, never creates a session, never invokes any model.
+ * Before a session is initialized, Auto can only be reported as "configurable",
+ * never "active".
+ */
+export function inspectNativeApprovalCapabilities(ctx) {
+  const services = policyServicesOf(ctx);
+  const sandboxPolicyAvailable = typeof services.sandboxPolicy?.resolve === 'function';
+  const approvalAvailable = services.approval !== null
+    && (typeof services.approval.effectivePolicy === 'function' || typeof services.approval.overrideOf === 'function');
+  const permissionPresetsAvailable = services.permissionPresets !== null
+    && typeof services.permissionPresets.catalog === 'function'
+    && typeof services.permissionPresets.set === 'function'
+    && typeof services.permissionPresets.current === 'function';
+  const autoPresetAvailable = permissionPresetsAvailable && catalogHasAuto(services.permissionPresets);
+  const userQuestionsAvailable = typeof services.userQuestions?.ask === 'function';
+  const agentTeamsAvailable = services.agentTeams !== null;
+  return {
+    sandboxPolicyAvailable,
+    approvalAvailable,
+    permissionPresetsAvailable,
+    autoPresetAvailable,
+    userQuestionsAvailable,
+    agentTeamsAvailable,
+    autoStatus: (sandboxPolicyAvailable && approvalAvailable && autoPresetAvailable)
+      ? 'configurable'
+      : 'unavailable',
+  };
+}
+
+/**
+ * Install and verify the native DSH policy for one delegated worker session.
  *
- * The policy is intentionally applied on every run, including an explicit
- * continuation, so a resumed session converges on the current contract.
- *
- * The approval stance is decided by CAPABILITY, never by configuration:
- *
- *  * a run that hands over an ARMED bridge bound to this Agent gets `ask`, and the
- *    bridge is the answerer the seam will consult;
- *  * every other run — including one whose bridge is absent, unarmed, disposed or
- *    bound elsewhere — gets `never`, which the native service resolves by
- *    rejecting the ask before any answerer runs.
- *
- * Read the selected sandbox mode and approval policy back from the native services.
- * @param {object} agentOrSession - native Agent or Session.
- * @param {object} [services] - `{ sandboxPolicy, approval }`; both are natively available
- *   and are required for the policy to be verifiable.
- * @param {object} [options] - the bound permission bridge and operator-selected sandbox mode.
- * @returns {{ mode: string, approvalPolicy: string, workspaceRoot: string, bridged: boolean }} verified facts.
- * @throws {SandboxPolicyError} when the Session cannot accept the events, when either
- *   service is missing, or when either service does not read the policy back.
+ * - `danger-full-access`: selects `auto` via `permissionPresets.set(session, 'auto')`,
+ *   pins `approval/policy` to `'never'`, and verifies all four read-back facts.
+ * - `workspace-write`: installs `workspace-write` + `'never'` and verifies both.
  */
 export function configureDelegatedSession(agentOrSession, services = {}, options = {}) {
   const session = sessionOf(agentOrSession);
@@ -183,44 +157,77 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   }
   const sandboxPolicy = services?.sandboxPolicy ?? null;
   const approval = services?.approval ?? null;
+  const permissionPresets = services?.permissionPresets ?? null;
   const mode = options.sandboxMode ?? DELEGATE_SANDBOX_MODE;
   if (!WORKER_SANDBOX_MODES.includes(mode)) {
     throw new SandboxPolicyError(SANDBOX_CODES.unavailable, 'unsupported delegated sandbox mode');
   }
-  // Capability checks come BEFORE anything is written: a run that could not be
-  // verified must not leave a half-installed policy on a live Session.
+
   assertCapability(sandboxPolicy, 'resolve', REASONS.noPolicyService,
     'the DSH sandbox policy service is unavailable, so the worker could not be confined');
-  assertCapability(approval, 'effectivePolicy', REASONS.noApprovalService,
-    'the DSH approval service is unavailable, so the worker\'s approval stance could not be established');
-
-  // The stance is `ask` ONLY for a bridge that can actually answer: armed, not
-  // disposed, and bound to the very Agent this policy is installed for. A bridge
-  // that fails any of those is treated as no bridge (see {@link REASONS.bridgeUnarmed}).
-  const bridge = options?.bridge ?? null;
-  const bridged = bridgeUsableFor(bridge, agentOrSession, session);
-  if (mode === FULL_WORKER_SANDBOX_MODE && !bridged) {
-    throw new SandboxPolicyError('RUN_PERMISSION_BRIDGE_UNAVAILABLE',
-      'full access requires an armed native approval bridge for this session',
-      { reason: REASONS.bridgeUnarmed });
-  }
-  const stance = bridged ? DELEGATE_BRIDGED_APPROVAL_POLICY : DELEGATE_APPROVAL_POLICY;
-
-  // `sandbox/mode` carries the whole post-change state (the whole-value event
-  // rule), and `approval/policy` carries the stance the next ask resolves under.
-  // `never` is deterministic rejection, not automatic approval: an escalation
-  // asked by this session is refused without reaching any answerer. `ask` is not
-  // approval either — it delegates the question to the composed answerers, of
-  // which this run's bridge is one, and an unanswerable question still fails closed.
-  try {
-    session.append('sandbox/mode', { mode });
-    session.append('approval/policy', { policy: stance });
-  } catch (error) {
+  if (approval === null || typeof approval !== 'object'
+    || (typeof approval.effectivePolicy !== 'function' && typeof approval.overrideOf !== 'function')) {
     throw new SandboxPolicyError(
       SANDBOX_CODES.unavailable,
-      'the delegated DSH session rejected its sandbox policy, so the worker was not started',
-      { reason: REASONS.writeRejected, cause: typeof error?.code === 'string' ? error.code : null },
+      'the DSH approval service is unavailable, so the worker\'s approval stance could not be established',
+      { reason: REASONS.noApprovalService },
     );
+  }
+
+  const stance = DELEGATE_APPROVAL_POLICY;
+  let preset = null;
+
+  if (mode === FULL_WORKER_SANDBOX_MODE) {
+    if (permissionPresets === null || typeof permissionPresets !== 'object'
+      || typeof permissionPresets.catalog !== 'function'
+      || typeof permissionPresets.set !== 'function'
+      || typeof permissionPresets.current !== 'function') {
+      throw new SandboxPolicyError(
+        SANDBOX_CODES.autoReviewUnavailable,
+        'DSH permissionPresets service is unavailable; Auto Review cannot be verified, so the worker was not started',
+        { reason: REASONS.noPermissionPresets },
+      );
+    }
+    if (!catalogHasAuto(permissionPresets)) {
+      throw new SandboxPolicyError(
+        SANDBOX_CODES.autoReviewUnavailable,
+        'DSH Auto Review ("auto") is not available in the permission presets catalog; check the Auto Review component or DSH version',
+        { reason: REASONS.autoPresetUnavailable },
+      );
+    }
+
+    try {
+      permissionPresets.set(session, AUTO_PRESET);
+      writeApprovalPolicy(session, approval, stance);
+    } catch (error) {
+      if (error instanceof SandboxPolicyError) throw error;
+      throw new SandboxPolicyError(
+        SANDBOX_CODES.autoReviewUnavailable,
+        'the delegated DSH session rejected Auto Review / never approval configuration, so the worker was not started',
+        { reason: REASONS.writeRejected, cause: typeof error?.code === 'string' ? error.code : null },
+      );
+    }
+
+    preset = readCurrentPreset(permissionPresets, session);
+    if (preset !== AUTO_PRESET) {
+      throw new SandboxPolicyError(
+        SANDBOX_CODES.autoReviewUnavailable,
+        `the delegated session did not resolve to preset "auto" (observed "${String(preset)}"); bare full access without Auto Review is refused`,
+        { reason: REASONS.presetMismatch, expected: AUTO_PRESET, observed: preset },
+      );
+    }
+  } else {
+    try {
+      session.append('sandbox/mode', { mode });
+      writeApprovalPolicy(session, approval, stance);
+    } catch (error) {
+      if (error instanceof SandboxPolicyError) throw error;
+      throw new SandboxPolicyError(
+        SANDBOX_CODES.unavailable,
+        'the delegated DSH session rejected its sandbox policy, so the worker was not started',
+        { reason: REASONS.writeRejected, cause: typeof error?.code === 'string' ? error.code : null },
+      );
+    }
   }
 
   const resolved = readSandboxPolicy(sandboxPolicy, session);
@@ -233,13 +240,6 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
       { reason: REASONS.sandboxMismatch, expected: mode, observed: resolved.mode },
     );
   }
-  // A `workspace-write` session with no workspace root would write nowhere; a root
-  // that is not the Session's own directory would write somewhere else. Both are
-  // the same operator situation: the confinement does not cover this conversation.
-  // The comparison is `sameSessionPath` — the one canonical-directory identity this
-  // plugin already uses to place and to resume sessions — so a separator, a
-  // trailing slash or a letter case on Windows cannot make one directory look like
-  // another (or a different one look the same) here.
   const headerCwd = typeof session.header?.cwd === 'string' ? session.header.cwd : null;
   if (typeof resolved.workspaceRoot !== 'string' || resolved.workspaceRoot === '') {
     throw new SandboxPolicyError(
@@ -258,72 +258,305 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   if (observed !== stance) {
     throw new SandboxPolicyError(
       SANDBOX_CODES.unavailable,
-      bridged
-        ? 'the DSH approval policy does not resolve as the armed bridge stance, so the worker was not started'
-        : 'the DSH approval policy does not resolve as installed, so the worker was not started',
+      'the DSH approval policy does not resolve as installed, so the worker was not started',
       { reason: REASONS.approvalMismatch, expected: stance, observed },
     );
   }
+  if (typeof approval.overrideOf === 'function') {
+    const override = safeReadOverride(approval, session);
+    if (override !== stance) {
+      throw new SandboxPolicyError(
+        SANDBOX_CODES.unavailable,
+        'the DSH session approval override does not resolve as "never", so the worker was not started',
+        { reason: REASONS.approvalMismatch, expected: stance, observed: override },
+      );
+    }
+  }
+
   return {
     mode: resolved.mode,
+    preset,
     approvalPolicy: observed,
     workspaceRoot: resolved.workspaceRoot,
-    // Whether an armed bridge is the reason this Session asks instead of rejecting.
-    bridged,
+    autoReview: preset === AUTO_PRESET,
+    bridged: false,
+    ...(options.placementMode === 'shared' && mode === FULL_WORKER_SANDBOX_MODE
+      ? { sharedDirectEditWarning: true }
+      : {}),
   };
 }
 
 /**
- * Whether a bridge can actually answer this run's requests.
+ * Arm the constant-time runtime policy guard for one delegated worker session
+ * (and any child agents spawned under it).
  *
- * The three facts are checked together because any one of them missing makes the
- * `ask` stance a promise nobody keeps: an unarmed bridge never answers, a disposed
- * one answers `unavailable`, and a bridge bound to another Agent refuses every
- * request as foreign. In all three cases the run keeps `never` and is told so by
- * the read-back, instead of installing a stance whose answerer cannot exist.
- * @param {object | null} bridge - the run's permission bridge, when it has one.
- * @param {unknown} agentOrSession - the policy subject.
- * @param {object} session - the Session the policy is installed on.
- * @returns {boolean} true when the bridge is the answerer for this Session.
+ * Must be armed BEFORE the first prompt is sent and disposed on every exit
+ * (normal completion, cancel, partial startup failure, plugin unload).
  */
-function bridgeUsableFor(bridge, agentOrSession, session) {
-  if (bridge === null || bridge === undefined || typeof bridge !== 'object') return false;
-  if (bridge.armed !== true || bridge.disposed === true) return false;
-  if (typeof bridge.owns !== 'function') return false;
-  const agent = agentOrSession?.session !== undefined ? agentOrSession : { session };
+export function armDelegatedPolicyGuard(params) {
+  const {
+    agent,
+    session = agent?.session ?? null,
+    services = {},
+    configured = {},
+    ctx = services?.ctx ?? agent?.ctx ?? null,
+    onDrift = null,
+    onReviewFailure = null,
+  } = params ?? {};
+
+  const permissionPresets = services?.permissionPresets ?? null;
+  const sandboxPolicy = services?.sandboxPolicy ?? null;
+  const approval = services?.approval ?? null;
+  const expectAuto = configured?.autoReview === true;
+  const expectedMode = configured?.mode ?? WORKSPACE_WRITE_SANDBOX_MODE;
+
+  const trackedAgents = new Set();
+  if (agent) trackedAgents.add(agent);
+  const trackedSessionIds = new Set();
+  if (typeof session?.id === 'string') trackedSessionIds.add(session.id);
+
+  let frozen = false;
+  let disposed = false;
+  let autoCatalogLive = !expectAuto || catalogHasAuto(permissionPresets);
+  let reusable = true;
+  const stats = {
+    mode: expectedMode,
+    preset: expectAuto ? AUTO_PRESET : null,
+    approvalPolicy: DELEGATE_APPROVAL_POLICY,
+    autoReview: expectAuto,
+    autoReviewDenied: 0,
+    autoReviewFailed: 0,
+    ptcBlockedCount: 0,
+    drifted: false,
+    driftReason: null,
+    reusable: true,
+  };
+
+  const triggerDrift = (reason) => {
+    if (frozen) return;
+    frozen = true;
+    stats.drifted = true;
+    stats.driftReason = reason;
+    reusable = false;
+    stats.reusable = false;
+    try {
+      onDrift?.({ code: SANDBOX_CODES.autoReviewDrift, reason });
+    } catch {
+      // Containment: drift callback errors cannot unblock tool execution.
+    }
+  };
+
+  const verifySessionConstantTime = (targetSession) => {
+    if (frozen || disposed) return { ok: false, reason: stats.driftReason ?? 'session-frozen' };
+    if (!targetSession) return { ok: false, reason: 'missing-session' };
+    if (expectAuto) {
+      if (!autoCatalogLive || !catalogHasAuto(permissionPresets)) {
+        return { ok: false, reason: 'auto-preset-unloaded' };
+      }
+      let currentPreset = null;
+      try {
+        currentPreset = permissionPresets.current(targetSession);
+      } catch {
+        return { ok: false, reason: 'preset-unreadable' };
+      }
+      if (currentPreset !== AUTO_PRESET) {
+        return { ok: false, reason: `preset-drifted:${String(currentPreset)}` };
+      }
+    }
+    try {
+      const resolved = sandboxPolicy?.resolve?.({ session: targetSession });
+      if (!resolved || resolved.mode !== expectedMode) {
+        return { ok: false, reason: `sandbox-drifted:${String(resolved?.mode)}` };
+      }
+    } catch {
+      return { ok: false, reason: 'sandbox-unreadable' };
+    }
+    try {
+      const pol = readApprovalPolicy(approval, targetSession);
+      if (pol !== DELEGATE_APPROVAL_POLICY) {
+        return { ok: false, reason: `approval-drifted:${String(pol)}` };
+      }
+      if (typeof approval?.overrideOf === 'function' && approval.overrideOf(targetSession) !== DELEGATE_APPROVAL_POLICY) {
+        return { ok: false, reason: 'approval-override-drifted' };
+      }
+    } catch {
+      return { ok: false, reason: 'approval-unreadable' };
+    }
+    return { ok: true };
+  };
+
+  const disposers = [];
+  const register = (targetCtx, event, listener, opts) => {
+    if (!targetCtx || typeof targetCtx.on !== 'function') return false;
+    try {
+      const dispose = targetCtx.on(event, listener, opts);
+      if (typeof dispose === 'function') disposers.push(dispose);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  // 1. Subscribe catalog-changed FIRST, then re-read catalog (per permission-presets contract).
+  if (expectAuto) {
+    register(ctx, 'permission-presets/catalog-changed', () => {
+      if (disposed) return;
+      autoCatalogLive = catalogHasAuto(permissionPresets);
+      if (!autoCatalogLive) {
+        triggerDrift('auto-preset-unloaded');
+      }
+    });
+    autoCatalogLive = catalogHasAuto(permissionPresets);
+    if (!autoCatalogLive) {
+      triggerDrift('auto-preset-unloaded');
+    }
+  }
+
+  // 2. Track child agents spawned from this delegated worker (Agent Teams / subagents)
+  //    so drift or hot-unload freezes the entire delegated tree.
+  register(ctx, 'agent/created', (payload) => {
+    if (disposed) return;
+    const child = payload?.agent ?? payload;
+    if (!child || trackedAgents.has(child)) return;
+    const parentAgent = payload?.parent ?? child?.parent ?? null;
+    const parentSessionId = payload?.parentSessionId ?? child?.session?.header?.parentSessionId ?? null;
+    if ((parentAgent && trackedAgents.has(parentAgent))
+      || (typeof parentSessionId === 'string' && trackedSessionIds.has(parentSessionId))) {
+      trackedAgents.add(child);
+      if (typeof child?.session?.id === 'string') trackedSessionIds.add(child.session.id);
+    }
+  });
+
+  // 3. Prepend O(1) tools/pre-execute guard ahead of auto-review and tool execution.
+  const preExecuteTarget = (ctx && typeof ctx.on === 'function') ? ctx : (agent?.ctx ?? null);
+  const preExecuteRegistered = register(preExecuteTarget, 'tools/pre-execute', async (exec, next) => {
+    const execAgent = exec?.agent ?? null;
+    if (!execAgent || !trackedAgents.has(execAgent)) {
+      return await next();
+    }
+    // Block outer PTC `run_code` (unreviewed direct Node side-effects).
+    if (exec?.name === 'run_code') {
+      stats.ptcBlockedCount += 1;
+      return {
+        kind: 'deny',
+        reason: 'PTC run_code is disabled for delegated tasks under native DSH review',
+        info: { name: 'DelegatePtcUnsupportedError', code: SANDBOX_CODES.ptcUnsupported },
+      };
+    }
+    const targetSession = execAgent.session ?? session;
+    const check = verifySessionConstantTime(targetSession);
+    if (!check.ok) {
+      triggerDrift(check.reason);
+      return { kind: 'cancel' };
+    }
+    const decision = await next();
+    if (frozen || disposed) {
+      return { kind: 'cancel' };
+    }
+    // Post-downstream check: catch hot-unload/drift that occurred while downstream ran.
+    const postCheck = verifySessionConstantTime(targetSession);
+    if (!postCheck.ok) {
+      triggerDrift(postCheck.reason);
+      return { kind: 'cancel' };
+    }
+    if (decision?.kind === 'deny') {
+      const code = decision?.info?.code;
+      if (code === 'AUTO_REVIEW_DENIED') {
+        stats.autoReviewDenied += 1;
+      } else if (code === 'AUTO_REVIEW_FAILED') {
+        stats.autoReviewFailed += 1;
+        frozen = true;
+        reusable = false;
+        stats.reusable = false;
+        try {
+          onReviewFailure?.({ code: SANDBOX_CODES.autoReviewFailed, toolName: exec?.name ?? null });
+        } catch {
+          // Containment.
+        }
+      }
+      return decision;
+    }
+    if (decision?.kind === 'ask') {
+      // Fail closed: interactive approval must never pop up on Desktop or wake the host.
+      stats.autoReviewDenied += 1;
+      return {
+        kind: 'deny',
+        reason: 'interactive approval is disabled for delegated tasks',
+        info: { name: 'AutoReviewDeniedError', code: 'AUTO_REVIEW_DENIED' },
+      };
+    }
+    return decision;
+  }, { prepend: true });
+
+  return {
+    get frozen() { return frozen; },
+    get preExecuteRegistered() { return preExecuteRegistered; },
+    trackChildAgent(child) {
+      if (child) trackedAgents.add(child);
+      if (typeof child?.session?.id === 'string') trackedSessionIds.add(child.session.id);
+    },
+    verifyNow() {
+      const check = verifySessionConstantTime(session);
+      if (!check.ok) triggerDrift(check.reason);
+      return check;
+    },
+    snapshot() {
+      return { ...stats, reusable };
+    },
+    dispose() {
+      if (disposed) return { ...stats, reusable };
+      disposed = true;
+      for (const fn of disposers.splice(0)) {
+        try { fn(); } catch { /* best effort */ }
+      }
+      // Restore restricted workspace-write + never on exit so full-access / auto
+      // is never left behind on a reusable session. If restore cannot be verified,
+      // mark session non-reusable.
+      if (session && typeof session.append === 'function') {
+        try {
+          session.append('sandbox/mode', { mode: WORKSPACE_WRITE_SANDBOX_MODE });
+          writeApprovalPolicy(session, approval, DELEGATE_APPROVAL_POLICY);
+          const checkSandbox = sandboxPolicy?.resolve?.({ session });
+          const checkApproval = readApprovalPolicy(approval, session);
+          if (checkSandbox?.mode !== WORKSPACE_WRITE_SANDBOX_MODE || checkApproval !== DELEGATE_APPROVAL_POLICY) {
+            reusable = false;
+          }
+        } catch {
+          reusable = false;
+        }
+      }
+      stats.reusable = reusable;
+      return { ...stats, reusable };
+    },
+  };
+}
+
+function writeApprovalPolicy(session, approval, policy) {
+  if (typeof approval?.setApprovalPolicy === 'function') {
+    approval.setApprovalPolicy(session, policy);
+    return;
+  }
+  session.append('approval/policy', { policy });
+}
+
+function readCurrentPreset(permissionPresets, session) {
   try {
-    // The bridge's own identity rule decides, on the same shape a live request has.
-    return bridge.owns({ agent, toolName: '', callId: '' }) === true;
-  } catch {
-    return false;
+    return permissionPresets.current(session);
+  } catch (error) {
+    throw new SandboxPolicyError(
+      SANDBOX_CODES.autoReviewUnavailable,
+      'the DSH permission preset could not be read back for this session, so the worker was not started',
+      { reason: REASONS.presetUnreadable, cause: typeof error?.code === 'string' ? error.code : null },
+    );
   }
 }
 
-/**
- * Refuse a service that cannot answer the question the policy needs answered.
- * @param {unknown} service - native service or null.
- * @param {string} method - the call the policy verifies through.
- * @param {string} reason - stable `details.reason`.
- * @param {string} message - operator-facing explanation.
- * @returns {void}
- * @throws {SandboxPolicyError} when the call is absent.
- */
 function assertCapability(service, method, reason, message) {
   if (service === null || typeof service !== 'object' || typeof service[method] !== 'function') {
     throw new SandboxPolicyError(SANDBOX_CODES.unavailable, message, { reason });
   }
 }
 
-/**
- * Read the resolved sandbox policy back through the owning service.
- *
- * This is the same call an enforcing tool layer makes at each capability
- * boundary, so a value read here is what the next confined call will run under.
- * @param {object} sandboxPolicy - `ctx.sandboxPolicy`.
- * @param {object} session - the delegated Session, and the exact policy subject.
- * @returns {{ mode: unknown, workspaceRoot: unknown }} resolved policy facts.
- * @throws {SandboxPolicyError} when the service refuses to answer.
- */
 function readSandboxPolicy(sandboxPolicy, session) {
   let resolved;
   try {
@@ -345,25 +578,25 @@ function readSandboxPolicy(sandboxPolicy, session) {
   return { mode: resolved.mode, workspaceRoot: resolved.workspaceRoot };
 }
 
-/**
- * Read the Session's effective approval stance back through the owning service.
- *
- * `never` is the only stance that makes the worker unable to wait for an approval
- * prompt this plugin cannot answer, so anything else — including a service that
- * answers with a non-string — is refused rather than interpreted.
- * @param {object} approval - `ctx.approval`.
- * @param {object} session - the delegated Session.
- * @returns {unknown} the effective policy.
- * @throws {SandboxPolicyError} when the service refuses to answer.
- */
 function readApprovalPolicy(approval, session) {
   try {
-    return approval.effectivePolicy(session);
+    if (typeof approval.effectivePolicy === 'function') {
+      return approval.effectivePolicy(session);
+    }
+    return approval.overrideOf(session);
   } catch (error) {
     throw new SandboxPolicyError(
       SANDBOX_CODES.unavailable,
       'the DSH approval policy could not be read for this session, so the worker was not started',
       { reason: REASONS.approvalUnreadable, cause: typeof error?.code === 'string' ? error.code : null },
     );
+  }
+}
+
+function safeReadOverride(approval, session) {
+  try {
+    return approval.overrideOf(session);
+  } catch {
+    return undefined;
   }
 }

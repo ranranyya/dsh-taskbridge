@@ -49,8 +49,13 @@ import {
 } from './native-resume-guard.js';
 import { isolateRecursiveTaskBridgeTools } from './self-mcp-guard.js';
 import { readHostWorkspaceSnapshot } from './workspace-snapshot.js';
-import { configureDelegatedSession, policyServicesOf, SandboxPolicyError, SANDBOX_CODES } from './sandbox.js';
-import { PermissionError, PERMISSION_REASONS, isApprovalOutcome } from './permissions.js';
+import {
+  configureDelegatedSession,
+  armDelegatedPolicyGuard,
+  policyServicesOf,
+  SandboxPolicyError,
+  SANDBOX_CODES,
+} from './sandbox.js';
 import { buildDeliveryReportTool, parseWorkerHandoff } from '../jobs/delivery-report.js';
 import { providerFailureOf } from './provider-failure.js';
 
@@ -100,10 +105,11 @@ export const RUN_CODES = Object.freeze({
   // "practical allowance" this contract exists to guarantee.
   maxTokensUnusable: 'RUN_MAX_TOKENS_UNUSABLE',
   sandboxPolicyUnavailable: SANDBOX_CODES.unavailable,
-  // A permission bridge was handed to the run but could not be armed for the Agent
-  // it would have to answer for. Refused before the prompt: a run that reported a
-  // bridge while installing `never` would look like the commander could decide,
-  // and nothing would ever reach it.
+  autoReviewUnavailable: SANDBOX_CODES.autoReviewUnavailable,
+  autoReviewDrift: SANDBOX_CODES.autoReviewDrift,
+  autoReviewFailed: SANDBOX_CODES.autoReviewFailed,
+  ptcUnsupported: SANDBOX_CODES.ptcUnsupported,
+  // Legacy code retained for compatibility with older diagnostic readers.
   permissionBridgeUnavailable: 'RUN_PERMISSION_BRIDGE_UNAVAILABLE',
   // A question bridge was handed to the run but the answerer could not be registered on
   // its Agent. The run still starts: unlike an approval bridge, an uninstalled question
@@ -725,12 +731,17 @@ export async function driveAgent(deps, request) {
     // an armed permission bridge is why the Session asks instead of rejecting.
     // Reported as a verified fact, never as a configuration value.
     approval: null,
+    // Minimal native review / policy guard snapshot captured at exit.
+    nativeReview: null,
+    // Runtime policy guard handle (tools/pre-execute + catalog-changed).
+    policyGuard: null,
+    // Non-null when policy drift or Auto Review failure forced an immediate abort.
+    policyAbort: null,
+    // Disposer for per-agent `ask_user_question` restriction when question bridge is absent.
+    askUserRestriction: null,
     // The Agent Teams selection this run applied to its own root Session, or null when
     // the caller made no team choice at all.
     team: null,
-    // Removes the `approval/request` answerer when the run ends. Null when the run
-    // had no bridge, which is the ordinary worker run.
-    permissionAnswerer: null,
     // Removes the `user-questions/request` answerer when the run ends. Null when the
     // run had no question bridge or the harness exposes no such seam.
     questionAnswerer: null,
@@ -1150,23 +1161,24 @@ export async function driveAgent(deps, request) {
     if (request.signal !== undefined && request.signal !== null) {
       request.signal.removeEventListener?.('abort', onAbortSignal);
     }
-    // The answerer is removed on every exit path. A run that is over must not keep
-    // a listener that could answer a request for an Agent it no longer drives, and
-    // a disposed bridge refuses everything anyway — this removes the listener that
-    // would otherwise stay registered on the conversation's context.
-    if (state.permissionAnswerer !== null) {
-      const remove = state.permissionAnswerer;
-      state.permissionAnswerer = null;
+    if (state.policyGuard !== null) {
+      const guard = state.policyGuard;
+      state.policyGuard = null;
       try {
-        remove();
+        state.nativeReview = guard.dispose();
       } catch {
-        // The owning fiber disposes the listener on unload; this is best effort.
+        // Best effort; the owning fiber disposes listeners on unload.
       }
     }
-    // The QUESTION answerer is removed on the SAME every-exit path, for the same reason:
-    // a finished run must not keep a listener that could answer a question for an Agent it
-    // no longer drives. Removing it here (not only at dispose) is what lets the ordinary
-    // UI answerer take that Agent's questions again as soon as the run is over.
+    if (state.askUserRestriction !== null) {
+      const releaseAskRestriction = state.askUserRestriction;
+      state.askUserRestriction = null;
+      try {
+        releaseAskRestriction();
+      } catch {
+        // Best effort.
+      }
+    }
     if (state.questionAnswerer !== null) {
       const remove = state.questionAnswerer;
       state.questionAnswerer = null;
@@ -1255,52 +1267,77 @@ export async function driveAgent(deps, request) {
       const configure = typeof runRequest?.configureDelegatedSession === 'function'
         ? runRequest.configureDelegatedSession
         : configureDelegatedSession;
-      // The bridge is armed FIRST and the policy is decided from its own
-      // capability: an ARMED bridge bound to THIS Agent means `ask`, anything else
-      // means `never`. The answerer is registered after the stance, so a request
-      // can never arrive under `ask` with nothing listening.
       policySession = agent?.session;
       resetWorkerPolicy = () => {
-        configure(agent, services, { sandboxMode: WORKSPACE_WRITE_SANDBOX_MODE });
+        if (state.policyGuard !== null) {
+          const guard = state.policyGuard;
+          state.policyGuard = null;
+          state.nativeReview = guard.dispose();
+        } else {
+          configure(agent, services, { sandboxMode: WORKSPACE_WRITE_SANDBOX_MODE });
+        }
         resetWorkerPolicy = null;
       };
-      const bridge = bindPermissionBridge(agent, runRequest);
-      const bridged = configure(agent, services, {
-        bridge,
+      const configured = configure(agent, services, {
         ...(runRequest.sandboxMode === undefined ? {} : { sandboxMode: runRequest.sandboxMode }),
+        ...(runRequest.placementMode === undefined ? {} : { placementMode: runRequest.placementMode }),
       });
       if (runRequest.sandboxMode === FULL_WORKER_SANDBOX_MODE
-        && (bridge === null || bridged?.bridged !== true
-          || bridged.mode !== FULL_WORKER_SANDBOX_MODE || bridged.approvalPolicy !== 'ask')) {
-        throw new RunError(RUN_CODES.permissionBridgeUnavailable,
-          'full access requires verified native ask policy and a bound approval bridge');
+        && (configured?.autoReview !== true || configured?.preset !== 'auto'
+          || configured.mode !== FULL_WORKER_SANDBOX_MODE || configured.approvalPolicy !== 'never')) {
+        throw new RunError(
+          RUN_CODES.autoReviewUnavailable,
+          'full access requires verified DSH Auto Review ("auto") with "never" approval policy; bare full access is refused',
+        );
       }
-      if (bridged?.bridged === true) {
-        installPermissionAnswerer(agent?.ctx ?? null, bridge);
+      if (runRequest.agentTeams === true && configured?.autoReview === true
+        && (!services?.permissionPresets || typeof services.permissionPresets.current !== 'function')) {
+        throw new RunError(
+          RUN_CODES.autoReviewUnavailable,
+          'Agent Teams with Auto Review requires native permissionPresets inheritance; disable Agent Teams to use single-worker execution',
+          { reason: 'team-auto-inheritance-unverifiable' },
+        );
       }
+      state.policyGuard = armDelegatedPolicyGuard({
+        agent,
+        session: agent?.session ?? null,
+        services,
+        configured,
+        ctx: services?.ctx ?? agent?.ctx ?? null,
+        onDrift: (info) => {
+          state.policyAbort = {
+            code: info?.code ?? RUN_CODES.autoReviewDrift,
+            message: `DSH native review policy drifted or Auto Review was unloaded (${info?.reason ?? 'policy-drift'}); execution halted to prevent unprotected tool calls`,
+            reason: info?.reason ?? 'policy-drift',
+          };
+          state.error = state.policyAbort.message;
+          latch('policy-drift');
+        },
+        onReviewFailure: (info) => {
+          state.policyAbort = {
+            code: info?.code ?? RUN_CODES.autoReviewFailed,
+            message: `DSH Auto Review failed while reviewing tool "${info?.toolName ?? 'unknown'}"; execution halted instead of falling back to unprotected full access`,
+            reason: 'auto-review-failed',
+          };
+          state.error = state.policyAbort.message;
+          latch('auto-review-failed');
+        },
+      });
       state.approval = {
-        policy: bridged?.approvalPolicy ?? null,
-        bridged: bridged?.bridged === true,
+        policy: configured?.approvalPolicy ?? null,
+        preset: configured?.preset ?? null,
+        autoReview: configured?.autoReview === true,
+        bridged: false,
       };
       // The QUESTION bridge is independent of the approval stance: asking a question
-      // is not granting anything, so a run whose approval policy is `never` may still
-      // ask. Its answerer is registered after the composition exists and before the
-      // prompt, so no turn can ask with nothing listening.
-      bindQuestionBridge(agent, runRequest);
+      // is not granting anything. When a default Desktop userQuestions service is present
+      // but no TaskBridge question bridge is available, disable `ask_user_question` on
+      // this delegated agent to prevent Desktop modal popups.
+      bindQuestionBridge(agent, runRequest, services);
     } catch (error) {
-      // A bridge refusal keeps its own code: it is a different operator problem from
-      // a policy that could not be installed, and reporting it as one would send an
-      // operator to inspect the sandbox services instead of the bridge.
       if (error instanceof RunError) throw error;
       if (error instanceof SandboxPolicyError) {
         throw new RunError(error.code, error.message, error.details);
-      }
-      if (error instanceof PermissionError) {
-        throw new RunError(
-          RUN_CODES.permissionBridgeUnavailable,
-          'the permission bridge could not be bound to the delegated session, so the worker was not started',
-          { reason: PERMISSION_REASONS.unbound },
-        );
       }
       throw new RunError(
         RUN_CODES.sandboxPolicyUnavailable,
@@ -1310,22 +1347,29 @@ export async function driveAgent(deps, request) {
     }
   }
 
-  /**
-   * Arm the run's QUESTION bridge and register its answerer for this Agent.
-   *
-   * A run with no question bridge is the ordinary worker run: nothing is registered and
-   * the native chain falls through as before. A supplied bridge that cannot be armed is
-   * a REFUSAL rather than a silent downgrade, because the caller believes questions are
-   * surfaced; the operator would otherwise see a task sit in `execute` while its worker
-   * waits for an answer nobody can give.
-   * @param {object} agent - the live native Agent the run will drive.
-   * @param {object} runRequest - the run request carrying the optional bridge.
-   * @returns {void}
-   * @throws {RunError} when a supplied question bridge cannot be armed or registered.
-   */
-  function bindQuestionBridge(agent, runRequest) {
+  function bindQuestionBridge(agent, runRequest, services = null) {
     const bridge = runRequest?.questionBridge ?? null;
-    if (bridge === null || bridge === undefined) return;
+    if (bridge === null || bridge === undefined) {
+      // If the host exposes a default userQuestions service (e.g. Desktop UI modal)
+      // but we cannot intercept questions via TaskBridge, explicitly restrict
+      // `ask_user_question` for this delegated agent only.
+      if (services?.userQuestions && typeof services.userQuestions.ask === 'function') {
+        const restrictFn = agent?.ctx?.tools?.restrict;
+        if (typeof restrictFn === 'function') {
+          try {
+            const disposeRestrict = restrictFn.call(agent.ctx.tools, { deny: ['ask_user_question'] });
+            state.askUserRestriction = typeof disposeRestrict === 'function' ? disposeRestrict : null;
+          } catch (error) {
+            throw new RunError(
+              RUN_CODES.questionBridgeUnavailable,
+              'native userQuestions is active without a TaskBridge question bridge and ask_user_question could not be disabled for this session',
+              { reason: 'ask-user-disable-failed', cause: diagnostic(error?.message ?? error, 120) },
+            );
+          }
+        }
+      }
+      return;
+    }
     if (typeof bridge.arm !== 'function' || typeof bridge.answer !== 'function') {
       throw new RunError(
         RUN_CODES.questionBridgeUnavailable,
@@ -1343,134 +1387,6 @@ export async function driveAgent(deps, request) {
       );
     }
     installQuestionAnswerer(agent?.ctx ?? null, bridge);
-  }
-
-  /**
-   * Arm the run's permission bridge for the Agent this run will drive.
-   *
-   * Arming happens HERE — after the preset composition exists (so the worker's
-   * tool surface is the real one) and BEFORE the policy is installed and any prompt
-   * is delivered (so no turn can ask under an unarmed bridge). A bridge that
-   * cannot be armed for this Agent is a refusal, not a silent downgrade: without
-   * it the run would be reported as riding a bridge while `never` was installed.
-   *
-   * A run with NO bridge is the ordinary worker run: the caller simply did not ask
-   * for one, the policy stays `never`, and nothing here invents an answerer.
-   * @param {object} agent - the live native Agent the run will drive.
-   * @param {object} runRequest - the run request carrying the optional bridge.
-   * @returns {object | null} the armed bridge, or null when the run has none.
-   * @throws {RunError} when a supplied bridge cannot be armed for this Agent.
-   */
-  function bindPermissionBridge(agent, runRequest) {
-    const bridge = runRequest?.permissionBridge ?? null;
-    if (bridge === null || bridge === undefined) return null;
-    if (typeof bridge.arm !== 'function') {
-      // A non-bridge value is a caller bug. It is refused instead of being treated
-      // as "no bridge", because the caller believes approvals are bridged.
-      throw new RunError(
-        RUN_CODES.permissionBridgeUnavailable,
-        'the requested permission bridge cannot be armed for this run, so the worker was not started',
-        { reason: 'the bridge exposes no arm()' },
-      );
-    }
-    try {
-      bridge.arm(agent);
-    } catch (error) {
-      throw new RunError(
-        RUN_CODES.permissionBridgeUnavailable,
-        'the permission bridge could not be bound to the delegated session, so the worker was not started',
-        {
-          reason: typeof error?.details?.reason === 'string' ? error.details.reason : 'the bridge refused this agent',
-        },
-      );
-    }
-    return bridge;
-  }
-
-  /**
-   * Register this run's permission bridge as the answerer for its own Agent.
-   *
-   * The seam is the native, agent-scoped waterfall `'approval/request'` (recorded
-   * evidence: `ApprovalService.decide()` dispatches
-   * `this.ctx.waterfall(scopeTarget(req.agent, req.agent), 'approval/request', req, …)`,
-   * and `approveEscalation` is the one caller that raises it for a widened sandbox
-   * request). A listener registered on the AGENT's own context therefore sees only
-   * that Agent's requests. Other sessions and tasks use their own answerers.
-   *
-   * The listener answers with the bridge's closed outcome. It never throws: the
-   * seam already contains a thrown answerer into `'unavailable'`, and a bridge that
-   * throws for a request it does not own would interfere with a scope it should
-   * not be judging, so it falls through to `next()` for those.
-   * @param {object} agentCtx - the agent's scoped context (listener target).
-   * @param {object} bridge - the armed bridge.
-   * @returns {() => void} disposer removing the listener.
-   * @throws {RunError} when the context cannot register an approval answerer.
-   */
-  function installPermissionAnswerer(agentCtx, bridge) {
-    if (agentCtx === null || agentCtx === undefined || typeof agentCtx.on !== 'function') {
-      throw new RunError(
-        RUN_CODES.permissionBridgeUnavailable,
-        'the delegated agent exposes no context an approval answerer could be registered on, so the worker was not started',
-        { reason: 'agent context unavailable' },
-      );
-    }
-    let disposer;
-    try {
-      // `prepend: true` is REQUIRED, and this is why: the native seam dispatches
-      // `approval/request` as a cordis WATERFALL, where listener order is dispatch
-      // order and the FIRST listener to return a value claims the question. An
-      // ordinary `on()` appends, so a UI/operator answerer registered before this
-      // run would answer first and this bridge would never see the request — which
-      // is exactly the "the commander must intercept before the UI prompt" property
-      // this feature exists for. Prepending puts this run's bridge ahead of any
-      // pre-existing answerer for ITS OWN agent's scope (the listener still falls
-      // through for every other agent, so an ordinary session keeps the prompt it
-      // actually has).
-      disposer = agentCtx.on('approval/request', async (request, next) => {
-        if (bridge.owns(request) !== true) {
-          // Not this Agent's request: leave the chain untouched. Reporting a foreign
-          // request as `unavailable` would deny an ordinary session the answerer it
-          // actually has.
-          return await next();
-        }
-        // PAUSE the run's execution deadline for the duration of the wait. This is a
-        // real timer pause (the budget is charged and the timer disarmed), not a
-        // reported counter: a wait longer than the remaining budget therefore does
-        // NOT time the run out, while the budget still expires afterwards if the run
-        // really does keep executing.
-        const deadline = state.deadline;
-        const pausedAt = Date.now();
-        deadline?.pause();
-        let outcome;
-        try {
-          outcome = await bridge.answer(request, next);
-        } finally {
-          // Resume on EVERY exit — answered, cancelled, disposed, thrown — so no path
-          // can leave the run paused and therefore unable to time out at all.
-          if (deadline !== null) {
-            deadline.notePaused(Date.now() - pausedAt);
-            deadline.resume();
-          }
-        }
-        return isApprovalOutcome(outcome) ? outcome : 'unavailable';
-      }, { prepend: true });
-    } catch (error) {
-      throw new RunError(
-        RUN_CODES.permissionBridgeUnavailable,
-        'the approval answerer could not be registered for the delegated session, so the worker was not started',
-        { reason: typeof error?.code === 'string' ? error.code : 'agent context refused the answerer' },
-      );
-    }
-    state.permissionAnswerer = typeof disposer === 'function' ? disposer : null;
-    return () => {
-      const remove = state.permissionAnswerer;
-      state.permissionAnswerer = null;
-      try {
-        remove?.();
-      } catch {
-        // The owning fiber disposes the listener on unload; this is best effort.
-      }
-    };
   }
 
   /**
@@ -1725,8 +1641,10 @@ export async function driveAgent(deps, request) {
       ? parseWorkerHandoff(redactedFinal) ?? { ...target.deliveryReport, stale: true }
       : target.deliveryReport ?? parseWorkerHandoff(redactedFinal || redactedText);
     const usage = target.usage ?? target.fallbackUsage;
+    const nativeReview = target.nativeReview ?? target.policyGuard?.snapshot?.() ?? null;
+    const effectiveOutcome = target.policyAbort !== null ? RUN_OUTCOMES.failed : outcome;
     return {
-      outcome,
+      outcome: effectiveOutcome,
       text: redactedText,
       finalText: redactedFinal,
       ...(handoff !== null ? { handoff } : {}),
@@ -1738,23 +1656,9 @@ export async function driveAgent(deps, request) {
       turnEnd: target.turnEnd,
       agentId,
       sessionId: target.sessionId,
-      // The provider/model/effort applied on the Agent this run drove, and the
-      // output budget it requested. Present on both the created and the resolved
-      // path. On a harness with the conversation's own model API this is the route
-      // READ BACK from the conversation, so `applied: true` is a verified fact; on
-      // the legacy shape it is the route the request-rewriting coupling was given.
-      // `applied: false` means no route was requested at all (the review, which
-      // inherits its composition's configured model) — never a failed selection,
-      // which refuses the run instead.
       selection: target.selection,
-      // Backward-compatible requested/desired output budget. See `outputBudget` for
-      // confirmed effective budget & provenance (never fabricated on resolved Desktop sessions).
       maxTokens: target.maxTokens?.value ?? null,
       outputBudget: resolveOutputBudget(target, placement),
-      // Where this run's conversation landed, or `null` for the unplaced path
-      // (the review). Stated as its own fact so a caller can report the Workspace
-      // group, whether the run started a new conversation or continued the task
-      // thread it named, without re-deriving any of it from the ids.
       conversation: placement === null ? null : {
         kind: placement.kind ?? null,
         continuedFromTaskId: placement.continuedFromTaskId ?? null,
@@ -1766,7 +1670,9 @@ export async function driveAgent(deps, request) {
         sessionId: target.sessionId ?? placement.sessionId ?? null,
       },
       cancelCause: target.abortCause,
-      error: target.error,
+      error: target.policyAbort?.message ?? target.error,
+      ...(target.policyAbort ? { policyErrorCode: target.policyAbort.code } : {}),
+      ...(nativeReview ? { nativeReview } : {}),
       ...(target.blockedInfo ? { blockedInfo: target.blockedInfo } : {}),
       ...(target.verification === undefined ? {} : { verification: target.verification }),
       ...(target.providerFailure === null ? {} : { providerFailure: target.providerFailure }),

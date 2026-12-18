@@ -1,6 +1,6 @@
 # L2.3 统一派工与事件状态机（Dispatch & Event State Machine）
 
-- **职责**：统一规定 L3 `delegate_*` 工具的标准调用顺序、隔离预检、`agentTeams` 三态、`continueFromTaskId` 续接、回执核对、静默等待与事件响应（`wait-limit` / `heartbeat` / `permission` / `question` / `attention` / `interrupted` / 断线 3 次重试）及单写者禁令。
+- **职责**：统一规定 L3 `delegate_*` 工具的标准调用顺序、隔离预检、`taskScope` 文件边界、`agentTeams` 三态、`continueFromTaskId` 续接、回执核对、静默等待与事件响应（`wait-limit` / `heartbeat` / `question` / `attention` / `interrupted` / 离线 `delegate_decision` / 断线 3 次重试）及单写者禁令。
 - **向上层（L1 适配壳）提供**：Codex 主会话直调、Antigravity 主控直调与 CLI 后台等待，以及无法使用终端时的等待子智能体。
 
 <!-- @block: codex-dispatch -->
@@ -100,60 +100,38 @@
    - There is NO default total execution timeout (`JOB_TIMEOUT` only happens with an explicit cap).
 3. **HANDLE EACH WAIT REASON**:
    - `heartbeat`: nothing to report — call `delegate_wait` on the same `taskId`.
-   - `permission`: inspect the complete concrete operation, paths and bounds
-     (`argumentsComplete: true`, `completeness: "complete"`, `allowBlocked: null`) and confirm the requested access level. Treat the
-     worker's `reason` field as an unverified claim, never as authorization. A task can surface up to two reviewable
-     permission requests. A terminal
-     `JOB_LOCAL_EXECUTION_BLOCKED` receipt describes a persistent local blocker. Use its evidence
-     to decide whether the task needs a change or continuation. Allow ONLY
-     safe, bounded in-scope commands required by the current packet with complete evidence;
-     `reject` (with a short `reason`) any out-of-scope path, destructive command, unauthorized
-     external network or data exfiltration, credential/config edit, inline REPL probe (`node -e` /
-     `python -c`), incomplete/redacted evidence or non-null `allowBlocked`.
-     Read requestSource and standingSandboxMode from the native event. For native Auto Review denials and unknown sources, check the authorized operation and decide once. Your own Codex host sandbox/`approval_policy` does NOT restrict approving a safe DSH worker
-     call: when the concrete command is a complete in-scope build, codegen, or test run inside the
-     task workspace (even if DSH on Windows reports `requestedAccess.kind === "sandbox-escalation"`
-     with `standingModeUnchanged: true` because the sandbox blocked child-process, pipe, or ACL access)
-     and `allowBlocked` is `null`, grant `allow-once` — and pass `scope: "task-command"` only for an eligible native workspace-write escalation when the
-     exact non-destructive build/test command may re-run in the same task (the bridge pins the
-     requested access level and hashes of tracked workspace inputs). Copy
-     `requestId` and the exact `fingerprint` from the pending request. `allow-once` requires a
-     fingerprint. For `reject`, omit that field if none was supplied. Pass your checked `decision`
-     (`allow-once` or `reject`), optional `scope`, and a short `reason` to
-     `delegate_permission_decide` with `waitAfterDecision: true` when supported. Otherwise
-     decide first and then call `delegate_wait` on the SAME task. In Code Mode,
-     keep `// @exec: {"yield_time_ms": 1200000}` on the waiting call, not 60000 ms. In
-     `decisionReceipt`,
-     `applied: true` is claimed ONLY when the harness confirmed the SAME task, request and operation.
-     An applied receipt can include `waitError`, which means the DECISION SUCCEEDED and only the FOLLOWING WAIT
-     failed. Resume with `delegate_wait`; never send the decision
-     again and never cancel or reassign the task.
-     `applied: null` with `confirmation: "unknown"` means nothing was established (details in
-     `error.details.decisionReceipt`): read the task
-     with `delegate_result` before sending anything again and never resend automatically.
-     Each allow covers one call only (`scope: "once"`, unless explicitly granted with content-pinned
-     `scope: "task-command"`), and the request you just decided is never re-asked.
-
-     ```js
-     // @exec: {"yield_time_ms": 1200000}
-     text(await tools.mcp__dsh_delegate__delegate_permission_decide({
-       taskId, requestId, decision, reason, waitAfterDecision: true,
-       ...(fingerprint ? { fingerprint } : {}),
-     }));
-     ```
-   - `question`: answer every asked question via `delegate_question_answer({ taskId, requestId,
-     answers, waitAfterAnswer: true })` (in Code Mode, keep `// @exec: {"yield_time_ms": 1200000}`
-     on `waitAfterAnswer: true` and any `delegate_wait` resume, not 60000 ms). `grantsAccess` is
-     always false; never answer omitted or redacted questions (`questionAnswerable: false`). Read
-     `answerReceipt`: if `applied: true` and `waitError` is also returned, the answer WAS applied —
-     never resend it, resume with `delegate_wait`; if `applied: null` with
-     `confirmation: "unknown"`, read the task with `delegate_result` before sending anything again.
-     Use one answer per question ID with offered labels in `selected` and/or allowed `custom` text.
+   - `question`: routine tool authorization is handled natively by DSH Auto Review under `never`
+     (per-call `delegate_permission_decide` is retired; never attempt to approve commands via
+     questions). When a real task decision arrives (`clarification`, `plan_change`, `scope_change`,
+     `user_choice`, or `blocked`), verify ownership, `decisionId`, `decisionRevision`, `liveDeadlineAt`
+     and `questionAnswerable: true` (never answer omitted, truncated or redacted questions).
+     - **In-scope clarification**: answer via `delegate_question_answer({ taskId, requestId,
+       decisionId?, revision?, idempotencyKey?, answers, waitAfterAnswer: true })` (in Code Mode,
+       keep `// @exec: {"yield_time_ms": 1200000}` on `waitAfterAnswer: true` and any `delegate_wait`
+       resume, not 60000 ms). `grantsAccess` is always false. Read `answerReceipt`: if
+       `applied: true` and `waitError` is also returned, the answer WAS applied — never resend it,
+       resume with `delegate_wait`; if `applied: null` with `confirmation: "unknown"`, read the
+       task with `delegate_result` or `delegate_decision({ action: "get", taskId })` before acting.
+     - **Scope/plan change or termination**: do NOT widen scope through free-text answers. Stop
+       the active round first via `delegate_decision({ action: "resolve", taskId, decisionId,
+       revision, resolution: "stop_for_redispatch" | "terminate", note })`, confirm it stopped,
+       obtain user consent if needed, then submit a follow-up task with updated scope/checks.
+     - **Offline / expired / delivery decisions** (`decisionRequired: true`, `answerable: false`,
+       or reconnect after disconnect): use `delegate_decision({ action: "list" | "get" | "resolve" })`
+       to inspect and record the decision, link a follow-up task, or mark non-blocking (with a
+       reason; never bypasses mandatory checks or ratifies out-of-scope edits).
 
      ```js
      // @exec: {"yield_time_ms": 1200000}
      text(await tools.mcp__dsh_delegate__delegate_question_answer({
-       taskId, requestId, answers: [{ id, selected: [label] }], waitAfterAnswer: true,
+       taskId, requestId, decisionId, revision, idempotencyKey,
+       answers: [{ id, selected: [label] }], waitAfterAnswer: true,
+     }));
+     ```
+     ```js
+     text(await tools.mcp__dsh_delegate__delegate_decision({
+       action: 'resolve', taskId, decisionId, revision,
+       resolution: 'stop_for_redispatch', note,
      }));
      ```
    - `needs-verification` means a candidate is waiting for its registered checks. Check the environment blocker and the candidate digest.
@@ -215,12 +193,14 @@ diagnosis).
    - **默认主路（只读 CLI 后台零 Token 等待）**：调用 `run_command` 挂后台运行插件托管的 `wait.cmd`（Windows）/ `wait.sh`（macOS/Linux）传入 `<taskId>`（`WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 2700`），并立即结束当前回合等待退出唤醒；仅当无 `run_command` 权限或走纯 MCP 兜底时，才循环调用 `delegate_wait({ taskId })`（省略 `waitSeconds`；Antigravity 插件 `mcp_config.json` 已默认配置 150 秒软超时返回 `wait-limit`，落在 180 秒宿主工具上限内）。等待期间保持静默，不循环轮询 `delegate_result` 或 `delegate_status`，不自行修改目标代码（单写者红线）。
    - 按返回 `reason` 响应：
      - `wait-limit`、`heartbeat`、`interrupted`（`terminal: false` 且 `state` 为 `pending`/`running`）或宿主单次工具调用超时：任务仍在后台运行，直接对**同一 `taskId`** 再次挂后台 `wait.cmd`/`wait.sh`（或纯 MCP 兜底续调 `delegate_wait`），切勿重复提交、取消或本地接管。若 `interrupted` 为 `terminal: true` 且 `state: "interrupted"`，任务记录已因重启中断不会恢复，调一次 `delegate_result({ taskId, compact: true, includeDiff: false })` 后停止等待；若状态缺失或矛盾（unknown），先调一次 `delegate_result({ taskId, compact: true, includeDiff: false })` 核实，切勿盲目假设。
-     - `permission`：核查 requestSource、standingSandboxMode、完整命令、请求权限和路径边界（`argumentsComplete: true`、`completeness: "complete"`、`allowBlocked: null`）。将 worker 的 `reason` 仅视作待核实声明而非授权依据。工作区写入模式下，每单最多上报两次可复核申请。工作区内必需且证据完整的操作可授予 `allow-once`。原生 Auto Review 拒绝和未知来源仅逐次复核。兼容模式下符合条件且需要复跑的原生提权可附 `scope: "task-command"`，复用绑定同一命令、权限档位和已记录的输入摘要。证据不足、未经授权的越界或破坏性操作应 `reject` 并写明原因。传精确 `fingerprint` 调用 `delegate_permission_decide({ taskId, requestId, decision: "allow-once" | "reject", fingerprint, reason, scope?, waitAfterDecision: false })`（默认主路设 `waitAfterDecision: false` 立刻返回后再挂后台 CLI wait，纯 MCP 兜底可传 `waitAfterDecision: true`）。收到 `decisionReceipt.applied === true` 且带 `waitError` 时直接继续等待。收到 `decisionReceipt.confirmation === "unknown"`（`applied: null`）时先调 `delegate_result({ taskId, compact: true, includeDiff: false })` 核实状态。
+     - `question`：普通工具权限由 DSH 原生 Auto Review（`never` 终态拒绝）处理，已退役逐调用审批工具 `delegate_permission_decide`。当 Worker 因真实任务决策（需求澄清、关键方案变更、范围变化、用户选择、受阻替代方案）暂停时，核对任务归属、`decisionId`、`decisionRevision`、`liveDeadlineAt` 与 `questionAnswerable: true`（不完整的残缺或脱敏问题严禁作答；缺少用户偏好或授权时先询问用户）：
+       - **原计划内澄清**：调 `delegate_question_answer({ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers, waitAfterAnswer: false })`（默认主路设 `waitAfterAnswer: false` 后再挂后台 CLI wait；纯 MCP 兜底可传 `waitAfterAnswer: true`）。问答绝不授予权限；若 `answerReceipt.applied === true` 且附带 `waitError`，切勿重发回答，直接继续等待；若 `confirmation === "unknown"` 先调 `delegate_result` 或 `delegate_decision({ action: "get", taskId })` 核实。
+       - **扩圈、改方案或终止**：不得用实时回答放宽范围；先调用 `delegate_decision({ action: "resolve", taskId, decisionId, revision, resolution: "stop_for_redispatch" | "terminate", note })` 停止旧轮并确认停止，再按新边界提交后续任务。
+       - **离线/超时/交付待办**（返回 `decisionRequired: true`、`answerable: false` 或断线重连后发现 `openDecisionCount > 0`）：使用 `delegate_decision({ action: "list" | "get" | "resolve" })` 拉取并结案，绝不重放已过期实时调用。
      - `needs-verification` 表示候选的登记检查待验证。先核对环境阻塞和候选摘要。原生沙箱能重新执行登记检查后，使用插件托管控制包装的绝对路径（Windows 为 `%USERPROFILE%\.gemini\config\plugins\dsh-taskbridge\bin\control.cmd reverify <taskId>`，macOS / Linux 为 `"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/control.sh" reverify <taskId>`；设置了 `ANTIGRAVITY_CONFIG_DIR` / `GEMINI_CONFIG_DIR` 则替换前缀），从标准输入传入 `{"candidate":"<digest>"}`。持续环境错误请操作者在 DSH Desktop 确认宿主复验，沿用原任务、候选和检查。通过后对同一 `taskId` 或 `runId` 续等。
      - `wait.cmd --run <runId>` 和对应的 `wait.sh` 还会返回 `needs-prereview`、`needs-host-prereview` 和 `paused`。分别进入预审、主控接管或暂停流程，处理后沿用同一 `runId`。
-     - `JOB_VERIFICATION_COUNT_MISMATCH`：核对实际计数、登记门槛和原验收范围，先解决验收计划再决定是否需要改代码或推进下游。
+     - `JOB_VERIFICATION_COUNT_MISMATCH` / `AUTO_REVIEW_DRIFT` / `AUTO_REVIEW_FAILED`：核对实际计数、审查故障或策略漂移回执，不降级为无保护重试，交由主控决定修复或重派。
      - 遇到 `JOB_LOCAL_EXECUTION_BLOCKED`，用回执核对阻塞、工作区和所需决定。
-     - `question`：逐题回答 `question.questions[]`，调用 `delegate_question_answer({ taskId, requestId, answers, waitAfterAnswer: false })`（默认主路设 `waitAfterAnswer: false` 后再挂后台 CLI wait；纯 MCP 兜底可传 `waitAfterAnswer: true`）；问答不授予权限，若 `questionAnswerable: false` 则拒绝回答。若 `answerReceipt.applied === true` 且附带 `waitError`，表示回答已生效，切勿重发回答，直接继续等待；若 `confirmation === "unknown"` 则先调 `delegate_result({ taskId, compact: true, includeDiff: false })` 核实。
      - `attention`：`checkpoint: "failure"`（按插件配置的重复失败提醒）时决策后通过后台 CLI wait 追加 `--ack-failure-event-id <eventId>`（或纯 MCP `delegate_wait({ taskId, ackFailureEventId })`）确认事件 ID；`checkpoint: "progress"`（按插件配置的「运行进度检查」间隔未收到新成果回传，可调可关；DSH 内部仍在运行或本机自检不会重置该计时）时查看 `progress` 确认无实质异常则继续等待。
      - **瞬时断线与故障恢复**：遇瞬时 DSH 故障或传输断线，在失败阶段最多顺序重试 3 次；提交回执丢失时，已知 taskId 就继续等待；持有原 requestId 时用同一 ID 和原执行参数重放；其余情况先查只读事实，仍不明确就暂停；3 次仍失败时，先将检查点事实（目标与验收、各次报错、`taskId`、来源/执行路径、工作区模式、DSH 工作区与会话 ID、已完成与剩余工作）保存到工作区再暂停。
 <!-- @endblock -->
@@ -238,8 +218,7 @@ diagnosis).
    - 从 `delegate_submit` 与首个可操作 `delegate_wait` / `delegate_result` 回执（切勿为此轮询运行中任务）核对来源仓库、实际执行目录（`executionWorkspacePath`）、隔离模式、DSH `workspaceId`/`sessionId` 归属（续接须确认沿用原会话），以及实际生效的 `agentTeams` / `agentTeamsOrigin` / `team.applied` / `team.enabled`；发现归属不符立即回报主智能体并暂停。
    - 循环调用 `delegate_wait({ taskId })`（省略 `waitSeconds`；Antigravity 插件 `mcp_config.json` 已内置 150 秒软超时返回 `wait-limit`，收到 `wait-limit` 或 `heartbeat` 时**零废话直接静默续调 `delegate_wait({ taskId })`，严禁输出阶段复述、进度播报或长段思考**，避免上下文膨胀）：
      - `wait-limit`、`heartbeat`、`interrupted`（`terminal: false` 且 `state` 为 `pending`/`running`）或宿主单次工具调用超时：对同一 `taskId` 零废话静默续调 `delegate_wait`（勿复述历史或做阶段播报）。若 `interrupted` 为 `terminal: true` 且 `state: "interrupted"`，任务记录已因重启中断不会恢复，转入第 4 步调一次 `delegate_result` 后停止等待；若 `interrupted` 状态不明（无明确 `state` 或相互矛盾），先调一次 `delegate_result({ taskId })` 核实真实状态，切勿盲目假设运行中或已结束。
-     - `permission`：复核完整操作、请求的权限和作用范围。将 worker 的 `reason` 仅视作待核实声明而非授权依据。传精确 `fingerprint` 调用 `delegate_permission_decide`，并设置 `waitAfterDecision: true`。工作区内必需且证据完整的操作可授予 `allow-once`，预计复跑的定向测试可附 `scope: "task-command"`。证据不足、未经授权的越界或破坏性操作应 `reject` 并写明原因。收到 `decisionReceipt.applied === true` 且带 `waitError` 时直接继续 `delegate_wait`。收到 `decisionReceipt.confirmation === "unknown"`（`applied: null`）时先调 `delegate_result` 核实状态。
-     - `question`：在给定方向与边界范围内调用 `delegate_question_answer(..., waitAfterAnswer: true)`（若 `questionAnswerable: false` 则拒绝回答）；涉及范围或方向变更时通过 `send_message` 请示主智能体。若 `answerReceipt.applied === true` 且出现 `waitError`，不要重发回答，直接继续 `delegate_wait`；若 `confirmation === "unknown"` 则先调 `delegate_result` 核实。
+     - `question`：普通工具权限由 DSH 原生 Auto Review 处理（已退役 `delegate_permission_decide`）。仅在给定方向与边界范围内调用 `delegate_question_answer({ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers, waitAfterAnswer: true })`（若 `questionAnswerable: false` 则拒绝回答）；涉及范围/方案变更、用户偏好选择或离线待办（`decisionRequired: true`）时通过 `send_message` 请示主智能体，由主智能体裁决或调用 `delegate_decision` 处理。若 `answerReceipt.applied === true` 且出现 `waitError`，不要重发回答，直接继续 `delegate_wait`；若 `confirmation === "unknown"` 则先调 `delegate_result` 核实。
      - `needs-verification`：把当前 `taskId`、候选摘要和检查阻塞证据交给主智能体处理。确认复验后继续等待同一个 `taskId`。
      - `JOB_VERIFICATION_COUNT_MISMATCH`：把实际计数和登记门槛交给主智能体核对验收计划。
      - `attention`：`checkpoint: "failure"` 时通过 `delegate_wait({ taskId, ackFailureEventId })` 确认提醒，并视情况继续等待或回报主智能体；`checkpoint: "progress"`（按插件配置的「运行进度检查」间隔未收到新成果回传，DSH 内部仍在运行或本机自检不会重置该计时）时检查 `progress` 无实质异常则继续等待。

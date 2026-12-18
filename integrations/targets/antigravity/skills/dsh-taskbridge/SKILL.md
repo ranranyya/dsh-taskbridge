@@ -1,7 +1,7 @@
 ---
 name: dsh-taskbridge
 description: >-
-  通过 DSH TaskBridge MCP 服务将明确指派的实现或验证任务派发给 DSH 执行，完成静默等待、单次权限审批、提问答复与交付审查。
+  通过 DSH TaskBridge MCP 服务将明确指派的实现或验证任务派发给 DSH 执行，完成静默等待、任务决策问答、离线待办处理与交付审查。
   仅在用户明确要求交给 DSH / TaskBridge 执行或提及 dsh-taskbridge 时激活。
 ---
 <!-- Generated from integrations/core/* + integrations/adapters/antigravity-skill.adapter.md — run `npm run build:integrations` after editing layered sources. -->
@@ -9,7 +9,7 @@ description: >-
 # DSH TaskBridge 指挥端调用规范
 
 DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API 提供方、执行模型、思考强度、执行模式与槽位租约与 DSH 原生会话放置均由 DSH 插件内部管理。
-你作为**顶层指挥官**，负责理解需求、拆分子任务、指明工作方向与边界、处理运行中的权限/提问决策，并在交付后务实审查验收；不要代写具体实现代码，也不要自行改写正在由 DSH 执行的目标代码。
+你作为**顶层指挥官**，负责理解需求、拆分子任务、指明工作方向与边界、处理运行中的重大任务决策，并在交付后务实审查验收；普通工具风险由 DSH 原生 Auto Review 在执行端处理，不要代写具体实现代码，也不要自行改写正在由 DSH 执行的目标代码。
 
 ## 1. 触发边界与前置条件
 - 仅在用户明确要求由 DSH 执行代码实现或验证任务（例如“交给 DSH 做”、“用 TaskBridge 派工”或 `@dsh-taskbridge`）时进入派工流程。
@@ -33,22 +33,22 @@ DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API
   1. **内联 MCP 速查（`ServerName: "dsh-taskbridge_dsh-taskbridge"`，无需提前读取懒加载 schema 文件，仅报错时按需查阅）**：
      - `delegate_status`: `{}`
      - `delegate_preflight`: `{ workspacePath }`
-     - `delegate_submit`: `{ workspacePath, title, prompt, verificationPlan?, requestId?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（普通单包默认省略 `verificationPlan`，仅在明确要求交付后机器门禁时填写。**切勿传 `wait: true`**，立即取得 `taskId` 与回执）
+     - `delegate_submit`: `{ workspacePath, title, prompt, taskScope?, verificationPlan?, requestId?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（普通单包默认省略 `verificationPlan`，可按需附 `taskScope: { revision, writeRoots?, protectedPaths? }`。**切勿传 `wait: true`**，立即取得 `taskId` 与回执）
      - `delegate_result` 共享模式用 `{ taskId, compact: true, includeDiff: false }`，隔离模式用 `{ taskId, includeDiff: true }`（出现 `detailsOmitted` 时，缺哪项再按需查询）
-     - `delegate_permission_decide`: `{ taskId, requestId, decision: "allow-once" | "reject", fingerprint?, reason?, scope?: "once" | "task-command", waitAfterDecision: false }`（批完后立即再挂后台 CLI wait）
-     - `delegate_question_answer`: `{ taskId, requestId, answers: [{ id, selected?, custom? }], waitAfterAnswer: false }`（答完后立即再挂后台 CLI wait）
+     - `delegate_question_answer`: `{ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers: [{ id, selected?, custom? }], waitAfterAnswer: false }`（答完后立即再挂后台 CLI wait；仅用于原计划内澄清）
+     - `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?: "record_decision" | "stop_for_redispatch" | "terminate" | "mark_non_blocking" | "link_followup", note?, idempotencyKey?, followUpTaskId? }`（低频离线待办查询与结案，或扩圈前停止旧轮）
      - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true }`
      - `delegate_plan`: `{ action: "create" | "review" | "start-run", workspacePath?, title?, goalDescription?, nodes?, nodeId?, decision?, note?, run? }`
   2. **后台零 Token 阻塞等待（核心）**：拿到 `taskId` 后，用 `run_command`（设 `WaitMsBeforeAsync: 5000`, `NotificationTimeoutSeconds: 2700`）运行插件托管的只读等待包装脚本，然后**立即停止调用其他工具并结束当前回合**被动等待唤醒：
      - Windows（PowerShell）：`& "$HOME\.gemini\config\plugins\dsh-taskbridge\bin\wait.cmd" <taskId>`
      - macOS / Linux：`"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/wait.sh" <taskId>`
      - （若设置了 `ANTIGRAVITY_CONFIG_DIR` / `GEMINI_CONFIG_DIR` 则替换 `$HOME/.gemini/config` 前缀；确认重复失败提醒时追加 `--ack-failure-event-id <eventId>`。）
-     - 该包装脚本内部只读调用同一本地回环 `/dsh-delegate/x/tasks/observe`（最长单次 3600s），退出时在 stdout 打印一条紧凑 JSON（`reason`: `ready` / `permission` / `question` / `attention` / `needs-verification` / `failed` / `cancelled` / `interrupted` / `wait-limit`）。
+     - 该包装脚本内部只读调用同一本地回环 `/dsh-delegate/x/tasks/observe`（最长单次 3600s），退出时在 stdout 打印一条紧凑 JSON（`reason`: `ready` / `question` / `attention` / `needs-verification` / `failed` / `cancelled` / `interrupted` / `wait-limit`）。
      - 若到达 45 分钟 `NotificationTimeoutSeconds` 通知「仍在运行」，后台等待进程依然存活，向用户简短同步后继续被动等待，**切勿杀掉它或重复启动第二个 wait 进程**；若满 1 小时退出并输出 `reason: "wait-limit"`，对同一 `taskId` 再次挂后台等待即可。
   3. **多包并行**：需要跨不同授权工作区并行派发多个互不冲突的子包时（同一工作区自动串行互斥），逐个 `delegate_submit` 后分别 `run_command` 挂后台 `wait.cmd`/`wait.sh`，各自完成时系统自动分别唤醒，同样零辅助 Token。
 - **纯 MCP 兜底路径（仅当当前会话无 `run_command` 权限、终端命令审批受限导致无法无人值守，或用户明确要求走后台子智能体时）**：
   - 调用 `invoke_subagent({ TypeName: "dsh-taskbridge", Model: "flash", Role: "...", Prompt: "..." })` 由后台子智能体走纯 MCP `delegate_wait`（内置 150s 软超时返回精简 `wait-limit`）。
-  - **严格省流与防上下文滚雪球边界**：走子智能体兜底时，主控派工前不要读取 `delegate_status`、`delegate_preflight`、`delegate_submit`、`delegate_wait`、`delegate_permission_decide`、`delegate_question_answer`、`delegate_result` 的 MCP schema 文件，也不要读取 `agents/dsh-taskbridge.md`；**仅同一阶段内的短返工可通过 `send_message` 复用同一子智能体，切换新阶段或经历长等待（> 15 分钟）后必须新建干净的 `dsh-taskbridge` 子智能体**，严禁跨阶段无限热复用导致上下文滚雪球。
+  - **严格省流与防上下文滚雪球边界**：走子智能体兜底时，主控派工前不要读取 `delegate_status`、`delegate_preflight`、`delegate_submit`、`delegate_wait`、`delegate_question_answer`、`delegate_decision`、`delegate_result` 的 MCP schema 文件，也不要读取 `agents/dsh-taskbridge.md`；**仅同一阶段内的短返工可通过 `send_message` 复用同一子智能体，切换新阶段或经历长等待（> 15 分钟）后必须新建干净的 `dsh-taskbridge` 子智能体**，严禁跨阶段无限热复用导致上下文滚雪球。
 
 ### 托管阶段链与 Flash 预审
 
@@ -90,12 +90,14 @@ DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API
    - **默认主路（只读 CLI 后台零 Token 等待）**：调用 `run_command` 挂后台运行插件托管的 `wait.cmd`（Windows）/ `wait.sh`（macOS/Linux）传入 `<taskId>`（`WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 2700`），并立即结束当前回合等待退出唤醒；仅当无 `run_command` 权限或走纯 MCP 兜底时，才循环调用 `delegate_wait({ taskId })`（省略 `waitSeconds`；Antigravity 插件 `mcp_config.json` 已默认配置 150 秒软超时返回 `wait-limit`，落在 180 秒宿主工具上限内）。等待期间保持静默，不循环轮询 `delegate_result` 或 `delegate_status`，不自行修改目标代码（单写者红线）。
    - 按返回 `reason` 响应：
      - `wait-limit`、`heartbeat`、`interrupted`（`terminal: false` 且 `state` 为 `pending`/`running`）或宿主单次工具调用超时：任务仍在后台运行，直接对**同一 `taskId`** 再次挂后台 `wait.cmd`/`wait.sh`（或纯 MCP 兜底续调 `delegate_wait`），切勿重复提交、取消或本地接管。若 `interrupted` 为 `terminal: true` 且 `state: "interrupted"`，任务记录已因重启中断不会恢复，调一次 `delegate_result({ taskId, compact: true, includeDiff: false })` 后停止等待；若状态缺失或矛盾（unknown），先调一次 `delegate_result({ taskId, compact: true, includeDiff: false })` 核实，切勿盲目假设。
-     - `permission`：核查 requestSource、standingSandboxMode、完整命令、请求权限和路径边界（`argumentsComplete: true`、`completeness: "complete"`、`allowBlocked: null`）。将 worker 的 `reason` 仅视作待核实声明而非授权依据。工作区写入模式下，每单最多上报两次可复核申请。工作区内必需且证据完整的操作可授予 `allow-once`。原生 Auto Review 拒绝和未知来源仅逐次复核。兼容模式下符合条件且需要复跑的原生提权可附 `scope: "task-command"`，复用绑定同一命令、权限档位和已记录的输入摘要。证据不足、未经授权的越界或破坏性操作应 `reject` 并写明原因。传精确 `fingerprint` 调用 `delegate_permission_decide({ taskId, requestId, decision: "allow-once" | "reject", fingerprint, reason, scope?, waitAfterDecision: false })`（默认主路设 `waitAfterDecision: false` 立刻返回后再挂后台 CLI wait，纯 MCP 兜底可传 `waitAfterDecision: true`）。收到 `decisionReceipt.applied === true` 且带 `waitError` 时直接继续等待。收到 `decisionReceipt.confirmation === "unknown"`（`applied: null`）时先调 `delegate_result({ taskId, compact: true, includeDiff: false })` 核实状态。
+     - `question`：普通工具权限由 DSH 原生 Auto Review（`never` 终态拒绝）处理，已退役逐调用审批工具 `delegate_permission_decide`。当 Worker 因真实任务决策（需求澄清、关键方案变更、范围变化、用户选择、受阻替代方案）暂停时，核对任务归属、`decisionId`、`decisionRevision`、`liveDeadlineAt` 与 `questionAnswerable: true`（不完整的残缺或脱敏问题严禁作答；缺少用户偏好或授权时先询问用户）：
+       - **原计划内澄清**：调 `delegate_question_answer({ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers, waitAfterAnswer: false })`（默认主路设 `waitAfterAnswer: false` 后再挂后台 CLI wait；纯 MCP 兜底可传 `waitAfterAnswer: true`）。问答绝不授予权限；若 `answerReceipt.applied === true` 且附带 `waitError`，切勿重发回答，直接继续等待；若 `confirmation === "unknown"` 先调 `delegate_result` 或 `delegate_decision({ action: "get", taskId })` 核实。
+       - **扩圈、改方案或终止**：不得用实时回答放宽范围；先调用 `delegate_decision({ action: "resolve", taskId, decisionId, revision, resolution: "stop_for_redispatch" | "terminate", note })` 停止旧轮并确认停止，再按新边界提交后续任务。
+       - **离线/超时/交付待办**（返回 `decisionRequired: true`、`answerable: false` 或断线重连后发现 `openDecisionCount > 0`）：使用 `delegate_decision({ action: "list" | "get" | "resolve" })` 拉取并结案，绝不重放已过期实时调用。
      - `needs-verification` 表示候选的登记检查待验证。先核对环境阻塞和候选摘要。原生沙箱能重新执行登记检查后，使用插件托管控制包装的绝对路径（Windows 为 `%USERPROFILE%\.gemini\config\plugins\dsh-taskbridge\bin\control.cmd reverify <taskId>`，macOS / Linux 为 `"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/control.sh" reverify <taskId>`；设置了 `ANTIGRAVITY_CONFIG_DIR` / `GEMINI_CONFIG_DIR` 则替换前缀），从标准输入传入 `{"candidate":"<digest>"}`。持续环境错误请操作者在 DSH Desktop 确认宿主复验，沿用原任务、候选和检查。通过后对同一 `taskId` 或 `runId` 续等。
      - `wait.cmd --run <runId>` 和对应的 `wait.sh` 还会返回 `needs-prereview`、`needs-host-prereview` 和 `paused`。分别进入预审、主控接管或暂停流程，处理后沿用同一 `runId`。
-     - `JOB_VERIFICATION_COUNT_MISMATCH`：核对实际计数、登记门槛和原验收范围，先解决验收计划再决定是否需要改代码或推进下游。
+     - `JOB_VERIFICATION_COUNT_MISMATCH` / `AUTO_REVIEW_DRIFT` / `AUTO_REVIEW_FAILED`：核对实际计数、审查故障或策略漂移回执，不降级为无保护重试，交由主控决定修复或重派。
      - 遇到 `JOB_LOCAL_EXECUTION_BLOCKED`，用回执核对阻塞、工作区和所需决定。
-     - `question`：逐题回答 `question.questions[]`，调用 `delegate_question_answer({ taskId, requestId, answers, waitAfterAnswer: false })`（默认主路设 `waitAfterAnswer: false` 后再挂后台 CLI wait；纯 MCP 兜底可传 `waitAfterAnswer: true`）；问答不授予权限，若 `questionAnswerable: false` 则拒绝回答。若 `answerReceipt.applied === true` 且附带 `waitError`，表示回答已生效，切勿重发回答，直接继续等待；若 `confirmation === "unknown"` 则先调 `delegate_result({ taskId, compact: true, includeDiff: false })` 核实。
      - `attention`：`checkpoint: "failure"`（按插件配置的重复失败提醒）时决策后通过后台 CLI wait 追加 `--ack-failure-event-id <eventId>`（或纯 MCP `delegate_wait({ taskId, ackFailureEventId })`）确认事件 ID；`checkpoint: "progress"`（按插件配置的「运行进度检查」间隔未收到新成果回传，可调可关；DSH 内部仍在运行或本机自检不会重置该计时）时查看 `progress` 确认无实质异常则继续等待。
      - **瞬时断线与故障恢复**：遇瞬时 DSH 故障或传输断线，在失败阶段最多顺序重试 3 次；提交回执丢失时，已知 taskId 就继续等待；持有原 requestId 时用同一 ID 和原执行参数重放；其余情况先查只读事实，仍不明确就暂停；3 次仍失败时，先将检查点事实（目标与验收、各次报错、`taskId`、来源/执行路径、工作区模式、DSH 工作区与会话 ID、已完成与剩余工作）保存到工作区再暂停。
 
@@ -103,7 +105,7 @@ DSH TaskBridge 对本端而言是一个**黑盒代码执行服务**：底层 API
 指定检查通过且匹配当前快照时，先看 `diff.incremental`、上轮尚未关闭的问题及受影响的契约。前包已持久接受且内容和相关依赖未变时沿用其审查结论。接口、数据格式、依赖或验收配置变化，或增量缺失、截断时，复查受影响的部分。先确认中间包凭证已落盘，再推进依赖它的包。
 复验后的通过决定须在 `delegate_review` 的 `candidate` 中传入当前 `diff.candidate.digest`。
 1. **获取交付证据**：在后台等待返回 `ready`（执行结束，不等于验收通过）或 `failed` / `cancelled` / 终态 `interrupted` 后按模式取证。隔离任务用 `delegate_result({ taskId, includeDiff: true })` 核对 Store 封存的 `base..T` 或托管 `B₀..T_N`。槽位可复用，禁止用执行目录读取或测试旧候选。材料截断或检查凭证缺失时补取完整材料或使用受保护的候选检出，无法核实时暂停签收。仅共享任务调用一次 `delegate_result({ taskId, compact: true, includeDiff: false })`（控制返回 `< 4 KB` 避免触发宿主截断重读；若不直接读 `executionWorkspacePath` 而需在回执内看补丁可省略 `compact` 与 `includeDiff`；如 `noteOmitted: true` 可按 `reviewNoteOffset`/`reviewNoteLimit` 分页读取；如 `completionSummaryOmitted: true` 可按 `completionSummaryOffset`/`completionSummaryLimit` 分页读取）。**若使用纯 MCP 子智能体兜底且子智能体已回报完整结构化交付证据（含 `taskId`、`executionWorkspacePath`、隔离模式、DSH 归属、`agentTeams` 生效状态、delivery.handoff、审批摘要、变更文件列表与测试结果），主智能体无需重复调用 `delegate_result`**；仅当回报缺失关键字段、出现审批拒绝/异常中断或需核查详情时再补调。
-2. **务实独立审查与轻量落盘**：先核对执行端的结构化交付摘要与客观故障证据（`delivery.handoff` 中的 `summary`、`problems`、`needsHostDecision`，以及引擎自动采集的 `execution.observedFailures`、`execution.verification`；若无结构化交接单或标记 `stale: true`，读 `execution.text`；兼容旧版 `completed/checks`），按模式核查封存差量或共享工作树。`execution.verification` 的 `snapshot` 等于当前 `diff.candidate.digest` 且覆盖指定检查时，直接用凭证核对状态、失败数和异常跳过。仅共享模式缺少有效凭证时，在核实归属的执行工作区补跑一次范围明确的验收检查。通过必须满足 0 失败且**无异常跳过用例**；仅在出现失败或异常跳过时定向查看日志。**若执行端遵守红线停手并汇报了范围外缺口、`problems` 或 `needsHostDecision` 阻断总目标/端到端测试，主智能体必须显式裁决**：确认属总目标真实依赖时，在返工（`continueFromTaskId`）或下一子包中明确扩圈授权并给出修复方向与边界，切勿无视汇报仍要求死守旧范围；确属无关基线问题才显式标为非阻塞。
+2. **务实独立审查与轻量落盘**：先核对执行端的结构化交付摘要与客观故障证据（`delivery.handoff` 中的 `summary`、`problems`、`needsHostDecision`，以及引擎自动采集的 `execution.observedFailures`、`execution.verification`；若无结构化交接单或标记 `stale: true`，读 `execution.text`；兼容旧版 `completed/checks`），按模式核查封存差量或共享工作树。`execution.verification` 的 `snapshot` 等于当前 `diff.candidate.digest` 且覆盖指定检查时，直接用凭证核对状态、失败数和异常跳过。仅共享模式缺少有效凭证时，在核实归属的执行工作区补跑一次范围明确的验收检查。通过必须满足 0 失败且**无异常跳过用例**；仅在出现失败或异常跳过时定向查看日志。**若执行端遵守红线停手并汇报了范围外缺口、`scopeEvaluation` 越界、未结 `decisions` 待办、`problems` 或 `needsHostDecision` 阻断总目标/端到端测试，主智能体必须先通过 `delegate_decision` 显式裁决**（存在未结待办、`unknown` 回执或越界阻断时服务端会统一拒绝签收与并入）：确认属总目标真实依赖时，在返工（`continueFromTaskId`）或下一子包中明确扩圈授权并给出修复方向与边界；确属无关基线问题才显式标为非阻塞（保留理由，不可据此跳过强制验证或追认越界写入）。
    - **务实验收标准**：严格沿用**派工前锁定的可执行验收清单**、目标测试套件及规范明文契约；**仅当**有具体证据指向某条已约定的验收条件（检查失败/缺失或异常跳过、明确需求/契约违背、越界修改或遗留临时垃圾文件——若普通共享任务已停止且仅剩本任务新建的临时文件清理，按下方“临时文件与复审边界”可逆移出并复验，勿重开任务）时，才判为 `changes-requested`。**指定检查全绿且证据对应当前候选时，停止编写临时脚本或探针去探索清单外的新状态组合**（清单内缺证检查仍可补跑，已有失败仍可做最小复现），严禁自行构造规范未要求的超纲对抗性 Fuzz 探针打回已通过测试的交付。**锁定返工范围**：首轮审查一次性合并列出全部已证实阻塞项；复审仅按原清单与约定回归收口（原条件仍失败则保持未验收，清单外新组合、代码风格偏好、与预设写法不同但结果正确或假设性极端场景，一律记为非阻塞备注直接 `accepted`，不开启第 2 轮新增项返工）。**条款外重大风险按角色区分处理**：小模型预审（如 Flash）若发现条款外且证据确凿的崩溃、丢数据、安全漏洞或越界修改，统一判 `needs-host` 交主控裁决；主控自己复审时，此类条款外例外**仅限从现有 diff 或既有测试输出中直接证实的重大缺陷**，严禁在约定清单全绿后再新写临时脚本去构造新组合。
    - **临时文件与复审边界**：普通共享任务已停止且只剩清理时，宿主可按精确路径可逆移出已证实由本任务新建、基线不存在的未跟踪普通文件。核实解析后的路径仍在授权仓库内，保留其他改动。先核对增量，用插件 `control reverify <taskId>` 从标准输入传原验收 `verificationPlan`、省略 `candidate`，通过后使用返回的摘要签收。复验阻断时保留可逆备份并报告，托管任务沿用其冻结候选流程。首审记录不变量与已约定的上限，复审验证同一契约。生产和消费的上限仍不一致时继续核对原契约，超过已约定上限的新样例记为后续发现。
    - **轻量落盘（默认传 `receiptOnly: true`）**：**必须**调用 `delegate_review({ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true })` 写回审查结论（`completionSummary` 为可选字符串，不填时直接省略该字段、切勿传 `null`；传 `receiptOnly: true` 仅返回精简持久化回执，避免全量任务快照触发大文件落盘重读；完整参数签名已在此给出可直接调用，仅在需核对 schema 细则或调用报错时再读 `delegate_review.json`），确认返回 `reviewPersistence.state === "saved"` 且 `reviewPersistence.durable === true`（若为 `saving` / `timed-out` 须如实报告落盘未确认；若为 `failed` 可重试）；绝不跳过审查直接宣告完成。

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile, mkdir, rename } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createClaudeCodeIntegration } from '../src/claude-code/installer.js';
@@ -11,7 +11,6 @@ import { publishRuntimeEndpoint, readRuntimeEndpoint } from '../src/runtime/endp
 import { managedLeaseOwner } from '../src/jobs/execution-control.js';
 import { createRealEngineHarness } from './helpers/placement-engine.js';
 import { writeRepoFile } from './helpers/placement-git.js';
-import { nativeReadTarget } from '../src/runtime/native-reads.js';
 
 async function temporary(t) {
   const home = await mkdtemp(join(tmpdir(), 'tb-三端-'));
@@ -64,21 +63,37 @@ test('Claude Code honors CLAUDE_CONFIG_DIR and refuses linked skill roots and un
   await assert.rejects(ext.run('install'), { code: 'CLAUDE_PATH_CONFLICT' });
 });
 
-test('native reads require an explicit single plain file, never shell, relative paths, secrets or escalation', async t => {
-  const { home } = await temporary(t);
-  const file = join(home, 'a.txt');
-  await writeFile(file, 'hello');
-  const req = { requestedAccess: { mode: null }, argumentsComplete: true, requestSource: 'unknown',
-    allowBlocked: null, toolName: 'read', parsedArguments: { file_path: file } };
-  assert.ok(nativeReadTarget(home, req));
-  assert.ok(nativeReadTarget(home, { ...req, toolName: 'grep', parsedArguments: { path: file, pattern: 'test' } }));
-  for (const delta of [{ toolName: 'bash' }, { requestSource: 'native-auto-review-denial' },
-    { requestedAccess: { mode: 'danger-full-access' } }, { parsedArguments: { file_path: 'a.txt' } },
-    { parsedArguments: { file_path: file, other: 'unrecognized' } }]) {
-    assert.equal(nativeReadTarget(home, { ...req, ...delta }), null);
+test('retired permission route returns 410 PERMISSION_CHANNEL_RETIRED across authenticated host transport', async t => {
+  const { discoveryFile } = await temporary(t);
+  const h = await createRealEngineHarness({
+    files: { 'src/a.js': 'export const a = 1;\n' },
+    onFollowup: async () => 'done',
+  });
+  const handler = createExecutionHandler({ engine: h.engine, getBindHost: () => '127.0.0.1' });
+  const listener = await listenForHosts(discoveryFile, handler);
+  const lease = await publishRuntimeEndpoint({
+    filePath: discoveryFile,
+    host: '127.0.0.1',
+    port: listener.port,
+    privateInstance: listener.instanceId,
+  });
+  try {
+    const claude = createExecutionClient(readConfig({
+      DSH_DELEGATE_DISCOVERY_FILE: discoveryFile,
+      DSH_DELEGATE_HOST: 'claude-code',
+    }));
+    const listed = await claude('decision', { action: 'list' });
+    assert.equal(listed.ok, true);
+    assert.deepEqual(listed.decisions, []);
+    await assert.rejects(
+      claude('permission', { taskId: 'task-1', requestId: 'req-1', decision: 'allow-once' }),
+      { code: 'PERMISSION_CHANNEL_RETIRED' },
+    );
+  } finally {
+    await lease.dispose();
+    await listener.dispose();
+    await h.close();
   }
-  await rename(file, join(home, '.env'));
-  assert.equal(nativeReadTarget(home, { ...req, parsedArguments: { file_path: join(home, '.env') } }), null);
 });
 
 test('authenticated transport isolates three hosts, request replay, stale ports and read-only sealed pages', async t => {

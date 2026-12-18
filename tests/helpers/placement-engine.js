@@ -8,7 +8,6 @@ import { JobEngine } from '../../src/jobs/engine.js';
 import { HistoryStore } from '../../src/jobs/history.js';
 import { ExecutionControl } from '../../src/jobs/execution-control.js';
 import { SettingsService } from '../../src/config/settings.js';
-import { PermissionBridge } from '../../src/runtime/permissions.js';
 import { SessionStore } from '../../src/runtime/session-placement.js';
 import { WorkspaceLocks } from '../../src/workspace/locks.js';
 import { createGitRunner } from '../../src/workspace/audit.js';
@@ -96,6 +95,7 @@ export function scriptedSessionController(options = {}) {
 
       const listeners = [];
       const session = fakeSession({ id: record.sessionId, cwd: record.cwd });
+      if (session.id === undefined) session.id = record.sessionId;
       const emit = (event) => {
         for (const entry of listeners) {
           if (entry.event !== 'session/event') continue;
@@ -243,16 +243,6 @@ export async function createRealEngineHarness(options = {}) {
     workspaces,
     sessionController,
     policyServices: () => policyServices,
-    permissionBridge: (request) => new PermissionBridge({
-      taskId: request?.taskId,
-      connectionId: request?.connectionId,
-      workspacePath: request?.workspacePath ?? null,
-      standingSandboxMode: request?.standingSandboxMode,
-      snapshotInputs: request?.snapshotInputs,
-      onPending: request?.onPending,
-      onSettled: request?.onSettled,
-      onBlocked: request?.onBlocked,
-    }),
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
     locks,
@@ -267,6 +257,7 @@ export async function createRealEngineHarness(options = {}) {
       ? { executionControl: new ExecutionControl(dataDir) }
       : (options.executionControl ? { executionControl: options.executionControl } : {})),
     ...(options.getSandbox ? { getSandbox: options.getSandbox } : {}),
+    ...(options.questionBridge ? { questionBridge: options.questionBridge } : {}),
     ...(options.placementOptions ? { placementOptions: options.placementOptions } : {}),
     logger: { info() {}, warn() {} },
   };

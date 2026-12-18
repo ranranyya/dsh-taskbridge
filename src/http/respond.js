@@ -187,10 +187,14 @@ function statusForCode(code) {
   if (code === 'JOB_REVIEW_INVALID' || code === 'JOB_DESCRIPTION_INVALID'
     || code === 'JOB_PLAN_REF_INVALID' || code === 'JOB_PLAN_REF_CONFLICT'
     || code === 'JOB_RUN_INVALID' || code === 'JOB_RUN_PLAN_INVALID'
-    || code === 'JOB_RUN_PREREVIEW_INVALID' || code === 'JOB_RUN_VERIFICATION_POLICY_REJECTED') {
+    || code === 'JOB_RUN_PREREVIEW_INVALID' || code === 'JOB_RUN_VERIFICATION_POLICY_REJECTED'
+    || code === 'DECISION_INVALID' || code === 'TASK_SCOPE_INVALID') {
     return 400;
   }
-  if (code === 'JOB_REVIEW_NOT_PERSISTED' || code === 'PLAN_WRITE_FAILED') return 502;
+  if (code === 'DECISION_PERSIST_FAILED' || code === 'JOB_REVIEW_NOT_PERSISTED' || code === 'PLAN_WRITE_FAILED') return 502;
+  if (code === 'DECISION_STORE_CORRUPTED' || code === 'DECISION_SCHEMA_UNSUPPORTED' || code === 'DECISION_STORE_DISPOSED') return 503;
+  if (code.startsWith('DECISION_') || code.startsWith('TASK_SCOPE_')) return 409;
+  if (code === 'PERMISSION_CHANNEL_RETIRED') return 410;
   if (code === 'JOB_PLAN_STORE_UNAVAILABLE' || code === 'PLAN_UNREADABLE' || code === 'PLAN_FILE_TOO_LARGE'
     || code === 'PLAN_MALFORMED' || code === 'PLAN_SCHEMA_UNSUPPORTED' || code === 'PLAN_DISPOSED') {
     return 503;

@@ -13,7 +13,7 @@ import { JobEngine, JOB_CODES, MANAGED_RUN_MARKER, MANAGED_RUN_SANDBOX_CEILING, 
 import { HistoryStore } from '../src/jobs/history.js';
 import { executionIdentity } from '../src/jobs/execution-control.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-plane.js';
-import { captureBaselineConfigSnapshot } from '../src/runtime/permission-policy.js';
+import { captureBaselineConfigSnapshot } from '../src/runtime/verification-policy.js';
 import { normalizeVerificationPlan } from '../src/runtime/verification.js';
 import { captureContentSnapshot, createGitRunner } from '../src/workspace/audit.js';
 import { canAutoSubmit, PREFLIGHT_ISOLATIONS, preflightWorkspace } from '../src/workspace/preflight.js';

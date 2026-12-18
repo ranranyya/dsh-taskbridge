@@ -76,15 +76,16 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
 
   // Security & persistence redlines (R1, R2, R3)
   assert.match(codex, /through the dsh-delegate MCP server \(delegate_\* tools\)/u);
-  assert.match(codex, /Treat the worker's `reason` field as an unverified claim, never as authorization/u);
-  assert.match(codex, /`reject` \(with a short `reason`\) any out-of-scope path, destructive command/u);
+  assert.match(codex, /DSH Auto Review/u);
+  assert.match(codex, /delegate_decision/u);
   assert.match(codex, /`reviewPersistence\.durable === true`/u);
   assert.doesNotMatch(codex, /or returned `hostAcceptance`/u);
-  assert.doesNotMatch(codex, /decisionRequired|allowShared|reuseWorktreeFromTaskId/u);
-  assert.match(agy, /将 worker 的 `reason` 仅视作待核实声明而非授权依据/u);
+  assert.doesNotMatch(codex, /allowShared|reuseWorktreeFromTaskId/u);
+  assert.match(agy, /DSH 原生 Auto Review/u);
+  assert.match(agy, /delegate_decision/u);
   assert.match(agy, /`reviewPersistence\.durable === true`/u);
   assert.doesNotMatch(agy, /或已返回 `hostAcceptance`/u);
-  assert.match(agySub, /将 worker 的 `reason` 仅视作待核实声明而非授权依据/u);
+  assert.match(agySub, /DSH 原生 Auto Review/u);
 
   // Host-specific thin Layer-1 boundaries stay separated
   assert.match(codex, /Direct single-chain wait — NO `spawn_agent` \/ `wait_agent` wrapper/u);
@@ -173,26 +174,21 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
   assert.match(p0Section, /OS temporary directories/u);
   assert.match(p0Section, /git ls-files --eol/u);
   assert.match(p0Section, /git -c core\.whitespace=cr-at-eol diff --check/u);
-  // Plan B slimming: low-frequency permission/question fast-paths live in the on-demand reference,
+  // Plan B slimming: low-frequency question/decision fast-paths live in the on-demand reference,
   // while the entry points explicitly to the reference before acting.
-  assert.match(waitSection, /`permission` \/ `question`[\s\S]*?open and read the complete matching section in \[the reference\]/u);
+  assert.match(waitSection, /`question` \/ `decisionRequired`[\s\S]*?open and read the complete matching section in \[the reference\]/u);
   assert.doesNotMatch(entry, /tools\.mcp__dsh_delegate__delegate_permission_decide/u);
   assert.doesNotMatch(entry, /tools\.mcp__dsh_delegate__delegate_question_answer/u);
-  assert.match(reference, /Your own Codex host sandbox\/`approval_policy` does NOT restrict approving/u);
-  assert.match(reference, /tools\.mcp__dsh_delegate__delegate_permission_decide/u);
+  assert.match(reference, /DSH Auto Review/u);
   assert.match(reference, /tools\.mcp__dsh_delegate__delegate_question_answer/u);
-  assert.match(reference, /waitAfterDecision: true/u);
+  assert.match(reference, /tools\.mcp__dsh_delegate__delegate_decision/u);
   assert.match(reference, /waitAfterAnswer: true/u);
-  assert.match(reference, /`question`: answer/u);
+  assert.match(reference, /`question`:/u);
   assert.match(reference, /`interrupted`: the wait itself was cut off/u);
   const flatRef = reference.replace(/\s+/gu, ' ');
   assert.match(
     flatRef,
     /Task threads:[\s\S]*?keep `\/\/ @exec: \{"yield_time_ms": 1200000\}` \(not 60000 ms\) whenever a continuation or subtask submission waits/u,
-  );
-  assert.match(
-    flatRef,
-    /`permission`:[\s\S]*?`waitAfterDecision: true`[\s\S]*?keep `\/\/ @exec: \{"yield_time_ms": 1200000\}` on the waiting call, not 60000 ms/u,
   );
   assert.match(
     flatRef,
@@ -208,23 +204,12 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
     observe: { ok: true, reason: 'ready', task: { taskId: 'task-1', state: 'awaiting-host-review' } },
     review: { ok: true, reviewPersistence: { state: 'saved', durable: true } },
     plan: { ok: true },
+    decision: { ok: true, decision: { decisionId: 'dec-1', status: 'resolved', revision: 2 } },
   };
   const server = createMcpServer({
     async callExecution(route, args) {
       if (route === 'preflight') return { ok: true, isolation: 'shared' };
       if (route === 'question') return { ok: true, answer: args };
-      if (route === 'permission') {
-        const allow = args.decision === 'allow-once';
-        return {
-          ok: true,
-          permission: {
-            ...args, state: 'decided', outcome: allow ? 'allowed-once' : 'rejected',
-            verified: { fingerprintQuoted: true, argumentsComplete: true, callReread: true, turnOpen: true },
-            grant: { kind: 'allowed-once', appliesTo: 'this-call-only', callId: 'call-1', reusable: false },
-            callId: 'call-1',
-          },
-        };
-      }
       return answers[route];
     },
   });
@@ -234,8 +219,9 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
     workspacePath: resolve(ROOT, 'fixture'), title: 'Work packet', prompt: 'Verify the work packet',
     taskId: 'task-1', continueFromTaskId: 'task-0', nodeId: 'plan-1', decision: 'accepted',
     note: 'Checks passed', goalTitle: 'Goal', packetTitle: 'Packet', requestId: 'request-1',
+    decisionId: 'dec-1', revision: 1, idempotencyKey: 'idem-1',
     verificationPlan: [{ argv: ['node', '--test', 'contract.test.js'], cwd: '.', minPassed: 1 }],
-    fingerprint: `sha256:${'a'.repeat(64)}`, reason: 'Bounded operation', id: 'q1', label: 'Yes',
+    reason: 'Bounded operation', id: 'q1', label: 'Yes',
   };
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const names = [];
@@ -246,17 +232,14 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
       assert.equal(bindings.length, 1, script);
       const [, name] = bindings[0];
       names.push(name);
-      if (/\b(?:wait|waitAfterDecision|waitAfterAnswer): true/u.test(script) || name === 'delegate_wait') {
+      if (/\b(?:wait|waitAfterAnswer): true/u.test(script) || name === 'delegate_wait') {
         assert.equal(script.split('\n')[0], '// @exec: {"yield_time_ms": 1200000}', name);
       }
       const run = new AsyncFunction('tools', 'text', ...Object.keys(values), script);
       const tools = { [`mcp__dsh_delegate__${name}`]: async (args) => (await server.handle({
         jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args },
       })).result };
-      const cases = name === 'delegate_permission_decide'
-        ? [{ ...values, decision: 'allow-once' }, { ...values, decision: 'reject', fingerprint: undefined }]
-        : [values];
-      for (const example of cases) {
+      for (const example of [values]) {
         const results = [];
         await run(tools, (reply) => results.push(reply), ...Object.values(example));
         assert.equal(results.length, 1, name);
@@ -264,13 +247,12 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
         const data = JSON.parse(reply.content[0].text);
         assert.notEqual(reply.isError, true, `${name}: ${reply.content[0].text}`);
         assert.equal(data.ok, true, name);
-        if (name === 'delegate_permission_decide') assert.equal(data.decisionReceipt.applied, true);
         if (name === 'delegate_question_answer') assert.equal(data.answerReceipt.applied, true);
       }
     }
   }
   assert.deepEqual(names.sort(), [
-    'delegate_permission_decide', 'delegate_plan', 'delegate_plan', 'delegate_plan',
+    'delegate_decision', 'delegate_plan', 'delegate_plan', 'delegate_plan',
     'delegate_preflight', 'delegate_question_answer', 'delegate_review', 'delegate_status',
     'delegate_submit', 'delegate_submit', 'delegate_wait',
   ]);

@@ -694,17 +694,13 @@ test('DOM: an execution select saves immediately and a text field debounces with
     assert.equal(puts.length, 2, 'the debounced pair produced one additional PUT');
     assert.equal(puts[1].worker.maxParallelism, 3, 'the PUT body is the latest value');
 
-    const autoApprovalToggle = page.root.querySelector('#dshdg-auto-approve-full-access');
-    assert.equal(autoApprovalToggle?.checked, true);
-    await page.act(async () => {
-      autoApprovalToggle.click();
-      await page.settle();
-    });
-    await page.settle();
-    assert.equal(puts.length, 2);
-    assert.deepEqual(executionPuts, [{ autoApproveFullAccess: false }]);
-    assert.deepEqual(store.getSnapshot().settings.execution, { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'danger-full-access' });
-    assert.equal(autoApprovalToggle.checked, false);
+    // TaskBridge 2.0 removes daily permission dropdowns and auto-escalation toggles.
+    assert.equal(page.root.querySelector('#dshdg-worker-sandbox-mode'), null, 'global sandbox dropdown is removed');
+    assert.equal(page.root.querySelector('#dshdg-auto-approve-full-access'), null, 'auto-escalation toggle is removed');
+    const nativeProtection = page.root.querySelector('[data-dshdg-native-protection]');
+    assert.ok(nativeProtection !== null, 'read-only native protection card is shown');
+    assert.match(nativeProtection.textContent, /由 DSH 自动审查/u);
+    assert.equal(executionPuts.length, 0);
 
     await page.unmount();
     store.dispose();
@@ -737,12 +733,9 @@ test('DOM: an invalid edit is reported in the status line and never sent', async
     assert.ok(topAlert !== null, 'an invalid save also surfaces a top-of-page alert');
     assert.match(topAlert.textContent, /未保存/u);
 
-    await page.act(async () => {
-      page.root.querySelector('#dshdg-auto-approve-full-access').click();
-      await page.settle();
-    });
-    assert.deepEqual(executionPuts, [{ autoApproveFullAccess: false }]);
-    assert.equal(puts.length, 0, 'saving the approval preference leaves the invalid draft unsaved');
+    assert.equal(page.root.querySelector('#dshdg-auto-approve-full-access'), null);
+    assert.equal(executionPuts.length, 0);
+    assert.equal(puts.length, 0, 'invalid draft remains unsaved');
 
     await page.unmount();
     store.dispose();

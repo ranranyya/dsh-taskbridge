@@ -13,9 +13,9 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Open [the reference](rules-reference-54489c9d51ea3e5d501737e49314f8774d8e5dc2f6acda2dcc6e9bd5d750ea78.md) BEFORE acting on
+Open [the reference](rules-reference-35b64bf4bd53628695e815cbc0780cc9fbfc15c004a67e1e1966c575d9aa58e2.md) BEFORE acting on
 multi-stage or `start-run` planning, a dirty source, an explicit teams choice, task continuation,
-scratch-file cleanup, `permission`, `question`, `attention`, `failed`, `cancelled`, `interrupted`,
+scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`,
 client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
 
 ## ACTIVATION (check this before anything else)
@@ -141,10 +141,10 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
 - `heartbeat`: nothing to report — call `delegate_wait` on the same `taskId`.
 - `ready`: execution finished — this is not acceptance. Call `delegate_result` ONCE
   (isolated: `includeDiff: true`, shared: `compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
-- `permission` / `question` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
+- `question` / `decisionRequired` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
   receipt recovery (`waitError` / `confirmation: "unknown"`): **open and read the complete matching
-  section in [the reference](rules-reference-54489c9d51ea3e5d501737e49314f8774d8e5dc2f6acda2dcc6e9bd5d750ea78.md) BEFORE calling the tool** (the reference carries the exact
-  `delegate_permission_decide` / `delegate_question_answer` templates, `fingerprint` / `waitAfter*`
+  section in [the reference](rules-reference-35b64bf4bd53628695e815cbc0780cc9fbfc15c004a67e1e1966c575d9aa58e2.md) BEFORE calling the tool** (the reference carries the exact
+  `delegate_question_answer` / `delegate_decision` templates, revision / `waitAfterAnswer`
   rules, and recovery steps). Use its control section for an explicit stop/inspect request during a
   blocking wait.
 
@@ -179,8 +179,9 @@ formats, dependencies or test configuration change, or when the diff is missing 
    `delivery.handoff` (`summary`, `problems`, `needsHostDecision`), `execution.observedFailures`,
    `execution.verification`, and (when the handoff is absent or marked `stale: true`) `execution.text`/`finalText`; read legacy `completed`/`checks` when present. Confirm 0 failures and no unexpected skips without reading lengthy
    test boilerplate or logs line-by-line unless diagnosing a failure. Explicitly decide any verified
-   out-of-scope blocker or `needsHostDecision` reported by the worker (authorize expanded scope in
-   the follow-up/next packet, or note as non-blocking). On failure, send failing names, traceback
+   out-of-scope blocker, `scopeEvaluation` finding, open `decisions` item (via `delegate_decision`),
+   or `needsHostDecision` reported by the worker before accepting (unresolved decisions, `unknown`
+   receipts, or blocking scope violations block acceptance and promotion server-side). On failure, send failing names, traceback
    summary and contract expectation via `continueFromTaskId` instead of multi-turn `python -c` /
    `node -e` debugging in Codex. **Lock rework scope**: consolidate all confirmed blockers in round
    1 with the failing invariant and any agreed limit. Re-reviews verify that invariant and its regressions (log unlisted combinations as

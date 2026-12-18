@@ -329,11 +329,11 @@ test('the template requires a durable review write and one consolidated correcti
   assert.match(text, /consolidat(?:e|ed)\b[^.]*\bONE follow-up via `continueFromTaskId`/iu);
 });
 
-test('the template keeps approval anchored on the concrete operation and forbids local edits', () => {
+test('the template enforces native Auto Review, decision boundaries, and forbids local edits', () => {
   const text = templateText().replace(/\s+/gu, ' ');
-  assert.match(text, /inspect the complete concrete operation, paths and bounds/u);
-  assert.match(text, /Copy `requestId` and the exact `fingerprint` from the pending request/u);
-  assert.match(text, /`allow-once` requires a fingerprint/u);
-  assert.match(text, /Each allow covers one call only/u);
+  assert.match(text, /DSH Auto Review/u);
+  assert.match(text, /delegate_question_answer/u);
+  assert.match(text, /delegate_decision/u);
+  assert.match(text, /stop_for_redispatch/u);
   assert.match(text, /Never commit, stash, branch, reset or edit locally while a delegated task is running/u);
 });

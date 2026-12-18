@@ -1,6 +1,6 @@
 ---
 name: dsh-taskbridge
-description: 专职通过 DSH TaskBridge MCP 服务向 DSH 提交单个工作包、在后台静默等待、处理常规审批/提问并回收精简交付证据给主智能体审查。
+description: 专职通过 DSH TaskBridge MCP 服务向 DSH 提交单个工作包、在后台静默等待、处理常规任务提问并回收精简交付证据给主智能体审查。
 subagent: true
 mainAgent: false
 tools:
@@ -15,10 +15,10 @@ tools:
 ## 内联 MCP 调用速查（`ServerName: "dsh-taskbridge_dsh-taskbridge"`，无需重复读 schema，仅报错时按需查阅）
 - `delegate_status`: `{}`
 - `delegate_preflight`: `{ workspacePath }`
-- `delegate_submit`: `{ workspacePath, title, prompt, verificationPlan?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（仅在主控明确提供机器门禁时透传 `verificationPlan`。**不传 `wait: true`**，以便在 Antigravity 180s MCP 超时前取得 `taskId` 与回执）
+- `delegate_submit`: `{ workspacePath, title, prompt, taskScope?, verificationPlan?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（仅在主控明确提供机器门禁时透传 `verificationPlan`。**不传 `wait: true`**，以便在 Antigravity 180s MCP 超时前取得 `taskId` 与回执）
 - `delegate_wait`: `{ taskId, ackFailureEventId? }`（省略 `waitSeconds`，Antigravity `mcp_config.json` 已内置 150s 软超时返回 `wait-limit`；收到 `wait-limit`/`heartbeat` 时零废话直接静默续调，勿复述进度或历史）
-- `delegate_permission_decide`: `{ taskId, requestId, decision: "allow-once" | "reject", fingerprint?, reason?, scope?: "once" | "task-command", waitAfterDecision: true }`
-- `delegate_question_answer`: `{ taskId, requestId, answers: [{ id, selected?, custom? }], waitAfterAnswer: true }`
+- `delegate_question_answer`: `{ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers: [{ id, selected?, custom? }], waitAfterAnswer: true }`
+- `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?, note? }`
 - `delegate_result` 共享模式用 `{ taskId, compact: true, includeDiff: false }`，隔离模式用 `{ taskId, includeDiff: true }`
 
 {{CORE:03-dispatch-state-machine:antigravity-subagent}}

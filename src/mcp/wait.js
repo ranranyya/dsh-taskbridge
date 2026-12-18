@@ -859,6 +859,13 @@ export async function waitForTask(options) {
     if (reason === 'question') {
       Object.assign(out, projectQuestionGate(observation?.question));
     }
+    if (observation?.decisionRequired === true) {
+      out.decisionRequired = true;
+      if (typeof observation.decisionId === 'string') out.decisionId = observation.decisionId;
+      if (Number.isInteger(observation.decisionRevision)) out.decisionRevision = observation.decisionRevision;
+      if (typeof observation.answerable === 'boolean') out.answerable = observation.answerable;
+      if (observation.decisionCorrupted === true) out.decisionCorrupted = true;
+    }
     if (observation?.wait !== null && typeof observation?.wait === 'object') out.longPoll = observation.wait;
     return out;
   }
@@ -919,6 +926,9 @@ function projectQuestionGate(block) {
   return {
     question: pendingQuestion,
     questionAnswerable: isQuestionAnswerable(pendingQuestion),
+    ...(typeof pendingQuestion.decisionId === 'string' ? { decisionId: pendingQuestion.decisionId } : {}),
+    ...(Number.isInteger(pendingQuestion.decisionRevision) ? { decisionRevision: pendingQuestion.decisionRevision } : {}),
+    ...(Number.isFinite(pendingQuestion.liveDeadlineAt) ? { liveDeadlineAt: pendingQuestion.liveDeadlineAt } : {}),
     grantsAccess: false,
   };
 }

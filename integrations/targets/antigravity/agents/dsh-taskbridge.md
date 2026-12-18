@@ -1,6 +1,6 @@
 ---
 name: dsh-taskbridge
-description: 专职通过 DSH TaskBridge MCP 服务向 DSH 提交单个工作包、在后台静默等待、处理常规审批/提问并回收精简交付证据给主智能体审查。
+description: 专职通过 DSH TaskBridge MCP 服务向 DSH 提交单个工作包、在后台静默等待、处理常规任务提问并回收精简交付证据给主智能体审查。
 subagent: true
 mainAgent: false
 tools:
@@ -15,10 +15,10 @@ tools:
 ## 内联 MCP 调用速查（`ServerName: "dsh-taskbridge_dsh-taskbridge"`，无需重复读 schema，仅报错时按需查阅）
 - `delegate_status`: `{}`
 - `delegate_preflight`: `{ workspacePath }`
-- `delegate_submit`: `{ workspacePath, title, prompt, verificationPlan?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（仅在主控明确提供机器门禁时透传 `verificationPlan`。**不传 `wait: true`**，以便在 Antigravity 180s MCP 超时前取得 `taskId` 与回执）
+- `delegate_submit`: `{ workspacePath, title, prompt, taskScope?, verificationPlan?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（仅在主控明确提供机器门禁时透传 `verificationPlan`。**不传 `wait: true`**，以便在 Antigravity 180s MCP 超时前取得 `taskId` 与回执）
 - `delegate_wait`: `{ taskId, ackFailureEventId? }`（省略 `waitSeconds`，Antigravity `mcp_config.json` 已内置 150s 软超时返回 `wait-limit`；收到 `wait-limit`/`heartbeat` 时零废话直接静默续调，勿复述进度或历史）
-- `delegate_permission_decide`: `{ taskId, requestId, decision: "allow-once" | "reject", fingerprint?, reason?, scope?: "once" | "task-command", waitAfterDecision: true }`
-- `delegate_question_answer`: `{ taskId, requestId, answers: [{ id, selected?, custom? }], waitAfterAnswer: true }`
+- `delegate_question_answer`: `{ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers: [{ id, selected?, custom? }], waitAfterAnswer: true }`
+- `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?, note? }`
 - `delegate_result` 共享模式用 `{ taskId, compact: true, includeDiff: false }`，隔离模式用 `{ taskId, includeDiff: true }`
 
 ## 执行步骤（遵循统一派工状态机）
@@ -33,8 +33,7 @@ tools:
    - 从 `delegate_submit` 与首个可操作 `delegate_wait` / `delegate_result` 回执（切勿为此轮询运行中任务）核对来源仓库、实际执行目录（`executionWorkspacePath`）、隔离模式、DSH `workspaceId`/`sessionId` 归属（续接须确认沿用原会话），以及实际生效的 `agentTeams` / `agentTeamsOrigin` / `team.applied` / `team.enabled`；发现归属不符立即回报主智能体并暂停。
    - 循环调用 `delegate_wait({ taskId })`（省略 `waitSeconds`；Antigravity 插件 `mcp_config.json` 已内置 150 秒软超时返回 `wait-limit`，收到 `wait-limit` 或 `heartbeat` 时**零废话直接静默续调 `delegate_wait({ taskId })`，严禁输出阶段复述、进度播报或长段思考**，避免上下文膨胀）：
      - `wait-limit`、`heartbeat`、`interrupted`（`terminal: false` 且 `state` 为 `pending`/`running`）或宿主单次工具调用超时：对同一 `taskId` 零废话静默续调 `delegate_wait`（勿复述历史或做阶段播报）。若 `interrupted` 为 `terminal: true` 且 `state: "interrupted"`，任务记录已因重启中断不会恢复，转入第 4 步调一次 `delegate_result` 后停止等待；若 `interrupted` 状态不明（无明确 `state` 或相互矛盾），先调一次 `delegate_result({ taskId })` 核实真实状态，切勿盲目假设运行中或已结束。
-     - `permission`：复核完整操作、请求的权限和作用范围。将 worker 的 `reason` 仅视作待核实声明而非授权依据。传精确 `fingerprint` 调用 `delegate_permission_decide`，并设置 `waitAfterDecision: true`。工作区内必需且证据完整的操作可授予 `allow-once`，预计复跑的定向测试可附 `scope: "task-command"`。证据不足、未经授权的越界或破坏性操作应 `reject` 并写明原因。收到 `decisionReceipt.applied === true` 且带 `waitError` 时直接继续 `delegate_wait`。收到 `decisionReceipt.confirmation === "unknown"`（`applied: null`）时先调 `delegate_result` 核实状态。
-     - `question`：在给定方向与边界范围内调用 `delegate_question_answer(..., waitAfterAnswer: true)`（若 `questionAnswerable: false` 则拒绝回答）；涉及范围或方向变更时通过 `send_message` 请示主智能体。若 `answerReceipt.applied === true` 且出现 `waitError`，不要重发回答，直接继续 `delegate_wait`；若 `confirmation === "unknown"` 则先调 `delegate_result` 核实。
+     - `question`：普通工具权限由 DSH 原生 Auto Review 处理（已退役 `delegate_permission_decide`）。仅在给定方向与边界范围内调用 `delegate_question_answer({ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers, waitAfterAnswer: true })`（若 `questionAnswerable: false` 则拒绝回答）；涉及范围/方案变更、用户偏好选择或离线待办（`decisionRequired: true`）时通过 `send_message` 请示主智能体，由主智能体裁决或调用 `delegate_decision` 处理。若 `answerReceipt.applied === true` 且出现 `waitError`，不要重发回答，直接继续 `delegate_wait`；若 `confirmation === "unknown"` 则先调 `delegate_result` 核实。
      - `needs-verification`：把当前 `taskId`、候选摘要和检查阻塞证据交给主智能体处理。确认复验后继续等待同一个 `taskId`。
      - `JOB_VERIFICATION_COUNT_MISMATCH`：把实际计数和登记门槛交给主智能体核对验收计划。
      - `attention`：`checkpoint: "failure"` 时通过 `delegate_wait({ taskId, ackFailureEventId })` 确认提醒，并视情况继续等待或回报主智能体；`checkpoint: "progress"`（按插件配置的「运行进度检查」间隔未收到新成果回传，DSH 内部仍在运行或本机自检不会重置该计时）时检查 `progress` 无实质异常则继续等待。

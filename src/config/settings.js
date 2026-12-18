@@ -537,8 +537,33 @@ export class SettingsService {
       if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
         return await this.persistWithinQueue(candidate, previous);
       }
+      // Preserve hidden legacy per-project sandboxMode limits when a simplified UI saves
+      // ordinary project overrides without explicitly migrating sandboxMode.
+      let mergedOverrides = candidate.projectOverrides;
+      if (mergedOverrides !== null && typeof mergedOverrides === 'object' && !Array.isArray(mergedOverrides)
+        && previous.projectOverrides !== null && typeof previous.projectOverrides === 'object') {
+        const prevIndex = projectOverrideIndex(previous.projectOverrides);
+        const preserved = {};
+        for (const [rawKey, block] of Object.entries(mergedOverrides)) {
+          if (block !== null && typeof block === 'object' && !Array.isArray(block) && block.sandboxMode === undefined) {
+            let prevBlock = null;
+            try {
+              prevBlock = prevIndex.get(projectKey(rawKey).key) ?? null;
+            } catch {
+              prevBlock = previous.projectOverrides[rawKey] ?? null;
+            }
+            if (prevBlock?.sandboxMode !== undefined) {
+              preserved[rawKey] = { ...block, sandboxMode: prevBlock.sandboxMode };
+              continue;
+            }
+          }
+          preserved[rawKey] = block;
+        }
+        mergedOverrides = preserved;
+      }
       const next = {
         ...candidate,
+        ...(mergedOverrides === undefined ? {} : { projectOverrides: mergedOverrides }),
         delegationEnabled: previous.delegationEnabled,
         execution: {
           ...validateExecutionSettings(candidate.execution),

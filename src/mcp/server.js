@@ -108,7 +108,10 @@ import { QUESTION_ANSWER_KIND, createCallMetrics, correlationId } from './metric
 // layer can never publish a SMALLER operation cap than the engine allowed: a smaller
 // one here re-cuts an operation the engine already published whole and turns a
 // reviewable request into an unapprovable one.
-import { AUTO_FULL_ACCESS_DECIDER, PERMISSION_BOUNDS } from '../runtime/permissions.js';
+// Legacy per-call permission approval is retired in TaskBridge 2.0.
+const PERMISSION_CHANNEL_RETIRED = 'PERMISSION_CHANNEL_RETIRED';
+const LEGACY_AUTO_FULL_ACCESS_DECIDER = 'auto-full-access';
+const LEGACY_PERMISSION_ARGUMENTS_CAP = 4096;
 import { reportedVersion } from '../version.js';
 import { canAutoSubmit } from '../workspace/preflight.js';
 // The question answer's own bounds, re-exported so the MCP schema and the runtime agree on
@@ -386,6 +389,11 @@ export const TOOLS = Object.freeze([
           maxLength: 256,
           description: 'Optional parent plan/task id.',
         },
+        taskScope: {
+          type: 'object',
+          description: 'Optional file scope: {revision, writeRoots?, protectedPaths?}.',
+          additionalProperties: true,
+        },
       },
       required: ['workspacePath', 'prompt'],
       additionalProperties: false,
@@ -516,59 +524,10 @@ export const TOOLS = Object.freeze([
     }),
   }),
   Object.freeze({
-    name: 'delegate_permission_decide',
-    title: 'Decide a paused permission request',
-    description: 'Settle one paused worker permission request ("allow-once" with matching fingerprint, or "reject"), resuming the worker without widening sandbox settings or grants. '
-      + 'Single-use (replays refused); returns settled state, or continues waiting with decisionReceipt when waitAfterDecision: true. '
-      + 'Use on reason "permission"; use delegate_question_answer for worker questions.',
-    // It does not read and it does not write a configuration: it settles ONE paused
-    // call. A repeated decision for the same request is refused, so it is not
-    // idempotent — the second call is a different outcome by design.
-    annotations: Object.freeze({
-      title: 'Decide a paused permission request',
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    }),
-    inputSchema: Object.freeze({
-      type: 'object',
-      properties: {
-        taskId: { type: 'string' },
-        requestId: { type: 'string', description: 'Pending requestId.' },
-        decision: {
-          type: 'string',
-          enum: ['allow-once', 'reject'],
-          description: 'allow-once or reject.',
-        },
-        reason: {
-          type: 'string',
-          description: 'Optional decision note.',
-        },
-        fingerprint: {
-          type: 'string',
-          description: 'Request fingerprint (required for allow-once).',
-        },
-        scope: {
-          type: 'string',
-          enum: ['once', 'task-command'],
-          description: 'once (default) or task-command.',
-        },
-        waitAfterDecision: {
-          type: 'boolean',
-          description: 'Optional, default false; prefer true to continue waiting in-call (new requests NOT inherited).',
-        },
-      },
-      required: ['taskId', 'requestId', 'decision'],
-      additionalProperties: false,
-    }),
-  }),
-  Object.freeze({
     name: 'delegate_question_answer',
     title: 'Answer a question a delegated worker asked',
-    description: 'Answer one paused worker question batch and resume the worker ({ ok, answer }, or wait state + answerReceipt when waitAfterAnswer: true); single-use. '
-      + 'This tool does NOT grant access and is not an approval. '
-      + 'Use on reason "question"; use delegate_permission_decide for approvals.',
+    description: 'Answer one paused worker question batch ({ ok, answer }, or wait + answerReceipt if waitAfterAnswer); single-use, grants no access. '
+      + 'Use on reason "question"; use delegate_decision for offline decisions.',
     // It settles ONE paused question. It cannot read a configuration, create work or grant
     // anything, and a second answer to the same question is refused — so it is not
     // idempotent by design.
@@ -586,6 +545,20 @@ export const TOOLS = Object.freeze([
         requestId: {
           type: 'string',
           description: 'Pending requestId.',
+        },
+        decisionId: {
+          type: 'string',
+          description: 'Optional decisionId.',
+        },
+        revision: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional revision.',
+        },
+        idempotencyKey: {
+          type: 'string',
+          maxLength: 128,
+          description: 'Optional retry key.',
         },
         answers: {
           type: 'array',
@@ -619,11 +592,44 @@ export const TOOLS = Object.freeze([
     }),
   }),
   Object.freeze({
+    name: 'delegate_decision',
+    title: 'List, read, or resolve host decisions',
+    description: 'Low-frequency offline decision inbox (list/get/resolve). Never executes commands or changes grants.',
+    annotations: Object.freeze({
+      title: 'List, read, or resolve host decisions',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    }),
+    inputSchema: Object.freeze({
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'resolve'], description: 'list, get, or resolve.' },
+        taskId: { type: 'string' },
+        decisionId: { type: 'string' },
+        revision: { type: 'integer', minimum: 1 },
+        resolution: {
+          type: 'string',
+          enum: ['record_decision', 'stop_for_redispatch', 'terminate', 'mark_non_blocking', 'link_followup'],
+        },
+        note: { type: 'string', maxLength: 4000 },
+        nonBlockingReason: { type: 'string', maxLength: 4000 },
+        idempotencyKey: { type: 'string', maxLength: 128 },
+        followUpTaskId: { type: 'string' },
+        includeClosed: { type: 'boolean' },
+        keepOffline: { type: 'boolean' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    }),
+  }),
+  Object.freeze({
     name: 'delegate_review',
     title: 'Record the host review of a delivered task',
     description: 'Record final host review ("accepted" or "changes-requested" + note) on a delivered task. '
       + 'Isolated acceptance may reverify and merge into source. Require promotion.applied and saved durable review. receiptOnly returns taskId, reviewPersistence and any promotion. Resume only resumable conflicts. '
-      + 'Use after delegate_result; use delegate_permission_decide mid-run.',
+      + 'Use after delegate_result; resolve any open decisions via delegate_decision first.',
     annotations: Object.freeze({
       title: 'Record the host review of a delivered task',
       readOnlyHint: false,
@@ -829,8 +835,8 @@ const TOOL_ROUTES = Object.freeze({
   delegate_result: 'result',
   delegate_wait: 'observe',
   delegate_cancel: 'cancel',
-  delegate_permission_decide: 'permission',
   delegate_question_answer: 'question',
+  delegate_decision: 'decision',
   delegate_review: 'review',
   delegate_plan: 'plan',
   delegate_preflight: 'preflight',
@@ -854,7 +860,6 @@ function canonicalizeToolDescription(tool, key, field) {
 export const MCP_ONLY_ARGUMENTS = Object.freeze({
   delegate_submit: Object.freeze(['wait', 'waitSeconds']),
   delegate_result: Object.freeze(['includeDiff']),
-  delegate_permission_decide: Object.freeze(['waitAfterDecision']),
   delegate_question_answer: Object.freeze(['waitAfterAnswer']),
 });
 
@@ -2014,7 +2019,7 @@ const PERMISSION_IDENTITY_KEYS = Object.freeze([
  * raised to remove. `reason` keeps its separate, smaller cap: it is a claim, never
  * the operation.
  */
-const PERMISSION_ARGUMENTS_CAP = PERMISSION_BOUNDS.argumentsChars;
+const PERMISSION_ARGUMENTS_CAP = LEGACY_PERMISSION_ARGUMENTS_CAP;
 const PERMISSION_REASON_CAP = 4_000;
 
 /**
@@ -2724,6 +2729,18 @@ export function createMcpServer(options) {
    * @returns {Promise<object>} `{ content, isError? }`.
    */
   async function callTool(name, args, context = {}) {
+    if (name === 'delegate_permission_decide') {
+      const retiredText = boundedJson({
+        ok: false,
+        error: {
+          code: PERMISSION_CHANNEL_RETIRED,
+          message: 'delegate_permission_decide has been retired in TaskBridge 2.0; routine tool risk is handled natively by DSH Auto Review, and host decisions use delegate_question_answer or delegate_decision',
+          details: { retired: true, grantsAccess: false },
+        },
+      }).text;
+      metrics.recordReturn(retiredText);
+      return { content: [{ type: 'text', text: retiredText }], isError: true };
+    }
     const route = TOOL_ROUTES[name];
     if (route === undefined) {
       throw new McpError('MCP_TOOL_UNKNOWN', `no tool named ${JSON.stringify(name)}`, {
@@ -3876,7 +3893,8 @@ function compactResultTask(task, omitPatch = false) {
     'taskId', 'state', 'title', 'phase', 'createdAt', 'startedAt', 'endedAt', 'runId',
     'sourcePath', 'workspacePath', 'executionWorkspacePath', 'isolation', 'placement',
     'route', 'diff', 'conversation', 'continueFromTaskId', 'planNodeId',
-    'error', 'cancelledBy', 'question', 'agentTeams', 'agentTeamsOrigin', 'team',
+    'error', 'cancelledBy', 'question', 'decisions', 'taskScope', 'scopeEvaluation',
+    'agentTeams', 'agentTeamsOrigin', 'team',
     'hostAcceptance', 'reviewPersistence', 'selfApproved', 'goalDescription',
   ]) {
     if (key in task) out[key] = task[key];
@@ -3951,7 +3969,7 @@ function compactResultTask(task, omitPatch = false) {
     for (const item of rawEvidence) {
       if (!item || typeof item !== 'object') continue;
       if (item.decidedBy === 'policy-l1' || item.decidedBy === 'policy-task-command'
-        || item.decidedBy === AUTO_FULL_ACCESS_DECIDER) continue;
+        || item.decidedBy === LEGACY_AUTO_FULL_ACCESS_DECIDER) continue;
       nonAuto.push({
         ...(item.requestId !== undefined ? { requestId: item.requestId } : {}),
         ...(item.toolName !== undefined ? { toolName: item.toolName } : {}),

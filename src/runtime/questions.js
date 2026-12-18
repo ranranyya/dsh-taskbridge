@@ -45,6 +45,8 @@ export const QUESTION_CODES = Object.freeze({
   noCall: 'QUESTION_CALL_UNVERIFIED',
   // The bound call is no longer live, so an answer must not be replayed onto it.
   callGone: 'QUESTION_CALL_GONE',
+  // Durable persistence of the decision failed before publication.
+  persistFailed: 'QUESTION_PERSIST_FAILED',
 });
 
 /** Where a pending question set puts the task. */
@@ -78,6 +80,7 @@ export const QUESTION_REASONS = Object.freeze({
   badId: 'a question id is missing, empty, too long or duplicated',
   noCall: 'no native tool call could be bound to this question, so it cannot be answered here',
   callGone: 'the bound native tool call is no longer live',
+  persistFailed: 'the decision record could not be durably persisted, so the question was refused',
 });
 
 /**
@@ -392,12 +395,14 @@ export class QuestionBridge {
     this.timeoutMs = Number.isFinite(configured) && configured > 0
       ? Math.min(Math.trunc(configured), QUESTION_MAX_TIMEOUT_MS)
       : QUESTION_DEFAULT_TIMEOUT_MS;
+    this.onBeforePending = typeof options.onBeforePending === 'function' ? options.onBeforePending : null;
     this.onPending = typeof options.onPending === 'function' ? options.onPending : null;
     this.onSettled = typeof options.onSettled === 'function' ? options.onSettled : null;
     this.logger = options.logger ?? null;
     this.resolveCall = typeof options.resolveCall === 'function' ? options.resolveCall : null;
     this.armed = false;
     this.disposed = false;
+    this.persisting = false;
     this.agent = null;
     this.session = null;
     this.boundSessionId = null;
@@ -489,7 +494,7 @@ export class QuestionBridge {
     if (!this.owns(request)) {
       throw new QuestionError(QUESTION_CODES.unbound, QUESTION_REASONS.foreignAgent);
     }
-    if (this.pending !== null) {
+    if (this.pending !== null || this.persisting === true) {
       throw new QuestionError(QUESTION_CODES.busy, QUESTION_REASONS.busy);
     }
     const raw = Array.isArray(request?.questions) ? request.questions : [];
@@ -518,8 +523,7 @@ export class QuestionBridge {
     if (QuestionBridge.presentsApproval(questions)) {
       throw new QuestionError(QUESTION_CODES.approvalIntent, QUESTION_REASONS.approvalIntent, {
         reason: QUESTION_REASONS.approvalIntent,
-        channel: 'permission',
-        hint: 'request the exact tool call through the approval channel; a question cannot grant access',
+        hint: 'tool authorization is governed by native DSH review; questions cannot grant permissions or bypass refusals',
       });
     }
     const bound = await this.bindCall(request);
@@ -532,14 +536,43 @@ export class QuestionBridge {
     if (!this.owns(request)) {
       throw new QuestionError(QUESTION_CODES.unbound, QUESTION_REASONS.foreignAgent);
     }
-    if (this.pending !== null) {
+    if (this.pending !== null || this.persisting === true) {
       throw new QuestionError(QUESTION_CODES.busy, QUESTION_REASONS.busy);
     }
     const signal = request?.signal ?? null;
     if (signal?.aborted === true) {
       throw new QuestionError(QUESTION_CODES.questionSettled, QUESTION_REASONS.cancelled);
     }
-    const pending = this.createPending(questions, bound.call);
+    const pending = this.buildPending(questions, bound.call, request?.wait ?? null);
+    if (this.onBeforePending !== null) {
+      this.persisting = true;
+      try {
+        const persisted = await this.onBeforePending(this.publicView(pending));
+        if (persisted && typeof persisted === 'object') {
+          if (typeof persisted.decisionId === 'string' && persisted.decisionId.trim() !== '') {
+            pending.decisionId = persisted.decisionId.trim();
+          }
+          if (Number.isInteger(persisted.revision)) {
+            pending.decisionRevision = persisted.revision;
+          }
+          if (typeof persisted.category === 'string') {
+            pending.category = persisted.category;
+          }
+        }
+      } catch (error) {
+        throw new QuestionError(
+          QUESTION_CODES.persistFailed,
+          QUESTION_REASONS.persistFailed,
+          { cause: typeof error?.code === 'string' ? error.code : 'PERSIST_ERROR' },
+        );
+      } finally {
+        this.persisting = false;
+      }
+      if (!this.owns(request) || this.disposed === true || signal?.aborted === true) {
+        throw new QuestionError(QUESTION_CODES.questionSettled, QUESTION_REASONS.cancelled);
+      }
+    }
+    this.pending = pending;
     return await this.waitForAnswer(pending, signal);
   }
 
@@ -635,16 +668,29 @@ export class QuestionBridge {
   }
 
   /**
-   * Build the pending record for one accepted question set.
+   * Build the pending record for one accepted question set without publishing yet.
+   * Respects the earlier of the bridge's finite deadline and any native call deadline.
    * @param {object[]} questions - projected questions.
    * @param {object} call - the verified native call.
+   * @param {object | null} waitMeta - optional native wait metadata (`deadlineAt` / `timeoutMs`).
    * @returns {object} pending record.
    */
-  createPending(questions, call) {
+  buildPending(questions, call, waitMeta = null) {
     this.sequence += 1;
     const createdAt = this.now();
-    const pending = {
+    let deadlineAt = createdAt + this.timeoutMs;
+    if (waitMeta && typeof waitMeta === 'object') {
+      if (Number.isFinite(waitMeta.deadlineAt) && waitMeta.deadlineAt > 0) {
+        deadlineAt = Math.min(deadlineAt, Math.trunc(waitMeta.deadlineAt));
+      } else if (Number.isFinite(waitMeta.timeoutMs) && waitMeta.timeoutMs > 0) {
+        deadlineAt = Math.min(deadlineAt, createdAt + Math.trunc(waitMeta.timeoutMs));
+      }
+    }
+    return {
       requestId: `question-${this.taskId}-${this.sequence}`,
+      decisionId: null,
+      decisionRevision: null,
+      category: null,
       taskId: this.taskId,
       connectionId: this.connectionId,
       sessionId: this.boundSessionId,
@@ -652,9 +698,7 @@ export class QuestionBridge {
       call,
       questions,
       createdAt,
-      // FINITE by construction: a question pauses the execution budget, so an unbounded
-      // wait would let a run hang forever on a commander that never answers.
-      deadlineAt: createdAt + this.timeoutMs,
+      deadlineAt,
       state: QUESTION_STATES.pending,
       answer: null,
       answeredAt: null,
@@ -666,6 +710,13 @@ export class QuestionBridge {
       onAbort: null,
       externalSignal: null,
     };
+  }
+
+  /**
+   * Build and attach the pending record (kept for backward compatibility with direct callers).
+   */
+  createPending(questions, call, waitMeta = null) {
+    const pending = this.buildPending(questions, call, waitMeta);
     this.pending = pending;
     return pending;
   }
@@ -849,12 +900,16 @@ export class QuestionBridge {
   publicView(pending) {
     return {
       requestId: pending.requestId,
+      ...(pending.decisionId ? { decisionId: pending.decisionId } : {}),
+      ...(Number.isInteger(pending.decisionRevision) ? { decisionRevision: pending.decisionRevision } : {}),
+      ...(pending.category ? { category: pending.category } : {}),
       taskId: pending.taskId,
       sessionId: pending.sessionId,
       callId: pending.callId,
       state: QUESTION_STATES.pending,
       createdAt: pending.createdAt,
       deadlineAt: pending.deadlineAt,
+      liveDeadlineAt: pending.deadlineAt,
       questions: pending.questions.map((question) => ({
         id: question.id,
         question: question.question,
@@ -872,6 +927,8 @@ export class QuestionBridge {
   settledView(pending) {
     return {
       requestId: pending.requestId,
+      ...(pending.decisionId ? { decisionId: pending.decisionId } : {}),
+      ...(Number.isInteger(pending.decisionRevision) ? { decisionRevision: pending.decisionRevision } : {}),
       taskId: pending.taskId,
       callId: pending.callId,
       state: pending.state,

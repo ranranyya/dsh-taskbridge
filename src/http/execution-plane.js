@@ -77,6 +77,8 @@ export function createExecutionHandler(deps) {
     // The ordinary-question answer. Registered beside the permission route because it is
     // the other way a paused native tool call resumes.
     ['POST /tasks/question', answerQuestion],
+    // Low-frequency durable decision discovery and offline resolution (`list` / `get` / `resolve`).
+    ['POST /decisions', manageDecisions],
     // The commander's DELIVERY REVIEW of one finished task. It is the only write that
     // records `hostAcceptance`, and it is narrow on purpose: it decides no permission,
     // changes no execution settings and creates no task. Review remains available
@@ -184,12 +186,15 @@ function isWritable(res) {
 async function status({ res, connection, deps }) {
   const workerRoute = typeof deps.engine.knownWorkerRoute === 'function'
     ? await deps.engine.knownWorkerRoute().catch(() => null) : null;
+  const openDecisionCount = typeof deps.engine.openDecisionCount === 'function'
+    ? deps.engine.openDecisionCount(connection.connectionId) : 0;
   sendJson(res, 200, {
     ok: true,
     connection: { connectionId: connection.connectionId, label: connection.label },
     ...(deps.describeRuntime && { runtime: deps.describeRuntime() }),
     grants: [], // Compatibility with older status consumers.
     delegation: deps.engine.posture(),
+    openDecisionCount,
     ...(workerRoute ? { workerRoute } : {}),
   });
 }
@@ -245,6 +250,7 @@ async function submitTask({ req, res, connection, deps }) {
     ...(body.requestId === undefined ? {} : { requestId: body.requestId }),
     ...(body.runId === undefined ? {} : { runId: body.runId }),
     ...(body.verificationPlan === undefined ? {} : { verificationPlan: body.verificationPlan }),
+    ...(body.taskScope === undefined ? {} : { taskScope: body.taskScope }),
   };
   let preflightResult;
   if (body.autoPreflight === true && !continueFromTaskId) {
@@ -443,39 +449,15 @@ async function cancelTask({ req, res, connection, deps }) {
  * @param {object} context - `req`, `res`, `connection`, `deps`.
  * @returns {Promise<void>} resolves after the answer is sent.
  */
-async function decidePermission({ req, res, connection, deps }) {
-  const body = await readJsonBody(req);
-  if (typeof body.taskId !== 'string' || body.taskId.trim() === '') {
-    throw new HttpError(400, 'TASK_ID_REQUIRED', 'taskId is required');
-  }
-  if (typeof body.requestId !== 'string' || body.requestId.trim() === '') {
-    throw new HttpError(400, 'PERMISSION_REQUEST_ID_REQUIRED', 'requestId is required');
-  }
-  if (body.decision !== 'allow-once' && body.decision !== 'reject') {
-    throw new HttpError(400, 'PERMISSION_DECISION_INVALID', 'decision must be allow-once or reject');
-  }
-  if (body.reason !== undefined && body.reason !== null && typeof body.reason !== 'string') {
-    throw new HttpError(400, 'PERMISSION_REASON_INVALID', 'reason must be a string when present');
-  }
-  if (body.fingerprint !== undefined && body.fingerprint !== null && typeof body.fingerprint !== 'string') {
-    throw new HttpError(400, 'PERMISSION_FINGERPRINT_INVALID', 'fingerprint must be a string when present');
-  }
-  if (body.scope !== undefined && body.scope !== null && body.scope !== 'once' && body.scope !== 'task-command') {
-    throw new HttpError(400, 'PERMISSION_DECISION_INVALID', 'scope must be once or task-command when present', {
-      field: 'scope',
-    });
-  }
-  const result = await deps.engine.decidePermission({
-    // The verified connection, not `body.connectionId`: a caller cannot name an owner.
-    connectionId: connection.connectionId,
-    taskId: body.taskId,
-    requestId: body.requestId,
-    decision: body.decision,
-    ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
-    ...(typeof body.fingerprint === 'string' ? { fingerprint: body.fingerprint } : {}),
-    ...(typeof body.scope === 'string' ? { scope: body.scope } : {}),
-  });
-  sendJson(res, 200, { ok: true, ...result });
+async function decidePermission({ req, res }) {
+  // Consume body (if any) cleanly, never authorize, and never redirect to question answering.
+  await readJsonBody(req).catch(() => ({}));
+  throw new HttpError(
+    410,
+    'PERMISSION_CHANNEL_RETIRED',
+    'POST /tasks/permission has been retired in TaskBridge 2.0; routine tool risk is handled natively by DSH Auto Review, and host decisions use /tasks/question or /decisions',
+    { retired: true, grantsAccess: false },
+  );
 }
 
 /**
@@ -499,7 +481,7 @@ async function answerQuestion({ req, res, connection, deps }) {
   // is refused rather than silently dropped, so a caller never believes it changed
   // something here.
   for (const key of Object.keys(body)) {
-    if (!['taskId', 'requestId', 'answers'].includes(key)) {
+    if (!['taskId', 'requestId', 'answers', 'decisionId', 'revision', 'idempotencyKey'].includes(key)) {
       throw new HttpError(400, 'QUESTION_FIELD_UNKNOWN', `unknown field ${JSON.stringify(key)}`);
     }
   }
@@ -508,6 +490,15 @@ async function answerQuestion({ req, res, connection, deps }) {
   }
   if (typeof body.requestId !== 'string' || body.requestId.trim() === '') {
     throw new HttpError(400, 'QUESTION_REQUEST_ID_REQUIRED', 'requestId is required');
+  }
+  if (body.decisionId !== undefined && (typeof body.decisionId !== 'string' || body.decisionId.trim() === '')) {
+    throw new HttpError(400, 'DECISION_INVALID', 'decisionId must be a non-empty string when present');
+  }
+  if (body.revision !== undefined && (!Number.isInteger(body.revision) || body.revision < 1)) {
+    throw new HttpError(400, 'DECISION_INVALID', 'revision must be a positive integer when present');
+  }
+  if (body.idempotencyKey !== undefined && (typeof body.idempotencyKey !== 'string' || body.idempotencyKey.trim() === '' || body.idempotencyKey.length > 128)) {
+    throw new HttpError(400, 'DECISION_INVALID', 'idempotencyKey must be a non-empty string (<=128 chars) when present');
   }
   if (!Array.isArray(body.answers)) {
     throw new HttpError(400, 'QUESTION_ANSWERS_REQUIRED', 'answers must be an array');
@@ -538,6 +529,9 @@ async function answerQuestion({ req, res, connection, deps }) {
     connectionId: connection.connectionId,
     taskId: body.taskId,
     requestId: body.requestId,
+    ...(body.decisionId !== undefined ? { decisionId: body.decisionId } : {}),
+    ...(body.revision !== undefined ? { revision: body.revision } : {}),
+    ...(body.idempotencyKey !== undefined ? { idempotencyKey: body.idempotencyKey } : {}),
     answers: body.answers.map((answer) => ({
       id: answer.id,
       selected: Array.isArray(answer.selected) ? [...answer.selected] : [],
@@ -545,6 +539,60 @@ async function answerQuestion({ req, res, connection, deps }) {
     })),
   });
   sendJson(res, 200, { ok: true, ...result });
+}
+
+const DECISION_FIELDS = Object.freeze([
+  'action', 'taskId', 'decisionId', 'revision', 'resolution',
+  'note', 'nonBlockingReason', 'idempotencyKey', 'followUpTaskId', 'includeClosed', 'keepOffline',
+]);
+
+async function manageDecisions({ req, res, connection, deps }) {
+  const body = await readJsonBody(req);
+  for (const key of Object.keys(body)) {
+    if (!DECISION_FIELDS.includes(key)) {
+      throw new HttpError(400, 'DECISION_INVALID', `unknown decision field ${JSON.stringify(key)}`);
+    }
+  }
+  const action = typeof body.action === 'string' ? body.action.trim() : '';
+  if (action === 'list') {
+    const items = deps.engine.listDecisions(connection.connectionId, {
+      includeClosed: body.includeClosed === true,
+      ...(typeof body.taskId === 'string' ? { taskId: body.taskId } : {}),
+    });
+    sendJson(res, 200, { ok: true, decisions: items, openCount: deps.engine.openDecisionCount(connection.connectionId) });
+    return;
+  }
+  if (action === 'get') {
+    if (typeof body.taskId !== 'string' || body.taskId.trim() === '') {
+      throw new HttpError(400, 'DECISION_INVALID', 'taskId is required for decision get');
+    }
+    const result = deps.engine.getDecision(connection.connectionId, body.taskId, {
+      ...(typeof body.decisionId === 'string' ? { decisionId: body.decisionId } : {}),
+    });
+    sendJson(res, 200, { ok: true, ...result });
+    return;
+  }
+  if (action === 'resolve') {
+    const resolutionAction = typeof body.resolution === 'string' ? body.resolution.trim() : '';
+    if (!resolutionAction) {
+      throw new HttpError(400, 'DECISION_INVALID', 'resolution is required for decision resolve');
+    }
+    const result = await deps.engine.resolveDecision({
+      connectionId: connection.connectionId,
+      taskId: body.taskId,
+      decisionId: body.decisionId,
+      revision: body.revision,
+      action: resolutionAction,
+      note: body.note,
+      nonBlockingReason: body.nonBlockingReason,
+      idempotencyKey: body.idempotencyKey,
+      followUpTaskId: body.followUpTaskId,
+      keepOffline: body.keepOffline === true,
+    });
+    sendJson(res, 200, { ok: true, ...result });
+    return;
+  }
+  throw new HttpError(400, 'DECISION_INVALID', 'action must be one of "list", "get", or "resolve"');
 }
 const REVIEW_FIELDS = Object.freeze([
   'taskId',
