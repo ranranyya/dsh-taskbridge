@@ -29,8 +29,6 @@ import { dirname, join, posix, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  AGENT_FILENAME,
-  KNOWN_AGENT_TEMPLATES,
   KNOWN_SKILL_TEMPLATES,
   MCP_MARKER,
   MCP_SERVER_NAME,
@@ -101,201 +99,7 @@ function expectedInstalledText(template, version) {
   return lines2.join('\n');
 }
 
-for (const version of ['1.4.3-test.1', '1.4.3-test.2']) test(`local ${version} managed rules are upgradeable, while user edits remain owned by the user`, () => {
-  const original = readFileSync(join(ROOT, `tests/fixtures/codex-agent-${version}.toml`), 'utf8');
-  const lf = original.replace(/\r\n/g, '\n');
-  for (const text of [lf, lf.replace(/\n/g, '\r\n')]) {
-    assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === version && entry.sha256 === digest(text)), true);
-    assert.equal(isKnownPriorTemplate(text), true);
-    assert.equal(isKnownPriorTemplate(`${text}\n# User edit\n`), false);
-  }
-});
 const DELIVERABLE_VERSION = '1.9.8';
-
-test('the 1.5.0 template allow-list keeps the PUBLISHED bytes, not the edited working-tree text', () => {
-  const released = Object.freeze([
-    '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b',
-    '253a695842e9634e28e86030c7ffb10d21b338f09451a8c13849cfce1d9d9364',
-  ]);
-  for (const sha256 of released) {
-    assert.equal(
-      KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '1.5.0' && entry.sha256 === sha256),
-      true,
-      `the published 1.5.0 digest ${sha256.slice(0, 8)}… must stay enumerated`,
-    );
-  }
-  const current = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-  const lf = current.replace(/\r\n/g, '\n');
-  for (const text of [lf, lf.replace(/\n/g, '\r\n')]) {
-    const sha256 = digest(text);
-    assert.equal(released.includes(sha256), false,
-      'the current template must not silently be mistaken for a published build');
-    assert.equal(KNOWN_AGENT_TEMPLATES
-      .filter((entry) => entry.sha256 === '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b'
-        || entry.sha256 === '253a695842e9634e28e86030c7ffb10d21b338f09451a8c13849cfce1d9d9364')
-      .length, 2, 'the two published 1.5.0 identities stay exactly as released');
-    assert.equal(typeof sha256, 'string');
-  }
-});
-
-
-for (const ending of ['LF', 'CRLF']) test(`the installed test.2 ${ending} companion migrates to ${DELIVERABLE_VERSION} native skill without changing unrelated Codex settings`, async () => {
-  const fixture = codexHomeFixture();
-  const lf = readFileSync(join(ROOT, 'tests/fixtures/codex-agent-1.4.3-test.2.toml'), 'utf8').replace(/\r\n/g, '\n');
-  const prior = ending === 'CRLF' ? lf.replace(/\n/g, '\r\n') : lf;
-  const config = '# Existing operator settings\nmodel = "operator-model"\n';
-  try {
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    writeFileSync(fixture.configPath, config);
-    const seam = createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    const refreshed = await seam.refreshKnownAgent();
-    assert.deepEqual(refreshed.changed, ['agent', 'legacyAgent']);
-    assert.deepEqual(refreshed.refused, []);
-    assert.equal(refreshed.status.agent.state, 'installed');
-    assert.match(readFileSync(fixture.skillPath, 'utf8'), /^<!-- dsh-taskbridge-version: 1\.9\.8 -->$/mu);
-    assert.equal(existsSync(fixture.legacyAgentPath), false, 'untouched legacy agent must be retired');
-    assert.equal(readFileSync(fixture.configPath, 'utf8'), config);
-  } finally {
-    fixture.cleanup();
-  }
-});
-// The baseline the current release upgrades *from*, pinned rather than derived: an
-// expectation that followed `DELIVERABLE_VERSION` would assert nothing.
-for (const ending of ['LF', 'CRLF']) test(`published 1.5.2 ${ending} migrates to commander-authored P0 native skill and stays installed`, async () => {
-  const fixture = codexHomeFixture();
-  const lf = readFileSync(join(ROOT, 'tests/fixtures/agent-1.5.2.toml'), 'utf8').replace(/\r\n/g, '\n');
-  const prior = ending === 'CRLF' ? lf.replace(/\n/g, '\r\n') : lf;
-  const config = '# Preserve existing operator configuration\nmodel = "operator-model"\n';
-  try {
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    writeFileSync(fixture.configPath, config);
-    const seam = createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    const before = await seam.status();
-    assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-    const refreshed = await seam.refreshKnownAgent();
-    assert.deepEqual(refreshed.changed, ['agent', 'legacyAgent']);
-    assert.deepEqual(refreshed.refused, []);
-    assert.equal(refreshed.status.agent.state, 'installed');
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    const installed = readFileSync(fixture.skillPath, 'utf8');
-    assert.match(installed, /P0: COMMANDER-OWNED PLANNING AND WORK PACKETS/u);
-    assert.match(installed.replace(/\s+/gu, ' '), /verification-only packet modify code or rules/u);
-    assert.equal((await seam.status()).status.agent.state, 'installed');
-    assert.deepEqual((await seam.refreshKnownAgent()).changed, []);
-    assert.equal(readFileSync(fixture.configPath, 'utf8'), config);
-    const customized = installed + '\n<!-- Operator-owned addition -->\n';
-    writeFileSync(fixture.skillPath, customized);
-    const refused = await seam.refreshKnownAgent();
-    assert.equal(refused.status.agent.state, 'modified');
-    assert.deepEqual(refused.changed, []);
-    assert.equal(readFileSync(fixture.skillPath, 'utf8'), customized);
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-const PREVIOUS_VERSION = '0.1.14';
-const HISTORICAL_TEMPLATE_VERSION = '0.1.13';
-/**
- * A version label no release ever shipped, used to prove that relabelling the current
- * template does not produce an enumerable "known build".
- */
-const AGENT_RELABEL_PROBE_VERSION = '0.1.0';
-/**
- * The SHA-256 of the published 0.1.12 template, over the packed (CRLF) bytes.
- *
- * Verified byte for byte by the coordinator before this release changed the template:
- * the `package/codex/dsh-delegate.toml` inside the packed `dsh-delegate-0.1.12.tgz` and
- * the saved release baseline
- * (`.cache/mcp-continuation-fix-20261107-221224/baseline/codex/dsh-delegate.toml`) are
- * identical to the pre-fix working tree template and produce this digest. It is pinned
- * here, never derived from the current template, so the assertion cannot drift with a
- * later edit.
- *
- * 0.1.12 was delivered as an uncommitted candidate plus a verified tarball; the last
- * commit (`a750c0b`) is 0.1.10, so there is no 0.1.12 commit to name.
- */
-const PREVIOUS_VERSION_DIGEST = 'ff04a4bf2c09b97747f835770c837637869581bb13bad3b8a870a3e92218514f';
-/**
- * The published 0.1.12 release, still migrated for installations that skipped 0.1.13.
- *
- * It shipped the same companion body as 0.1.13, so its bytes are reconstructed from the
- * 0.1.13 fixture and proved against {@link PREVIOUS_VERSION_DIGEST}.
- */
-const AGENT_0_1_12_VERSION = '0.1.12';
-
-/**
- * The published 0.1.13 template, and where its exact bytes live.
- *
- * 0.1.13 is the last release whose companion body predates the per-call permission
- * decision rules, so its bytes can no longer be reconstructed by relabelling the current
- * template: the fixture is the real `package/codex/dsh-delegate.toml` extracted from the
- * packed `dsh-delegate-0.1.13.tgz`. Pinned here rather than derived from
- * `KNOWN_AGENT_TEMPLATES`, because that list is the thing under test.
- */
-const AGENT_0_1_13_FIXTURE = join(ROOT, 'tests', 'fixtures', 'codex-agent-0.1.13.toml');
-const AGENT_0_1_13_DIGEST = 'b3a1d2f0520774c0067ea733f27fd47c67c5f5ac44394d0eec2564c7959700aa';
-const AGENT_0_1_14_DIGEST = '11379c0152f3fb2bd4da1170812e51fe68006d98f6378c720cbadcee9ee4750c';
-/**
- * The two LEGACY pinned 1.0.0 identities (unknown provenance).
- *
- * They are deliberately NOT the Git release bytes: the Git-verified 1.0.0 fixture hashes
- * to `b1fd5315…` (packed CRLF) and `0cce7557…` (LF), and those identities are enumerated
- * separately and asserted by the fixture tests. These two digests were enumerated by an
- * earlier build and are retained so an installation created by that build stays
- * structurally refreshable/removable instead of flipping to "somebody else's file". They
- * are exact content identities, not reconstructions of today's template.
- */
-const AGENT_1_0_0_LEGACY_DIGEST = 'a8c888afaa0a1a6a0abfcb56670ffbdb67697f07e54871ece78c8adffb15c149';
-const AGENT_1_0_0_LEGACY_DIGEST_ALT = 'f51831e2ff265c9ba63a4760e245787060de7bd91dcc9663a11729fb472e5f62';
-/**
- * The 0.1.13 template text, which is the body every release from 0.1.10 to 0.1.13 shipped.
- *
- * Historical reconstructions start from this pinned text rather than from the shipped
- * template: 0.1.14 changed the body, so relabelling the current 1.0.0 file would produce bytes
- * no release ever published.
- */
-const AGENT_0_1_13_TEMPLATE = readFileSync(AGENT_0_1_13_FIXTURE, 'utf8');
-
-/**
- * The two byte forms the published 0.1.10 agent exists in.
- *
- * A release tarball packed on Windows carries CRLF (`fc7b2710…`); the same template
- * kept as LF text on other checkouts is `6583f08a…`. Both are exact byte identities, so
- * both have to be enumerable: an install that holds either form must stay refreshable.
- */
-const AGENT_0_1_10_CRLF_DIGEST = 'fc7b27104dbb50f4e614cd4fd8df8db87fd8f59fcf2b3c27b412b49f8b89fbba';
-const AGENT_0_1_10_LF_DIGEST = '6583f08a3ec4912a875249e6b127357b41cc3f8bf388b8e5cadbbeff469349be';
-const AGENT_0_1_6_FIXTURE = join(ROOT, 'tests', 'fixtures', 'codex-agent-0.1.6.toml');
-const AGENT_0_1_7_LEGACY_FIXTURE = join(ROOT, 'tests', 'fixtures', 'codex-agent-0.1.7.toml');
-/**
- * Releases older than the current one that are still enumerated for migration.
- *
- * Pinned constants rather than derived values: `KNOWN_AGENT_TEMPLATES` is what is being
- * asserted, so a digest computed from it would assert nothing. 0.1.10–0.1.13 shipped one
- * body and differ only in the version line, so these are rebuilt from the pinned 0.1.13
- * FIXTURE (see {@link stampedTemplate}) — never from today's template, whose body changed
- * in 0.1.14.
- */
-const AGENT_0_1_11_VERSION = '0.1.11';
-const AGENT_0_1_11_DIGEST = 'b6ca7c3258fc00c1c1682abf099994b9f5abe650acc3ecf9635eec4a35520151';
-/**
- * The published rebuilds at older version markers.
- *
- * These are enumerated in `KNOWN_AGENT_TEMPLATES`; each pair is pinned here so the
- * assertions compare against a fixed identity instead of recomputing the very list
- * under test. They are rebuilt from the pinned 0.1.13 FIXTURE — the last release that
- * shipped that body — by rewriting only its version line; the current template's body is
- * different, so deriving them from it would fabricate bytes no release ever published.
- */
-const AGENT_0_1_7_REBUILD_VERSION = '0.1.7';
-const AGENT_0_1_7_REBUILD_DIGEST = 'e3689492ee0f24d2defd2a9254b653e7bc54c258dd38fb0c2fc70ce5b386f2b3';
-const AGENT_0_1_8_REBUILD_VERSION = '0.1.8';
-const AGENT_0_1_8_REBUILD_DIGEST = '5cd02783d0fd5b1ffe5375e5d0e1b009931163e6f4fa87de9ea3c9c399fcd40e';
-const AGENT_0_1_9_REBUILD_VERSION = '0.1.9';
-const AGENT_0_1_9_REBUILD_DIGEST = 'b5db667d114baf881f59c9367a80137379960b1fccb524c883ab0edcf9f0d516';
 
 // The boundary check asks the platform whether `$CODEX_HOME` and `$CODEX_HOME/agents`
 // are real directories. On Windows that answer comes from a `powershell.exe` child, and
@@ -346,7 +150,6 @@ function codexHomeFixture() {
   return {
     home,
     skillPath,
-    legacyAgentPath: join(home, 'agents', AGENT_FILENAME),
     agentPath: skillPath,
     configPath: join(home, 'config.toml'),
     cleanup() {
@@ -1069,568 +872,6 @@ test('a byte-exact known prior build is refreshed, a user-edited one is not', as
   }
 });
 
-test(`the published 0.1.6 agent is migrated to ${DELIVERABLE_VERSION} native skill, while its bytes remain the ownership proof`, async () => {
-  const fixture = codexHomeFixture();
-  const prior = readFileSync(AGENT_0_1_6_FIXTURE, 'utf8');
-  try {
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    assert.equal(digest(prior), '6a9d0da5b32d62a2a1f61d1fba37d54789cde0774afb3abccb5dc12b400c82be');
-    assert.ok(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '0.1.6' && entry.sha256 === digest(prior)));
-
-    const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-    const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.ok(installed.changed.includes('agent'));
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    const current = readFileSync(fixture.skillPath, 'utf8');
-    assert.match(current, new RegExp(`^<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION.replace(/\./gu, '\\.')} -->$`, 'mu'));
-    assert.notEqual(current, prior);
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-test(`the rebuilt ${AGENT_0_1_7_REBUILD_VERSION} agent is migrated to ${DELIVERABLE_VERSION} only when its bytes match`, async () => {
-  const fixture = codexHomeFixture();
-  const prior = historicalTemplate(AGENT_0_1_7_REBUILD_VERSION, 'crlf');
-  try {
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    assert.equal(digest(prior), AGENT_0_1_7_REBUILD_DIGEST);
-    assert.ok(
-      KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === AGENT_0_1_7_REBUILD_VERSION && entry.sha256 === digest(prior)),
-      'a rebuild of the shipped template is an enumerable known build',
-    );
-
-    const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-    const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.ok(installed.changed.includes('agent'));
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    assert.match(readFileSync(fixture.skillPath, 'utf8'), new RegExp(`^<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION.replace(/\./gu, '\\.')} -->$`, 'mu'));
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-test('the original published 0.1.7 agent is recognized and migrated on startup', async () => {
-  const fixture = codexHomeFixture();
-  const prior = readFileSync(AGENT_0_1_7_LEGACY_FIXTURE, 'utf8').replace(/\r?\n/gu, '\r\n');
-  try {
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    assert.equal(digest(prior), '3b5a58df0f989e87ae160a2952b7699cd5e2978e43a0f9a86c4eceb155d7af92');
-
-    const seam = createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    const refreshed = await seam.refreshKnownAgent();
-    assert.deepEqual(refreshed.changed, ['agent', 'legacyAgent']);
-    assert.deepEqual(refreshed.refused, []);
-    assert.equal(refreshed.status.agent.state, 'installed');
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    assert.match(readFileSync(fixture.skillPath, 'utf8'), new RegExp(`^<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION.replace(/\./gu, '\\.')} -->$`, 'mu'));
-    assert.equal(existsSync(fixture.configPath), false, 'startup migration must not write config.toml');
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-test(`the published ${AGENT_0_1_8_REBUILD_VERSION} agent is migrated to ${DELIVERABLE_VERSION} only when its bytes match`, async () => {
-  const fixture = codexHomeFixture();
-  const prior = historicalTemplate(AGENT_0_1_8_REBUILD_VERSION, 'crlf');
-  try {
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    assert.equal(digest(prior), AGENT_0_1_8_REBUILD_DIGEST);
-    assert.ok(
-      KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === AGENT_0_1_8_REBUILD_VERSION && entry.sha256 === digest(prior)),
-      'the rebuild of the shipped template is an enumerable known build',
-    );
-
-    const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-    const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.ok(installed.changed.includes('agent'));
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    assert.match(readFileSync(fixture.skillPath, 'utf8'), new RegExp(`^<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION.replace(/\./gu, '\\.')} -->$`, 'mu'));
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-test(`the published ${AGENT_0_1_9_REBUILD_VERSION} agent is migrated to ${DELIVERABLE_VERSION} only when its bytes match`, async () => {
-  const fixture = codexHomeFixture();
-  const prior = historicalTemplate(AGENT_0_1_9_REBUILD_VERSION, 'crlf');
-  try {
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    assert.equal(digest(prior), AGENT_0_1_9_REBUILD_DIGEST);
-    assert.ok(
-      KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === AGENT_0_1_9_REBUILD_VERSION && entry.sha256 === digest(prior)),
-      'the rebuild of the shipped template is an enumerable known build',
-    );
-
-    const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-    const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.ok(installed.changed.includes('agent'));
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    assert.match(readFileSync(fixture.skillPath, 'utf8'), new RegExp(`^<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION.replace(/\./gu, '\\.')} -->$`, 'mu'));
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-/**
- * Reconstruct a historical agent file by rewriting only a version line.
- *
- * Every release from 0.1.10 through 0.1.13 shipped the SAME companion body and differs
- * only in the version line, so its exact historical bytes are recoverable by rewriting
- * that one line — but only from a template that still carries that body. This build
- * (0.1.14) changed it (the per-call permission decision rules), so the reconstructions
- * start from the pinned 0.1.13 fixture instead of the shipped template: reconstructing
- * from the current body would invent a file no release ever published, and the pinned
- * digests below would (correctly) refuse it.
- *
- * `from` names the release whose body the input text carries, `version` names the release
- * wanted. `eol` selects which byte form is constructed, and it is always stated by the
- * caller: the packed tarball is CRLF, an LF checkout is LF, and both are legitimately
- * published files. Nothing here normalizes implicitly — the caller decides, and the
- * caller's digest is proved against a pinned value.
- * @param {string} template - file text to start from.
- * @param {string} from - the release whose body the input text carries.
- * @param {string} version - the release whose bytes are wanted.
- * @param {'crlf' | 'lf'} eol - the line endings of the wanted release.
- * @returns {string} the file text, byte-identical to that release's shipped template.
- */
-function stampedTemplate(template, from, version, eol) {
-  const text = eol === 'crlf' ? template.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n') : template.replaceAll('\r\n', '\n');
-  const eolChar = eol === 'crlf' ? '\r' : '';
-  return text.replace(
-    new RegExp(`^(version = )"${from.replace(/\./gu, '\\.')}"${eolChar}$`, 'mu'),
-    `$1"${version}"${eolChar}`,
-  );
-}
-
-/**
- * A historical agent file, rebuilt from the last template that shared its body.
- *
- * The body all of these releases shipped is the 0.1.13 one, so that fixture is the base
- * and `from` is always `PREVIOUS_VERSION`. Naming it once keeps the call sites from
- * silently reconstructing out of the current, changed template.
- * @param {string} version - the release whose bytes are wanted.
- * @param {'crlf' | 'lf'} eol - the line endings of the wanted release.
- * @returns {string} the file text, byte-identical to that release's shipped template.
- */
-function historicalTemplate(version, eol) {
-  return stampedTemplate(AGENT_0_1_13_TEMPLATE, HISTORICAL_TEMPLATE_VERSION, version, eol);
-}
-
-/**
- * Assert the shipped template is this build, without assuming a line-ending style.
- *
- * A checkout on Windows may keep CRLF and a checkout elsewhere LF; the product hashes
- * whatever bytes it is given, so the fixtures below state their own endings instead of
- * relying on the checkout's.
- * @param {string} template - the shipped template.
- */
-function assertShippedTemplate(template) {
-  const lf = template.replaceAll('\r\n', '\n');
-  assert.ok(!lf.includes('\r'), 'sanity: the shipped template uses one consistent line-ending style');
-  assert.match(lf, new RegExp(`^<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION.replace(/\./gu, '\\.')} -->$`, 'mu'), 'sanity: the shipped template is this build');
-}
-
-test(`the published 0.1.11 agent is migrated to ${DELIVERABLE_VERSION} by startup and by install, and its bytes stay the ownership proof`, async () => {
-  const fixture = codexHomeFixture();
-  const template = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-  assertShippedTemplate(template);
-  const prior = historicalTemplate(AGENT_0_1_11_VERSION, 'crlf');
-  try {
-    assert.notEqual(prior, template, 'the fixture must really differ from the shipped template');
-    assert.equal(digest(prior), AGENT_0_1_11_DIGEST, `the reconstructed bytes are the published ${AGENT_0_1_11_VERSION} template`);
-    assert.ok(
-      KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === AGENT_0_1_11_VERSION && entry.sha256 === AGENT_0_1_11_DIGEST),
-      `the published ${AGENT_0_1_11_VERSION} template must stay enumerated, or a skipped release can never be refreshed`,
-    );
-    const RELABEL_MARKER = `<!-- dsh-taskbridge-version: ${AGENT_RELABEL_PROBE_VERSION} -->`;
-    for (const entry of KNOWN_AGENT_TEMPLATES) {
-      const relabelled = template.replace(/^<!-- dsh-taskbridge-version: .* -->$/mu, RELABEL_MARKER);
-      assert.notEqual(entry.sha256, digest(relabelled), 'a relabelled current template is never a known build');
-    }
-    assert.notEqual(template.replace(/^<!-- dsh-taskbridge-version: .* -->$/mu, RELABEL_MARKER), template);
-
-    // 1. Startup refresh migrates untouched legacy toml to native skill and retires the legacy toml.
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    const seam = createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    const status = await seam.refreshKnownAgent();
-    assert.deepEqual(status.changed, ['agent', 'legacyAgent']);
-    assert.deepEqual(status.refused, []);
-    const migrated = readFileSync(fixture.skillPath, 'utf8');
-    assert.equal(migrated, expectedInstalledText(template, DELIVERABLE_VERSION), 'the migrated file must be exactly what this build writes');
-    assert.equal(existsSync(fixture.legacyAgentPath), false, 'untouched legacy agent must be retired');
-    assert.equal(existsSync(fixture.configPath), false, 'startup migration must not create config.toml');
-
-    // A second startup is a no-op.
-    const again = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-    assert.deepEqual(again.changed, [], 'an already-current skill file must not be rewritten');
-    assert.equal(readFileSync(fixture.skillPath, 'utf8'), expectedInstalledText(template, DELIVERABLE_VERSION));
-
-    // 2. A no-home first start creates nothing.
-    const empty = codexHomeFixture();
-    try {
-      const startup = await createCodexSeam({ codexHome: empty.home, env: isolatedEnv(empty.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-      assert.deepEqual(startup.changed, []);
-      assert.deepEqual(startup.refused, []);
-      assert.equal(existsSync(empty.skillPath), false, 'startup must not create a skill file');
-      assert.equal(existsSync(join(empty.home, 'agents')), false, 'startup must not create the agents directory');
-      assert.equal(existsSync(empty.configPath), false, 'startup must not register the MCP entry');
-    } finally {
-      empty.cleanup();
-    }
-
-    // 3. A user body edit on top of those legacy bytes is theirs: startup, install and remove keep it byte-identical.
-    const edited = prior.replace('name = "dsh-delegate"', '# my own note\nname = "dsh-delegate"');
-    assert.notEqual(edited, prior);
-    rmSync(fixture.skillPath, { force: true });
-    writeFileSync(fixture.legacyAgentPath, edited);
-    const afterEdit = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-    assert.deepEqual(afterEdit.changed, [], `startup must not migrate an edited ${AGENT_0_1_11_VERSION} file`);
-    assert.equal(existsSync(fixture.skillPath), false);
-    assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    for (const action of ['install', 'remove']) {
-      await runCodexAction(action, { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited, `${action} must leave the edited legacy body byte-identical`);
-    }
-
-    // 4. The explicit install path migrates untouched legacy bytes.
-    writeFileSync(fixture.legacyAgentPath, prior);
-    const statusRead = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.equal(statusRead.status.legacyAgents.state, 'managed-legacy');
-    const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.ok(installed.changed.includes('agent'));
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    assert.equal(readFileSync(fixture.skillPath, 'utf8'), expectedInstalledText(template, DELIVERABLE_VERSION));
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-test(`the published ${AGENT_0_1_12_VERSION} agent is migrated to ${DELIVERABLE_VERSION} by startup and by install, and its bytes stay the ownership proof`, async () => {
-  const fixture = codexHomeFixture();
-  const template = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-  assertShippedTemplate(template);
-  const prior = historicalTemplate(AGENT_0_1_12_VERSION, 'crlf');
-  try {
-    assert.notEqual(prior, template, 'the historical release must really differ from the shipped template');
-    assert.equal(digest(prior), PREVIOUS_VERSION_DIGEST, `the fixture bytes are the published ${AGENT_0_1_12_VERSION} template`);
-    assert.ok(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === AGENT_0_1_12_VERSION && entry.sha256 === PREVIOUS_VERSION_DIGEST));
-    assert.ok(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === AGENT_0_1_11_VERSION && entry.sha256 === AGENT_0_1_11_DIGEST));
-
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    const status = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-    assert.deepEqual(status.changed, ['agent', 'legacyAgent'], 'startup must migrate an unchanged published previous release');
-    assert.deepEqual(status.refused, []);
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    const migrated = readFileSync(fixture.skillPath, 'utf8');
-    assert.equal(migrated, expectedInstalledText(template, DELIVERABLE_VERSION));
-    assert.equal(existsSync(fixture.configPath), false, 'startup migration must not create config.toml');
-
-    const again = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-    assert.deepEqual(again.changed, []);
-
-    rmSync(fixture.skillPath, { force: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    const statusRead = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.equal(statusRead.status.legacyAgents.state, 'managed-legacy');
-    const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.ok(installed.changed.includes('agent'));
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    assert.equal(readFileSync(fixture.skillPath, 'utf8'), expectedInstalledText(template, DELIVERABLE_VERSION));
-
-    const edited = prior.replace('name = "dsh-delegate"', '# my own note\nname = "dsh-delegate"');
-    rmSync(fixture.skillPath, { force: true });
-    writeFileSync(fixture.legacyAgentPath, edited);
-    const afterEdit = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-    assert.deepEqual(afterEdit.changed, []);
-    assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    for (const action of ['install', 'remove']) {
-      await runCodexAction(action, { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    }
-
-    const relabelled = prior
-      .replace('version = "0.1.12"', 'version = "0.1.5"')
-      .replace('name = "dsh-delegate"', '# keep my edits\nname = "dsh-delegate"');
-    writeFileSync(fixture.legacyAgentPath, relabelled);
-    const stale = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.equal(stale.status.legacyAgents.state, 'modified-legacy', 'byte identity, not the version line, decides ownership');
-    assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), relabelled);
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-test('both published 0.1.10 byte forms are recognized and migrated, as a historical migration case', async () => {
-  const template = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-  const forms = [
-    { name: 'packed CRLF', eol: 'crlf', sha256: AGENT_0_1_10_CRLF_DIGEST },
-    { name: 'LF checkout', eol: 'lf', sha256: AGENT_0_1_10_LF_DIGEST },
-  ];
-  for (const form of forms) {
-    const prior = historicalTemplate('0.1.10', form.eol);
-    const fixture = codexHomeFixture();
-    try {
-      assert.equal(digest(prior), form.sha256);
-      if (form.eol === 'crlf') assert.ok(prior.includes('\r\n') && !prior.replaceAll('\r\n', '').includes('\n'));
-      else assert.ok(!prior.includes('\r'));
-      assert.ok(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '0.1.10' && entry.sha256 === form.sha256));
-
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, prior);
-      const migrated = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-      assert.deepEqual(migrated.changed, ['agent', 'legacyAgent'], `startup must migrate the ${form.name} 0.1.10 file`);
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), expectedInstalledText(template, DELIVERABLE_VERSION));
-      const again = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-      assert.deepEqual(again.changed, []);
-
-      rmSync(fixture.skillPath, { force: true });
-      writeFileSync(fixture.legacyAgentPath, prior);
-      const statusRead = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(statusRead.status.legacyAgents.state, 'managed-legacy');
-
-      const edited = prior.replace('description = "Dispatch', '# keep my edit\ndescription = "Dispatch');
-      writeFileSync(fixture.legacyAgentPath, edited);
-      const noRefresh = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-      assert.deepEqual(noRefresh.changed, []);
-      await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-  assert.notEqual(AGENT_0_1_10_CRLF_DIGEST, AGENT_0_1_10_LF_DIGEST);
-});
-
-test('the published 0.1.13 agent is migrated when unchanged and preserved when customized', async () => {
-  const fixture = codexHomeFixture();
-  const template = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-  assertShippedTemplate(template);
-  const prior = readFileSync(AGENT_0_1_13_FIXTURE, 'utf8');
-  try {
-    assert.notEqual(prior, template);
-    assert.equal(digest(prior), AGENT_0_1_13_DIGEST);
-    assert.equal(Buffer.byteLength(prior, 'utf8'), 9191);
-    assert.ok(prior.includes('\r\n'));
-    assert.match(prior, /^version = "0\.1\.13"$/mu);
-    assert.deepEqual(
-      KNOWN_AGENT_TEMPLATES.filter((entry) => entry.sha256 === AGENT_0_1_13_DIGEST).map((entry) => entry.version),
-      ['0.1.13'],
-    );
-
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    const status = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-    assert.deepEqual(status.changed, ['agent', 'legacyAgent']);
-    assert.deepEqual(status.refused, []);
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    const migrated = readFileSync(fixture.skillPath, 'utf8');
-    assert.equal(migrated, expectedInstalledText(template, DELIVERABLE_VERSION));
-    assert.equal(existsSync(fixture.configPath), false);
-
-    const again = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-    assert.deepEqual(again.changed, []);
-
-    rmSync(fixture.skillPath, { force: true });
-    writeFileSync(fixture.legacyAgentPath, prior);
-    const statusRead = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.equal(statusRead.status.legacyAgents.state, 'managed-legacy');
-    const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.ok(installed.changed.includes('agent'));
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    assert.equal(readFileSync(fixture.skillPath, 'utf8'), expectedInstalledText(template, DELIVERABLE_VERSION));
-
-    const edited = prior.replace('name = "dsh-delegate"', '# my own note\nname = "dsh-delegate"');
-    rmSync(fixture.skillPath, { force: true });
-    writeFileSync(fixture.legacyAgentPath, edited);
-    const afterEdit = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION }).refreshKnownAgent();
-    assert.deepEqual(afterEdit.changed, []);
-    assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    const editedStatus = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.equal(editedStatus.status.legacyAgents.state, 'modified-legacy');
-    for (const action of ['install', 'remove']) {
-      await runCodexAction(action, { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    }
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-/**
- * The two real release companions this build must upgrade.
- *
- * Both files are the PUBLISHED bytes, not reconstructions: 1.0.0 is
- * `git show 2750047:codex/dsh-delegate.toml` and 1.1.0 is
- * `git show 2d71708:codex/dsh-delegate.toml`, saved as fixtures. A release that shipped
- * a different body can never be reached by relabelling today's template, so the fixture
- * is the only honest input for these tests.
- */
-const HISTORICAL_AGENT_FIXTURES = Object.freeze([
-  {
-    version: '1.4.0',
-    path: join(ROOT, 'tests', 'fixtures', 'agent-1.4.0.toml'),
-    packed: 'cfb21bc510b47be27c5e64bce86c48cbc9a49055777cd265e118ed942a94d9a5',
-    lf: '2b2f6c35ffc9e99d98f38d00e07fef11de8bf96a9dd446e80889fcf92ba45cd8',
-  },
-  {
-    version: '1.3.2',
-    path: join(ROOT, 'tests', 'fixtures', 'codex-agent-1.3.2.toml'),
-    packed: '46b5b98a3489b59a9e7e437a100fea6072db6a34c1220496530efdf812117c17',
-    lf: 'da14ba0511ca25d9118670ccb2c39c104d7952d110b104c9b157376b330dccfc',
-  },
-  { version: '1.3.1', path: join(ROOT, 'tests', 'fixtures', 'codex-agent-1.3.1.toml'), packed: '2793b656be4a1906e16edfdd0103540bfad05681a413c166b578b02333ea2618', lf: 'b48558d6d6acca58b94a01029d6c884c4789488c7926cdaca40cb6cd15eea2ae' },
-  {
-    version: '1.3.0',
-    path: join(ROOT, 'tests', 'fixtures', 'codex-agent-1.3.0.toml'),
-    packed: '63695008f53aa2c19a0df9e2cb37285f631b775cb98f26c1d280cfbc54a0d9e8',
-    lf: '31b0ba3149032058fe31e1e884e5c24a9a3d6459b7dd35df6420c7f3756d6257',
-  },
-  {
-    version: '1.2.0',
-    path: join(ROOT, 'tests', 'fixtures', 'codex-agent-1.2.0.toml'),
-    packed: '8479c8ab418d71b15fb30880aa5149fb1070d194e8444a110a2a614cebf4eaf4',
-    lf: '947f3fb8a8e9ae5cc6fb3c9d379c69b595af4c46f89ac77f69aa1edf696a8f8e',
-  },
-  {
-    version: '1.0.0',
-    path: join(ROOT, 'tests', 'fixtures', 'codex-agent-1.0.0.toml'),
-    packed: 'b1fd531598087564b26df14d3261515e961012f3fd010ea493f222da7bbaf415',
-    lf: '0cce75574107049413f4ddbdf7d8e6cddea92d45a0c4e0fa41b169cb790e5e13',
-  },
-  {
-    version: '1.1.0',
-    path: join(ROOT, 'tests', 'fixtures', 'codex-agent-1.1.0.toml'),
-    packed: '7d3ea5c54647a92cebaa0521741eb27f5141f7b2127b47009195fdb976dae4fb',
-    lf: '93d580bd849bb6d2c30c2db6286695ef3e0356896a88e552abae5f03eafc7601',
-  },
-]);
-
-for (const release of HISTORICAL_AGENT_FIXTURES) {
-  test(`the published ${release.version} agent is migrated by startup and by install, from its real bytes`, async () => {
-    const fixture = codexHomeFixture();
-    const published = readFileSync(release.path, 'utf8');
-    const template = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-    try {
-      assert.equal(digest(published), release.packed, `${release.version} fixture is the packed release`);
-      const lfForm = published.replaceAll('\r\n', '\n');
-      assert.equal(digest(lfForm), release.lf, `${release.version} fixture in its LF form`);
-      assert.ok(published.includes('\r\n'), 'the packed form really is CRLF');
-      for (const sha256 of [release.packed, release.lf]) {
-        assert.ok(
-          KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === release.version && entry.sha256 === sha256),
-          `${release.version} must stay enumerated so an existing installation can be migrated`,
-        );
-      }
-      assert.notEqual(published, template);
-
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, published);
-      const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy', `${release.version} is managed-legacy`);
-
-      const seam = createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      const startupTarget = await seam.startupTarget();
-      const migrated = await seam.refreshManagedIntegration({ startupTarget });
-      assert.deepEqual(migrated.changed, ['agent', 'legacyAgent']);
-      assert.deepEqual(migrated.refused, []);
-      assert.equal(existsSync(fixture.legacyAgentPath), false, 'untouched legacy toml must be retired');
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), expectedInstalledText(template, DELIVERABLE_VERSION));
-      assert.equal(existsSync(fixture.configPath), false, 'startup must not create config.toml');
-
-      const again = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION })
-        .refreshManagedIntegration();
-      assert.deepEqual(again.changed, []);
-      rmSync(fixture.skillPath, { force: true });
-      writeFileSync(fixture.legacyAgentPath, lfForm);
-      const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.ok(installed.changed.includes('agent'), 'the LF form of the same release is migrated too');
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), expectedInstalledText(template, DELIVERABLE_VERSION));
-
-      const edited = published.replace(/^(version = ".*")$/mu, '# my own note\r\n$1');
-      assert.notEqual(edited, published);
-      rmSync(fixture.skillPath, { force: true });
-      writeFileSync(fixture.legacyAgentPath, edited);
-      const editedStatus = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(editedStatus.status.legacyAgents.state, 'modified-legacy', `an edited ${release.version} file is not a known build`);
-      const afterEdit = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION })
-        .refreshManagedIntegration();
-      assert.deepEqual(afterEdit.changed, [], 'startup never rewrites or deletes an edited legacy agent');
-      for (const action of ['install', 'repair', 'remove']) {
-        await runCodexAction(action, { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-        assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited, `${action} must leave the edited legacy agent byte-identical`);
-      }
-    } finally {
-      fixture.cleanup();
-    }
-  });
-}
-
-test('the published 1.3.2 fixture is the release this build must migrate, not merely tolerate', async () => {
-  const fixture = codexHomeFixture();
-  const release = HISTORICAL_AGENT_FIXTURES.find((entry) => entry.version === '1.3.2');
-  assert.ok(release !== undefined);
-  const published = readFileSync(release.path, 'utf8');
-  const template = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-  try {
-    mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-    writeFileSync(fixture.legacyAgentPath, published);
-    const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-    const migrated = await createCodexSeam({ codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION })
-      .refreshManagedIntegration();
-    assert.deepEqual(migrated.changed, ['agent', 'legacyAgent']);
-    assert.equal(existsSync(fixture.legacyAgentPath), false);
-    const refreshed = readFileSync(fixture.skillPath, 'utf8');
-    assert.equal(refreshed, expectedInstalledText(template, DELIVERABLE_VERSION));
-    assert.match(refreshed, /delegate_wait\(\{ taskId \}\)/u);
-    assert.doesNotMatch(refreshed, /raise `waitSeconds` only when you\s+deliberately want to stay silent longer/u);
-
-    const edited = published.replace('name = "dsh-taskbridge"', '# my own note\r\nname = "dsh-taskbridge"');
-    rmSync(fixture.skillPath, { force: true });
-    writeFileSync(fixture.legacyAgentPath, edited);
-    const editedStatus = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-    assert.equal(editedStatus.status.legacyAgents.state, 'modified-legacy');
-    for (const action of ['install', 'repair', 'remove']) {
-      await runCodexAction(action, { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    }
-  } finally {
-    fixture.cleanup();
-  }
-});
-
-test('the published 1.0.0 and 1.1.0 fixtures are never packed', () => {
-  // They are test inputs, not product data: a published archive that shipped a prior
-  // release's companion would hand a reviewer bytes this build does not install.
-  const manifest = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
-  for (const release of HISTORICAL_AGENT_FIXTURES) {
-    const relative = release.path.slice(ROOT.length + 1).split('\\').join('/');
-    assert.ok(relative.startsWith('tests/'), 'the fixtures live under tests/');
-    for (const pattern of manifest.files) {
-      assert.equal(pattern.startsWith('tests/'), false, `the package must not include ${pattern}`);
-    }
-  }
-});
-
 test('a body edit survives install and repair even when the version marker is old', async () => {
   const fixture = codexHomeFixture();
   try {
@@ -1861,15 +1102,15 @@ test('a real Windows directory is reported as a directory by the actual PowerShe
     assert.equal(plain.blocked, false);
     assert.equal(plain.link, null);
     assert.equal(plain.unknown, false);
-    assert.equal(plain.agents.kind, 'missing');
+    assert.equal(plain.skills.kind, 'missing');
 
-    // 2. With `agents` present as a real directory, the second level is a real
+    // 2. With `skills` present as a real directory, the second level is a real
     //    directory too — the answer that used to be misread.
     const fullHome = join(base, 'codex-full');
-    mkdirSync(join(fullHome, 'agents'), { recursive: true });
+    mkdirSync(join(fullHome, 'skills'), { recursive: true });
     const full = await inspectCodexBoundary(fullHome);
     assert.equal(full.home.kind, 'directory');
-    assert.equal(full.agents.kind, 'directory');
+    assert.equal(full.skills.kind, 'directory');
     assert.equal(full.blocked, false);
     const installed = await runCodexAction('install', { codexHome: fullHome, env: isolatedEnv(fullHome), version: DELIVERABLE_VERSION });
     assert.deepEqual(installed.changed.sort(), ['agent', 'mcp'], 'a real Windows home must be installable');
@@ -1882,11 +1123,11 @@ test('a real Windows directory is reported as a directory by the actual PowerShe
     mkdirSync(target);
     const linkedHome = join(base, 'codex-linked');
     mkdirSync(linkedHome);
-    symlinkSync(target, join(linkedHome, 'agents'), 'junction');
+    symlinkSync(target, join(linkedHome, 'skills'), 'junction');
     const linked = await inspectCodexBoundary(linkedHome);
-    assert.equal(linked.agents.kind, 'link', 'a junction must still be reported as a link');
+    assert.equal(linked.skills.kind, 'link', 'a junction must still be reported as a link');
     assert.equal(linked.blocked, true);
-    assert.equal(linked.link, 'agents');
+    assert.equal(linked.link, 'skills');
     assert.deepEqual(readdirSync(target), [], 'nothing may be written through the junction');
   } finally {
     restore();
@@ -1917,7 +1158,7 @@ function linkedHomeFixture(linkAt) {
     symlinkSync(outside, home, 'junction');
   } else {
     mkdirSync(home);
-    symlinkSync(outside, join(home, 'agents'), 'junction');
+    symlinkSync(outside, join(home, 'skills'), 'junction');
   }
   return {
     home,
@@ -1926,20 +1167,20 @@ function linkedHomeFixture(linkAt) {
   };
 }
 
-test('a linked agents directory is refused by status, install, repair and remove', async () => {
-  const fixture = linkedHomeFixture('agents');
-  const links = new Set([join(fixture.home, 'agents')]);
+test('a linked skills directory is refused by status, install, repair and remove', async () => {
+  const fixture = linkedHomeFixture('skills');
+  const links = new Set([join(fixture.home, 'skills')]);
   const restore = useDirectoryClassifier(nodeClassifier((path) => links.has(path)));
   try {
     const status = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
     assert.equal(status.status.boundary.blocked, true);
-    assert.equal(status.status.boundary.link, 'agents');
+    assert.equal(status.status.boundary.link, 'skills');
     assert.equal(status.status.agent.state, 'conflict');
-    assert.equal(status.status.agent.reason, 'agents-dir-is-link');
+    assert.equal(status.status.agent.reason, 'skills-dir-is-link');
     assert.equal(status.status.agent.installed, false);
     assert.equal(status.status.agent.managed, false);
     assert.equal(status.status.ready, false);
-    assert.ok(status.status.notes.some((note) => note.code === 'AGENT_PATH_CONFLICT' && /agents 目录是链接/u.test(note.text)));
+    assert.ok(status.status.notes.some((note) => note.code === 'AGENT_PATH_CONFLICT' && /skills 目录是链接/u.test(note.text)));
     // Reading never creates anything, and never writes through the link.
     assert.deepEqual(readdirSync(fixture.outside), [], 'status must not create a file outside the Codex home');
 
@@ -2109,7 +1350,6 @@ test('the ordinary Windows layout is unaffected: a real directory installs norma
       home: { kind: 'directory' },
       skills: { kind: 'missing' },
       skillDir: { kind: 'unchecked' },
-      agents: { kind: 'missing' },
     });
     const installed = await runCodexAction('install', { codexHome: home, env: isolatedEnv(home) });
     assert.deepEqual(installed.changed.sort(), ['agent', 'mcp']);
@@ -2130,7 +1370,7 @@ test('a POSIX symlink at either level is refused without any platform helper', a
   const home = join(base, 'codex');
   mkdirSync(home);
   try {
-    symlinkSync(outside, join(home, 'agents'), 'dir');
+    symlinkSync(outside, join(home, 'skills'), 'dir');
   } catch (error) {
     // Creating a symlink needs a privilege this carrier may not grant. The junction
     // fixtures above cover the same code path on such a host.
@@ -2143,8 +1383,8 @@ test('a POSIX symlink at either level is refused without any platform helper', a
     try {
       const boundary = await inspectCodexBoundary(home);
       assert.equal(boundary.blocked, true);
-      assert.equal(boundary.link, 'agents');
-      assert.equal(boundary.agents.kind, 'link');
+      assert.equal(boundary.link, 'skills');
+      assert.equal(boundary.skills.kind, 'link');
     } finally {
       restore();
     }
@@ -3285,34 +2525,32 @@ test('a failed install is never remembered as the target', async () => {
   }
 });
 
-test('startup upgrades THROUGH a root link, and still refuses an agents-directory link', async () => {
+test('startup upgrades THROUGH a root link, and still refuses a skills-directory link', async () => {
   const fixture = codexHomeFixture();
   const outside = mkdtempSync(join(tmpdir(), 'dsh-delegate-outside-'));
   const backup = backupFixture();
   const prior = priorManagedConfig();
   try {
-    // A REAL managed install lives behind the root junction: the published 1.5.0 agent
-    // template plus a managed MCP entry, so "the refresh did nothing" cannot be mistaken
-    // for "there was nothing to do".
-    const published = readFileSync(join(ROOT, 'tests/fixtures/agent-1.5.0.toml'), 'utf8').replace(/\r\n/g, '\n');
+    // A REAL managed install lives behind the root junction: the published 1.9.2 skill
+    // template plus a managed MCP entry.
+    const published = readFileSync(join(ROOT, 'tests/fixtures/skill-1.9.2.md'), 'utf8').replace(/\r\n/g, '\n');
     writeFileSync(join(outside, 'config.toml'), prior, 'utf8');
-    mkdirSync(join(outside, 'agents'), { recursive: true });
-    writeFileSync(join(outside, 'agents', AGENT_FILENAME), published);
+    mkdirSync(join(outside, 'skills', SKILL_DIR_NAME), { recursive: true });
+    writeFileSync(join(outside, 'skills', SKILL_DIR_NAME, SKILL_FILENAME), published);
     const linkHome = join(fixture.home, 'linked-home');
     symlinkSync(outside, linkHome, 'junction');
 
-    // 1. Startup refresh through the ROOT link MIGRATES the real old agent file.
+    // 1. Startup refresh through the ROOT link UPGRADES the real 1.9.2 skill file.
     const throughRoot = await createCodexSeam({ codexHome: linkHome, env: isolatedEnv(linkHome), version: DELIVERABLE_VERSION, backupDir: backup.dir })
       .refreshManagedIntegration();
     assert.equal(throughRoot.refused.some((entry) => entry.reason === 'codex-home-is-link'), false,
       JSON.stringify(throughRoot.refused));
     assert.ok(throughRoot.changed.includes('agent'), `the skill is reported changed: ${JSON.stringify(throughRoot.changed)}`);
-    assert.equal(existsSync(join(outside, 'agents', AGENT_FILENAME)), false, 'untouched legacy toml is retired');
     const migrated = readFileSync(join(outside, 'skills', SKILL_DIR_NAME, SKILL_FILENAME), 'utf8');
     const candidate = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
     const bodyOf = (text) => text.replace(/\r\n/g, '\n').replace(/^<!-- dsh-taskbridge-version: .* -->\r?$/mu, '<!-- dsh-taskbridge-version: <rendered> -->');
     assert.equal(bodyOf(migrated), bodyOf(candidate),
-      'the old body was migrated to THIS candidate skill template');
+      'the old body was upgraded to THIS candidate skill template');
     assert.ok(
       codexRuleText(join(linkHome, 'skills', SKILL_DIR_NAME, SKILL_FILENAME))
         .includes('pass `true` or `false` ONLY when the user explicitly stated a choice'),
@@ -3327,27 +2565,27 @@ test('startup upgrades THROUGH a root link, and still refuses an agents-director
     assert.deepEqual(again.changed, [], `the second refresh changes nothing: ${JSON.stringify(again.changed)}`);
     assert.equal(readFileSync(join(outside, 'skills', SKILL_DIR_NAME, SKILL_FILENAME), 'utf8'), migrated, 'and leaves the file alone');
 
-    // A customised old file is the operator's: preserved, never deleted.
-    const customised = `${published.trimEnd()}\n# my own note\n`;
-    writeFileSync(join(outside, 'agents', AGENT_FILENAME), customised);
+    // A customised skill file is the operator's: preserved, never overwritten.
+    const customised = `${published.trimEnd()}\n<!-- my own note -->\n`;
+    writeFileSync(join(outside, 'skills', SKILL_DIR_NAME, SKILL_FILENAME), customised);
     const refusedCustom = await createCodexSeam({ codexHome: linkHome, env: isolatedEnv(linkHome), version: DELIVERABLE_VERSION, backupDir: backup.dir })
       .refreshManagedIntegration();
-    assert.deepEqual(refusedCustom.changed, [], 'a customised legacy agent is never deleted or rewritten');
-    assert.equal(readFileSync(join(outside, 'agents', AGENT_FILENAME), 'utf8'), customised, 'and stays byte-identical');
+    assert.deepEqual(refusedCustom.changed, [], 'a customised skill is never deleted or rewritten');
+    assert.equal(readFileSync(join(outside, 'skills', SKILL_DIR_NAME, SKILL_FILENAME), 'utf8'), customised, 'and stays byte-identical');
 
-    // 2. An AGENTS-directory link is still a refusal, even though the root is fine.
-    rmSync(join(outside, 'agents'), { recursive: true, force: true });
-    const agentsOutside = mkdtempSync(join(tmpdir(), 'dsh-delegate-agents-'));
+    // 2. A SKILLS-directory link is still a refusal, even though the root is fine.
+    rmSync(join(outside, 'skills'), { recursive: true, force: true });
+    const skillsOutside = mkdtempSync(join(tmpdir(), 'dsh-delegate-skills-'));
     try {
-      symlinkSync(agentsOutside, join(outside, 'agents'), 'junction');
+      symlinkSync(skillsOutside, join(outside, 'skills'), 'junction');
       const outcome = await createCodexSeam({ codexHome: linkHome, env: isolatedEnv(linkHome), version: DELIVERABLE_VERSION, backupDir: backup.dir })
         .refreshManagedIntegration();
-      assert.deepEqual(outcome.changed, [], 'an agents link is never written through');
-      assert.ok(outcome.refused.some((entry) => entry.code === 'AGENT_PATH_CONFLICT' && entry.reason === 'agents-dir-is-link'),
+      assert.deepEqual(outcome.changed, [], 'a skills link is never written through');
+      assert.ok(outcome.refused.some((entry) => entry.code === 'AGENT_PATH_CONFLICT' && entry.reason === 'skills-dir-is-link'),
         JSON.stringify(outcome.refused));
-      assert.deepEqual(readdirSync(agentsOutside), [], 'and nothing lands behind it');
+      assert.deepEqual(readdirSync(skillsOutside), [], 'and nothing lands behind it');
     } finally {
-      rmSync(agentsOutside, { recursive: true, force: true });
+      rmSync(skillsOutside, { recursive: true, force: true });
     }
   } finally {
     fixture.cleanup();
@@ -3361,27 +2599,6 @@ test('startup upgrades THROUGH a root link, and still refuses an agents-director
 // Restored regression tests (recovered verbatim from the release baseline)
 // ---------------------------------------------------------------------------
 
-test('the 0.1.6 Desktop GUI command is migrated only when the current package entry is intact', async () => {
-  const fixture = codexHomeFixture();
-  try {
-    writeFileSync(fixture.configPath, managedBlock({ node: DESKTOP_EXE }));
-    const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.equal(before.status.mcp.state, 'outdated');
-    assert.equal(before.status.mcp.previous.command, DESKTOP_EXE);
-
-    const repaired = await runCodexAction('repair', { codexHome: fixture.home, env: isolatedEnv(fixture.home) });
-    assert.deepEqual(repaired.refused, []);
-    assert.deepEqual(repaired.changed, ['mcp']);
-    const written = readFileSync(fixture.configPath, 'utf8');
-    const values = readTomlValues(written);
-    assert.equal(values['mcp_servers.dsh-delegate.command'].text, JSON.stringify(resolveNodeExecutable()));
-    assert.doesNotMatch(written, /DeepSeek Harness\.exe/u);
-    assert.equal(repaired.status.mcp.state, 'configured');
-  } finally {
-    fixture.cleanup();
-  }
-});
-
 test('a conflicting dsh-delegate MCP entry is refused and explained, never replaced', async () => {
   const cases = [
     // An unmarked entry is the operator's even when the values look like ours:
@@ -3392,12 +2609,9 @@ test('a conflicting dsh-delegate MCP entry is refused and explained, never repla
     ['[mcp_servers.dsh-delegate]\ncommand = "node"\nargs = ["x"]\n', 'unmanaged-entry'],
     // A marked entry with a command this plugin never writes is still not ours.
     [`${MCP_MARKER}\n[mcp_servers.dsh-delegate]\ncommand = "my-wrapper"\nargs = ["x"]\n`, 'command-not-ours'],
-    // The migration is deliberately narrower than a basename guess: a bare GUI
-    // command, a helper with a similar name and an old GUI entry with stale args
-    // all remain conflicts.
     [`${MCP_MARKER}\n[mcp_servers.dsh-delegate]\ncommand = "DeepSeek Harness.exe"\nargs = [${JSON.stringify(join(ROOT, 'bin', 'dsh-delegate-mcp.js'))}]\n`, 'command-not-ours'],
     [`${MCP_MARKER}\n[mcp_servers.dsh-delegate]\ncommand = "C:\\\\DeepSeek Harness Helper.exe"\nargs = [${JSON.stringify(join(ROOT, 'bin', 'dsh-delegate-mcp.js'))}]\n`, 'command-not-ours'],
-    [`${MCP_MARKER}\n[mcp_servers.dsh-delegate]\ncommand = ${JSON.stringify(DESKTOP_EXE)}\nargs = ["E:/old/profile/bin/dsh-delegate-mcp.js"]\n`, 'args-shape-not-ours'],
+    [`${MCP_MARKER}\n[mcp_servers.dsh-delegate]\ncommand = ${JSON.stringify(DESKTOP_EXE)}\nargs = ["E:/old/profile/bin/dsh-delegate-mcp.js"]\n`, 'command-not-ours'],
     // An `env` block the operator added to *our* entry is their data, so an entry
     // that also carries one is a conflict rather than something to prune.
     [[MCP_MARKER, ...OURS_WITH_EXTRA_ENV().split('\n')].join('\n'), 'extra-env'],
@@ -3629,7 +2843,7 @@ test('removing a marked entry keeps the operator comments around it', () => {
  * @param {(prior: string) => Promise<void>} body - receives the published bytes.
  */
 async function withKnownPriorBuild(body) {
-  await body(readFileSync(AGENT_0_1_13_FIXTURE, 'utf8'));
+  await body(readFileSync(join(ROOT, 'tests', 'fixtures', 'skill-1.9.2.md'), 'utf8'));
 }
 
 test('repair registers the MCP entry but never creates a missing agent or agents directory', async () => {
@@ -3655,28 +2869,26 @@ test('repair registers the MCP entry but never creates a missing agent or agents
   }
 });
 
-test('repair leaves an untouched legacy agent byte-identical while it updates the MCP entry', async () => {
+test('repair leaves an outdated 1.9.2 skill byte-identical while it updates the MCP entry', async () => {
   const fixture = codexHomeFixture();
   try {
     await withKnownPriorBuild(async (prior) => {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, prior);
+      mkdirSync(dirname(fixture.skillPath), { recursive: true });
+      writeFileSync(fixture.skillPath, prior);
       writeFileSync(fixture.configPath, FOREIGN_CONFIG);
 
       const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy', 'the fixture must start from a managed legacy build');
+      assert.equal(before.status.agent.state, 'outdated', 'the fixture must start from a known prior 1.9.x skill');
 
       const repaired = await runCodexAction('repair', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
       assert.deepEqual(repaired.changed, ['mcp'], 'repair must change the MCP entry and nothing else');
       assert.equal(repaired.status.mcp.state, 'configured');
       assert.match(readFileSync(fixture.configPath, 'utf8'), /^\[mcp_servers\.dsh-delegate\]$/mu);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), prior, 'a legacy agent must survive repair byte-identical');
-      assert.equal(existsSync(fixture.skillPath), false, 'repair must not create the skill');
-      assert.equal(repaired.status.legacyAgents.state, 'managed-legacy');
+      assert.equal(readFileSync(fixture.skillPath, 'utf8'), prior, 'an outdated skill must survive repair byte-identical');
+      assert.equal(repaired.status.agent.state, 'outdated');
 
       const installed = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.ok(installed.changed.includes('agent'), 'install is the action that migrates to the native skill');
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
+      assert.ok(installed.changed.includes('agent'), 'install is the action that upgrades the native skill');
       assert.match(readFileSync(fixture.skillPath, 'utf8'), new RegExp(`^<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION} -->$`, 'mu'));
     });
   } finally {
@@ -4044,803 +3256,32 @@ test('a changed or non-integer tool_timeout_sec is never silently adopted', () =
   assert.equal(classifyMcpEntry(unmarkedStale, desired).reason, 'unmanaged-entry');
 });
 
-test('the LEGACY 1.0.0 identities are retained and labelled, never claimed as git bytes', () => {
-  // The review's requirement: an older enumerated identity must not be dropped just
-  // because a corrected, git-verified one was added. Dropping it would flip an
-  // installation created by that build to "somebody else's file", which is not refreshable
-  // and not removable.
-  const legacy = KNOWN_AGENT_TEMPLATES.filter((entry) => entry.legacy === true);
-  assert.deepEqual(legacy.map((entry) => entry.sha256).sort(), [
-    AGENT_1_0_0_LEGACY_DIGEST,
-    AGENT_1_0_0_LEGACY_DIGEST_ALT,
-  ].sort(), 'both legacy 1.0.0 identities are still enumerated');
-  for (const entry of legacy) {
-    assert.equal(entry.version, '1.0.0');
-    assert.match(entry.sha256, /^[0-9a-f]{64}$/u);
-  }
-  // The git-verified fixture bytes are a DIFFERENT identity, enumerated separately: the
-  // legacy labels must never be used to describe the fixture.
-  const fixtureDigest = digest(readFileSync(join(ROOT, 'tests', 'fixtures', 'codex-agent-1.0.0.toml'), 'utf8'));
-  assert.equal(fixtureDigest, 'b1fd531598087564b26df14d3261515e961012f3fd010ea493f222da7bbaf415');
-  assert.equal(legacy.some((entry) => entry.sha256 === fixtureDigest), false,
-    'the legacy labels are not the git bytes');
-  assert.ok(
-    KNOWN_AGENT_TEMPLATES.some((entry) => entry.sha256 === fixtureDigest && entry.legacy !== true),
-    'the git-verified identity is enumerated as a normal entry',
-  );
-});
-
-
-// The PUBLISHED 1.5.0 template, byte for byte as the release committed it
-// (`git show 6d1eef92d3ddb00ca133149047894c464825d769:codex/dsh-taskbridge.toml`).
-// Its digest must be one of the enumerated 1.5.0 identities, so the migration contract is
-// exercised against the real old bytes instead of a synthetic facsimile.
-test('the published 1.5.0 bytes are a real, enumerated prior build', () => {
-  const published = readFileSync(join(ROOT, 'tests/fixtures/agent-1.5.0.toml'));
-  const lf = published.toString('utf8').replace(/\r\n/g, '\n');
-  assert.equal(lf.includes('\r'), false, 'the fixture is the LF form of the published blob');
-  assert.equal(digest(lf), '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b',
-    'the fixture is the committed 1.5.0 blob, not this working tree');
-  assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '1.5.0' && entry.sha256 === digest(lf)), true);
-  const crlf = lf.replace(/\n/g, '\r\n');
-  assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '1.5.0' && entry.sha256 === digest(crlf)), true,
-    'the CRLF form a Windows install writes is enumerated too');
-});
-
-for (const previous of ['1.5.0', '1.5.1']) test(`a real published ${previous} install (LF and CRLF) is migrated to native skill, idempotently`, async () => {
-  const published = readFileSync(join(ROOT, `tests/fixtures/agent-${previous}.toml`), 'utf8').replace(/\r\n/g, '\n');
-  for (const [label, text] of [['LF', published], ['CRLF', published.replace(/\n/g, '\r\n')]]) {
-    const fixture = codexHomeFixture();
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, text);
-
-      const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy', `${label}: an untouched published build is managed-legacy`);
-
-      const install = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(install.status.agent.state, 'installed', `${label}: migrated to this candidate`);
-      assert.equal(existsSync(fixture.legacyAgentPath), false, `${label}: untouched legacy toml retired`);
-      const upgraded = readFileSync(fixture.skillPath, 'utf8');
-      const candidate = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-      assert.equal(upgraded.replace(/\r\n/g, '\n'), candidate.replace(/\r\n/g, '\n'));
-      assert.match(codexRuleText(fixture.skillPath), /pass `true` or `false` ONLY when the user explicitly stated a choice/u);
-
-      const again = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(again.status.agent.state, 'installed');
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), upgraded);
-
-      writeFileSync(fixture.legacyAgentPath, `${text.trimEnd()}\n# my own note\n`);
-      const edited = readFileSync(fixture.legacyAgentPath, 'utf8');
-      const statusEdited = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(statusEdited.status.legacyAgents.state, 'modified-legacy', `${label}: a customised old build is modified-legacy`);
-      await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION });
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited, `${label}: the customised legacy file is not touched`);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-// ---------------------------------------------------------------------------
-// The INSTALLED local test build `1.5.1-test.1` -> this candidate (`1.5.1-test.2`).
-// ---------------------------------------------------------------------------
-// The reference bytes are not a guess: they are the template the installed test.1 product
-// package shipped, rendered by this module's own renderer, and compared byte-for-byte with
-// the file actually installed on the operator's machine. Both forms are enumerated, so an
-// untouched test.1 install is `outdated` (upgradable) instead of `modified`.
-
-test('the installed 1.5.1-test.1 bytes are a real, enumerated prior build', () => {
-  const reference = readFileSync(join(ROOT, 'tests/fixtures/agent-1.5.1-test.1.toml'));
-  assert.equal(reference.length, 40_266, 'the reference is the CRLF form actually installed on Windows');
-  assert.equal(digest(reference.toString('utf8')),
-    '287be66fb4e9d4623d4384545a990c267bf5f5aeede68acc9965c1b442d38ceb');
-  const lf = reference.toString('utf8').replace(/\r\n/g, '\n');
-  assert.equal(digest(lf), '1995032ab0794404d243f34d97478021c435fda1d584254cb1b70fcbe5432970');
-  for (const [label, text] of [['CRLF', reference.toString('utf8')], ['LF', lf]]) {
-    assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '1.5.1-test.1' && entry.sha256 === digest(text)), true,
-      `${label}: the installed build is enumerated`);
-    assert.equal(isKnownPriorTemplate(text), true);
-    assert.equal(isKnownPriorTemplate(`${text}\n# edit\n`), false, `${label}: any edit stops being a known build`);
-  }
-  // The published 1.5.0 identities are NOT removed by adding the test build.
-  assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '1.5.0'
-    && entry.sha256 === '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b'), true);
-  // The published 1.9.0–1.9.4 native skill digests (LF and CRLF) are registered for seamless upgrade,
-  // and unpublished local test/preview builds are never added to KNOWN_SKILL_TEMPLATES.
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.0'
-    && entry.sha256 === '203e686fe12ee4827ea9c5bab404997f641a8f45d45daa37efc776b7e9620d71'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.0'
-    && entry.sha256 === '9a0eaf95266ad13e175d0223f954f19e0c41573d817cd6099112416156cc395f'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.1'
-    && entry.sha256 === 'a6459641eab745f7494976559f6da6e6b4d3431e41183cf0100ff86092797433'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.1'
-    && entry.sha256 === '90e40ae2a09cfcfd66b5f7264f086b79d923214805cf1073dd4eba0f86db7499'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.2'
-    && entry.sha256 === '5ffe75f582a48ea393611811cc74f3f313074ed9390a4681b1fcb6e023a60376'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.2'
-    && entry.sha256 === 'd7ce4f758d9db785dd395315ee635ac4931cf23085e3ec92ca22673ffedd0a79'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.3'
-    && entry.sha256 === '2b195109056f36b38b0797e196f71832b9f45ed211ecc5ec48339ed8a60104ac'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.3'
-    && entry.sha256 === '57f7ce378a40a9f0b9f32c8f3dc170fe0de788db46e41441e2ce3fbcdee92d00'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.4'
-    && entry.sha256 === '5d98f8f7cd8addf81882057d5ac4bb9607912c811483e5fec30f795469214db0'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.4'
-    && entry.sha256 === 'c1e1fcdd414c4dcf64f8c458629ccf46f193f0611267b5f845b1c45e421f8667'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.5'
-    && entry.sha256 === '784fd11f8bf5abd75f259879fa0d0baf08448c9b9acf6a6f6857b6eb11e31c45'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.5'
-    && entry.sha256 === '45e6f62dfbeec622ce07bf356a7262673332a6b85835f0e43b376bc9f5e3fdb9'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.6'
-    && entry.sha256 === 'f28e42307c1748dd0c35b4c2a2726092ff7d484ee96543e232161021a7668098'), true);
-  assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.6'
-    && entry.sha256 === '9b6650c2ff88123b349cd251e779dac30cc876c03f015bf14dc24240304c9474'), true);
-  for (const sha of [
-    'c5974591d31f02bb937467545439d6e7ca1cf818d3ed87ac4f18f2b41243e04b',
-    'c99db18bb591ee4b3ae3bd85ac351f0a49ad1a910c356b1073038b089e1fa2fa',
-  ]) {
-    assert.ok(KNOWN_SKILL_TEMPLATES.some(entry => entry.version === '1.9.7' && entry.sha256 === sha));
+test('published 1.9.0-1.9.8 native skill digests are registered in KNOWN_SKILL_TEMPLATES without local test builds', () => {
+  const expected = [
+    ['1.9.0', '203e686fe12ee4827ea9c5bab404997f641a8f45d45daa37efc776b7e9620d71'],
+    ['1.9.0', '9a0eaf95266ad13e175d0223f954f19e0c41573d817cd6099112416156cc395f'],
+    ['1.9.1', 'a6459641eab745f7494976559f6da6e6b4d3431e41183cf0100ff86092797433'],
+    ['1.9.1', '90e40ae2a09cfcfd66b5f7264f086b79d923214805cf1073dd4eba0f86db7499'],
+    ['1.9.2', '5ffe75f582a48ea393611811cc74f3f313074ed9390a4681b1fcb6e023a60376'],
+    ['1.9.2', 'd7ce4f758d9db785dd395315ee635ac4931cf23085e3ec92ca22673ffedd0a79'],
+    ['1.9.3', '2b195109056f36b38b0797e196f71832b9f45ed211ecc5ec48339ed8a60104ac'],
+    ['1.9.3', '57f7ce378a40a9f0b9f32c8f3dc170fe0de788db46e41441e2ce3fbcdee92d00'],
+    ['1.9.4', '5d98f8f7cd8addf81882057d5ac4bb9607912c811483e5fec30f795469214db0'],
+    ['1.9.4', 'c1e1fcdd414c4dcf64f8c458629ccf46f193f0611267b5f845b1c45e421f8667'],
+    ['1.9.5', '784fd11f8bf5abd75f259879fa0d0baf08448c9b9acf6a6f6857b6eb11e31c45'],
+    ['1.9.5', '45e6f62dfbeec622ce07bf356a7262673332a6b85835f0e43b376bc9f5e3fdb9'],
+    ['1.9.6', 'f28e42307c1748dd0c35b4c2a2726092ff7d484ee96543e232161021a7668098'],
+    ['1.9.6', '9b6650c2ff88123b349cd251e779dac30cc876c03f015bf14dc24240304c9474'],
+    ['1.9.7', 'c5974591d31f02bb937467545439d6e7ca1cf818d3ed87ac4f18f2b41243e04b'],
+    ['1.9.7', 'c99db18bb591ee4b3ae3bd85ac351f0a49ad1a910c356b1073038b089e1fa2fa'],
+    ['1.9.8', 'bc7fadeadd39c78e19fa72e8f3f7620429d663968ed23767180e98a5404c0f85'],
+    ['1.9.8', 'c092cc9686db1de5c71a96944d60d9459b87f4c07ccfc8da79636d215ef0a7ff'],
+  ];
+  for (const [version, sha256] of expected) {
+    assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === version && entry.sha256 === sha256), true, `${version} ${sha256.slice(0, 8)} must stay enumerated`);
   }
   assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => /-(?:test|pre|preview)/iu.test(entry.version)), false);
-  // The public version matches this formal release; historical identity registration is separate.
   assert.equal(DELIVERABLE_VERSION, '1.9.8');
-});
-
-test('an untouched 1.5.1-test.1 install (LF and CRLF) migrates to native skill, idempotently', async () => {
-  const reference = readFileSync(join(ROOT, 'tests/fixtures/agent-1.5.1-test.1.toml'), 'utf8');
-  const candidate = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-  const bodyOf = (text) => text.replace(/\r\n/g, '\n').replace(/^<!-- dsh-taskbridge-version: .* -->\r?$/mu, '<!-- dsh-taskbridge-version: <rendered> -->');
-  for (const [label, text] of [['CRLF', reference], ['LF', reference.replace(/\r\n/g, '\n')]]) {
-    const fixture = codexHomeFixture();
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, text);
-
-      const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.2' });
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-      const install = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.2' });
-      assert.equal(install.status.agent.state, 'installed');
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      const upgraded = readFileSync(fixture.skillPath, 'utf8');
-      assert.equal(bodyOf(upgraded), bodyOf(candidate));
-      assert.ok(upgraded.includes('<!-- dsh-taskbridge-version: 1.5.1-test.2 -->'));
-      assert.match(codexRuleText(fixture.skillPath), /pass `true` or `false` ONLY when the user explicitly stated a choice/u);
-
-      const again = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.2' });
-      assert.equal(again.status.agent.state, 'installed');
-      assert.deepEqual(again.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), upgraded);
-
-      writeFileSync(fixture.legacyAgentPath, `${text.trimEnd()}\n# my own note\n`);
-      const edited = readFileSync(fixture.legacyAgentPath, 'utf8');
-      const statusEdited = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.2' });
-      assert.equal(statusEdited.status.legacyAgents.state, 'modified-legacy');
-      await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.2' });
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-// ---------------------------------------------------------------------------
-// A LOCAL artifact of THIS machine, not a published release identity.
-// ---------------------------------------------------------------------------
-// `agent-local-test2-stale-version.reference.toml` is the test.2 product template rendered
-// with `version = "1.5.0"` — what the hot-updated plugin actually wrote while its version
-// memo was stale. It was compared byte-for-byte with the file installed on this machine.
-// It is NOT an official 1.5.0 build: the official bytes are enumerated separately above
-// and stay enumerated. Matching is exact-content only, so the operator's own edits remain
-// theirs.
-
-test('the LOCAL stale-version artifact is enumerated by its own exact bytes, and the real 1.5.0 identities stay', () => {
-  const reference = readFileSync(join(ROOT, 'tests/fixtures/agent-local-test2-stale-version.toml'));
-  assert.equal(reference.length, 40_259, 'the installed CRLF form of this machine');
-  assert.equal(digest(reference.toString('utf8')),
-    'f55893e7605627c6f0c9a4c55f58a5a1956d4c11b8c03c99569dca241842d8bb');
-  const lf = reference.toString('utf8').replace(/\r\n/g, '\n');
-  assert.equal(digest(lf), 'da2f428f726ae64b6895941d5238516346af91b63b038b1d57787be327fb28ee');
-  for (const [label, text] of [['CRLF', reference.toString('utf8')], ['LF', lf]]) {
-    assert.equal(isKnownPriorTemplate(text), true, `${label}: a byte-exact local artifact is migratable`);
-    assert.equal(isKnownPriorTemplate(`${text}\n# edit\n`), false, `${label}: one added line is not`);
-  }
-  // It is DISTINCT from every published 1.5.0 build: same version line, different body.
-  assert.notEqual(digest(lf), '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b');
-  // The real published identities are still enumerated.
-  for (const sha256 of [
-    '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b',
-    '253a695842e9634e28e86030c7ffb10d21b338f09451a8c13849cfce1d9d9364',
-  ]) {
-    assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === '1.5.0' && entry.sha256 === sha256), true);
-  }
-  // And the local artifact did not replace or absorb the official ones.
-  assert.ok(KNOWN_AGENT_TEMPLATES.filter((entry) => entry.version === '1.5.0').length >= 4);
-});
-
-test('the LOCAL stale-version file migrates to native skill, idempotently, and a customised one is kept', async () => {
-  const reference = readFileSync(join(ROOT, 'tests/fixtures/agent-local-test2-stale-version.toml'), 'utf8');
-  const candidate = readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8');
-  const bodyOf = (text) => text.replace(/\r\n/g, '\n').replace(/^<!-- dsh-taskbridge-version: .* -->\r?$/mu, '<!-- dsh-taskbridge-version: <rendered> -->');
-  for (const [label, text] of [['CRLF', reference], ['LF', reference.replace(/\r\n/g, '\n')]]) {
-    const fixture = codexHomeFixture();
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, text);
-
-      const before = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.3' });
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-      const install = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.3' });
-      assert.equal(install.status.agent.state, 'installed');
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      const upgraded = readFileSync(fixture.skillPath, 'utf8');
-      assert.equal(bodyOf(upgraded), bodyOf(candidate));
-      assert.ok(upgraded.includes('<!-- dsh-taskbridge-version: 1.5.1-test.3 -->'));
-
-      const again = await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.3' });
-      assert.deepEqual(again.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), upgraded);
-
-      writeFileSync(fixture.legacyAgentPath, `${text.trimEnd()}\n# my own note\n`);
-      const edited = readFileSync(fixture.legacyAgentPath, 'utf8');
-      const statusEdited = await runCodexAction('status', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.3' });
-      assert.equal(statusEdited.status.legacyAgents.state, 'modified-legacy');
-      await runCodexAction('install', { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: '1.5.1-test.3' });
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), edited);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-
-test('release upgrade recognises the exact installed test.3 template in LF and CRLF without overwriting edits', async () => {
-  const lf = readFileSync(join(ROOT, 'tests/fixtures/agent-1.5.1-test.3.toml'), 'utf8').replace(/\r\n/g, '\n');
-  const releaseVersion = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version;
-  const forms = [
-    ['LF', lf, 'dc1c17f3bdfe171d3c1e7f943d569b12ffe12d6b25190fffe1c8c9550446f29d'],
-    ['CRLF', lf.replace(/\n/g, '\r\n'), '06e13895f6df3ec9fbf48b1b40af42940f3ddf2b3afad356751dbd11e1205ff4'],
-  ];
-  for (const [label, text, expectedHash] of forms) {
-    assert.equal(digest(text), expectedHash);
-    assert.ok(KNOWN_AGENT_TEMPLATES.some(x => x.version === '1.5.1-test.3' && x.sha256 === expectedHash));
-    const fixture = codexHomeFixture();
-    const options = {codexHome: fixture.home, env: isolatedEnv(fixture.home), version: releaseVersion};
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), {recursive: true});
-      writeFileSync(fixture.legacyAgentPath, text);
-      const before = await runCodexAction('status', options);
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy', label + ': recognised prior candidate');
-      const installed = await runCodexAction('install', options);
-      assert.equal(installed.status.ready, true);
-      assert.deepEqual(installed.refused, []);
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      const body = readFileSync(fixture.skillPath, 'utf8');
-      assert.ok(body.includes('<!-- dsh-taskbridge-version: ' + releaseVersion + ' -->'));
-      const repeated = await runCodexAction('install', options);
-      assert.deepEqual(repeated.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), body);
-      const custom = text + '\n# operator custom note\n';
-      writeFileSync(fixture.legacyAgentPath, custom);
-      await runCodexAction('install', options);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), custom, label + ': preserve edited candidate');
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-test('the exact published 1.5.1 companion remains a recognised prior build in LF and CRLF', () => {
-  const lf = readFileSync(join(ROOT, 'tests/fixtures/agent-1.5.1.toml'), 'utf8').replace(/\r\n/g, '\n');
-  const forms = [[lf, '3d4fa9d8543306a10a5ac7d337d1538ebf57a20104674192de16ba13f580c0e6'], [lf.replace(/\n/g, '\r\n'), 'ad0c09209e60234d369a0589fdc61477efa20b95b02d66534901d6fbc0f4d673']];
-  for (const [text, expected] of forms) {
-    assert.equal(digest(text), expected);
-    assert.ok(KNOWN_AGENT_TEMPLATES.some(entry => entry.version === '1.5.1' && entry.sha256 === expected));
-    assert.equal(isKnownPriorTemplate(text), true);
-    assert.equal(isKnownPriorTemplate(text + '\n# operator edit\n'), false);
-  }
-});
-
-// ---------------------------------------------------------------------------
-// The installed local test build `1.5.3-test.1` -> the installed `1.5.3-test.2`
-// candidate (the last step before the formal 1.5.3 release).
-// ---------------------------------------------------------------------------
-// The reference is not a guess and is never rebuilt from today's template: it is the file
-// that build actually installed on the operator's machine, preserved BYTE FOR BYTE as
-// `tests/fixtures/agent-1.5.3-test.1.toml` (CRLF, 43287 bytes). The current template has
-// since changed (its version line now says `1.5.3`), so re-deriving the old bytes
-// from it would fabricate a sample that no installation ever held.
-const AGENT_1_5_3_TEST_1_FIXTURE = join(ROOT, 'tests/fixtures/agent-1.5.3-test.1.toml');
-/** The byte-exact installed sample: CRLF, as Windows wrote it. */
-const AGENT_1_5_3_TEST_1_INSTALLED_DIGEST = 'e5e96ae7d0ab3dbfe2d06b58182e2e36c761e0ee622b212f5d0ff584a6412fd0';
-/** The same sample with only `\r\n` folded to `\n` (a POSIX checkout's spelling). */
-const AGENT_1_5_3_TEST_1_LF_DIGEST = 'fc7676549dd75fee7ae3ab343a617514dd0d32def9321255b772e29197ac9a76';
-
-/**
- * The bytes this candidate's install must produce, derived from the SHIPPED template.
- *
- * The template is stored CRLF and {@link renderAgentFile} writes LF, so the expected
- * artifact is the template's LF text with the version line this install stamps. It is
- * computed here once and compared EXACTLY: normalizing the artifact read back from disk
- * would hide a renderer regression (an extra `\r`, a changed terminator).
- * @returns {string} the exact managed file contents.
- */
-function expectedManagedAgentText() {
-  return expectedInstalledText(readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8'), DELIVERABLE_VERSION);
-}
-
-/**
- * The byte forms an operator's test.1 file can really hold, and whether each one is a
- * known build.
- *
- * The first two are the exact enumerated identities. The third is the documented MIXED
- * spelling: the installed sample with only its version line spelled LF. It folds to the
- * published LF text with no leftover `\r`, so {@link isKnownPriorTemplate}'s unchanged
- * equivalence branch rightly accepts it (it IS the same text). A file carrying a CR that
- * no fold accounts for — `\r\r\n` — is still refused, and is asserted as such below.
- * @returns {Array<[string, string, string | null, boolean]>} label, text, expected digest
- *   (or null for a form that is not itself enumerated), and whether it is a known build.
- */
-function test1ByteForms() {
-  const installed = readFileSync(AGENT_1_5_3_TEST_1_FIXTURE).toString('utf8');
-  const lf = installed.replace(/\r\n/g, '\n');
-  const mixedVersionLine = installed.replace('version = "1.5.3-test.1"\r\n', 'version = "1.5.3-test.1"\n');
-  return [
-    ['installed CRLF', installed, AGENT_1_5_3_TEST_1_INSTALLED_DIGEST, true],
-    ['LF', lf, AGENT_1_5_3_TEST_1_LF_DIGEST, true],
-    ['CRLF body with an LF version line', mixedVersionLine, null, true],
-  ];
-}
-
-test('the installed 1.5.3-test.1 sample is a real, enumerated prior build in every byte form', () => {
-  const installed = readFileSync(AGENT_1_5_3_TEST_1_FIXTURE).toString('utf8');
-  assert.equal(Buffer.byteLength(installed, 'utf8'), 43_287, 'the sample is the CRLF bytes actually installed');
-  assert.equal(digest(installed), AGENT_1_5_3_TEST_1_INSTALLED_DIGEST);
-  assert.equal(digest(installed.replace(/\r\n/g, '\n')), AGENT_1_5_3_TEST_1_LF_DIGEST);
-  assert.match(installed, /^version = "1\.5\.3-test\.1"\r$/mu, 'the sample really is the test.1 build');
-  for (const [label, text, expected, known] of test1ByteForms()) {
-    if (expected !== null) assert.equal(digest(text), expected, `${label}: the pinned identity`);
-    assert.equal(isKnownPriorTemplate(text), known, `${label}: byte-exact known build, or correctly refused`);
-    assert.equal(isKnownPriorTemplate(`${text}\n# operator edit\n`), false, `${label}: one added line is not`);
-    assert.equal(isKnownPriorTemplate(`${text.replace('P0:', 'P0 :')}`), false, `${label}: a body edit is not`);
-  }
-  // The G12 guard is untouched: a CR no spelling fold accounts for (`\r\r\n` everywhere)
-  // is a character of the file, not a terminator spelling, so it never becomes ours.
-  const corrupted = readFileSync(AGENT_1_5_3_TEST_1_FIXTURE).toString('utf8')
-    .replace(/\r\n/g, '\n').replace(/\n/g, '\r\r\n');
-  assert.equal(isKnownPriorTemplate(corrupted), false, 'a lone-CR-corrupted test.1 file stays the operator\'s');
-  // Adding the test.1 identities removed nothing: the published builds stay enumerated.
-  for (const sha256 of [
-    '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b',
-    '253a695842e9634e28e86030c7ffb10d21b338f09451a8c13849cfce1d9d9364',
-    'e0971d206f962ed145d36986334fd27107d3270ead0688e4899b7be2fc1544d2',
-    '86ec91643d285ff8fb7e21121b7e4c4cd1cc8687b1190af88865bfb0ff3eab8a',
-  ]) {
-    assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.sha256 === sha256), true, `${sha256.slice(0, 8)}… stays enumerated`);
-  }
-});
-
-/** Every line of `after` but not of `before`, as a byte-exact prefix check. */
-function addedTail(before, after) {
-  assert.equal(after.startsWith(before), true, 'the operator settings survive byte-identically as a prefix');
-  return after.slice(before.length);
-}
-
-/**
- * Assert that one install appended exactly the plugin's marked MCP entry and nothing else.
- *
- * The managed entry is the ONLY thing an install may add to `config.toml`; every operator
- * byte before it is preserved verbatim, including CRLF terminators and comments.
- * @param {string} before - the config as the operator wrote it.
- * @param {string} after - the config after the action.
- * @param {string} label - assertion prefix.
- */
-function assertOnlyManagedMcpAdded(before, after, label) {
-  const tail = addedTail(before, after);
-  assert.equal(tail.startsWith(`\r\n${MCP_MARKER}\r\n`), true, `${label}: only the managed entry was appended`);
-  assert.match(tail, /^\[mcp_servers\.dsh-delegate\]\r?$/mu, `${label}: the adopted entry is the plugin's`);
-  assert.equal(/(^|[^\r])\n/u.test(after), false, `${label}: the config stays CRLF throughout`);
-}
-
-for (const [label, prior] of test1ByteForms().map(([name, text]) => [name, text])) {
-  test(`an untouched 1.5.3-test.1 install (${label}) migrates to ${DELIVERABLE_VERSION} byte-exactly, idempotently, and a user note survives`, async () => {
-    const fixture = codexHomeFixture();
-    const expected = expectedManagedAgentText();
-    const config = [
-      '# operator comment in a Windows-edited file',
-      'model = "operator-model"',
-      '',
-      '[mcp_servers]',
-      'other = { command = "node", args = ["C:/other/server.mjs"] }',
-      '',
-    ].join('\r\n');
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, prior);
-      writeFileSync(fixture.configPath, config);
-      const options = { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION };
-
-      const before = await runCodexAction('status', options);
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-      const install = await runCodexAction('install', options);
-      assert.equal(install.status.agent.state, 'installed');
-      assert.deepEqual(install.refused, []);
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      const upgraded = readFileSync(fixture.skillPath, 'utf8');
-      assert.equal(upgraded, expected);
-      assert.equal(upgraded.includes(`<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION} -->`), true);
-      assert.equal(upgraded.includes('\r'), false);
-      const afterInstall = readFileSync(fixture.configPath, 'utf8');
-      assertOnlyManagedMcpAdded(config, afterInstall, label);
-
-      assert.equal((await runCodexAction('status', options)).status.agent.state, 'installed');
-      const repeated = await runCodexAction('install', options);
-      assert.deepEqual(repeated.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), upgraded);
-      assert.equal(readFileSync(fixture.configPath, 'utf8'), afterInstall);
-      const refreshedAgain = await seamRefresh(fixture, options);
-      assert.deepEqual(refreshedAgain.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), upgraded);
-
-      const withNote = `${upgraded}<!-- operator note: keep this line -->\n`;
-      writeFileSync(fixture.skillPath, withNote);
-      assert.equal((await runCodexAction('status', options)).status.agent.state, 'modified');
-      const refused = await runCodexAction('install', options);
-      assert.ok(refused.refused.some((entry) => entry.code === 'AGENT_USER_MODIFIED'));
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), withNote);
-      const startup = await seamRefresh(fixture, options);
-      assert.deepEqual(startup.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), withNote);
-      const removed = await runCodexAction('remove', options);
-      assert.ok(removed.refused.some((entry) => entry.code === 'AGENT_USER_MODIFIED'));
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), withNote);
-      assert.equal(readFileSync(fixture.configPath, 'utf8'), `${config.trimEnd()}\r\n`);
-    } finally {
-      fixture.cleanup();
-    }
-  });
-}
-
-test('a user note added to the ORIGINAL 1.5.3-test.1 install is never overwritten or deleted by install, refresh or remove', async () => {
-  const installed = readFileSync(AGENT_1_5_3_TEST_1_FIXTURE).toString('utf8');
-  for (const [label, base] of [['installed CRLF', installed], ['LF', installed.replace(/\r\n/g, '\n')]]) {
-    const fixture = codexHomeFixture();
-    const config = '# operator config\r\nmodel = "operator-model"\r\n\r\n[mcp_servers]\r\nother = { command = "node" }\r\n';
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      const customised = `${base.trimEnd()}\n# operator note inside the old build\n`;
-      writeFileSync(fixture.legacyAgentPath, customised);
-      writeFileSync(fixture.configPath, config);
-      const options = { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION };
-
-      assert.equal((await runCodexAction('status', options)).status.legacyAgents.state, 'modified-legacy', `${label}: theirs, not ours`);
-      assert.deepEqual((await seamRefresh(fixture, options)).changed, [], `${label}: startup refresh leaves it`);
-      assert.equal(existsSync(fixture.skillPath), false);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), customised);
-      await runCodexAction('install', options);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), customised, `${label}: install left edited legacy file byte-identical`);
-      await runCodexAction('remove', options);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), customised, `${label}: remove left edited legacy file byte-identical`);
-      assert.equal(readFileSync(fixture.configPath, 'utf8'), `${config.trimEnd()}\r\n`,
-        `${label}: only the managed entry went`);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-/**
- * Drive the startup refresh for a fixture through the seam, exactly as activation does.
- * @param {{ home: string }} fixture - the temporary Codex home.
- * @param {object} options - codex action options (home, env, version).
- * @returns {Promise<object>} the refresh outcome.
- */
-async function seamRefresh(fixture, options) {
-  const seam = createCodexSeam({ codexHome: fixture.home, env: options.env, version: options.version });
-  return await seam.refreshKnownAgent();
-}
-
-// ---------------------------------------------------------------------------
-// The installed local test build `1.5.3-test.2` -> the formal `1.5.3` release.
-// ---------------------------------------------------------------------------
-// Both reference samples are EVIDENCE, not renderings of today's template: the shipped
-// `1.5.3-test.2` template file (CRLF, 43,287 bytes) and the file that build actually
-// installed on the operator's machine (the same text with LF terminators, 42,734 bytes)
-// were read from that machine and are byte-identical apart from the terminators. The
-// template form is preserved byte for byte as `tests/fixtures/agent-1.5.3-test.2.toml`,
-// and the two are proved to differ in nothing but CRLF/LF below: re-deriving either from
-// the current template would fabricate a sample no installation ever held.
-const AGENT_1_5_3_TEST_2_FIXTURE = join(ROOT, 'tests/fixtures/agent-1.5.3-test.2.toml');
-/** The exact shipped `1.5.3-test.2` template bytes: CRLF throughout. */
-const AGENT_1_5_3_TEST_2_TEMPLATE_DIGEST = '2a9058424f33b0a022b05aedc3ebfcf35c0cb10eac498b754597dd7f90d3c775';
-/** The same sample with only `\r\n` folded to `\n`: the exact bytes that build installed. */
-const AGENT_1_5_3_TEST_2_INSTALLED_DIGEST = '77a4e83459ef605826cfaa1057d19058c4ae36a5ed6080ebd70c88a0a3dd69fb';
-
-/**
- * The byte forms an operator's `1.5.3-test.2` file can really hold, and whether each one
- * is a known build.
- *
- * The first two are the exact identities registered from the sample above. The other two
- * are the documented MIXED spellings — only the version line, or every line alternately,
- * spelled the other way. Neither leaves a `\r` behind once the CRLF fold is applied, so
- * {@link isKnownPriorTemplate}'s unchanged equivalence branch rightly accepts them: they
- * ARE the same text. A file carrying a CR that no fold accounts for (`\r\r\n`) is still
- * refused, and is asserted as such below.
- * @returns {Array<[string, string, string | null, boolean]>} label, text, expected digest
- *   (or null for a form that is not itself an enumerated identity), and whether it is a
- *   known build.
- */
-function test2ByteForms() {
-  const template = readFileSync(AGENT_1_5_3_TEST_2_FIXTURE).toString('utf8');
-  const installed = template.replace(/\r\n/g, '\n');
-  const mixedVersionLine = template.replace('version = "1.5.3-test.2"\r\n', 'version = "1.5.3-test.2"\n');
-  const lines = installed.split('\n');
-  const alternating = lines
-    .map((line, index) => (index === lines.length - 1 ? line : `${line}${index % 2 === 0 ? '\r\n' : '\n'}`))
-    .join('');
-  return [
-    ['installed template CRLF', template, AGENT_1_5_3_TEST_2_TEMPLATE_DIGEST, true],
-    ['installed LF', installed, AGENT_1_5_3_TEST_2_INSTALLED_DIGEST, true],
-    ['CRLF body with an LF version line', mixedVersionLine, null, true],
-    ['alternating CRLF/LF lines', alternating, null, true],
-  ];
-}
-
-test('the installed 1.5.3-test.2 samples are real, enumerated prior builds in every byte form', () => {
-  const template = readFileSync(AGENT_1_5_3_TEST_2_FIXTURE).toString('utf8');
-  const installed = template.replace(/\r\n/g, '\n');
-  assert.equal(Buffer.byteLength(template, 'utf8'), 43_287, 'the sample is the shipped template, CRLF bytes');
-  assert.equal(digest(template), AGENT_1_5_3_TEST_2_TEMPLATE_DIGEST);
-  assert.equal(Buffer.byteLength(installed, 'utf8'), 42_734, 'the installed form really is the LF one');
-  assert.equal(digest(installed), AGENT_1_5_3_TEST_2_INSTALLED_DIGEST);
-  assert.equal(installed.includes('\r'), false, 'the installed form has no CR left');
-  // The two samples differ ONLY in their terminators: same number of lines, same version.
-  assert.equal(template.split('\r\n').join('\n'), installed, 'the samples differ only in CRLF versus LF');
-  assert.equal((template.match(/\r\n/g) || []).length, (installed.match(/\n/g) || []).length,
-    'one terminator per line in both samples');
-  assert.match(template, /^version = "1\.5\.3-test\.2"\r$/mu, 'the sample really is the test.2 build');
-  assert.match(installed, /^version = "1\.5\.3-test\.2"$/mu, 'and so is the installed form');
-  for (const [label, text, expected, known] of test2ByteForms()) {
-    if (expected !== null) assert.equal(digest(text), expected, `${label}: the pinned identity`);
-    assert.equal(isKnownPriorTemplate(text), known, `${label}: byte-exact known build, or correctly refused`);
-    assert.equal(isKnownPriorTemplate(`${text}\n# operator edit\n`), false, `${label}: one added line is not`);
-    assert.equal(isKnownPriorTemplate(`${text.replace('P0:', 'P0 :')}`), false, `${label}: a body edit is not`);
-  }
-  // The G12 guard is untouched: a CR no spelling fold accounts for (`\r\r\n` everywhere)
-  // is a character of the file, not a terminator spelling, so it never becomes ours.
-  const corrupted = installed.replace(/\n/g, '\r\r\n');
-  assert.equal(isKnownPriorTemplate(corrupted), false, 'a lone-CR-corrupted test.2 file stays the operator\'s');
-  // Adding the test.2 identities removed nothing: earlier local builds stay enumerated.
-  for (const sha256 of [
-    'e5e96ae7d0ab3dbfe2d06b58182e2e36c761e0ee622b212f5d0ff584a6412fd0',
-    'fc7676549dd75fee7ae3ab343a617514dd0d32def9321255b772e29197ac9a76',
-    'e0971d206f962ed145d36986334fd27107d3270ead0688e4899b7be2fc1544d2',
-    '86ec91643d285ff8fb7e21121b7e4c4cd1cc8687b1190af88865bfb0ff3eab8a',
-  ]) {
-    assert.equal(KNOWN_AGENT_TEMPLATES.some((entry) => entry.sha256 === sha256), true, `${sha256.slice(0, 8)}… stays enumerated`);
-  }
-});
-
-/**
- * The operator's own `config.toml` used by the test.2 upgrade fixtures: unrelated settings,
- * a comment, a second MCP server and CRLF terminators throughout.
- * @returns {string} the config as the operator wrote it.
- */
-function operatorCrlfConfig() {
-  return [
-    '# operator comment in a Windows-edited file',
-    'model = "operator-model"',
-    '',
-    '[mcp_servers]',
-    'other = { command = "node", args = ["C:/other/server.mjs"] }',
-    '',
-  ].join('\r\n');
-}
-
-for (const [label, prior] of test2ByteForms().map(([name, text]) => [name, text])) {
-  test(`an untouched 1.5.3-test.2 install (${label}) migrates to ${DELIVERABLE_VERSION} byte-exactly, idempotently, and a user note survives`, async () => {
-    const fixture = codexHomeFixture();
-    const expected = expectedManagedAgentText();
-    const config = operatorCrlfConfig();
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, prior);
-      writeFileSync(fixture.configPath, config);
-      const options = { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION };
-
-      const before = await runCodexAction('status', options);
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-      const install = await runCodexAction('install', options);
-      assert.equal(install.status.agent.state, 'installed');
-      assert.deepEqual(install.refused, []);
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      const upgraded = readFileSync(fixture.skillPath, 'utf8');
-      assert.equal(upgraded, expected);
-      assert.equal(upgraded.includes(`<!-- dsh-taskbridge-version: ${DELIVERABLE_VERSION} -->`), true);
-      assert.equal(upgraded.includes('\r'), false);
-      const afterInstall = readFileSync(fixture.configPath, 'utf8');
-      assertOnlyManagedMcpAdded(config, afterInstall, label);
-
-      assert.equal((await runCodexAction('status', options)).status.agent.state, 'installed');
-      const repeated = await runCodexAction('install', options);
-      assert.deepEqual(repeated.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), upgraded);
-      assert.equal(readFileSync(fixture.configPath, 'utf8'), afterInstall);
-      const refreshedAgain = await seamRefresh(fixture, options);
-      assert.deepEqual(refreshedAgain.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), upgraded);
-
-      const withNote = `${upgraded}<!-- operator note: keep this line -->\n`;
-      writeFileSync(fixture.skillPath, withNote);
-      assert.equal((await runCodexAction('status', options)).status.agent.state, 'modified');
-      const refused = await runCodexAction('install', options);
-      assert.ok(refused.refused.some((entry) => entry.code === 'AGENT_USER_MODIFIED'));
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), withNote);
-      const startup = await seamRefresh(fixture, options);
-      assert.deepEqual(startup.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), withNote);
-      const removed = await runCodexAction('remove', options);
-      assert.ok(removed.refused.some((entry) => entry.code === 'AGENT_USER_MODIFIED'));
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), withNote);
-      assert.equal(readFileSync(fixture.configPath, 'utf8'), `${config.trimEnd()}\r\n`);
-    } finally {
-      fixture.cleanup();
-    }
-  });
-}
-
-test('the startup refresh alone migrates every untouched 1.5.3-test.2 byte form to the native skill', async () => {
-  for (const [label, prior] of test2ByteForms().map(([name, text]) => [name, text])) {
-    const fixture = codexHomeFixture();
-    const expected = expectedManagedAgentText();
-    const config = operatorCrlfConfig();
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, prior);
-      writeFileSync(fixture.configPath, config);
-      const options = { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION };
-      const refreshed = await seamRefresh(fixture, options);
-      assert.deepEqual(refreshed.changed, ['agent', 'legacyAgent']);
-      assert.deepEqual(refreshed.refused, []);
-      assert.equal(refreshed.status.agent.state, 'installed');
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), expected);
-      assert.equal(readFileSync(fixture.configPath, 'utf8'), config);
-      const again = await seamRefresh(fixture, options);
-      assert.deepEqual(again.changed, []);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'), expected);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-test('a user note added to the ORIGINAL 1.5.3-test.2 install is never overwritten or deleted by install, refresh or remove', async () => {
-  const template = readFileSync(AGENT_1_5_3_TEST_2_FIXTURE).toString('utf8');
-  for (const [label, base] of [
-    ['installed template CRLF', template],
-    ['installed LF', template.replace(/\r\n/g, '\n')],
-  ]) {
-    const fixture = codexHomeFixture();
-    const config = '# operator config\r\nmodel = "operator-model"\r\n\r\n[mcp_servers]\r\nother = { command = "node" }\r\n';
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      const customised = `${base.trimEnd()}\n# operator note inside the old build\n`;
-      writeFileSync(fixture.legacyAgentPath, customised);
-      writeFileSync(fixture.configPath, config);
-      const options = { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION };
-
-      assert.equal((await runCodexAction('status', options)).status.legacyAgents.state, 'modified-legacy');
-      assert.deepEqual((await seamRefresh(fixture, options)).changed, []);
-      assert.equal(existsSync(fixture.skillPath), false);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), customised);
-      await runCodexAction('install', options);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), customised);
-      await runCodexAction('remove', options);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), customised);
-      assert.equal(readFileSync(fixture.configPath, 'utf8'), `${config.trimEnd()}\r\n`);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Both settings-page regressions:
-//   (1) an untouched `1.6.1-test.6` agent with NO installation record, and
-//   (2) an `mcp_servers.dsh-delegate` definition that is already exactly this build's
-//       entry but carries no managed marker.
-// ---------------------------------------------------------------------------
-
-test("the 1.6.1-test.6 agent identity is enumerated from the packed release bytes, not from today's template", () => {
-  const fixtureText = readFileSync(join(ROOT, 'tests', 'fixtures', 'agent-1.6.1-test.6.toml'), 'utf8');
-  assert.equal(digest(fixtureText), 'f4650d6250b4133f6693f11c8288e973b433bbfab02e76ebba0eda989594d7b8');
-  assert.match(fixtureText, /^version = "1\.6\.1-test\.6"$/mu);
-  assert.equal(fixtureText.includes('\r'), false, 'the fixture is the LF form that build wrote');
-  assert.equal(KNOWN_AGENT_TEMPLATES.filter((entry) => entry.version === '1.6.1-test.6').length, 1);
-  // A single edited character or an added line is somebody else's file.
-  assert.equal(isKnownPriorTemplate(fixtureText.replace('Codex', 'Codexx')), false);
-  assert.equal(isKnownPriorTemplate(`${fixtureText}\n# operator note\n`), false);
-});
-
-test('an untouched 1.6.1-test.6 agent with NO installation record is migrated to the native skill in ONE install', async () => {
-  const published = readFileSync(join(ROOT, 'tests', 'fixtures', 'agent-1.6.1-test.6.toml'), 'utf8');
-  for (const [label, text] of [['LF', published], ['CRLF', published.replace(/\n/g, '\r\n')]]) {
-    const fixture = codexHomeFixture();
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, text);
-      const options = { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION };
-
-      const before = await runCodexAction('status', options);
-      assert.equal(before.status.legacyAgents.state, 'managed-legacy');
-
-      const install = await runCodexAction('install', options);
-      assert.deepEqual(install.refused, []);
-      assert.equal(install.changed.includes('agent'), true);
-      assert.equal(install.status.agent.state, 'installed');
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      assert.equal(readFileSync(fixture.skillPath, 'utf8'),
-        expectedInstalledText(readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8'), DELIVERABLE_VERSION));
-      const again = await runCodexAction('install', options);
-      assert.deepEqual(again.changed, []);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-test('the published 1.7.0 agent without an ownership record migrates to the native skill and retires the legacy toml', async () => {
-  const published = readFileSync(join(ROOT, 'tests', 'fixtures', 'agent-1.7.0.toml'), 'utf8').replace(/\r\n/gu, '\n');
-  for (const text of [published, published.replace(/\n/gu, '\r\n')]) {
-    const fixture = codexHomeFixture();
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, text);
-      const options = { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION };
-      const result = await refreshKnownAgentTemplate(options);
-      assert.deepEqual(result.refused, []);
-      assert.deepEqual(result.changed, ['agent', 'legacyAgent']);
-      assert.equal(existsSync(fixture.legacyAgentPath), false);
-      const updated = readFileSync(fixture.skillPath, 'utf8');
-      assert.equal(updated, expectedInstalledText(readFileSync(SHIPPED_SKILL_TEMPLATE_PATH, 'utf8'), DELIVERABLE_VERSION));
-      assert.notEqual(updated, published);
-    } finally {
-      fixture.cleanup();
-    }
-  }
-});
-
-test('an edited or impersonated 1.6.1-test.6 legacy agent is preserved untouched, even with the same name and version line', async () => {
-  const published = readFileSync(join(ROOT, 'tests', 'fixtures', 'agent-1.6.1-test.6.toml'), 'utf8');
-  const cases = [
-    ['one edited character', published.replace('Codex', 'Codexx')],
-    ['an added operator line', `${published.trimEnd()}\n# my own note\n`],
-    ['a trailing space', published.replace(/^name = .*$/mu, (line) => `${line} `)],
-  ];
-  for (const [label, text] of cases) {
-    const fixture = codexHomeFixture();
-    try {
-      mkdirSync(dirname(fixture.legacyAgentPath), { recursive: true });
-      writeFileSync(fixture.legacyAgentPath, text);
-      const options = { codexHome: fixture.home, env: isolatedEnv(fixture.home), version: DELIVERABLE_VERSION };
-      const before = await runCodexAction('status', options);
-      assert.equal(before.status.legacyAgents.state, 'modified-legacy', `${label}: it is the operator's legacy file`);
-      assert.ok(before.status.notes.some((note) => note.code === 'LEGACY_AGENT_USER_MODIFIED'));
-      assert.deepEqual((await refreshKnownAgentTemplate(options)).changed, [], `${label}: startup leaves edited legacy alone`);
-      assert.equal(existsSync(fixture.skillPath), false);
-      await runCodexAction('install', options);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), text, `${label}: install left edited legacy byte-identical`);
-      await runCodexAction('remove', options);
-      assert.equal(readFileSync(fixture.legacyAgentPath, 'utf8'), text, `${label}: remove left edited legacy byte-identical`);
-    } finally {
-      fixture.cleanup();
-    }
-  }
 });
 
 test('linked skills and skills/dsh-taskbridge boundaries are refused without writing through', async () => {
@@ -5032,7 +3473,7 @@ test("the MCP-only marker step keeps the operator's custom content and the unins
 });
 
 test('plugin startup never adopts the unmarked exact entry: it refreshes the agent and leaves the config byte-identical', async () => {
-  const published = readFileSync(join(ROOT, 'tests', 'fixtures', 'agent-1.6.1-test.6.toml'), 'utf8');
+  const published = readFileSync(join(ROOT, 'tests', 'fixtures', 'skill-1.9.2.md'), 'utf8');
   const fixture = codexHomeFixture();
   const backup = backupFixture();
   try {

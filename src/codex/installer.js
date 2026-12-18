@@ -1,7 +1,5 @@
-// Codex integration: install the native Codex skill and register this
-// package's stdio MCP server in Codex, while safely retiring untouched
-// legacy managed subagent files (`agents/dsh-taskbridge.toml` and
-// `agents/dsh-delegate.toml`) from 0.1.6–1.8.x releases.
+// Codex integration: install the native Codex skill (`skills/dsh-taskbridge/SKILL.md`)
+// and register this package's stdio MCP server in Codex.
 //
 // Scope, stated once and enforced below
 // -------------------------------------
@@ -17,9 +15,9 @@
 //          Nothing else is normalized — a version line, a comment, a blank line, a
 //          trailing space, a tab, a BOM or a lone CR all still make a file different;
 //        * a file that is the same text as one of the *known prior shipped templates* in
-//          {@link KNOWN_AGENT_TEMPLATES} — as published, or with the terminators spelled
-//          the other way per line — is `outdated` (refreshable and removable). The list is
-//          still a conservative, enumerated set of published builds, not a heuristic;
+//          {@link KNOWN_SKILL_TEMPLATES} (1.9.x formal releases) — as published, or with
+//          the terminators spelled the other way per line — or matches the recorded
+//          skill ownership digest is `outdated` (refreshable and removable);
 //        * anything else is `modified`/`conflict`: never overwritten, never removed.
 //      The tolerant comparison is for CLASSIFICATION only. Every write and delete re-proves
 //      the exact bytes it read, so a file edited between the read and the write is kept.
@@ -32,8 +30,7 @@
 //      entry is the operator's — even when its values happen to be identical — and
 //      is reported as a conflict and left byte-identical. Any other difference
 //      (another command, an added `env` key, a `url`, extra arguments) is a
-//      conflict too, except for the narrow migration of the old Desktop GUI
-//      command documented by `isLegacyDesktopCommand` below.
+//      conflict too.
 //
 // Every other byte of `config.toml` is preserved verbatim, including comments,
 // table order and CRLF line endings (see `src/codex/toml.js`). Nothing here writes on
@@ -94,9 +91,7 @@ import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from '../config/store.js';
 import {
   chainPathsOf,
-  ownershipRecordPath,
   recallSkillTemplateDigest,
-  recallTemplateDigest,
   rememberSkillTemplateDigest,
   skillOwnershipRecordPath,
   digestLf,
@@ -115,10 +110,6 @@ import {
 export const SKILL_DIR_NAME = 'dsh-taskbridge';
 export const SKILL_FILENAME = 'SKILL.md';
 
-/** Legacy retired subagent file names inside `$CODEX_HOME/agents` (recognised for safe cleanup). */
-export const AGENT_FILENAME = 'dsh-taskbridge.toml';
-export const LEGACY_AGENT_FILENAME = 'dsh-delegate.toml';
-
 /** MCP server entry name inside Codex's `mcp_servers` table. */
 export const MCP_SERVER_NAME = 'dsh-delegate';
 
@@ -129,426 +120,11 @@ export const MCP_MARKER = '# dsh-delegate: managed by the DSH Delegate plugin se
 export const CODEX_ACTIONS = Object.freeze(['status', 'install', 'repair', 'remove']);
 
 /**
- * The exact agent files shipped by earlier releases, as SHA-256 digests of the file
- * *as written* (template with the version marker stamped).
+ * Exact shipped `skills/dsh-taskbridge/SKILL.md` files of earlier published 1.9+ formal releases (SHA-256).
  *
- * This list, not a heuristic, is what makes `outdated` mean "a build this plugin
- * really published". A file that is not identical to one of these texts is somebody
- * else's file, even if it still carries the managed header and an old version line.
- * "Identical" admits the CRLF/LF spelling of the same text only (see
- * {@link isKnownPriorTemplate}); the entries below stay the exact published identities and
- * are never derived from the current template. Regenerating a digest is a deliberate act:
- * add the entry for a release only after that release has been packed and its agent file
- * verified.
- *
- * The 0.1.6, both 0.1.7 builds, the 0.1.8 and 0.1.9 builds, the published 0.1.10
- * template (in both its packed CRLF and its LF byte form), the published 0.1.11
- * template and the published 0.1.12 template are enumerated here because they are
- * published Codex agent builds. A file that is not identical to one of these
- * releases or the current template is reported as `modified`, rather than guessed as
- * ours.
- * The array is intentionally mutable (not frozen) so a test can pin a temporary
- * entry and prove the "known build is refreshable" path without shipping a fake
- * historical release in the product data.
- * @type {Array<{ version: string, sha256: string }>}
+ * Intentionally mutable (not frozen) so unit tests can temporarily push a synthetic entry
+ * without shipping fake release hashes in product code.
  */
-export const KNOWN_AGENT_TEMPLATES = [
-  { version: '1.3.1', sha256: '2793b656be4a1906e16edfdd0103540bfad05681a413c166b578b02333ea2618' },
-  { version: '1.3.1', sha256: 'b48558d6d6acca58b94a01029d6c884c4789488c7926cdaca40cb6cd15eea2ae' },
-  {
-    version: '0.1.6',
-    sha256: '6a9d0da5b32d62a2a1f61d1fba37d54789cde0774afb3abccb5dc12b400c82be',
-  },
-  {
-    version: '0.1.7',
-    sha256: '3b5a58df0f989e87ae160a2952b7699cd5e2978e43a0f9a86c4eceb155d7af92',
-  },
-  {
-    version: '0.1.7',
-    sha256: '75ec5f97452754ba22747680598583b8ab457f64a0a3d487b96d73b3a3cc35c7',
-  },
-  {
-    version: '0.1.8',
-    sha256: '56f1cb8ac6460c590e27e3bf44144174dadb09dfd3f904aa9b5ee2a805ae1c4e',
-  },
-  {
-    version: '0.1.9',
-    sha256: '3aa3a2e3a621584ebe002d6a7469ce56c85a899f12d63c26d782f02a47d4d4ca',
-  },
-  // Rebuilds of the 0.1.10–0.1.13 companion body at the older version markers. That
-  // release line changed its instructions more than once (the per-task conversation
-  // policy, the source-path policy), so a file this plugin published at those markers
-  // hashes to these exact bytes. The CURRENT template is a different body (0.1.14
-  // changed it), so these digests are fixed published identities rather than something
-  // rebuilt from today's file; without them a published installation would be reported
-  // `modified` — "somebody else's file" — and never refreshed.
-  {
-    version: '0.1.7',
-    sha256: 'e3689492ee0f24d2defd2a9254b653e7bc54c258dd38fb0c2fc70ce5b386f2b3',
-  },
-  {
-    version: '0.1.8',
-    sha256: '5cd02783d0fd5b1ffe5375e5d0e1b009931163e6f4fa87de9ea3c9c399fcd40e',
-  },
-  {
-    version: '0.1.9',
-    sha256: 'b5db667d114baf881f59c9367a80137379960b1fccb524c883ab0edcf9f0d516',
-  },
-  // The published 0.1.10 template. That release shipped the older companion body, and
-  // within 0.1.10–0.1.13 the only difference between builds is the version line. That
-  // line is still part of the bytes an operator's file is proved against, so the digest
-  // is distinct and has to be enumerated on its own: without it, a 0.1.10 install is
-  // reported `modified` and is never refreshed by startup migration.
-  //
-  // Both digests below are enumerated for 0.1.10, because the release exists in two
-  // byte forms and either one can be sitting on an operator's disk:
-  //
-  // * `fc7b2710…` — the packed `dsh-delegate-0.1.10.tgz`, whose
-  //   `package/codex/dsh-delegate.toml` carries CRLF line endings (the form a Windows
-  //   install writes).
-  // * `6583f08a…` — the same template with LF line endings. It is an exact byte
-  //   identity like the other, not a normalized comparison: the product hashes the
-  //   file it finds and never rewrites its line endings, so an LF checkout of that
-  //   release stays a recognized build.
-  //
-  // Neither digest is derived from the other: normalization is a defect, not a
-  // convenience, because it would also make an edited file hash to a known value.
-  {
-    version: '0.1.10',
-    sha256: 'fc7b27104dbb50f4e614cd4fd8df8db87fd8f59fcf2b3c27b412b49f8b89fbba',
-  },
-  {
-    version: '0.1.10',
-    sha256: '6583f08a3ec4912a875249e6b127357b41cc3f8bf388b8e5cadbbeff469349be',
-  },
-  // The published 0.1.11 template: the bytes of the immediately previous release,
-  // which is what an existing installation holds when this build starts. Its body is
-  // the same as the 0.1.10 body (0.1.11 changed `package.json`, the permissions
-  // contract and the runtime facts, not the companion instructions), so the only
-  // difference from the 0.1.10 entry is the stamped version line — and a version
-  // line is part of the bytes an operator's file is proved against, so this digest
-  // is distinct and has to be enumerated on its own. Without it a 0.1.11
-  // installation is reported `modified` ("somebody else's file") and neither startup
-  // migration nor an explicit install would ever refresh it.
-  {
-    version: '0.1.11',
-    sha256: 'b6ca7c3258fc00c1c1682abf099994b9f5abe650acc3ecf9635eec4a35520151',
-  },
-  // The published 0.1.12 template: the file the immediately previous release packed,
-  // which is what an existing installation holds when this build starts. It was
-  // verified byte for byte against the packed `dsh-delegate-0.1.12.tgz`
-  // (`package/codex/dsh-delegate.toml`) and against the saved release baseline, so
-  // the digest is an exact identity rather than a reconstruction. Without this entry
-  // a 0.1.12 installation is reported `modified` — "somebody else's file" — and
-  // neither startup migration nor an explicit install would ever refresh it.
-  {
-    version: '0.1.12',
-    sha256: 'ff04a4bf2c09b97747f835770c837637869581bb13bad3b8a870a3e92218514f',
-  },
-  // The published 0.1.13 template: the file the immediately previous release packed,
-  // which is what an existing installation holds when this build starts. Verified byte
-  // for byte against the packed `dsh-delegate-0.1.13.tgz`
-  // (`package/codex/dsh-delegate.toml`): 9191 bytes, CRLF, this exact digest. It is an
-  // exact content identity like every other entry here, never a heuristic match on the
-  // version line — an operator-edited file whose version line still says 0.1.13 hashes
-  // differently and stays `modified` (preserved, never refreshed). Without this entry a
-  // 0.1.13 installation is reported `modified` — "somebody else's file" — and neither
-  // startup migration nor an explicit install would ever refresh it.
-  {
-    version: '0.1.13',
-    sha256: 'b3a1d2f0520774c0067ea733f27fd47c67c5f5ac44394d0eec2564c7959700aa',
-  },
-  // The published 0.1.14 template. Version 1.0.0 keeps the same companion body
-  // while changing the release marker, so an unchanged 0.1.14 installation must
-  // remain a byte-proven managed file and migrate automatically.
-  {
-    version: '0.1.14',
-    sha256: '11379c0152f3fb2bd4da1170812e51fe68006d98f6378c720cbadcee9ee4750c',
-  },
-  // The published 1.0.0 companion — the body an existing 1.0.0 installation holds
-  // when 1.1.0 starts. 1.1.0 replaced the repeat-result polling rules with
-  // `delegate_wait` and added the explicit "do not implement locally" boundary, so
-  // the instruction bytes changed and this is a DISTINCT published build that has to
-  // be enumerated: without it, every 1.0.0 installation would be reported `modified`
-  // ("somebody else's file") and the settings-page update button would refuse to
-  // refresh a file this plugin really published.
-  //
-  // The digest is the exact 1.0.0 stamped bytes, taken from the release itself:
-  // `git show 2750047:codex/dsh-delegate.toml` (the 1.0.0 commit) is byte-for-byte the
-  // file that release shipped, it is preserved as `tests/fixtures/codex-agent-1.0.0.toml`,
-  // and the test hashes that fixture rather than anything reconstructed.
-  {
-    version: '1.0.0',
-    sha256: 'b1fd531598087564b26df14d3261515e961012f3fd010ea493f222da7bbaf415',
-  },
-  // The same 1.0.0 body with LF line endings. It is an exact identity, not a
-  // normalized comparison: an operator who installed from an LF checkout holds these
-  // bytes, and the installer never rewrites line endings. Normalizing would also make
-  // an edited file hash to a known value, which is the defect these digests exist to
-  // prevent.
-  {
-    version: '1.0.0',
-    sha256: '0cce75574107049413f4ddbdf7d8e6cddea92d45a0c4e0fa41b169cb790e5e13',
-  },
-  // Two LEGACY pinned identities for 1.0.0 that an earlier build of this plugin shipped.
-  //
-  // Their provenance is deliberately NOT claimed to be the Git release bytes: the fixture
-  // above is what `git show 2750047:codex/dsh-delegate.toml` contains, and these two
-  // digests do not match it. They are retained because a released build enumerated them,
-  // so an installation created by that build must stay structurally refreshable instead of
-  // flipping to "somebody else's file" — and they are labelled `legacy` so nothing here
-  // pretends they are a Git-verified archive identity.
-  //
-  // Keeping them is the conservative choice: an unrecognised file is never adopted and
-  // never removable, while a stale file that this plugin once wrote should still be
-  // refreshable by an explicit install. The digests are exact content identities like
-  // every other entry, so an operator edit still fails to match.
-  {
-    version: '1.0.0',
-    sha256: 'a8c888afaa0a1a6a0abfcb56670ffbdb67697f07e54871ece78c8adffb15c149',
-    legacy: true,
-  },
-  {
-    version: '1.0.0',
-    sha256: 'f51831e2ff265c9ba63a4760e245787060de7bd91dcc9663a11729fb472e5f62',
-    legacy: true,
-  },
-  // The published 1.1.0 companion — the file an existing 1.1.0 installation holds when
-  // 1.2.0 starts. 1.2.0 changed the instruction body (the `interrupted` distinction and
-  // the independent control channel), so this is a DISTINCT published build that has to
-  // be enumerated: without it every 1.1.0 installation would be reported `modified`
-  // ("somebody else's file") and neither startup migration nor an explicit install
-  // could refresh bytes this plugin really published.
-  //
-  // Both byte forms are enumerated, exactly like 0.1.10 and 1.0.0. The bytes come from
-  // `git show 2d71708:codex/dsh-delegate.toml` (the 1.1.0 commit), preserved as
-  // `tests/fixtures/codex-agent-1.1.0.toml`: CRLF (`7d3ea5c5…`, the form a Windows
-  // install writes) and the same template kept as LF text (`93d580bd…`). Each is an
-  // exact content identity, never a normalized comparison.
-  {
-    version: '1.1.0',
-    sha256: '7d3ea5c54647a92cebaa0521741eb27f5141f7b2127b47009195fdb976dae4fb',
-  },
-  {
-    version: '1.1.0',
-    sha256: '93d580bd849bb6d2c30c2db6286695ef3e0356896a88e552abae5f03eafc7601',
-  },
-  // Exact published 1.3.0 bytes (archive fixture, LF and CRLF forms).
-  { version: '1.3.0', sha256: '63695008f53aa2c19a0df9e2cb37285f631b775cb98f26c1d280cfbc54a0d9e8' },
-  { version: '1.3.0', sha256: '31b0ba3149032058fe31e1e884e5c24a9a3d6459b7dd35df6420c7f3756d6257' },
-  // The published 1.3.2 companion — the file an existing 1.3.2 installation holds.
-  // The instruction body changed again in this release, so it is a DISTINCT published
-  // build: without these identities every existing 1.3.2 install would be reported
-  // `modified` ("somebody else's file") and never refreshed by startup or by install.
-  //
-  // Three exact byte identities, because three byte forms really exist on disk:
-  //
-  // * `46b5b98a…` — the PUBLISHED file itself, preserved byte for byte as
-  //   `tests/fixtures/codex-agent-1.3.2.toml` (18380 bytes). It is a MIXED form, not a
-  //   uniform one: most lines end CRLF but some end with a bare LF, so hashing it as
-  //   "the CRLF form" would be wrong. This is what the release shipped, so it is the
-  //   identity a real installation has.
-  // * `da14ba05…` — the same text with every `\r\n` turned into `\n`: the LF form a
-  //   POSIX checkout writes (18135 bytes).
-  // * `055079c5…` — that LF text with every `\n` turned into `\r\n`: the fully uniform
-  //   CRLF form an editor or a Windows checkout can produce (18382 bytes). It is a
-  //   genuinely different file from the published bytes above, which is why it needs its
-  //   own entry.
-  //
-  // Each is an exact content identity, never a normalized comparison: normalizing would
-  // also make an operator-edited file hash to a known value, which is the defect these
-  // digests exist to prevent.
-  { version: '1.3.2', sha256: '46b5b98a3489b59a9e7e437a100fea6072db6a34c1220496530efdf812117c17' },
-  { version: '1.3.2', sha256: 'da14ba0511ca25d9118670ccb2c39c104d7952d110b104c9b157376b330dccfc' },
-  { version: '1.3.2', sha256: '055079c5daf6ba44639bfaa1851c9d56b0b06e45b2f22331326117a64f350e6b' },
-  // Exact published 1.2.0 bytes (archive fixture, LF and CRLF forms).
-  { version: '1.2.0', sha256: '8479c8ab418d71b15fb30880aa5149fb1070d194e8444a110a2a614cebf4eaf4' },
-  { version: '1.2.0', sha256: '947f3fb8a8e9ae5cc6fb3c9d379c69b595af4c46f89ac77f69aa1edf696a8f8e' },
-  // Exact 1.4.0 bytes, taken from that release's own `codex/dsh-taskbridge.toml`
-  // (`tests/fixtures/agent-1.4.0.toml`, written by 1.4.0 and stamped by ITS renderer), in
-  // the LF form it was published in and the CRLF form a Windows install rewrites it to.
-  // These are the digests of the OLD file, never derived from the new template: that is what
-  // lets an untouched 1.4.0 install be recognised and refreshed, while any operator edit
-  // still hashes to something unknown and is left alone.
-  { version: '1.4.0', sha256: '2b2f6c35ffc9e99d98f38d00e07fef11de8bf96a9dd446e80889fcf92ba45cd8' },
-  { version: '1.4.0', sha256: 'cfb21bc510b47be27c5e64bce86c48cbc9a49055777cd265e118ed942a94d9a5' },
-  // Exact published 1.4.1 companion, including its LF and CRLF forms.
-  { version: '1.4.1', sha256: '8b6211918ce867ecfdac3495973813a70b7290bdd40221b439d98638f82ac3d4' },
-  { version: '1.4.1', sha256: 'e2a8dc4cac897266e198b98be8fbf91d4159ab9a799704f200224457d292b5be' },
-  // Exact 1.4.2 bytes, taken from that RELEASE's own `codex/dsh-taskbridge.toml` in the
-  // repository's HEAD (the file as it was published, before later edits), in the LF form it
-  // was committed in (`38234033…`, 26388 bytes) and the CRLF form a Windows install rewrites
-  // it to (`b62426ab…`, 26740 bytes). Both were computed from the committed blob, never from
-  // the current working-tree template: deriving them from the NEW text would make every
-  // untouched 1.4.2 install hash to an unknown value, be reported `modified` and never be
-  // refreshed. An operator-edited file still hashes to something unknown and stays untouched.
-  { version: '1.4.2', sha256: '38234033103190c0523fbf5223c848186fbd03d86b109e89940d1623e430bfb7' },
-  { version: '1.4.2', sha256: 'b62426abad77e06b054941cc71fb3d821a9e0d695b1196f62e2170c47c6d17a7' },
-  // Exact local test.1 template, read from its installed package (LF and CRLF).
-  { version: '1.4.3-test.1', sha256: 'a42fa6da6f028f7ea489ee4b97af7a734958d0cf5ee9affe4361fd534b233882' },
-  { version: '1.4.3-test.1', sha256: 'd9fcf481dd7cd61a019dfd753f9dc29c6ad34e6a6aeb4e31e08de7117ff1deaf' },
-  // Exact installed test.2 package verified by the coordinator before 1.5.0.
-  { version: '1.4.3-test.2', sha256: 'a761461a769b8f297be0e4b7bb68de591918d5afa74a8348e9d475c87011a967' },
-  { version: '1.4.3-test.2', sha256: '75ee69400e040d8e18542121a0a49467539368cc0205cc120785b62b6692e16d' },
-  // Exact published 1.5.0 template — the file an existing 1.5.0 installation holds when
-  // the build that teaches the repeated-failure acknowledgment starts. The instruction
-  // body changed in this working tree (the `failure` block gained its `eventId`, the
-  // redelivery rule and the `ackFailureEventId` acknowledgment), so 1.5.0's bytes are a
-  // DISTINCT published build that has to be enumerated: without them every untouched
-  // 1.5.0 install would be reported `modified` ("somebody else's file") and never
-  // refreshed. Both byte forms are enumerated, exactly like every other release:
-  //
-  // * `4af78cd2…` — the LF form as the release committed it (`git show
-  //   6d1eef9:codex/dsh-taskbridge.toml`, 32100 bytes, version = "1.5.0").
-  // * `253a6958…` — the same text with every `\n` turned into `\r\n` (32521 bytes), the
-  //   uniform CRLF form a Windows install writes.
-  //
-  // Both are exact content identities computed from the committed blob, never derived
-  // from the NEW template: an operator-edited file still hashes to something unknown and
-  // is left alone.
-  { version: '1.5.0', sha256: '4af78cd2afb3d739d2f73ad8c21893b7e6434d0d06508b19fe36e9ba8012667b' },
-  { version: '1.5.0', sha256: '253a695842e9634e28e86030c7ffb10d21b338f09451a8c13849cfce1d9d9364' },
-  // The INSTALLED local test build `1.5.1-test.1`. Its identity is not a guess: the bytes
-  // are the template that build's own product package shipped, rendered by the SAME
-  // renderer this module uses, and they were compared byte-for-byte with the file actually
-  // installed on the operator's machine.
-  //
-  //   * `1995032a…` — the LF form (40220 bytes, `version = "1.5.1-test.1"`).
-  //   * `287be66f…` — the same text with every `\n` turned into `\r\n` (40266 bytes), which
-  //     is exactly what is installed on Windows.
-  //
-  // Without these two, an untouched test.1 install hashes to "unknown content" and is
-  // reported `modified`, which is what made the upgrade to test.2 impossible. Only these
-  // exact bytes qualify: a single edited character still hashes to something unknown and
-  // stays the operator's file.
-  { version: '1.5.1-test.1', sha256: '1995032ab0794404d243f34d97478021c435fda1d584254cb1b70fcbe5432970' },
-  { version: '1.5.1-test.1', sha256: '287be66fb4e9d4623d4384545a990c267bf5f5aeede68acc9965c1b442d38ceb' },
-  // A LOCAL artifact of this operator's machine, NOT a published release identity.
-  //
-  // What it is: when this machine's plugin was upgraded to `1.5.1-test.2`, the running
-  // module still answered the CACHED old version, so the integration was written with the
-  // CURRENT template body but `version = "1.5.0"` stamped in it. The reference is that
-  // product template rendered by this module's own renderer with that stale version, and
-  // it was compared byte-for-byte with the file actually installed here.
-  //
-  // Why it must be enumerated: the next start reads the REAL manifest, so without these
-  // bytes the operator's freshly written file would be classified `modified` — a
-  // self-inflicted false conflict after every update. The version line is the ONLY thing
-  // that makes it distinct from a real 1.5.0 build, which is exactly why it is matched by
-  // exact content and nothing else: any edit (or any other template) still hashes to an
-  // unknown value and stays the operator's file.
-  //
-  //   * `da2f428f…` — LF form (39,743 bytes).
-  //   * `f55893e7…` — the installed CRLF form (40,259 bytes).
-  { version: '1.5.0', sha256: 'da2f428f726ae64b6895941d5238516346af91b63b038b1d57787be327fb28ee' },
-  { version: '1.5.0', sha256: 'f55893e7605627c6f0c9a4c55f58a5a1956d4c11b8c03c99569dca241842d8bb' },
-  // Exact locally installed test.3 product template, verified before preparing 1.5.1.
-  { version: '1.5.1-test.3', sha256: 'dc1c17f3bdfe171d3c1e7f943d569b12ffe12d6b25190fffe1c8c9550446f29d' },
-  { version: '1.5.1-test.3', sha256: '06e13895f6df3ec9fbf48b1b40af42940f3ddf2b3afad356751dbd11e1205ff4' },
-  // Exact published v1.5.1 template; only the version stamp changes in 1.5.2.
-  { version: '1.5.1', sha256: '3d4fa9d8543306a10a5ac7d337d1538ebf57a20104674192de16ba13f580c0e6' },
-  { version: '1.5.1', sha256: 'ad0c09209e60234d369a0589fdc61477efa20b95b02d66534901d6fbc0f4d673' },
-  // Published 1.5.2 before the P0 planning rules, preserved in tests/fixtures/agent-1.5.2.toml.
-  // These exact LF/CRLF identities allow a managed upgrade without claiming user edits.
-  { version: '1.5.2', sha256: 'e0971d206f962ed145d36986334fd27107d3270ead0688e4899b7be2fc1544d2' },
-  { version: '1.5.2', sha256: '86ec91643d285ff8fb7e21121b7e4c4cd1cc8687b1190af88865bfb0ff3eab8a' },
-  // The INSTALLED local test build `1.5.3-test.1`. Both identities are the bytes of that
-  // build's OWN product template, not a reconstruction from today's text: they were
-  // preserved byte for byte as `tests/fixtures/agent-1.5.3-test.1.toml` and compared
-  // byte-for-byte with the file actually installed on the operator's machine.
-  //
-  //   * `e5e96ae7…` — the installed CRLF form (43,287 bytes, `version = "1.5.3-test.1"`).
-  //   * `fc767654…` — the same text with every `\r\n` folded to `\n` (42,734 bytes).
-  //
-  // Without these two an untouched test.1 install hashes to "unknown content" and is
-  // reported `modified`, which would make the upgrade to 1.5.3-test.2 impossible. Only
-  // these exact bytes qualify: a single edited character still hashes to something
-  // unknown and stays the operator's file.
-  { version: '1.5.3-test.1', sha256: 'e5e96ae7d0ab3dbfe2d06b58182e2e36c761e0ee622b212f5d0ff584a6412fd0' },
-  { version: '1.5.3-test.1', sha256: 'fc7676549dd75fee7ae3ab343a617514dd0d32def9321255b772e29197ac9a76' },
-  // The INSTALLED local test build `1.5.3-test.2`, i.e. the last step before the formal
-  // 1.5.3 release. Its identity is evidence, not a rendering of today's text: both forms
-  // were read from the files of that build that are actually on the operator's machine
-  // (saved as `installed-test.2-template.toml` and `installed-test.2-agent.toml`) and were
-  // found to differ ONLY in their terminators, the version line being `1.5.3-test.2` in
-  // both. The template form is preserved byte for byte as
-  // `tests/fixtures/agent-1.5.3-test.2.toml` and compared against the installed one.
-  //
-  //   * `2a905842…` — the shipped template file, CRLF throughout (43,287 bytes).
-  //   * `77a4e834…` — the file that build actually installed, the same text with LF
-  //     terminators (42,734 bytes), which is what {@link renderAgentFile} writes.
-  //
-  // Without these two an untouched test.2 install hashes to "unknown content" and is
-  // reported `modified`, which would make the upgrade to the formal 1.5.3 template
-  // impossible. Only these exact bytes qualify: a single edited character still hashes to
-  // something unknown and stays the operator's file.
-  { version: '1.5.3-test.2', sha256: '2a9058424f33b0a022b05aedc3ebfcf35c0cb10eac498b754597dd7f90d3c775' },
-  { version: '1.5.3-test.2', sha256: '77a4e83459ef605826cfaa1057d19058c4ae36a5ed6080ebd70c88a0a3dd69fb' },
-  // Exact published 1.5.3 template (CRLF/LF), preserved before the placement-rule update.
-  { version: '1.5.3', sha256: 'd26428333420f6e37d6a2ed5b953268bb99642eec4c08d46c402002ca6793df8' },
-  { version: '1.5.3', sha256: '12c1caac42d461b143e23b0b1e1218e32a735ee665ce13ac56ebef7c0f46cfd3' },
-  // Exact 1.5.4 template (CRLF/LF), preserved in tests/fixtures/agent-1.5.4.toml.
-  { version: '1.5.4', sha256: '94ee47a0bfc16a36c76010d1e1a2476ff6117966f5c1559b01193353199f82e8' },
-  { version: '1.5.4', sha256: '8efbe5d627f72b34fb66decd7784552b5eafb0289c409bb6443ae28094351aae' },
-  // Exact templates from the 1.6.0 and 1.6.1-test.1 packages, before the outage rules.
-  { version: '1.6.0', sha256: '5802a655a88f8c526f662615889969899e86c326ef66cf40c70b5cf2fb30e3e9' },
-  { version: '1.6.0', sha256: '56b887cd609467c2e82f8f036d25376acc13d5df54c5eec3b30d40c7dd7e5c87' },
-  { version: '1.6.0', sha256: '746ab52edbc28ecc19e287f60b6502ddbd2dd3fbb8b7ae60b51f4b4a5b96a6c9' },
-  { version: '1.6.0', sha256: '43b1b61157fab8a7fe74db70ee3686f1fc4eb3ec7d11c70d6b521af33bbade67' },
-  // Companion written by the installed test.3 package (LF and CRLF).
-  { version: '1.6.1-test.3', sha256: 'fdd88a4461864d612998f1cc13802a45bbc2aa04b19629b0e8bc0e75c0b9bfad' },
-  { version: '1.6.1-test.3', sha256: '4681ee17f741a56fbb9662aa5105863ab08badf8be7d7196c4268b816fc6fe94' },
-  // The published 1.6.1 companion and the local 1.6.1-test.5 prerelease that
-  // replaced it on this machine. Both are the SAME instruction body: `codex/dsh-taskbridge.toml`
-  // in the 1.6.1 sources, whose digest is unchanged by this work package. They differ
-  // only in the stamped `version` line that {@link renderAgentFile} writes, so each is a
-  // distinct exact identity that has to be enumerated on its own:
-  //
-  //   * `efdef5f6…` — `1.6.1` as an all-LF file (the form an LF checkout installs).
-  //   * `5da9fd5e…` — the same template, CRLF throughout (the repository's own spelling).
-  //   * `bf698c86…` — the packed `1.6.1-test.5` agent, i.e. this body stamped `1.6.1-test.5`
-  //     and written by this renderer (LF, the form the installer writes).
-  //   * `a45e12d0…` — that same test.5 file with CRLF terminators.
-  //
-  // Without them an untouched 1.6.1 or test.5 installation hashes to "unknown content"
-  // and is reported `modified`, i.e. "somebody else's file", which is the false conflict
-  // this work package removes. Every one is an exact identity: a single edited character
-  // — including an edited version line — hashes differently and stays the operator's.
-  { version: '1.6.1', sha256: 'efdef5f6e6ebcb26590ca929e674391b3c4fcdb3c017714d2322615783fdf712' },
-  { version: '1.6.1', sha256: '5da9fd5eb5a89fd3c76365faca78b51e34233d993605f1b55dff4b07ceb88b80' },
-  { version: '1.6.1-test.5', sha256: 'bf698c861e7e560c555f8350b711db88627dce4a8752b2cbebe8748b6d640d37' },
-  { version: '1.6.1-test.5', sha256: 'a45e12d0b234e80854e69429518a2def2d00338f968c2ecfc689307b792e4426' },
-  // The local `1.6.1-test.6` build. Its agent identity was verified from the release the
-  // operator actually installed: `dsh-taskbridge-1.6.1-test.6.tgz` (SHA-256 `71bfd28d…`)
-  // holds `package/codex/dsh-taskbridge.toml`, whose LF form hashes to the 1.6.1 body above
-  // and which that build stamped `version = "1.6.1-test.6"` and wrote with LF. Those exact
-  // bytes (`f4650d62…`) are preserved as `tests/fixtures/agent-1.6.1-test.6.toml`, and the
-  // digest was cross-checked against the installed file.
-  //
-  // Without this entry an untouched test.6 installation that has no installation record is
-  // reported `modified` — "somebody else's file" — so the install button can never refresh
-  // a file this plugin really published. Only these exact bytes qualify: a single edited
-  // character, an added line, or another body carrying the same version line hashes
-  // differently and stays the operator's file.
-  { version: '1.6.1-test.6', sha256: 'f4650d6250b4133f6693f11c8288e973b433bbfab02e76ebba0eda989594d7b8' },
-  // Published 1.7.0 companion before the implementation brief update, in LF and CRLF.
-  { version: '1.7.0', sha256: 'b40eedd04139c8c6cd0cbc89e1af008417f3210bc3afb889695a2a87c8fd1e82' },
-  { version: '1.7.0', sha256: 'ed3a2efd470e6e7f6e8495538cfa9951dec82878c717ecb84eba41fd52127dc2' },
-  // Published 1.7.1 companion before the 1.8.0 black-box simplification, in LF and CRLF.
-  { version: '1.7.1', sha256: '5a55b978c3de4f7cec8922d1af5302ef46b0bcbda867bfe53faebac1980eb1b3' },
-  { version: '1.7.1', sha256: '026157837e2a99c5a265badb2ca6dc77be1ddcac28871e5949b80e61c949bfa0' },
-  // Published 1.8.0 companion before the 1.8.1 dual-client symmetry and Q&A boundary refinement, in LF and CRLF.
-  { version: '1.8.0', sha256: 'ba3c964cad6b9ae395dbe0d74971a430795fd8927a4a5daeb6a45617823a9cab' },
-  { version: '1.8.0', sha256: '6f732230068f3230f9ad1c6a92d30d677f717dd0b0ebd92abb73ed7578f956dd' },
-  // Published 1.8.1 companion before the 1.9.0 migration to native Codex Skill, in LF and CRLF.
-  { version: '1.8.1', sha256: 'dc09680bcf6927ca1019554f1e841a176ac7035236f329ce008f45be06b9fb82' },
-  { version: '1.8.1', sha256: 'addc76a5c9c47e64e2b7f30750e0bcbdfefe060dc6a2d5e3ebcf93252e072850' },
-  // Local 1.8.2-test2 companion before the 1.9.0 migration to native Codex Skill, in LF and CRLF.
-  { version: '1.8.2-test2', sha256: '596177b7c3fe8fa446d50f670a546a2ae884a717c476eaaae63e637124b10d64' },
-  { version: '1.8.2-test2', sha256: '6452e8672fd3628fe6a5650e21bb4bb9925e7ff0d090bae9330427325975d915' },
-];
-
-/** Exact shipped `skills/dsh-taskbridge/SKILL.md` files of earlier published 1.9+ releases (SHA-256). */
 export const KNOWN_SKILL_TEMPLATES = [
   // Published 1.9.0 native Codex skill, in LF and CRLF.
   { version: '1.9.0', sha256: '203e686fe12ee4827ea9c5bab404997f641a8f45d45daa37efc776b7e9620d71' },
@@ -636,8 +212,7 @@ export function isKnownPriorTemplate(contents) {
   if (typeof contents !== 'string') return false;
   const known = (text) => {
     const sha256 = digest(text);
-    return KNOWN_AGENT_TEMPLATES.some((entry) => entry.sha256 === sha256)
-      || KNOWN_SKILL_TEMPLATES.some((entry) => entry.sha256 === sha256);
+    return KNOWN_SKILL_TEMPLATES.some((entry) => entry.sha256 === sha256);
   };
   if (known(contents)) return true;
   const lf = normalizeLineEndings(contents);
@@ -1492,20 +1067,6 @@ function createBatchedKindClassifier(cache = new Map()) {
  * @param {{ classify: Function, classifyMany: Function }} [batch] - optional shared classifier cache.
  * @returns {Promise<string | null>} LF digest, or null.
  */
-async function recallRecordedTemplate(home, env, batch = createBatchedKindClassifier()) {
-  if (typeof home !== 'string' || home.trim() === '' || !isAbsolute(home)) return null;
-  try {
-    return await recallTemplateDigest({
-      codexHome: home,
-      env,
-      classify: batch.classify,
-      classifyMany: batch.classifyMany,
-    });
-  } catch {
-    return null;
-  }
-}
-
 async function recallRecordedSkillTemplate(home, env, batch = createBatchedKindClassifier()) {
   if (typeof home !== 'string' || home.trim() === '' || !isAbsolute(home)) return null;
   try {
@@ -1518,42 +1079,6 @@ async function recallRecordedSkillTemplate(home, env, batch = createBatchedKindC
   } catch {
     return null;
   }
-}
-
-/**
- * Inspect legacy Codex subagent files (`agents/dsh-taskbridge.toml` and `agents/dsh-delegate.toml`)
- * so untouched prior installs can be migrated to the native skill and safely retired, while
- * operator-edited files are preserved untouched and surfaced as notes.
- */
-async function inspectLegacyAgents(home, recordedAgentDigest = null) {
-  const filenames = [AGENT_FILENAME, LEGACY_AGENT_FILENAME];
-  const entries = [];
-  for (const filename of filenames) {
-    const filePath = join(home, 'agents', filename);
-    const inspected = await inspectFile(filePath);
-    if (inspected.kind === 'missing') continue;
-    if (inspected.kind === 'other') {
-      entries.push({ filename, path: filePath, state: 'conflict', expect: null });
-      continue;
-    }
-    const contents = inspected.contents;
-    const isManaged = isKnownPriorTemplate(contents)
-      || (typeof recordedAgentDigest === 'string' && recordedAgentDigest !== '' && digestLf(contents) === recordedAgentDigest);
-    entries.push({
-      filename,
-      path: filePath,
-      state: isManaged ? 'managed-legacy' : 'modified-legacy',
-      expect: isManaged ? contents : null,
-    });
-  }
-  const state = entries.some((entry) => entry.state === 'managed-legacy')
-    ? 'managed-legacy'
-    : entries.some((entry) => entry.state === 'modified-legacy')
-      ? 'modified-legacy'
-      : entries.some((entry) => entry.state === 'conflict')
-        ? 'conflict'
-        : 'absent';
-  return { state, entries };
 }
 
 /**
@@ -1607,10 +1132,9 @@ async function isLstatPlainDirectory(path) {
 export async function inspectCodexBoundary(home) {
   const skillsPath = join(home, 'skills');
   const skillDirPath = join(skillsPath, SKILL_DIR_NAME);
-  const agentsPath = join(home, 'agents');
   const candidates = [home];
   if (await isLstatPlainDirectory(home)) {
-    candidates.push(skillsPath, agentsPath);
+    candidates.push(skillsPath);
     if (await isLstatPlainDirectory(skillsPath)) {
       candidates.push(skillDirPath);
     }
@@ -1625,7 +1149,6 @@ export async function inspectCodexBoundary(home) {
       home: homeInfo,
       skills: { kind: 'unchecked' },
       skillDir: { kind: 'unchecked' },
-      agents: { kind: 'unchecked' },
     };
   }
   const skillsInfo = homeInfo.kind === 'directory'
@@ -1639,7 +1162,6 @@ export async function inspectCodexBoundary(home) {
       home: homeInfo,
       skills: skillsInfo,
       skillDir: { kind: 'unchecked' },
-      agents: { kind: 'unchecked' },
     };
   }
   const skillDirInfo = skillsInfo.kind === 'directory'
@@ -1653,28 +1175,12 @@ export async function inspectCodexBoundary(home) {
       home: homeInfo,
       skills: skillsInfo,
       skillDir: skillDirInfo,
-      agents: { kind: 'unchecked' },
-    };
-  }
-  const agentsInfo = homeInfo.kind === 'directory'
-    ? (inspected.get(agentsPath) ?? { kind: 'unknown' })
-    : { kind: 'unchecked' };
-  if (agentsInfo.kind === 'link') {
-    return {
-      blocked: true,
-      link: 'agents',
-      unknown: false,
-      home: homeInfo,
-      skills: skillsInfo,
-      skillDir: skillDirInfo,
-      agents: agentsInfo,
     };
   }
   if (
     homeInfo.kind === 'unknown'
     || skillsInfo.kind === 'unknown'
     || skillDirInfo.kind === 'unknown'
-    || agentsInfo.kind === 'unknown'
   ) {
     return {
       blocked: true,
@@ -1683,7 +1189,6 @@ export async function inspectCodexBoundary(home) {
       home: homeInfo,
       skills: skillsInfo,
       skillDir: skillDirInfo,
-      agents: agentsInfo,
     };
   }
   return {
@@ -1693,7 +1198,6 @@ export async function inspectCodexBoundary(home) {
     home: homeInfo,
     skills: skillsInfo,
     skillDir: skillDirInfo,
-    agents: agentsInfo,
   };
 }
 
@@ -1702,7 +1206,7 @@ function linkedBoundaryRefusal(status) {
     return {
       target: 'agent',
       code: 'AGENT_PATH_CONFLICT',
-      message: 'the Codex home, skills or agents directory could not be verified as a real directory and was not written',
+      message: 'the Codex home or skills directory could not be verified as a real directory and was not written',
       path: join(status.codexHome, 'skills'),
       reason: 'boundary-unverified',
     };
@@ -1726,21 +1230,12 @@ function linkedBoundaryRefusal(status) {
       reason: 'skills-dir-is-link',
     };
   }
-  if (linkKind === 'skill-dir') {
-    return {
-      target: 'agent',
-      code: 'AGENT_PATH_CONFLICT',
-      message: 'the skills/dsh-taskbridge directory is a link or reparse point, so nothing inside it is written or removed',
-      path: join(status.codexHome, 'skills', SKILL_DIR_NAME),
-      reason: 'skill-dir-is-link',
-    };
-  }
   return {
     target: 'agent',
     code: 'AGENT_PATH_CONFLICT',
-    message: 'the agents directory is a link or reparse point, so nothing inside it is written or removed',
-    path: join(status.codexHome, 'agents'),
-    reason: 'agents-dir-is-link',
+    message: 'the skills/dsh-taskbridge directory is a link or reparse point, so nothing inside it is written or removed',
+    path: join(status.codexHome, 'skills', SKILL_DIR_NAME),
+    reason: 'skill-dir-is-link',
   };
 }
 
@@ -1966,13 +1461,7 @@ export function classifyMcpEntry(document, desired) {
   }
   // A different *command* is a different program: even if the arguments look like
   // ours, running (or replacing) someone else's wrapper is not this plugin's call.
-  // The one narrow migration exception is the 0.1.6 Desktop defect, which wrote
-  // the host GUI (`DeepSeek Harness.exe`) instead of Node. It is accepted only when
-  // the marker, current package entry point and owned env shape all prove that this
-  // is the old entry this plugin wrote. Any stale args or extra env remains a
-  // conflict, so a similarly named user wrapper is never adopted.
-  const legacyDesktopCommand = isLegacyDesktopCommand(command);
-  if (command !== desired.command && !legacyDesktopCommand) {
+  if (command !== desired.command) {
     return { state: MCP_STATES.conflict, previous, reason: 'command-not-ours', ownedValues: {}, marked: true, drift: null };
   }
   const mismatched = !sameStrings(args, desired.args);
@@ -2040,26 +1529,16 @@ export function classifyMcpEntry(document, desired) {
   if (envMismatch) envDrift.add('env');
   if (missingEnv.length > 0) envDrift.add('env');
   const drift = envDrift.size === 0 ? null : [...envDrift];
-  if (legacyDesktopCommand && (mismatched || envMismatch || missingEnv.length > 0)) {
-    return {
-      state: MCP_STATES.conflict,
-      previous,
-      reason: 'legacy-command-shape',
-      ownedValues: {},
-      marked: true,
-      drift: null,
-    };
-  }
   if (mismatched || envMismatch || missingEnv.length > 0 || timeoutMismatch !== null) {
     return { state: MCP_STATES.outdated, previous, reason: null, ownedValues: {}, marked: true, drift };
   }
   return {
-    state: legacyDesktopCommand ? MCP_STATES.outdated : MCP_STATES.configured,
+    state: MCP_STATES.configured,
     previous,
     reason: null,
     ownedValues: {},
     marked: true,
-    drift: legacyDesktopCommand ? ['command'] : null,
+    drift: null,
   };
 }
 
@@ -2100,7 +1579,7 @@ export async function isOwnedStaleEntry(classification, desired, options = {}) {
   if (classification?.marked !== true) return { owned: false, reason: 'unmarked' };
   const previous = classification.previous ?? null;
   if (previous === null) return { owned: false, reason: 'no-recorded-shape' };
-  if (previous.command !== desired.command && !isLegacyDesktopCommand(previous.command)) {
+  if (previous.command !== desired.command) {
     return { owned: false, reason: 'command-not-ours' };
   }
   const args = Array.isArray(previous.args) ? previous.args : [];
@@ -2464,23 +1943,6 @@ async function isOtherInstallationOfThisPackage(script, packageName) {
   }
 }
 
-
-/**
- * Recognize only the DSH Desktop executable name used by the 0.1.6 defect.
- *
- * The comparison is intentionally basename-only and case-insensitive so a Windows
- * path remains recognizable when the config is inspected on a different host. A
- * bare command or any other wrapper is not a migration candidate.
- * @param {string | null} command - parsed MCP command.
- * @returns {boolean} whether the command is the old DSH Desktop GUI executable.
- */
-function isLegacyDesktopCommand(command) {
-  if (typeof command !== 'string' || command.trim() === '') return false;
-  const value = command.trim();
-  if (!/[/\\]/u.test(value)) return false;
-  const name = value.replace(/^.*[/\\]/u, '').toLowerCase();
-  return name === 'deepseek harness.exe';
-}
 
 /**
  * Summarize which shape an entry has.
@@ -3038,28 +2500,22 @@ export async function readCodexStatus({
       home: { kind: 'link' },
       skills: { kind: 'unchecked' },
       skillDir: { kind: 'unchecked' },
-      agents: { kind: 'unchecked' },
     };
   const boundaryReason = boundary.unknown === true
     ? 'boundary-unverified'
     : (pinned.error?.reason ?? (
       boundary.link === 'codex-home' ? 'codex-home-is-link'
         : boundary.link === 'skills' ? 'skills-dir-is-link'
-          : boundary.link === 'skill-dir' ? 'skill-dir-is-link'
-            : 'agents-dir-is-link'
+          : 'skill-dir-is-link'
     ));
   const skillPathBlocked = !boundary.blocked && (boundary.skills?.kind === 'other' || boundary.skillDir?.kind === 'other');
   const ownershipBatch = createBatchedKindClassifier();
   const needSkillRecord = !boundary.blocked && !skillPathBlocked;
-  const needAgentRecord = !boundary.blocked && boundary.agents?.kind === 'directory';
-  if (needSkillRecord || needAgentRecord) {
-    const primeDirs = [];
-    const skillRecPath = needSkillRecord ? skillOwnershipRecordPath(home, env) : null;
-    const agentRecPath = needAgentRecord ? ownershipRecordPath(home, env) : null;
-    for (const recPath of [skillRecPath, agentRecPath]) {
-      if (recPath !== null) primeDirs.push(...chainPathsOf(dirname(recPath)));
+  if (needSkillRecord) {
+    const skillRecPath = skillOwnershipRecordPath(home, env);
+    if (skillRecPath !== null) {
+      await ownershipBatch.classifyMany(chainPathsOf(dirname(skillRecPath)));
     }
-    if (primeDirs.length > 0) await ownershipBatch.classifyMany(primeDirs);
   }
   const agent = boundary.blocked
     ? {
@@ -3076,9 +2532,6 @@ export async function readCodexStatus({
         contents: null,
       }
       : await readAgentState(skillPath, template, await recallRecordedSkillTemplate(home, env, ownershipBatch));
-  const legacyAgents = needAgentRecord
-    ? await inspectLegacyAgents(home, await recallRecordedTemplate(home, env, ownershipBatch))
-    : { state: 'absent', entries: [] };
   // A READ never writes: this function classifies the files and records nothing. The template
   // digest is recorded only by `install` and by the startup `refreshKnownAgentTemplate`, after
   // those actions themselves wrote and re-proved the file.
@@ -3168,7 +2621,6 @@ export async function readCodexStatus({
     configPath,
     packageVersionValue,
     agent,
-    legacyAgents,
     mcp,
     desired,
     script,
@@ -3213,7 +2665,6 @@ function buildStatus({
   configPath,
   packageVersionValue,
   agent,
-  legacyAgents = { state: 'absent', entries: [] },
   mcp,
   desired,
   script,
@@ -3244,7 +2695,7 @@ function buildStatus({
     codexHomeLinkTarget,
     packageVersion: packageVersionValue,
     boundary: boundary === null
-      ? { blocked: false, link: null, unknown: false, home: 'unknown', skills: 'unknown', skillDir: 'unknown', agents: 'unknown' }
+      ? { blocked: false, link: null, unknown: false, home: 'unknown', skills: 'unknown', skillDir: 'unknown' }
       : {
         blocked: boundary.blocked === true,
         link: boundary.blocked === true ? boundary.link : null,
@@ -3252,11 +2703,9 @@ function buildStatus({
         home: boundary.home.kind,
         skills: boundary.skills?.kind ?? 'unknown',
         skillDir: boundary.skillDir?.kind ?? 'unknown',
-        agents: boundary.agents.kind,
       },
     skill: skillTarget,
     agent: skillTarget,
-    legacyAgents,
     mcp: {
       path: configPath,
       exists: configPathInfo.exists === true,
@@ -3281,11 +2730,11 @@ function buildStatus({
       ? { readable: true, error: null }
       : { readable: false, error: configError },
     ready: agentOk && mcpOk && configError === null && node !== null,
-    notes: buildNotes({ agent, legacyAgents, mcp, script, configError, nodeError }),
+    notes: buildNotes({ agent, mcp, script, configError, nodeError }),
   };
 }
 
-function buildNotes({ agent, legacyAgents = { state: 'absent', entries: [] }, mcp, script, configError, nodeError = null }) {
+function buildNotes({ agent, mcp, script, configError, nodeError = null }) {
   const notes = [];
   if (agent.state === AGENT_STATES.modified) {
     notes.push({
@@ -3305,11 +2754,9 @@ function buildNotes({ agent, legacyAgents = { state: 'absent', entries: [] }, mc
         ? `skills 目录是链接（符号链接或 Windows reparse point/junction），本插件不会穿过它写入或删除 ${SKILL_DIR_NAME}/${SKILL_FILENAME}。`
         : agent.reason === 'skill-dir-is-link'
           ? `skills/${SKILL_DIR_NAME} 目录是链接（符号链接或 Windows reparse point/junction），本插件不会穿过它写入或删除 ${SKILL_FILENAME}。`
-          : agent.reason === 'agents-dir-is-link'
-            ? `agents 目录是链接（符号链接或 Windows reparse point/junction），本插件不会穿过它写入或删除任何文件。`
-            : agent.reason === 'boundary-unverified'
-              ? 'Codex home、skills 或 agents 目录无法确认是真实目录（可能缺少 Windows PowerShell），本插件不会写入或删除任何文件。'
-              : `skills/${SKILL_DIR_NAME}/${SKILL_FILENAME} 不是普通文件（可能是链接或目录），本插件不会改动它。`;
+          : agent.reason === 'boundary-unverified'
+            ? 'Codex home 或 skills 目录无法确认是真实目录（可能缺少 Windows PowerShell），本插件不会写入或删除任何文件。'
+            : `skills/${SKILL_DIR_NAME}/${SKILL_FILENAME} 不是普通文件（可能是链接或目录），本插件不会改动它。`;
     notes.push({ code: 'AGENT_PATH_CONFLICT', text });
   }
   if (agent.state === AGENT_STATES.outdated) {
@@ -3318,22 +2765,6 @@ function buildNotes({ agent, legacyAgents = { state: 'absent', entries: [] }, mc
       text: agent.reason === 'reference-missing'
         ? 'Codex 技能缺少规则附页。插件启动时会补齐，也可以点「安装 / 更新 TaskBridge 技能」恢复。'
         : '已安装的技能文件是旧版本（与某个已发布版本逐字节相同）。插件下次启动时会自动刷新为当前版本；也可以点「安装 / 更新 TaskBridge 技能」立即更新。',
-    });
-  }
-  const managedLegacy = legacyAgents.entries.filter((entry) => entry.state === 'managed-legacy');
-  if (managedLegacy.length > 0) {
-    const list = managedLegacy.map((entry) => `agents/${entry.filename}`).join('、');
-    notes.push({
-      code: 'LEGACY_AGENT_MIGRATION_PENDING',
-      text: `检测到旧版托管子智能体（${list}）。1.9.0 起 Codex 改用原生技能 skills/${SKILL_DIR_NAME}/${SKILL_FILENAME} 在当前会话单链直等（避免 spawn_agent + wait_agent 短轮询）；插件下次启动或点「安装 / 更新 TaskBridge 技能」时会自动迁移并移除未修改的旧子智能体文件。`,
-    });
-  }
-  const modifiedLegacy = legacyAgents.entries.filter((entry) => entry.state === 'modified-legacy');
-  if (modifiedLegacy.length > 0) {
-    const list = modifiedLegacy.map((entry) => `agents/${entry.filename}`).join('、');
-    notes.push({
-      code: 'LEGACY_AGENT_USER_MODIFIED',
-      text: `检测到已被手动修改的旧子智能体文件（${list}），本插件已原样保留不删。若你不希望 Codex 在主会话中派生旧子智能体触发 wait_agent 轮询，可手动将其移走或删除，改用原生技能 skills/${SKILL_DIR_NAME}/${SKILL_FILENAME}。`,
     });
   }
   if (mcp.state === MCP_STATES.conflict) {
@@ -3360,7 +2791,6 @@ function buildNotes({ agent, legacyAgents = { state: 'absent', entries: [] }, mc
       reasons.push(`缺少或不是托管条目应写入的 tool_timeout_sec = ${String(DELEGATE_TOOL_TIMEOUT_SEC)}（客户端可能因此更早结束一次长时间等待；该字段只是请求客户端放宽，客户端自身的超时限制仍然有效）`);
     }
     if (drift.includes('args')) reasons.push('入口脚本路径已不是当前安装位置（需用显式安装/修复证明后采纳；启动自检不会改写）');
-    if (drift.includes('command')) reasons.push('command 仍是旧版写下的桌面程序路径');
     if (drift.includes('env')) reasons.push(`其 env.${DISCOVERY_ENV_VAR} 与当前发现文件不一致`);
     notes.push({
       code: 'MCP_ENTRY_OUTDATED',
@@ -3466,7 +2896,6 @@ export async function runCodexAction(action, {
 
   if (action === 'remove') {
     await removeManaged(before, { changed, refused });
-    await migrateLegacyAgent(before, { changed, refused }, { removeOnly: true });
   } else if (action === 'repair') {
     // MCP only: the agent file is not touched at all — not created, not refreshed,
     // not deleted. The returned status still reports its real (possibly `not-installed`
@@ -3494,66 +2923,11 @@ export async function runCodexAction(action, {
  */
 async function installManaged(before, outcome) {
   await installManagedAgent(before, outcome);
-  await migrateLegacyAgent(before, outcome);
   await installMcpEntry(before, outcome);
 }
 
 /**
- * Safely retire untouched legacy Codex subagent files (`agents/dsh-taskbridge.toml` and
- * `agents/dsh-delegate.toml`) after migrating to the native skill `skills/dsh-taskbridge/SKILL.md`.
- * User-modified files are NEVER deleted; every unlink re-proves byte-exact ownership immediately
- * before deleting.
- */
-async function migrateLegacyAgent(before, outcome, { removeOnly = false } = {}) {
-  if (before.boundary?.blocked === true) return;
-  const managedEntries = (before.legacyAgents?.entries ?? []).filter((entry) => entry.state === 'managed-legacy');
-  if (managedEntries.length === 0) return;
-
-  // Re-prove at least one legacy managed file STILL matches its exact inspected bytes
-  // before creating or updating the native skill, so a concurrent user edit between
-  // `plan` and migration never triggers an unwanted skill creation or file deletion.
-  const liveEntries = [];
-  for (const entry of managedEntries) {
-    const currentLegacy = await inspectFile(entry.path);
-    if (currentLegacy.kind === 'file' && typeof entry.expect === 'string' && currentLegacy.contents === entry.expect) {
-      liveEntries.push(entry);
-    }
-  }
-  if (liveEntries.length === 0) return;
-
-  if (!removeOnly) {
-    if (before.agent.state === AGENT_STATES.missing) {
-      const current = await inspectFile(before.agent.path);
-      if (current.kind === 'missing') await installManagedAgent(before, outcome);
-    }
-    const template = renderAgentFile(await readAgentTemplate(), before.packageVersion);
-    const current = await inspectFile(before.agent.path);
-    const reference = skillReference(before.agent.path, template);
-    const installed = reference === null ? null : await inspectFile(reference.path);
-    const referenceReady = installed === null
-      || (installed.kind === 'file' && !referenceConflicts(reference, installed));
-    const skillReady = current.kind === 'file'
-      && ((sameAgentText(current.contents, template) && referenceReady)
-        || before.agent.state === AGENT_STATES.modified);
-    if (!skillReady) return;
-  }
-
-  for (const entry of liveEntries) {
-    const currentLegacy = await inspectFile(entry.path);
-    if (currentLegacy.kind !== 'file' || typeof entry.expect !== 'string' || currentLegacy.contents !== entry.expect) {
-      continue;
-    }
-    try {
-      await unlink(entry.path);
-      if (!outcome.changed.includes('legacyAgent')) outcome.changed.push('legacyAgent');
-    } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
-    }
-  }
-}
-
-/**
- * Refresh only an agent file whose complete bytes match a known shipped template.
+ * Refresh only a skill file whose complete bytes match a known shipped template.
  *
  * This is called during plugin activation so a plugin upgrade can migrate a
  * previously shipped agent automatically. It never creates a missing file and
@@ -3597,7 +2971,6 @@ export async function refreshKnownAgentTemplate(options = {}) {
     if (before.agent.state === AGENT_STATES.outdated) {
       await installManagedAgent(before, { changed, refused });
     }
-    await migrateLegacyAgent(before, { changed, refused });
     if (refreshMcp === true) {
       // The automatic MCP half: only a provably-owned, merely-stale definition is
       // rewritten, and only after the boundary and the config digest are re-proved. It
@@ -4412,16 +3785,8 @@ export function publicCodexStatus(status) {
   if (status === null || typeof status !== 'object') return status;
   const { expect: _ignored, recorded: _record, ...agent } = status.agent ?? {};
   const { expect: _skillIgnored, recorded: _skillRecord, ...skill } = status.skill ?? agent;
-  const legacyAgents = status.legacyAgents && typeof status.legacyAgents === 'object'
-    ? {
-      state: status.legacyAgents.state ?? 'absent',
-      entries: Array.isArray(status.legacyAgents.entries)
-        ? status.legacyAgents.entries.map(({ expect: _legacyExpect, ...entry }) => entry)
-        : [],
-    }
-    : { state: 'absent', entries: [] };
   const { fingerprint: _receipt, ...mcp } = status.mcp ?? {};
-  return { ...status, skill, agent, legacyAgents, mcp };
+  return { ...status, skill, agent, mcp };
 }
 
 /**
@@ -4465,7 +3830,7 @@ export async function adoptProvedMovedInstall(before) {
   if (mcp.marked !== true || mcp.previous === null || mcp.desired === null) return null;
   const args = Array.isArray(mcp.previous.args) ? mcp.previous.args : [];
   if (args.length !== 1) return null;
-  if (mcp.previous.command !== mcp.desired.command && !isLegacyDesktopCommand(mcp.previous.command)) return null;
+  if (mcp.previous.command !== mcp.desired.command) return null;
   if ((await isExplicitlyMigratableScript(args[0], mcp.desired.args[0])) !== true) return null;
   let loaded;
   try {
@@ -4568,8 +3933,7 @@ export async function adoptMovedInstall(adopted, outcome, before) {
       classification.reason ?? classification.state);
     return;
   }
-  if (classification.previous?.command !== mcp.desired.command
-    && !isLegacyDesktopCommand(classification.previous?.command)) {
+  if (classification.previous?.command !== mcp.desired.command) {
     refuse('MCP_ENTRY_CONFLICT', 'the recorded command is not one this plugin wrote, so nothing was written', 'command-not-ours');
     return;
   }

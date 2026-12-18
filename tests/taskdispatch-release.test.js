@@ -4,9 +4,8 @@ import { mkdtemp, readFile, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
 import { buildMarketSite } from '../scripts/build-plugin-market.mjs';
-import { isOwnedEntryScript, KNOWN_AGENT_TEMPLATES, useDirectoryClassifier } from '../src/codex/installer.js';
+import { isOwnedEntryScript, useDirectoryClassifier } from '../src/codex/installer.js';
 import { installationRecordPath } from '../src/codex/seam.js';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -25,30 +24,6 @@ test('public identity changes while the actual managed data and MCP identifiers 
     assert.match(locale.meta.description, /Claude Code/u);
     assert.match(locale.meta.description, /Codex/u);
     await readFile(join(ROOT, locale.meta.detail));
-  }
-});
-
-for (const version of ['1.2.0', '1.3.0', '1.3.1', '1.3.2', '1.4.1']) test(`the real published ${version} fixture remains recognized in exact LF and CRLF forms`, async () => {
-  const prior = await readFile(join(ROOT, `tests/fixtures/codex-agent-${version}.toml`), 'utf8');
-  const lf = prior.replaceAll('\r\n', '\n');
-  for (const text of [lf, lf.replaceAll('\n', '\r\n')]) {
-    const sha256 = createHash('sha256').update(text).digest('hex');
-    assert.ok(KNOWN_AGENT_TEMPLATES.some(entry => entry.version === version && entry.sha256 === sha256));
-  }
-});
-
-// The local build this release upgrades from. Its fixture is the file that build actually
-// installed (preserved byte for byte), not a rendering of today's template, so both of its
-// exact identities must stay enumerable for an untouched test.1 installation to upgrade.
-test('the byte-exact installed 1.5.3-test.1 sample remains recognized in its installed CRLF and LF forms', async () => {
-  const installed = await readFile(join(ROOT, 'tests/fixtures/agent-1.5.3-test.1.toml'), 'utf8');
-  const forms = [
-    ['installed CRLF', installed, 'e5e96ae7d0ab3dbfe2d06b58182e2e36c761e0ee622b212f5d0ff584a6412fd0'],
-    ['LF', installed.replaceAll('\r\n', '\n'), 'fc7676549dd75fee7ae3ab343a617514dd0d32def9321255b772e29197ac9a76'],
-  ];
-  for (const [label, text, expected] of forms) {
-    assert.equal(createHash('sha256').update(text).digest('hex'), expected, `${label}: the pinned sample identity`);
-    assert.ok(KNOWN_AGENT_TEMPLATES.some(entry => entry.version === '1.5.3-test.1' && entry.sha256 === expected), `${label}: enumerated`);
   }
 });
 

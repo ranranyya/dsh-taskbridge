@@ -299,31 +299,28 @@ test('production plugin retires permissionBridge and reports native Auto Review 
   assert.equal(runtime.autoReviewStatus, 'unavailable');
 });
 
-test('plugin startup migrates exact shipped Codex agents to native skill and leaves unknown files alone', async () => {
+test('plugin startup refreshes exact shipped 1.9.x Codex skill and leaves edited files alone', async () => {
   const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
   const { cleanup } = await import('./helpers/fakes.js');
-  const prior = readFileSync(new URL('./fixtures/codex-agent-0.1.7.toml', import.meta.url), 'utf8')
+  const prior = readFileSync(new URL('./fixtures/skill-1.9.2.md', import.meta.url), 'utf8')
     .replace(/\r?\n/gu, '\r\n');
   const current = readFileSync(new URL('../integrations/targets/codex/skills/dsh-taskbridge/SKILL.md', import.meta.url), 'utf8');
   const currentRendered = current.replace(/\r\n/gu, '\n');
 
   for (const entry of [
     { name: 'known', contents: prior, expected: currentRendered },
-    { name: 'edited', contents: `${prior}# operator note\r\n`, expected: `${prior}# operator note\r\n` },
+    { name: 'edited', contents: `${prior}<!-- operator note -->\r\n`, expected: `${prior}<!-- operator note -->\r\n` },
   ]) {
     const codexHome = mkdtempSync(join(tmpdir(), `dsh-delegate-codex-${entry.name}-`));
-    const agentPath = join(codexHome, 'agents', 'dsh-delegate.toml');
-    mkdirSync(join(codexHome, 'agents'), { recursive: true });
-    writeFileSync(agentPath, entry.contents, 'utf8');
+    const skillPath = join(codexHome, 'skills', 'dsh-taskbridge', 'SKILL.md');
+    mkdirSync(join(codexHome, 'skills', 'dsh-taskbridge'), { recursive: true });
+    writeFileSync(skillPath, entry.contents, 'utf8');
     let handle;
     try {
       handle = await applyWithRealRuntime({ codexHome });
-      const migratedPath = join(codexHome, 'skills', 'dsh-taskbridge', 'SKILL.md');
-      assert.equal(readFileSync(entry.name === 'known' ? migratedPath : agentPath, 'utf8'), entry.expected);
-      assert.equal(existsSync(agentPath), entry.name === 'edited', 'only a recognized legacy agent is migrated and retired');
-      assert.equal(existsSync(migratedPath), entry.name === 'known');
+      assert.equal(readFileSync(skillPath, 'utf8'), entry.expected);
       assert.equal(existsSync(join(codexHome, 'config.toml')), false, 'startup migration must not install an MCP entry');
     } finally {
       if (handle !== undefined) await cleanup(handle.directory);

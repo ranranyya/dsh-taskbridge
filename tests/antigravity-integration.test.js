@@ -404,29 +404,6 @@ test('createAntigravitySeam forwards homeDirectory and ANTIGRAVITY error codes m
   }
 });
 
-test('published 1.7.1 Codex companion fixture migrates cleanly to 1.9.0 native skill in both LF and CRLF forms and retires old toml', async () => {
-  const prior = readFileSync(join(ROOT, 'tests', 'fixtures', 'agent-1.7.1.toml'), 'utf8');
-  const lf = prior.replace(/\r\n/gu, '\n');
-  assert.equal(isKnownPriorTemplate(prior), true);
-  assert.equal(isKnownPriorTemplate(lf), true);
-  const home = mkdtempSync(join(tmpdir(), 'taskbridge-171-upgrade-'));
-  try {
-    mkdirSync(join(home, 'agents'));
-    writeFileSync(join(home, 'agents', 'dsh-taskbridge.toml'), lf);
-    const res = await refreshKnownAgentTemplate({
-      codexHome: home,
-      env: { DSH_HOME: join(home, '.dsh') },
-      version: '1.9.0',
-    });
-    assert.deepEqual(res.changed, ['agent', 'legacyAgent']);
-    assert.deepEqual(res.refused, []);
-    assert.equal(existsSync(join(home, 'agents', 'dsh-taskbridge.toml')), false, 'legacy untouched subagent must be retired');
-    assert.match(readFileSync(join(home, 'skills', 'dsh-taskbridge', 'SKILL.md'), 'utf8'), /<!-- dsh-taskbridge-version: 1\.9\.0 -->/u);
-  } finally {
-    rmSync(home, { recursive: true, force: true });
-  }
-});
-
 test('antigravity subagent omits call_mcp_tool from tools frontmatter (auto-injected via mcp_config.json) and SKILL defaults to flash subagent', () => {
   const agent = readFileSync(join(ROOT, 'integrations', 'targets', 'antigravity', 'agents', 'dsh-taskbridge.md'), 'utf8');
   const skill = antigravityRuleText();

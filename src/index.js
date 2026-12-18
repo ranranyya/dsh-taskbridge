@@ -559,9 +559,6 @@ export async function apply(ctx, config = {}) {
       if (migration?.changed.includes('agent')) {
         logger?.info?.(`dsh-delegate: refreshed a managed Codex skill template to ${pluginVersion}`);
       }
-      if (migration?.changed.includes('legacyAgent')) {
-        logger?.info?.('dsh-delegate: removed managed legacy Codex subagent files');
-      }
       if (migration?.changed.includes('mcp')) {
         logger?.info?.('dsh-delegate: upgraded a stale managed Codex MCP entry in place');
       }

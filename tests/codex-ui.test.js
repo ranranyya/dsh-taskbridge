@@ -192,17 +192,10 @@ test('an outcome is rendered from what changed and what was refused, not from op
     describeCodexOutcome({ action: 'install', changed: ['mcp'], refused: [{ target: 'agent', code: 'AGENT_USER_MODIFIED' }] }),
     /未改动：技能文件（SKILL\.md）/u,
   );
-  // U2: remove reports 已移除 (never 已写入), and retiring legacyAgent beside a user-modified skill never contradicts itself.
+  // U2: remove reports 已移除 (never 已写入).
   const removed = describeCodexOutcome({ action: 'remove', changed: ['agent', 'mcp'], refused: [] });
   assert.match(removed, /已移除：技能文件（SKILL\.md）、MCP 条目/u);
   assert.doesNotMatch(removed, /已写入/u);
-  const mixed = describeCodexOutcome({
-    action: 'install',
-    changed: ['legacyAgent'],
-    refused: [{ target: 'agent', code: 'AGENT_USER_MODIFIED' }],
-  });
-  assert.match(mixed, /已清理：旧版子智能体文件；未改动：技能文件（SKILL\.md）/u);
-  assert.doesNotMatch(mixed, /已写入：技能文件/u);
   assert.match(describeCodexOutcome({ action: 'remove', changed: [], refused: [] }), /没有需要移除/u);
   assert.match(describeCodexOutcome({ action: 'install', changed: [], refused: [] }), /已是最新/u);
   assert.equal(describeCodexOutcome(null), '');

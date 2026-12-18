@@ -1,5 +1,5 @@
-// The Codex agent-ownership record: how a release recognises the template the PREVIOUS release
-// wrote, without appending every future digest to `KNOWN_AGENT_TEMPLATES` by hand.
+// The Codex skill-ownership record: how a release recognises the template the PREVIOUS release
+// wrote, without appending every future digest to `KNOWN_SKILL_TEMPLATES` by hand.
 //
 // The acceptance below builds TWO real product directories and drives them as two releases:
 //
@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { SKILL_DIR_NAME, SKILL_FILENAME, KNOWN_AGENT_TEMPLATES, digest, isKnownPriorTemplate, renderAgentFile } from '../src/codex/installer.js';
+import { SKILL_DIR_NAME, SKILL_FILENAME, renderAgentFile } from '../src/codex/installer.js';
 import {
   digestLf,
   ownershipRecordPath,
@@ -34,15 +34,6 @@ import {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const TEMPLATE = readFileSync(join(ROOT, 'integrations', 'targets', 'codex', 'skills', SKILL_DIR_NAME, SKILL_FILENAME), 'utf8');
-
-// Extracted from the actual 1.6.1 tarball. Test.5 and test.6 shipped the same
-// body; renderAgentFile stamps the respective package version at install time.
-const HISTORICAL_TEMPLATE = readFileSync(join(ROOT, 'tests', 'fixtures', 'codex-agent-1.6.1.toml'), 'utf8');
-const PUBLISHED_1_6_1_LF = 'efdef5f6e6ebcb26590ca929e674391b3c4fcdb3c017714d2322615783fdf712';
-const PUBLISHED_1_6_1_CRLF = '5da9fd5eb5a89fd3c76365faca78b51e34233d993605f1b55dff4b07ceb88b80';
-/** The local 1.6.1-test.5 prerelease: the same body, stamped and written by this renderer. */
-const TEST_5_LF = 'bf698c861e7e560c555f8350b711db88627dce4a8752b2cbebe8748b6d640d37';
-const TEST_5_CRLF = 'a45e12d0b234e80854e69429518a2def2d00338f968c2ecfc689307b792e4426';
 
 /** A scratch root that is removed when the test ends. */
 function scratch(label) {
@@ -177,31 +168,6 @@ function snapshot(home, env) {
     files: existsSync(skillDir) ? readdirSync(skillDir).sort() : [],
   };
 }
-
-// ---------------------------------------------------------------------------
-// 1. The two proven historical removals stay exact identities
-// ---------------------------------------------------------------------------
-
-test('the published 1.6.1 and local 1.6.1-test.5 companions stay enumerated, in both spellings', () => {
-  for (const [version, sha256] of [
-    ['1.6.1', PUBLISHED_1_6_1_LF],
-    ['1.6.1', PUBLISHED_1_6_1_CRLF],
-    ['1.6.1-test.5', TEST_5_LF],
-    ['1.6.1-test.5', TEST_5_CRLF],
-  ]) {
-    assert.ok(KNOWN_AGENT_TEMPLATES.some((entry) => entry.version === version && entry.sha256 === sha256),
-      `${version} ${sha256.slice(0, 8)}… must stay enumerated`);
-  }
-  const fixtures = [renderAgentFile(HISTORICAL_TEMPLATE, '1.6.1'), renderAgentFile(HISTORICAL_TEMPLATE, '1.6.1-test.5')];
-  assert.equal(digest(fixtures[0]), PUBLISHED_1_6_1_LF);
-  assert.equal(digest(fixtures[1]), TEST_5_LF);
-  for (const text of fixtures) {
-    assert.equal(isKnownPriorTemplate(text), true);
-    assert.equal(isKnownPriorTemplate(`${text}\n`), false, 'an added line is an edit');
-    assert.equal(isKnownPriorTemplate(text.replace(/^version = ".*"$/mu, 'version = "0.0.1"')), false,
-      'a rewritten version line alone is an edit');
-  }
-});
 
 // ---------------------------------------------------------------------------
 // 2. Release A records what it INSTALLED; release B applies it
@@ -373,12 +339,12 @@ test('another Codex home reusing the same DSH_HOME is not authorised by A\'s rec
     await a.runCodexAction('install', { codexHome: first.home, env: first.env });
     assert.notEqual(storedDigest(first.home, first.env), null);
 
-    // A second home with the SAME DSH_HOME. Its `agents/` directory is a LINK to the first
+    // A second home with the SAME DSH_HOME. Its `skills/` directory is a LINK to the first
     // home's, so only a record COULD authorise work here — and the record belongs to the first.
     const second = { home: join(s.root, 'codex-2') };
     mkdirSync(second.home, { recursive: true });
     try {
-      symlinkSync(dirname(first.agentPath), join(second.home, 'agents'), 'junction');
+      symlinkSync(join(first.home, 'skills'), join(second.home, 'skills'), 'junction');
     } catch {
       return; // A platform that cannot create one has nothing to prove here.
     }
@@ -389,17 +355,17 @@ test('another Codex home reusing the same DSH_HOME is not authorised by A\'s rec
       'B does not enumerate its own template, so only a record for THIS home could recognise it');
     // The installer is told what the platform would answer for the junction it cannot see with
     // `lstat`: this is the documented classifier hook, not a stubbed approval of the write.
-    const linkedAgents = join(second.home, 'agents');
+    const linkedSkills = join(second.home, 'skills');
     b.useDirectoryClassifier(async (paths) => {
       const kinds = await classifyByLstat(paths);
-      if (paths.some((path) => resolve(path) === resolve(linkedAgents))) kinds.set(linkedAgents, 'link');
+      if (paths.some((path) => resolve(path) === resolve(linkedSkills))) kinds.set(linkedSkills, 'link');
       return kinds;
     });
     const status = await b.readCodexStatus({ codexHome: second.home, env: env2, version: '9.9.0' });
-    // Without a record for THIS home the agents directory is an unproved boundary: nothing is
+    // Without a record for THIS home the skills directory is an unproved boundary: nothing is
     // adopted, nothing is written through it, and the file behind it is untouched.
     assert.equal(status.agent.state, 'conflict');
-    assert.equal(status.agent.reason, 'agents-dir-is-link');
+    assert.equal(status.agent.reason, 'skills-dir-is-link');
     assert.equal(status.boundary.blocked, true);
     const outcome = await b.refreshKnownAgentTemplate({ codexHome: second.home, env: env2, version: '9.9.0' });
     assert.deepEqual(outcome.changed, []);

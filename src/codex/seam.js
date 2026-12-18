@@ -285,7 +285,7 @@ export function createCodexSeam(options = {}) {
      * upgrade an already-installed managed MCP entry that is merely stale.
      *
      * "Known" now has two exact sources: the enumerated published history
-     * (`KNOWN_AGENT_TEMPLATES`) and the digest of the template THIS plugin recorded writing
+     * (`KNOWN_SKILL_TEMPLATES`) and the digest of the template THIS plugin recorded writing
      * into this same home — see `src/codex/agent-ownership.js`. Neither is a name, a marker
      * or a version line: an edited character still makes the file the operator's.
      *

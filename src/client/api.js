@@ -990,17 +990,13 @@ export function codexTargetView(codex, switchState, target) {
  */
 export function describeCodexOutcome(outcome) {
   if (outcome === null || outcome === undefined) return '';
-  const names = { agent: '技能文件（SKILL.md）', legacyAgent: '旧版子智能体文件', mcp: 'MCP 条目' };
+  const names = { agent: '技能文件（SKILL.md）', mcp: 'MCP 条目' };
   const rawChanged = Array.isArray(outcome.changed) ? outcome.changed : [];
   const refused = Array.isArray(outcome.refused) ? outcome.refused : [];
   const parts = [];
-  if (outcome.action === 'remove') {
-    if (rawChanged.length > 0) parts.push(`已移除：${rawChanged.map((key) => names[key] ?? key).join('、')}`);
-  } else {
-    const written = rawChanged.filter((key) => key !== 'legacyAgent').map((key) => names[key] ?? key);
-    const cleaned = rawChanged.filter((key) => key === 'legacyAgent').map((key) => names[key] ?? key);
-    if (written.length > 0) parts.push(`已写入：${written.join('、')}`);
-    if (cleaned.length > 0) parts.push(`已清理：${cleaned.join('、')}`);
+  if (rawChanged.length > 0) {
+    const verb = outcome.action === 'remove' ? '已移除' : '已写入';
+    parts.push(`${verb}：${rawChanged.map((key) => names[key] ?? key).join('、')}`);
   }
   if (refused.length > 0) parts.push(`未改动：${refused.map((entry) => names[entry?.target] ?? entry?.target ?? '未知').join('、')}`);
   if (parts.length === 0) {

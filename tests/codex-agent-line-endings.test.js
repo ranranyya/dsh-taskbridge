@@ -38,19 +38,17 @@ import {
   runCodexAction,
   useDirectoryClassifier,
 } from '../src/codex/installer.js';
-import { describeCodexOutcome } from '../src/client/api.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const TEMPLATE_PATH = join(ROOT, 'integrations', 'targets', 'codex', 'skills', 'dsh-taskbridge', 'SKILL.md');
 const FIXTURES = join(ROOT, 'tests', 'fixtures');
+const FIXTURE_SKILL_1_9_2 = join(FIXTURES, 'skill-1.9.2.md');
 
 function writeCurrentSkill(path, entry) {
   const { reference, referencePath } = readCodexRuleFiles();
   writeFileSync(path, entry, 'utf8');
   writeFileSync(join(dirname(path), basename(referencePath)), reference, 'utf8');
 }
-const FIXTURE_1_5_1 = join(FIXTURES, 'agent-1.5.1.toml');
-const FIXTURE_1_5_2 = join(FIXTURES, 'agent-1.5.2.toml');
 
 // The boundary proof asks the platform whether `$CODEX_HOME` and `$CODEX_HOME/agents` are real
 // directories; on Windows that spawns a `powershell.exe` child. This suite answers through the
@@ -179,11 +177,10 @@ function spellingVariants(text) {
   ];
 }
 
-/** A temporary Codex home with its own `skills/dsh-taskbridge` and `agents` directories. */
+/** A temporary Codex home with its own `skills/dsh-taskbridge` directory. */
 function temporaryCodexHome() {
   const home = temporaryDirectory('codex-home');
   mkdirSync(join(home, 'skills', 'dsh-taskbridge'), { recursive: true });
-  mkdirSync(join(home, 'agents'), { recursive: true });
   return home;
 }
 
@@ -197,20 +194,15 @@ function skillPathOf(home) {
   return join(home, 'skills', 'dsh-taskbridge', 'SKILL.md');
 }
 
-/** The legacy retired agent file path inside a Codex home. */
-function agentPathOf(home) {
-  return join(home, 'agents', 'dsh-taskbridge.toml');
-}
-
 /**
- * A Codex home with an operator `config.toml` whose bytes must survive any skill/agent action.
+ * A Codex home with an operator `config.toml` whose bytes must survive any skill action.
  */
 function homeWithConfig() {
   const home = temporaryCodexHome();
   const configPath = join(home, 'config.toml');
   const config = '# operator config\r\nmodel = "keep-me"\r\n';
   writeFileSync(configPath, config);
-  return { home, configPath, config, skillPath: skillPathOf(home), agentPath: agentPathOf(home) };
+  return { home, configPath, config, skillPath: skillPathOf(home) };
 }
 
 /**
@@ -249,27 +241,9 @@ async function runAgainstFile(home, filePath, body, action) {
   return { before: body, after, outcome, untouched };
 }
 
-async function runAgainstAgent(home, body, action) {
-  return await runAgainstFile(home, agentPathOf(home), body, action);
-}
-
 async function runAgainstSkill(home, body, action) {
   return await runAgainstFile(home, skillPathOf(home), body, action);
 }
-
-/** The edited bodies every negative case must preserve, as `[label, edit]` pairs (legacy TOML). */
-const USER_EDITS = {
-  'an added comment': (text) => text.replace('\nname = ', '\n# mine\nname = '),
-  'an added blank line': (text) => text.replace('\nname = ', '\n\nname = '),
-  'a trailing space': (text) => text.replace('\nname = ', ' \nname = '),
-  'a tab': (text) => text.replace('\nname = ', '\t\nname = '),
-  'a removed blank line': (text) => text.replace(/^description = "[^"]*"\r?\n\r?\n/mu, (match) => match.replace(/\r?\n\r?\n$/u, '\n')),
-  'a byte-order mark': (text) => `\uFEFF${text}`,
-  'a lone CR': (text) => text.replace(/\nname = /u, '\rname = '),
-  'a new version line': (text) => text.replace(/^version = ".*"$/mu, 'version = "9.9.9"'),
-  'an older version line': (text) => text.replace(/^version = ".*"$/mu, 'version = "1.0.0"'),
-  'a removed version line': (text) => text.replace(/^version = ".*"\r?\n/mu, ''),
-};
 
 /** The edited bodies every negative case must preserve for the native SKILL.md template. */
 const SKILL_USER_EDITS = {
@@ -289,32 +263,23 @@ const SKILL_USER_EDITS = {
 // 1. Reproduction and the spelling variants a known build can take
 // ---------------------------------------------------------------------------
 
-test('the observed 1.5.1 mixed file is exactly the published text with one terminator respelled', () => {
-  const fixture = readFileSync(FIXTURE_1_5_1, 'utf8');
-  const mixed = withOneBareLf(asCrlf(fixture));
-  // The sample is byte-for-byte the reported shape, so this is the real defect, not a proxy.
-  assert.deepEqual(measure(mixed), { bytes: 40258, chars: 40140, crlf: 515, bareLf: 1 });
-  assert.deepEqual(measure(asCrlf(fixture)), { bytes: 40259, chars: 40141, crlf: 516, bareLf: 0 });
-  // Only the terminator spelling differs: normalizing both gives the same text.
+test('a mixed-terminator 1.9.2 skill file differs from LF/CRLF bytes only by one terminator spelling', () => {
+  const fixture = readFileSync(FIXTURE_SKILL_1_9_2, 'utf8');
+  const crlf = asCrlf(fixture);
+  const mixed = withOneBareLf(crlf, /^<!-- dsh-taskbridge-version: .* -->/mu);
+  assert.equal(measure(mixed).bareLf, 1);
+  assert.equal(measure(mixed).crlf, measure(crlf).crlf - 1);
   assert.equal(asLf(mixed), asLf(fixture));
-  // And it is a DIFFERENT byte identity, which is why byte equality alone said `modified`.
-  assert.notEqual(digest(mixed), digest(asCrlf(fixture)));
+  assert.notEqual(digest(mixed), digest(crlf));
   assert.notEqual(digest(mixed), digest(fixture));
 });
 
-test('every 1.5.1, 1.5.2 and current-template spelling is recognized, and nothing else is', async () => {
+test('every 1.9.2 skill and current-template spelling is recognized, and nothing else is', async () => {
   const current = renderAgentFile(await readAgentTemplate(), VERSION);
-  const sources = [
-    ['1.5.1', readFileSync(FIXTURE_1_5_1, 'utf8')],
-    ['1.5.2', readFileSync(FIXTURE_1_5_2, 'utf8')],
-  ];
-  for (const [label, text] of sources) {
-    for (const [variant, form] of spellingVariants(text)) {
-      assert.equal(isKnownPriorTemplate(form), true, `${label} ${variant} is a known published build`);
-    }
+  const prior = readFileSync(FIXTURE_SKILL_1_9_2, 'utf8');
+  for (const [variant, form] of spellingVariants(prior)) {
+    assert.equal(isKnownPriorTemplate(form), true, `1.9.2 ${variant} is a known published skill`);
   }
-  // The current skill template is `installed`, not `outdated`: it is the text this build writes,
-  // in any of its spellings.
   for (const [variant, form] of spellingVariants(current)) {
     const home = temporaryCodexHome();
     writeCurrentSkill(skillPathOf(home), form);
@@ -330,60 +295,38 @@ test('every 1.5.1, 1.5.2 and current-template spelling is recognized, and nothin
 
 test('every operator edit is still modified, in every spelling of every known text', async () => {
   const current = renderAgentFile(await readAgentTemplate(), VERSION);
-  const legacyBases = {
-    '1.5.1': readFileSync(FIXTURE_1_5_1, 'utf8'),
-    '1.5.2': readFileSync(FIXTURE_1_5_2, 'utf8'),
-  };
-  for (const [name, base] of Object.entries(legacyBases)) {
+  const prior = readFileSync(FIXTURE_SKILL_1_9_2, 'utf8');
+  for (const [name, base] of [['1.9.2', prior], ['current', current]]) {
     for (const [variant, form] of spellingVariants(base)) {
-      for (const [editLabel, edit] of Object.entries(USER_EDITS)) {
+      for (const [editLabel, edit] of Object.entries(SKILL_USER_EDITS)) {
         const edited = edit(form);
         assert.notEqual(edited, form, `${name} ${variant} ${editLabel}: the edit changed the text`);
         assert.equal(isKnownPriorTemplate(edited), false, `${name} ${variant} ${editLabel} is not a known build`);
       }
     }
   }
-  for (const [variant, form] of spellingVariants(current)) {
-    for (const [editLabel, edit] of Object.entries(SKILL_USER_EDITS)) {
-      const edited = edit(form);
-      assert.notEqual(edited, form, `current ${variant} ${editLabel}: the edit changed the text`);
-      assert.equal(isKnownPriorTemplate(edited), false, `current ${variant} ${editLabel} is not a known build`);
-    }
-  }
-  // Two terminators folded onto one line is an edit, not a spelling.
-  const lf = asLf(legacyBases['1.5.1']);
+  const lf = asLf(prior);
   assert.equal(isKnownPriorTemplate(`${lf.slice(0, 10)}\r\r\n${lf.slice(10)}`), false, 'a lone CR before a CRLF is an edit');
   assert.equal(isKnownPriorTemplate(`${lf}\r`), false, 'a trailing CR is an edit');
 });
 
 // ---------------------------------------------------------------------------
-// 2b. A CR per line is a CHARACTER, not a spelling (second-review blocker)
+// 2b. A CR per line is a CHARACTER, not a spelling
 // ---------------------------------------------------------------------------
 
-/** The published text of each release under test, as LF. */
-function publishedTexts() {
+function publishedSkillTexts() {
   return {
-    '1.5.1': asLf(readFileSync(FIXTURE_1_5_1, 'utf8')),
-    '1.5.2': asLf(readFileSync(FIXTURE_1_5_2, 'utf8')),
+    '1.9.2': asLf(readFileSync(FIXTURE_SKILL_1_9_2, 'utf8')),
   };
 }
 
-/**
- * The file shapes a single CRLF→LF fold does not normalize away, per release.
- *
- * `cr-crlf` rewrites EVERY CRLF terminator to `\r\r\n`, so one fold leaves a CR in front of each
- * terminator and the folded text is itself CRLF. That is exactly the shape that was wrongly
- * claimed as a published CRLF build and then overwritten. `cr-cr-crlf` doubles the extra CR, and
- * `embedded-cr` is one bare CR inside a body line, which is also a character of the file.
- * @returns {Array<[string, string, string]>} `[release, shape, text]` triples.
- */
 function extraCarriageReturnShapes() {
   const shapes = [];
-  for (const [release, lf] of Object.entries(publishedTexts())) {
+  for (const [release, lf] of Object.entries(publishedSkillTexts())) {
     const crlf = asCrlf(lf);
     shapes.push([release, 'cr-crlf', crlf.replace(/\r\n/gu, '\r\r\n')]);
     shapes.push([release, 'cr-cr-crlf', crlf.replace(/\r\n/gu, '\r\r\r\n')]);
-    shapes.push([release, 'embedded-cr', lf.replace(/\nname = /u, '\rname = ')]);
+    shapes.push([release, 'embedded-cr', lf.replace(/\nname: /u, '\rname: ')]);
   }
   return shapes;
 }
@@ -393,9 +336,7 @@ test('a file with an extra CR per line is never claimed as a known build', async
     assert.ok(text.includes('\r'), `${release} ${shape}: the sample carries a CR`);
     assert.equal(isKnownPriorTemplate(text), false, `${release} ${shape} is not a known build`);
   }
-  // The samples are genuinely different files from the published CRLF form, and one fold leaves a
-  // CR behind — which is exactly why a plain fold cannot be trusted as an identity.
-  for (const [release, lf] of Object.entries(publishedTexts())) {
+  for (const [release, lf] of Object.entries(publishedSkillTexts())) {
     const crlf = asCrlf(lf);
     const doubled = crlf.replace(/\r\n/gu, '\r\r\n');
     assert.notEqual(digest(doubled), digest(crlf), `${release}: the doubled form has its own digest`);
@@ -404,19 +345,16 @@ test('a file with an extra CR per line is never claimed as a known build', async
   }
 });
 
-test('an extra-CR legacy file is modified-legacy and install, refresh and remove all keep its bytes', async () => {
+test('an extra-CR skill file is modified and install, refresh and remove all keep its bytes', async () => {
   for (const [release, shape, text] of extraCarriageReturnShapes()) {
     for (const action of ['install', 'refresh', 'remove']) {
-      const { home, agentPath } = homeWithConfig();
-      const facts = await runAgainstAgent(home, text, action);
-      const status = facts.outcome.status;
-      assert.equal(status.legacyAgents.state, 'modified-legacy', `${release} ${shape} ${action}: reported modified-legacy`);
+      const { home, skillPath } = homeWithConfig();
+      const facts = await runAgainstSkill(home, text, action);
+      assert.equal(facts.outcome.status.agent.state, 'modified', `${release} ${shape} ${action}: reported modified`);
       assert.equal(facts.after, text, `${release} ${shape} ${action}: the bytes are unchanged`);
       assert.equal(facts.untouched, true, `${release} ${shape} ${action}: the file was not rewritten or deleted`);
-      if (action !== 'install') {
-        assert.equal(facts.outcome.changed.includes('agent'), false, `${release} ${shape} ${action}: no write`);
-      }
-      assert.equal(readFileSync(agentPath, 'utf8'), text, `${release} ${shape} ${action}: still the same file`);
+      assert.equal(facts.outcome.changed.includes('agent'), false, `${release} ${shape} ${action}: no write`);
+      assert.equal(readFileSync(skillPath, 'utf8'), text, `${release} ${shape} ${action}: still the same file`);
     }
   }
 });
@@ -425,15 +363,15 @@ test('an extra-CR legacy file is modified-legacy and install, refresh and remove
 // 3. readAgentState through the real status read
 // ---------------------------------------------------------------------------
 
-test('a mixed-spelling 1.5.1 legacy installation is managed-legacy (upgradable), not modified-legacy', async () => {
+test('a mixed-spelling 1.9.2 skill installation is outdated (upgradable), not modified', async () => {
   const home = temporaryCodexHome();
-  const mixed = withOneBareLf(asCrlf(readFileSync(FIXTURE_1_5_1, 'utf8')));
-  writeFileSync(agentPathOf(home), mixed, 'utf8');
+  const mixed = withOneBareLf(asCrlf(readFileSync(FIXTURE_SKILL_1_9_2, 'utf8')), /^<!-- dsh-taskbridge-version: .* -->/mu);
+  writeFileSync(skillPathOf(home), mixed, 'utf8');
   const status = await statusOf(home);
-  assert.equal(status.legacyAgents.state, 'managed-legacy', 'the untouched mixed 1.5.1 install is a known prior build');
-  assert.equal(status.legacyAgents.entries[0].expect, mixed, 'expect stays the exact bytes that were read');
-  assert.ok(status.notes.some((note) => note.code === 'LEGACY_AGENT_MIGRATION_PENDING'));
-  assert.equal(status.notes.some((note) => note.code === 'LEGACY_AGENT_USER_MODIFIED'), false);
+  assert.equal(status.agent.state, 'outdated', 'the untouched mixed 1.9.2 install is a known prior build');
+  assert.equal(status.agent.expect, mixed, 'expect stays the exact bytes that were read');
+  assert.ok(status.notes.some((note) => note.code === 'AGENT_OUTDATED'));
+  assert.equal(status.notes.some((note) => note.code === 'AGENT_USER_MODIFIED'), false);
 });
 
 test('an installed current skill is never re-blamed for an older version marker it does not carry', async () => {
@@ -542,35 +480,6 @@ for (const [ending, prior] of [['LF', published192Skill], ['CRLF', asCrlf(publis
   });
 }
 
-test('install and startup report legacy cleanup separately when the skill is already installed', async () => {
-  const prior = readFileSync(FIXTURE_1_5_2, 'utf8');
-  for (const action of ['install', 'refresh']) {
-    const { home, skillPath, agentPath } = homeWithConfig();
-    await ACTIONS.install(home);
-    const skill = readFileSync(skillPath, 'utf8');
-    const skillMtime = lstatSync(skillPath).mtimeMs;
-    writeFileSync(agentPath, prior);
-    const result = await ACTIONS[action](home);
-    assert.deepEqual(result.changed, ['legacyAgent']);
-    assert.deepEqual(result.refused, []);
-    assert.equal(describeCodexOutcome(result), '已清理：旧版子智能体文件。');
-    assert.equal(existsSync(agentPath), false);
-    assert.equal(readFileSync(skillPath, 'utf8'), skill);
-    assert.equal(lstatSync(skillPath).mtimeMs, skillMtime);
-  }
-});
-
-test('removing a legacy subagent by itself does not report removing a skill', async () => {
-  const { home, skillPath, agentPath } = homeWithConfig();
-  writeFileSync(agentPath, readFileSync(FIXTURE_1_5_2, 'utf8'));
-  const result = await ACTIONS.remove(home);
-  assert.deepEqual(result.changed, ['legacyAgent']);
-  assert.deepEqual(result.refused, []);
-  assert.equal(describeCodexOutcome(result), '已移除：旧版子智能体文件。');
-  assert.equal(existsSync(agentPath), false);
-  assert.equal(existsSync(skillPath), false);
-});
-
 test('a rendered skill read back is installed, whatever spelling it was written from', async () => {
   const template = await readAgentTemplate();
   for (const [label, input] of spellingVariants(template)) {
@@ -587,34 +496,28 @@ test('a rendered skill read back is installed, whatever spelling it was written 
 // 5. The upgrade path: install / refresh / remove across a real temporary home
 // ---------------------------------------------------------------------------
 
-test('every prior build is migrated to native skill by install and startup refresh, idempotently, retiring old toml', async () => {
+test('every spelling of a published 1.9.2 skill is upgraded by install and startup refresh, idempotently', async () => {
   const template = renderAgentFile(await readAgentTemplate(), VERSION);
-  for (const [fixtureLabel, fixture] of [['1.5.1', FIXTURE_1_5_1], ['1.5.2', FIXTURE_1_5_2]]) {
-    for (const [label, form] of spellingVariants(readFileSync(fixture, 'utf8'))) {
-      for (const action of ['install', 'refresh']) {
-        const { home, configPath, config, skillPath, agentPath } = homeWithConfig();
-        writeFileSync(agentPath, form, 'utf8');
-        const first = await ACTIONS[action](home);
-        assert.equal(first.changed.includes('agent'), true, `${fixtureLabel} ${label} ${action}: the skill is migrated`);
-        assert.equal(first.changed.includes('legacyAgent'), true, `${fixtureLabel} ${label} ${action}: the legacy subagent is removed`);
-        assert.equal(first.changed.includes('mcp'), action === 'install', `${fixtureLabel} ${label} ${action}: only install writes the MCP entry`);
-        assert.equal(readFileSync(skillPath, 'utf8'), template, `${fixtureLabel} ${label} ${action}: the skill template is written`);
-        assert.equal(measure(readFileSync(skillPath, 'utf8')).crlf, 0, `${fixtureLabel} ${label} ${action}: written as LF`);
-        assert.equal(existsSync(agentPath), false, `${fixtureLabel} ${label} ${action}: untouched legacy toml is retired`);
+  for (const [label, form] of spellingVariants(published192Skill)) {
+    for (const action of ['install', 'refresh']) {
+      const { home, configPath, config, skillPath } = homeWithConfig();
+      writeFileSync(skillPath, form, 'utf8');
+      const first = await ACTIONS[action](home);
+      assert.equal(first.changed.includes('agent'), true, `1.9.2 ${label} ${action}: the skill is upgraded`);
+      assert.equal(first.changed.includes('mcp'), action === 'install', `1.9.2 ${label} ${action}: only install writes the MCP entry`);
+      assert.equal(readFileSync(skillPath, 'utf8'), template, `1.9.2 ${label} ${action}: the skill template is written`);
+      assert.equal(measure(readFileSync(skillPath, 'utf8')).crlf, 0, `1.9.2 ${label} ${action}: written as LF`);
 
-        // A fresh read of the same filesystem state, then the same action again: nothing left.
-        const reread = await statusOf(home);
-        assert.equal(reread.agent.state, 'installed', `${fixtureLabel} ${label} ${action}: reads back installed`);
-        assert.equal(reread.legacyAgents.state, 'absent');
-        const second = await ACTIONS[action](home);
-        assert.deepEqual(second.changed, [], `${fixtureLabel} ${label} ${action}: a repeat changes nothing`);
-        const third = await ACTIONS[action](home);
-        assert.deepEqual(third.changed, [], `${fixtureLabel} ${label} ${action}: still idempotent`);
-        assert.equal(readFileSync(skillPath, 'utf8'), template);
+      const reread = await statusOf(home);
+      assert.equal(reread.agent.state, 'installed', `1.9.2 ${label} ${action}: reads back installed`);
+      const second = await ACTIONS[action](home);
+      assert.deepEqual(second.changed, [], `1.9.2 ${label} ${action}: a repeat changes nothing`);
+      const third = await ACTIONS[action](home);
+      assert.deepEqual(third.changed, [], `1.9.2 ${label} ${action}: still idempotent`);
+      assert.equal(readFileSync(skillPath, 'utf8'), template);
 
-        if (action === 'refresh') assert.equal(readFileSync(configPath, 'utf8'), config, `${fixtureLabel} ${label}: config.toml untouched`);
-        else assert.ok(readFileSync(configPath, 'utf8').startsWith(config), `${fixtureLabel} ${label}: operator bytes survive`);
-      }
+      if (action === 'refresh') assert.equal(readFileSync(configPath, 'utf8'), config, `1.9.2 ${label}: config.toml untouched`);
+      else assert.ok(readFileSync(configPath, 'utf8').startsWith(config), `1.9.2 ${label}: operator bytes survive`);
     }
   }
 });
@@ -642,25 +545,6 @@ test('an operator edit to SKILL.md survives install, refresh and remove without 
   }
 });
 
-test('an edited prior build is never deleted by install, refresh or remove', async () => {
-  for (const [fixtureLabel, fixture] of [['1.5.1', FIXTURE_1_5_1], ['1.5.2', FIXTURE_1_5_2]]) {
-    for (const [variant, base] of spellingVariants(readFileSync(fixture, 'utf8'))) {
-      for (const [editLabel, edit] of Object.entries(USER_EDITS)) {
-        const edited = edit(base);
-        for (const action of ['install', 'refresh', 'remove']) {
-          const { home } = homeWithConfig();
-          const facts = await runAgainstAgent(home, edited, action);
-          assert.equal(facts.after, edited, `${fixtureLabel} ${editLabel} (${variant}) ${action}: bytes unchanged`);
-          assert.equal(facts.untouched, true, `${fixtureLabel} ${editLabel} (${variant}) ${action}: not replaced or deleted`);
-          if (action !== 'install') {
-            assert.equal(facts.outcome.changed.includes('agent'), false, `${fixtureLabel} ${editLabel} (${variant}) ${action}: nothing written`);
-          }
-        }
-      }
-    }
-  }
-});
-
 test('the delete re-proof stays byte-exact, so a skill file changed after the read survives', async () => {
   const home = temporaryCodexHome();
   const skillPath = skillPathOf(home);
@@ -681,25 +565,24 @@ test('the delete re-proof stays byte-exact, so a skill file changed after the re
 // 6. repair keeps its MCP-only contract, and config.toml is never touched by an upgrade
 // ---------------------------------------------------------------------------
 
-test('repair never touches the skill or legacy agent, whatever the spelling is', async () => {
-  const mixed = withOneBareLf(asCrlf(readFileSync(FIXTURE_1_5_1, 'utf8')));
-  const { home, configPath, config, skillPath, agentPath } = homeWithConfig();
-  writeFileSync(agentPath, mixed, 'utf8');
+test('repair never touches an outdated skill, whatever the spelling is', async () => {
+  const mixed = withOneBareLf(asCrlf(published192Skill), /^<!-- dsh-taskbridge-version: .* -->/mu);
+  const { home, configPath, config, skillPath } = homeWithConfig();
+  writeFileSync(skillPath, mixed, 'utf8');
   const repaired = await runCodexAction('repair', { codexHome: home, env: isolatedEnv(home), version: VERSION });
-  assert.equal(repaired.changed.includes('agent'), false, 'repair does not touch the skill or legacy agent file');
-  assert.equal(readFileSync(agentPath, 'utf8'), mixed, 'the legacy agent is left exactly as it was');
-  assert.equal(existsSync(skillPath), false, 'repair does not create the skill');
-  assert.equal(repaired.status.legacyAgents.state, 'managed-legacy', 'and the status still reports pending migration');
+  assert.equal(repaired.changed.includes('agent'), false, 'repair does not touch the skill file');
+  assert.equal(readFileSync(skillPath, 'utf8'), mixed, 'the outdated skill is left exactly as it was');
+  assert.equal(repaired.status.agent.state, 'outdated', 'and the status still reports outdated');
   assert.ok(readFileSync(configPath, 'utf8').startsWith(config), 'the operator config bytes survive');
   assert.equal(repaired.refused.some((entry) => entry.target === 'agent'), false, 'repair makes no agent claim either way');
 });
 
-test('a recognized mixed build is removable and config.toml stays byte-identical', async () => {
-  const { home, configPath, config, agentPath } = homeWithConfig();
-  writeFileSync(agentPath, withOneBareLf(asCrlf(readFileSync(FIXTURE_1_5_1, 'utf8'))), 'utf8');
+test('a recognized mixed 1.9.2 skill is removable and config.toml stays byte-identical', async () => {
+  const { home, configPath, config, skillPath } = homeWithConfig();
+  writeFileSync(skillPath, withOneBareLf(asCrlf(published192Skill), /^<!-- dsh-taskbridge-version: .* -->/mu), 'utf8');
   const removed = await runCodexAction('remove', { codexHome: home, env: isolatedEnv(home), version: VERSION });
-  assert.deepEqual(removed.changed, ['legacyAgent'], 'the known legacy build is removable');
-  assert.equal(lstatSync(agentPath, { throwIfNoEntry: false }), undefined, 'the legacy agent is gone');
+  assert.deepEqual(removed.changed, ['agent'], 'the known skill build is removable');
+  assert.equal(lstatSync(skillPath, { throwIfNoEntry: false }), undefined, 'the skill file is gone');
   assert.equal(readFileSync(configPath, 'utf8'), config, 'config.toml is byte-identical');
 });
 
@@ -743,27 +626,23 @@ test('the mixed-line-ending fix holds in a package layout that ships no tests di
     return kinds;
   });
 
-  const fixture = readFileSync(FIXTURE_1_5_1, 'utf8');
-  const crlf = asCrlf(fixture);
-  const mixed = withOneBareLf(crlf);
-  assert.equal(measure(mixed).bytes, 40258, 'the real observed mixed sample');
-  assert.deepEqual(measure(mixed), { bytes: 40258, chars: 40140, crlf: 515, bareLf: 1 });
+  const crlf = asCrlf(published192Skill);
+  const mixed = withOneBareLf(crlf, /^<!-- dsh-taskbridge-version: .* -->/mu);
 
-  assert.equal(shipped.isKnownPriorTemplate(fixture), true, '1.5.1 LF is known in the shipped layout');
-  assert.equal(shipped.isKnownPriorTemplate(crlf), true, '1.5.1 CRLF is known in the shipped layout');
+  assert.equal(shipped.isKnownPriorTemplate(published192Skill), true, '1.9.2 LF is known in the shipped layout');
+  assert.equal(shipped.isKnownPriorTemplate(crlf), true, '1.9.2 CRLF is known in the shipped layout');
   assert.equal(shipped.isKnownPriorTemplate(mixed), true, 'the version-mixed form is known in the shipped layout');
-  assert.equal(shipped.isKnownPriorTemplate(alternating(asLf(fixture))), true, 'the alternating form is known in the shipped layout');
-  assert.equal(shipped.isKnownPriorTemplate(crlf.replace('\nname = ', '\n# mine\nname = ')), false);
+  assert.equal(shipped.isKnownPriorTemplate(alternating(asLf(published192Skill))), true, 'the alternating form is known in the shipped layout');
+  assert.equal(shipped.isKnownPriorTemplate(`${crlf}\n<!-- mine -->\n`), false);
 
   const home = temporaryDirectory('layout-codex-home');
-  mkdirSync(join(home, 'agents'), { recursive: true });
-  writeFileSync(join(home, 'agents', 'dsh-taskbridge.toml'), mixed, 'utf8');
+  mkdirSync(join(home, 'skills', 'dsh-taskbridge'), { recursive: true });
+  writeFileSync(join(home, 'skills', 'dsh-taskbridge', 'SKILL.md'), mixed, 'utf8');
   const status = await shipped.readCodexStatus({ codexHome: home, env: isolatedEnv(home) });
-  assert.equal(status.legacyAgents.state, 'managed-legacy', 'the shipped layout reports the mixed legacy install as upgradable');
+  assert.equal(status.agent.state, 'outdated', 'the shipped layout reports the mixed skill install as upgradable');
 
   const refreshed = await shipped.refreshKnownAgentTemplate({ codexHome: home, env: isolatedEnv(home), version: status.packageVersion });
-  assert.deepEqual(refreshed.changed, ['agent', 'legacyAgent'], 'the shipped layout migrates it');
-  assert.equal(existsSync(join(home, 'agents', 'dsh-taskbridge.toml')), false, 'and retires the old toml');
+  assert.deepEqual(refreshed.changed, ['agent'], 'the shipped layout upgrades it');
   const written = readFileSync(join(home, 'skills', 'dsh-taskbridge', 'SKILL.md'), 'utf8');
   assert.equal(measure(written).crlf, 0, 'written LF');
   const after = await shipped.readCodexStatus({ codexHome: home, env: isolatedEnv(home), version: status.packageVersion });
@@ -788,18 +667,18 @@ test('the shipped layout also refuses a file with an extra CR per line', async (
   for (const [release, shape, text] of extraCarriageReturnShapes()) {
     assert.equal(await shipped.isKnownPriorTemplate(text), false, `${release} ${shape}: not known in the shipped layout`);
     const home = temporaryDirectory('layout-cr-home');
-    mkdirSync(join(home, 'agents'), { recursive: true });
-    writeFileSync(join(home, 'agents', 'dsh-taskbridge.toml'), text, 'utf8');
+    mkdirSync(join(home, 'skills', 'dsh-taskbridge'), { recursive: true });
+    writeFileSync(join(home, 'skills', 'dsh-taskbridge', 'SKILL.md'), text, 'utf8');
     const status = await shipped.readCodexStatus({ codexHome: home, env: isolatedEnv(home) });
-    assert.equal(status.legacyAgents.state, 'modified-legacy', `${release} ${shape}: modified-legacy in the shipped layout`);
+    assert.equal(status.agent.state, 'modified', `${release} ${shape}: modified in the shipped layout`);
     const refreshed = await shipped.refreshKnownAgentTemplate({ codexHome: home, env: isolatedEnv(home), version: status.packageVersion });
     assert.deepEqual(refreshed.changed, [], `${release} ${shape}: the shipped layout refuses to upgrade it`);
-    assert.equal(readFileSync(join(home, 'agents', 'dsh-taskbridge.toml'), 'utf8'), text, `${release} ${shape}: bytes kept`);
+    assert.equal(readFileSync(join(home, 'skills', 'dsh-taskbridge', 'SKILL.md'), 'utf8'), text, `${release} ${shape}: bytes kept`);
 
-    const legal = asCrlf(publishedTexts()[release]);
+    const legal = asCrlf(publishedSkillTexts()[release]);
     assert.equal(await shipped.isKnownPriorTemplate(legal), true, `${release}: the published CRLF form is still known`);
     assert.equal(
-      await shipped.isKnownPriorTemplate(withOneBareLf(legal)),
+      await shipped.isKnownPriorTemplate(withOneBareLf(legal, /^<!-- dsh-taskbridge-version: .* -->/mu)),
       true,
       `${release}: the version-line mixture is still known`,
     );
