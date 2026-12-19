@@ -106,8 +106,7 @@ export const ROUTES = Object.freeze({
   // The durable task → Workspace/Session identity map, narrowed to identity fields.
   // The native session-row marker reads it to identify dispatches.
   sessionMap: `${USER_PLANE_PREFIX}/session-map`,
-  // Server-verified 3-level sidebar grouping projection (read-only).
-  sidebarGroups: `${USER_PLANE_PREFIX}/sidebar-groups`,
+  workspaceRoots: `${USER_PLANE_PREFIX}/workspaces/roots`,
   // Preview and explicit confirmation cleanup for verified-empty isolated DSH Workspaces.
   emptyWorkspacesPreview: `${USER_PLANE_PREFIX}/workspaces/empty-preview`,
   emptyWorkspacesCleanup: `${USER_PLANE_PREFIX}/workspaces/cleanup-empty`,
@@ -303,13 +302,8 @@ export function createApi(options = {}) {
     async getSessionMap() {
       return await request('GET', ROUTES.sessionMap);
     },
-    /**
-     * Read the server-verified 3-level sidebar grouping projection.
-     * @returns {Promise<object>} `{ schemaVersion, complete, generatedAt, bindings, tasks, chains }`.
-     */
-    async getSidebarGroups() {
-      return await request('GET', ROUTES.sidebarGroups);
-    },
+    previewWorkspaceRoots: () => request('GET', ROUTES.workspaceRoots),
+    changeWorkspaceRoot: (key, action) => request('POST', ROUTES.workspaceRoots, { key, action, confirm: true }),
     /**
      * Strictly read-only preview of verified-empty isolated DSH Workspaces.
      * @returns {Promise<object>} `{ snapshotAvailable, removable, retained }`.
@@ -3046,6 +3040,8 @@ export function createStore(options = {}) {
   }
 
   const store = {
+    previewWorkspaceRoots: api.previewWorkspaceRoots,
+    changeWorkspaceRoot: api.changeWorkspaceRoot,
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);

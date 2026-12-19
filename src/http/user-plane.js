@@ -50,7 +50,7 @@ import {
   runEmptyWorkspaceCleanup,
   runOrphanCleanup,
 } from '../jobs/record-cleanup.js';
-import { buildSidebarGroups, SidebarGroupsError } from '../jobs/sidebar-groups.js';
+import { previewWorkspaceRoots, changeWorkspaceRoot } from '../jobs/workspace-roots.js';
 import {
   SlotPool,
   deleteIsolatedRepoStore,
@@ -353,24 +353,16 @@ export function userPlaneRoutes(deps) {
         return jsonResponse(200, { ok: true, sessions: projectSessionMap(rows) });
       },
     },
-    // Read-only operator-plane projection for the sidebar's 3-level task grouping
-    // view (`TaskBridge · 派工 → 源仓库 → 任务`). Combines verified workspace creation
-    // credentials, session mappings, and explicit continuation chains server-side
-    // without exposing prompts, diffs, transcripts, or credentials.
     {
-      path: `${USER_PLANE_PREFIX}/sidebar-groups`,
-      methods: ['GET'],
+      path: `${USER_PLANE_PREFIX}/workspaces/roots`,
+      methods: ['GET', 'POST'],
       requestBody: BODY_MODE,
-      fetch: async () => {
-        try {
-          const payload = await buildSidebarGroups(deps);
-          return jsonResponse(200, { ok: true, ...payload });
-        } catch (error) {
-          if (error instanceof SidebarGroupsError) {
-            throw new HttpError(503, error.code, error.message, error.details);
-          }
-          throw error;
-        }
+      fetch: async (request) => {
+        const discover = () => candidateIsolationSlotRoots(deps);
+        const result = request.method === 'GET'
+          ? await previewWorkspaceRoots(deps, discover)
+          : await changeWorkspaceRoot(deps, discover, await readJsonRequest(request));
+        return jsonResponse(200, { ok: true, ...result });
       },
     },
     // Strictly read-only preview of verified-empty isolated DSH Workspaces eligible

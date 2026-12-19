@@ -866,9 +866,9 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
   const THREE_HOST_GROWTH_BYTES = 48_000;
   // 1.9.8 native resume, self-MCP, archive receipts and test5 host safeguards.
   const COMPATIBILITY_GROWTH_BYTES = 120_000;
-  // 2.0 sidebar 3-level task grouping (credentials, /sidebar-groups, pure model + DOM adapter)
+  // Native workspace registration receipts, root preview and revocation
   // and empty-workspace preview/confirm + idle isolated slot cleanup — zero new dependencies.
-  const SIDEBAR_GROUPING_AND_EMPTY_WS_CLEANUP_BYTES = 64_000;
+  const NATIVE_WORKSPACE_AND_CLEANUP_BYTES = 64_000;
   const growth = COMPATIBILITY_GROWTH_BYTES + TASK_RECORDS_GROWTH_BYTES + MONITORING_GROWTH_BYTES
     + AGENT_TEAMS_DEFAULT_GROWTH_BYTES + AGENT_TEAMS_CHOICE_FIDELITY_BYTES
     + CONCURRENT_ISOLATION_GROWTH_BYTES + GROUPED_WORKSPACES_GROWTH_BYTES
@@ -883,7 +883,7 @@ test('the packed size stays bounded and contains no single-file outlier', () => 
     + HOST_VERIFICATION_GROWTH_BYTES + WINDOWS_WORKTREE_VERIFICATION_GROWTH_BYTES
     + ISOLATED_PLACEMENT_M1_GROWTH_BYTES + ISOLATED_PLACEMENT_M2_M3_GROWTH_BYTES
     + ISOLATED_RECOVERY_GROWTH_BYTES + THREE_HOST_GROWTH_BYTES
-    + SIDEBAR_GROUPING_AND_EMPTY_WS_CLEANUP_BYTES;
+    + NATIVE_WORKSPACE_AND_CLEANUP_BYTES;
   assert.ok(total < 3_120_000 + growth, `unpacked size grew unexpectedly: ${total} bytes`);
   const RELEASE_BUDGET_BYTES = 3_080_000;
   const budget = RELEASE_BUDGET_BYTES + growth;

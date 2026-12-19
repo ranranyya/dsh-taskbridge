@@ -123,16 +123,8 @@ import { injectStyles } from './styles.js';
 import {
   locateSession, resolveService, resolveUiWorkspace, resolveWorkspaces, taskSessionId,
 } from './session-nav.js';
+import { WorkspaceRoots } from './workspace-roots.jsx';
 import { registerSessionRowMarker } from './workspaces-browser.jsx';
-import {
-  DSH_VIEW_STORAGE_KEY,
-  SIDEBAR_VIEW_PREF_KEY,
-  formatRelativeTime,
-  mountSidebarGrouping,
-  readDshWorkspaceView,
-  registerSidebarGrouping,
-} from './sidebar-groups-adapter.js';
-import { projectSidebarGroups } from './sidebar-groups-model.js';
 import {
   cleanupCandidates,
   cleanupConfirmText,
@@ -198,8 +190,6 @@ export function apply(ctx) {
   ctx.effect(() => registerBundleConfiguration(ctx, navigation), 'dsh-delegate: bundle configuration');
   // Per-row dispatched badge inside native session rows (used in native view and shared workspaces).
   ctx.effect(() => registerSessionRowMarker(ctx, { store, api }), 'dsh-delegate: dispatched session marker');
-  // Pure display-layer 3-level sidebar grouping for verified isolated workspaces (`TaskBridge · 派工 → 源仓库 → 任务`).
-  ctx.effect(() => registerSidebarGrouping(ctx, { store, api }), 'dsh-delegate: sidebar task grouping');
 }
 
 // ---------------------------------------------------------------------------
@@ -2570,6 +2560,7 @@ function TaskTreeItem({ node, store, snapshot, collapsed, setCollapsed, expanded
 function TaskTreePanel({ store, snapshot, onOpen }) {
   const nav = useContext(SessionNavigation);
   const view = snapshot.tree ?? null;
+  const [foldedProjects, setFoldedProjects] = useState(new Set());
   const [recordView, setRecordView] = useState('recent');
   const [collapsed, setCollapsed] = useState(() => new Set());
   const [expandedRounds, setExpandedRounds] = useState(() => new Set());
@@ -2750,15 +2741,16 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
   }
   return (
     <section className="dshdg-card" aria-labelledby="dshdg-tree-title" data-dshdg-task-tree="">
+      <WorkspaceRoots store={store} />
       <div className="dshdg-row">
-        <h3 id="dshdg-tree-title">任务记录</h3>
+        <h3 id="dshdg-tree-title">任务中心</h3>
         <span className="dshdg-spacer" />
         <div className="dshdg-record-views" role="group" aria-label="显示方式">
           <button type="button" aria-pressed={recordView === 'recent'} onClick={() => changeView('recent')} data-dshdg-record-view="recent">
             最近任务
           </button>
           <button type="button" aria-pressed={recordView === 'tree'} onClick={() => changeView('tree')} data-dshdg-record-view="tree">
-            项目树
+            按仓库
           </button>
         </div>
         {canPreviewEmptyWs ? (
@@ -3050,9 +3042,16 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
         <p className="dshdg-faint" data-dshdg-tree-empty="">{view.roots.length === 0 ? '还没有规划节点或执行记录。' : '没有符合当前条件的任务。'}</p>
       ) : groups.map((group) => (
         <section className="dshdg-tree-project" key={group.projectKey} data-dshdg-project={group.projectKey}>
-          <h4>{group.name} {group.shortPath ? <small>{group.shortPath}</small> : null}</h4>
+          <h4><button type="button" aria-expanded={!foldedProjects.has(group.projectKey)}
+            onClick={() => setFoldedProjects(previous => {
+              const next = new Set(previous);
+              if (!next.delete(group.projectKey)) next.add(group.projectKey);
+              return next;
+            })}>
+            {foldedProjects.has(group.projectKey) ? '▸ ' : '▾ '}{group.name} {group.shortPath ? <small>{group.shortPath}</small> : null}
+          </button></h4>
           <p className="dshdg-hint">{`任务 ${group.count.total} · 需要处理 ${group.count.attention}`}</p>
-          <ul className="dshdg-tree-roots">
+          <ul className="dshdg-tree-roots" hidden={foldedProjects.has(group.projectKey)}>
             {group.roots.map((node) => <TaskTreeItem key={node.nodeId} node={node} store={store} snapshot={snapshot}
               collapsed={collapsed} setCollapsed={setCollapsed} expandedRounds={expandedRounds} setExpandedRounds={setExpandedRounds}
               onOpen={onOpen} onArchive={canArchive ? archive : null}
@@ -3969,16 +3968,3 @@ export {
   loadSessionMap,
   registerSessionRowMarker,
 } from './workspaces-browser.jsx';
-
-/**
- * Pure display-layer 3-level sidebar grouping adapter and projection helpers.
- */
-export {
-  DSH_VIEW_STORAGE_KEY,
-  SIDEBAR_VIEW_PREF_KEY,
-  formatRelativeTime,
-  mountSidebarGrouping,
-  readDshWorkspaceView,
-  registerSidebarGrouping,
-};
-export { projectSidebarGroups };

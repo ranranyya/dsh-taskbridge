@@ -607,7 +607,9 @@ test('a resolved Agent is owned by its Session, so it carries no dispose', async
 test('placement creates exactly one Session per new submission', async () => {
   for (const isolation of ISOLATION_MODES) {
     const deps = controllers();
-    const placement = await placeSession(deps, { path: DIR_A, isolation });
+    const placement = await placeSession(deps, isolation === 'isolated'
+      ? { path: join(DIR_B, 'repo', 'slot-1'), slotId: 'slot-1', isolation }
+      : { path: DIR_A, isolation });
     assert.equal(deps.sessionController.creates.length, 1, `one submission in ${isolation} mode creates one Session`);
     assert.equal(placement.sessionId, 'session-1');
     assert.equal(deps.sessionController.resolves.length, 1, 'and resolves exactly one Agent for it');

@@ -154,7 +154,8 @@ function loadIdentityShared(loadIdentity) {
   const promise = Promise.resolve()
     .then(() => loadIdentity())
     .then((rows) => (Array.isArray(rows) ? rows : []))
-    .catch(() => []);
+    .catch(() => [])
+    .finally(() => sharedSessionMapPromises.delete(loadIdentity));
   sharedSessionMapPromises.set(loadIdentity, promise);
   return promise;
 }

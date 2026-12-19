@@ -301,6 +301,7 @@ export const CSS_TEXT = `
 .dshdg-tree-project h4 { margin: 0; overflow-wrap: anywhere; }
 .dshdg-tree-project h4 small { font-weight: normal; }
 .dshdg-tree-roots, .dshdg-tree-children, .dshdg-tree-rounds { list-style: none; margin: 0; padding: 0; }
+.dshdg-tree-roots[hidden] { display: none; }
 .dshdg-tree-roots { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dshdg-tree-node { min-width: 0; }
 .dshdg-tree-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-width: 0; padding: 3px 0; }

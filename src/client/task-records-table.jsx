@@ -169,7 +169,7 @@ export function TaskRecordsTable({ records, hasPlans, hasRecords, cleanup, clean
   });
   if (records.length === 0) {
     return <p className="dshdg-faint" data-dshdg-records-empty="">
-      {hasRecords ? '没有符合当前条件的任务。' : hasPlans ? '暂无执行记录。未执行的计划可在项目树查看。' : '还没有执行记录。'}
+      {hasRecords ? '没有符合当前条件的任务。' : hasPlans ? '暂无执行记录。未执行的计划可切换到「按仓库」查看。' : '还没有执行记录。'}
     </p>;
   }
   return (

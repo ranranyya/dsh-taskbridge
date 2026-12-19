@@ -45,7 +45,8 @@
 // content, so this map cannot leak anything it did not receive.
 
 import { readFile, rename, rm, writeFile, mkdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { parentReceipt } from './workspace-parent.js';
+import { basename, dirname, join } from 'node:path';
 
 import { LEGACY_ISOLATION_MODES, SESSIONS_FILE } from '../config/defaults.js';
 import { diagnostic } from '../config/redact.js';
@@ -418,6 +419,10 @@ export async function ensureWorkspace(workspaces, path, options = {}) {
       { returned: value === null || typeof value !== 'object' ? typeof value : 'object without workspace.workspaceId' },
     );
   }
+  if (options.isolation === 'isolated' && (!sameSessionPath(workspace.path, path)
+    || await parentReceipt(options.dataDir, workspaceId))) {
+    throw new SessionPlacementError(SESSION_CODES.workspaceRefused, 'DSH did not return the leased slot Workspace', {});
+  }
   const resolvedPath = typeof workspace.path === 'string' && workspace.path !== '' ? workspace.path : path;
   let workspaceTitle = workspace.title ?? null;
   let namingError = null;
@@ -507,13 +512,20 @@ export async function placeSession(deps, request) {
   const execPath = request.path;
   const continueFromTaskId = continuationOf(request?.continueFromTaskId);
 
+  const isolated = (request?.isolation ?? deps.isolation) === 'isolated';
+  const slotId = request?.slotId ?? deps.slotId ?? null;
+  if (isolated && (!/^slot-[1-4]$/u.test(slotId) || basename(execPath) !== slotId)) {
+    throw new SessionPlacementError(SESSION_CODES.workspaceRefused, 'execution directory does not match the leased slot', {});
+  }
   const workspace = await ensureWorkspace(workspaces, execPath, {
+    dataDir: deps.dataDir,
     renameOnCreate: continueFromTaskId === null,
     taskId: request?.taskId ?? deps.taskId ?? '',
     isolation: request?.isolation ?? deps.isolation ?? null,
     sourcePath: request?.sourcePath ?? deps.sourcePath ?? null,
-    slotId: request?.slotId ?? deps.slotId ?? null,
+    slotId,
   });
+  workspace.requireCwd = isolated;
   if (workspace.namingError) deps.logger?.warn?.(`TaskBridge workspace title: ${workspace.namingError}`);
 
   if (continueFromTaskId !== null) {
@@ -827,7 +839,7 @@ async function attachWorkspaceAgent({ sessions, workspace, sessionId, execPath, 
     );
   }
   const headerCwd = agent.session?.header?.cwd ?? null;
-  if (typeof headerCwd === 'string' && headerCwd !== '' && !sameSessionPath(headerCwd, execPath)) {
+  if ((workspace.requireCwd || headerCwd) && !sameSessionPath(headerCwd, execPath)) {
     throw new SessionPlacementError(
       SESSION_CODES.resumePathMismatch,
       'the resolved session runs in another directory, so it was refused',
