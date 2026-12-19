@@ -252,7 +252,6 @@ export async function createRealEngineHarness(options = {}) {
     dataDir,
     providerRegistry: engineProviderRegistry(),
     delegationEnabled: options.delegationEnabled ?? true,
-    autoArchiveAcceptedSessions: false,
     ...(options.executionControl === true
       ? { executionControl: new ExecutionControl(dataDir) }
       : (options.executionControl ? { executionControl: options.executionControl } : {})),

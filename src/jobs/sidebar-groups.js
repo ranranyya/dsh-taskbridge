@@ -12,13 +12,17 @@
 //   * Never fabricates `updatedAt` with `Date.now()` for historical rows lacking one.
 //   * Never exposes prompts, diffs, patches, transcripts, errors, or credentials.
 
+import { dirname } from 'node:path';
 import { groupContinuationChains } from './task-tree.js';
-import { isPathDigest } from './continuation-identity.js';
+import { isPathDigest, pathDigest } from './continuation-identity.js';
 import {
   deriveRepoName,
   extractSlotIdFromPath,
+  isManagedWorkspaceTitle,
   normalizeWorkspaceCredential,
 } from '../runtime/session-placement.js';
+import { readHostWorkspaceSnapshot } from '../runtime/workspace-snapshot.js';
+import { managedStoreMetadata } from '../workspace/placement/carry-and-env.js';
 
 export const SIDEBAR_GROUPS_SCHEMA_VERSION = 1;
 
@@ -183,6 +187,89 @@ export async function buildSidebarGroups(deps) {
       ...normalized,
       updatedAt: mergedTime,
     });
+  }
+
+  // Strictly verified fallback for pre-existing isolated slot Workspaces created before
+  // explicit `workspaceCredentials` were introduced: ONLY derive a read-only binding when
+  // ALL of the following hold:
+  //   1. `workspaceId` is recorded in `ownedWorkspaceIds`;
+  //   2. every recorded task in `sessions` for that workspace is `isolated` with one
+  //      consistent `sourcePathDigest` and `executionPath`;
+  //   3. the execution directory passes disk-level `managedStoreMetadata` verification
+  //      (real `store.git`, `source-digest.txt`, `slots.json`, matching `sourcePathDigest`
+  //      and `slotId` path);
+  //   4. the live host Workspace snapshot confirms the same `path` and a managed isolated title.
+  const ownedIds = typeof store.listOwnedWorkspaceIds === 'function'
+    ? await store.listOwnedWorkspaceIds().catch(() => [])
+    : [];
+  const uncredentialedOwned = ownedIds.filter((wid) => typeof wid === 'string' && wid !== '' && !seenWorkspaces.has(wid));
+  if (uncredentialedOwned.length > 0) {
+    const snapshot = await readHostWorkspaceSnapshot(deps).catch(() => null);
+    if (snapshot !== null && Array.isArray(snapshot.items) && snapshot.items.length > 0) {
+      const liveById = new Map(snapshot.items.map((item) => [item.workspaceId, item]));
+      const tasksByWorkspace = new Map();
+      for (const task of tasks) {
+        if (!tasksByWorkspace.has(task.workspaceId)) tasksByWorkspace.set(task.workspaceId, []);
+        tasksByWorkspace.get(task.workspaceId).push(task);
+      }
+      for (const workspaceId of uncredentialedOwned) {
+        const liveWs = liveById.get(workspaceId);
+        if (!liveWs || typeof liveWs.title !== 'string' || !isManagedWorkspaceTitle(liveWs.title)) continue;
+        if (typeof liveWs.path !== 'string' || liveWs.path.trim() === '') continue;
+        const wsTasks = tasksByWorkspace.get(workspaceId);
+        if (!Array.isArray(wsTasks) || wsTasks.length === 0) continue;
+        const first = wsTasks[0];
+        if (
+          first.isolation !== 'isolated'
+          || !isPathDigest(first.sourcePathDigest)
+          || typeof first.executionPath !== 'string'
+          || first.executionPath === ''
+        ) {
+          continue;
+        }
+        const execDigest = pathDigest(first.executionPath);
+        if (pathDigest(liveWs.path) !== execDigest) continue;
+        const consistent = wsTasks.every((t) => (
+          t.isolation === 'isolated'
+          && t.sourcePathDigest === first.sourcePathDigest
+          && typeof t.executionPath === 'string'
+          && pathDigest(t.executionPath) === execDigest
+        ));
+        if (!consistent) continue;
+        const slotId = extractSlotIdFromPath(first.executionPath);
+        if (slotId === null) continue;
+        const meta = await managedStoreMetadata(dirname(first.executionPath)).catch(() => null);
+        const slotEntry = meta?.slots?.[slotId] ?? null;
+        if (
+          meta === null
+          || meta.sourcePathDigest !== first.sourcePathDigest
+          || typeof slotEntry?.slotPath !== 'string'
+          || pathDigest(slotEntry.slotPath) !== execDigest
+        ) {
+          continue;
+        }
+        const repoName = deriveRepoName(meta.sourcePath);
+        if (typeof repoName !== 'string' || repoName === '') continue;
+        const derived = normalizeBinding({
+          version: 1,
+          workspaceId,
+          sourcePath: meta.sourcePath,
+          sourcePathDigest: meta.sourcePathDigest,
+          repoName,
+          executionPath: first.executionPath,
+          executionPathDigest: execDigest,
+          slotId,
+          expectedTitle: liveWs.title.trim(),
+          isolation: 'isolated',
+          created: true,
+          createdAt: first.updatedAt,
+        });
+        if (derived !== null) {
+          seenWorkspaces.add(workspaceId);
+          bindings.push(derived);
+        }
+      }
+    }
   }
 
   const rawChains = groupContinuationChains([...mergedById.values()]);

@@ -1032,7 +1032,7 @@ export async function driveAgent(deps, request) {
     await Promise.race([handle.agent.whenIdle(), aborted]);
 
     const deliveryInstruction = 'Call submit_delivery_report with { summary, problems, needsHostDecision }. '
-      + 'Keep summary <= 350 chars covering the full task outcome, including actual checks/counts; '
+      + 'Keep summary <= 600 chars covering the full task outcome, including actual checks/counts; '
       + 'include unresolved problems and host decisions (pass [] for empty arrays).';
     const ensureDeliveryReport = async () => {
       if (!deliveryToolMounted || (state.deliveryReport !== null && !state.deliveryReportStale)
@@ -1667,6 +1667,7 @@ export async function driveAgent(deps, request) {
         workspacePath: placement.workspacePath ?? null,
         workspaceTitle: placement.workspaceTitle ?? null,
         ...(typeof placement.workspaceCreated === 'boolean' ? { workspaceCreated: placement.workspaceCreated } : {}),
+        ...(typeof placement.sessionCreated === 'boolean' ? { sessionCreated: placement.sessionCreated } : {}),
         sessionId: target.sessionId ?? placement.sessionId ?? null,
       },
       cancelCause: target.abortCause,

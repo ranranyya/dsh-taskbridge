@@ -18,7 +18,7 @@ import { createMcpServer } from '../src/mcp/server.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-test('validateDeliveryReportArgs enforces concise Option-A schema (350-char summary), redacts secrets, and keeps legacy history compatible', () => {
+test('validateDeliveryReportArgs enforces concise Option-A schema (600-char summary), redacts secrets, and keeps legacy history compatible', () => {
   const valid = validateDeliveryReportArgs({
     summary: 'Implemented patmatch and new_document; pytest tests/test_util -q passed 134/134.',
     problems: ['C/C++ domain ASTDeclaration._stringify missing; blocks test_html_download'],
@@ -34,14 +34,14 @@ test('validateDeliveryReportArgs enforces concise Option-A schema (350-char summ
   assert.match(toolDef.description, /pass\/fail counts FIRST/u);
   assert.match(toolDef.parameters.properties.summary.description, /start with actual check command\(s\) and pass\/fail counts/u);
 
-  // 350-char summary cap
+  // 600-char summary cap
   const overlong = validateDeliveryReportArgs({
-    summary: '中'.repeat(420),
+    summary: '中'.repeat(680),
     problems: [],
     needsHostDecision: [],
   });
   assert.equal(overlong.summary.length, MAX_HANDOFF_SUMMARY_CHARS);
-  assert.equal(MAX_HANDOFF_SUMMARY_CHARS, 350);
+  assert.equal(MAX_HANDOFF_SUMMARY_CHARS, 600);
   assert.ok(overlong.summary.endsWith('…'));
 
   // Secret redaction & placeholder filtering

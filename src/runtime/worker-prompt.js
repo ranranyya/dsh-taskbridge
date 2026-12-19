@@ -117,7 +117,7 @@ export function buildWorkerPrompt(input) {
   lines.push('## Completion');
   lines.push('- Self-review your diff, new files, and test results before delivery for missed requirements, out-of-scope edits, or check gaps; fix in-scope issues and rerun checks. On a follow-up continuation, confirm your fixes did not break previously passing interfaces or tests. Keep verification-only tasks read-only.');
   lines.push('- Before ending, call `submit_delivery_report({ summary, problems, needsHostDecision })` '
-    + '(else `## Summary`, `## Problems`, `## Needs Host Decision`): `summary` <= 350 chars starting with actual check commands and pass/fail counts then completed work; `[]` for empty arrays. Do not claim checks you did not run.');
+    + '(else `## Summary`, `## Problems`, `## Needs Host Decision`): `summary` <= 600 chars starting with actual check commands and pass/fail counts then completed work; `[]` for empty arrays. Do not claim checks you did not run.');
   lines.push('You cannot approve your own work; the host decides acceptance.');
   if (!isContinuation && input.baseline !== undefined && input.baseline !== null) {
     lines.push('');

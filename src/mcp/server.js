@@ -3800,7 +3800,7 @@ function compactResultTask(task, omitPatch = false) {
       };
     };
     const limits = { textLimit: 480, errorLimit: 300, commandLimit: 120, cwdLimit: 80, diagnosticLimit: 160,
-      excerptLimit: 140, includeText: true, summaryLimit: 350, handoffItemLimit: 180, handoffLegacyMax: 3,
+      excerptLimit: 140, includeText: true, summaryLimit: 600, handoffItemLimit: 180, handoffLegacyMax: 3,
       diffFilesLimit: 8, permissionDetails: true, includeMetadata: true };
     let fallback = buildFallback(limits);
     // Remove duplicated/optional detail before shortening any core evidence. Recheck the actual

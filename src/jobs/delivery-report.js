@@ -15,7 +15,7 @@ const MAX_FAILED_CASE_CHARS = 140;
 const MAX_EXCERPT_CHARS = 500;
 
 /** Maximum character length for the dedicated host-facing delivery summary. */
-export const MAX_HANDOFF_SUMMARY_CHARS = 350;
+export const MAX_HANDOFF_SUMMARY_CHARS = 600;
 
 const MAX_HANDOFF_ITEMS = Object.freeze({
   problems: 4,
@@ -282,7 +282,7 @@ export function parseWorkerHandoff(rawText) {
 /**
  * Strictly validate and normalize arguments submitted to `submit_delivery_report`.
  * Enforces `{ summary, problems, needsHostDecision }` where `summary` is a concise
- * host-facing paragraph (<= 350 chars) and `problems`/`needsHostDecision` are bounded string arrays.
+ * host-facing paragraph (<= 600 chars) and `problems`/`needsHostDecision` are bounded string arrays.
  * @param {unknown} args - raw tool arguments.
  * @returns {{ summary: string, problems: string[], needsHostDecision: string[], source: 'tool' }}
  */
@@ -296,7 +296,7 @@ export function validateDeliveryReportArgs(args) {
     }
   }
   if (!Object.hasOwn(args, 'summary')) {
-    throw new Error('submit_delivery_report requires "summary" (non-empty string, <= 350 chars)');
+    throw new Error('submit_delivery_report requires "summary" (non-empty string, <= 600 chars)');
   }
   if (typeof args.summary !== 'string') {
     throw new Error('submit_delivery_report field "summary" must be a string');
@@ -342,7 +342,7 @@ export function buildDeliveryReportTool({ onReport }) {
   return {
     name: DELIVERY_REPORT_TOOL_NAME,
     description: 'Submit the mandatory brief host-facing delivery summary before ending your turn. '
-      + 'Write one concise paragraph in "summary" (<= 350 chars) directly for the host coordinator: put the key verification command(s) '
+      + 'Write one concise paragraph in "summary" (<= 600 chars) directly for the host coordinator: put the key verification command(s) '
       + 'and pass/fail counts FIRST, then briefly state what you completed; list any unresolved difficulties/blockers in "problems" '
       + 'and items needing host decision/guidance in "needsHostDecision" (pass [] for any empty array).',
     parameters: {
@@ -352,7 +352,7 @@ export function buildDeliveryReportTool({ onReport }) {
       properties: {
         summary: {
           type: 'string',
-          description: 'Concise host-facing paragraph (<= 350 chars): start with actual check command(s) and pass/fail counts (so truncation never clips test numbers), then briefly state what was completed. Do not copy full file tables (git diff is sent separately).',
+          description: 'Concise host-facing paragraph (<= 600 chars): start with actual check command(s) and pass/fail counts (so truncation never clips test numbers), then briefly state what was completed. Do not copy full file tables (git diff is sent separately).',
         },
         problems: {
           type: 'array',

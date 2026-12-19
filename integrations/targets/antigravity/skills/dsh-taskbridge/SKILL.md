@@ -45,7 +45,7 @@ DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽�
 ## 4. 标准派工状态机
 1. **检查与预检**（新任务链首轮执行；同链 `continueFromTaskId` 沿用已验证事实）：
    - 调用 `delegate_status` 确认总开关已开启；开关关闭或前置能力缺失时说明原因并暂停，勿自行开启。
-   - 调用 `delegate_preflight({ workspacePath })`（常规单仓新任务也可在 `delegate_submit` 直接传 `autoPreflight: true` 合并预检与提交）：
+   - 调用 `delegate_preflight({ workspacePath })`（常规单仓新任务也可省略独立预检，直接在 `delegate_submit` 传 `autoPreflight: true` 合并预检与提交；**已先调 `delegate_preflight` 时提交省略 `autoPreflight`**）：
      - `isolation: "isolated"`（2.0 默认隔离模式）：干净仓和脏仓均返回 `ok: true` 且 `autoPreflight: true` 直接放行（勿为隔离模式脏仓提前读 `rules-reference.md`）；Worker 在隔离槽位执行，签收时三方合并写回源仓工作树（不触碰源仓索引）。
      - `isolation: "shared"`：`PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`）；仅在预检确认 `isolation: "shared"` 且脏仓（`PREFLIGHT_DIRTY_REPOSITORY`）或返回 `facts.gitFile` 时再读 [rules-reference.md](./rules-reference.md)。
      - `block`（`PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS` 等）：停止并向用户报告原因码，严禁本地接管编码。

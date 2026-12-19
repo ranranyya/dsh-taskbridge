@@ -281,7 +281,10 @@ export function projectSidebarGroups(state) {
 
       const status = statusesMap.get(sid) ?? null;
       const times = [];
-      if (Number.isFinite(summary.updatedAt)) times.push(summary.updatedAt);
+      const raw = typeof summary.updatedAt === 'number'
+        ? summary.updatedAt
+        : (typeof summary.updatedAt === 'string' ? Date.parse(summary.updatedAt) : NaN);
+      if (Number.isFinite(raw)) times.push(raw);
       for (const link of links) {
         if (Number.isFinite(link.updatedAt)) times.push(link.updatedAt);
       }

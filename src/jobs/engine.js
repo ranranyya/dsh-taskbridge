@@ -64,7 +64,12 @@ import { inspectWorkspaceNativeActivity } from '../runtime/native-resume-guard.j
 // handles routine tool risk without host wakeups.
 const PERMISSION_CHANNEL_RETIRED = 'PERMISSION_CHANNEL_RETIRED';
 import { QuestionBridge, QuestionError, QUESTION_CODES } from '../runtime/questions.js';
-import { rememberSession, SESSION_CODES } from '../runtime/session-placement.js';
+import {
+  extractSlotIdFromPath,
+  isManagedWorkspaceTitle,
+  rememberSession,
+  SESSION_CODES,
+} from '../runtime/session-placement.js';
 import {
   continuationIdentityOf,
   isPathDigest,
@@ -86,7 +91,6 @@ import { managedStoreMetadata, collectExpiredCandidates } from '../workspace/pla
 import { fallbackSlotRoot } from '../workspace/placement/store.js';
 import { withWorkerProcessOwnership } from '../workspace/placement/slots.js';
 import { ensureStore, locateRepoDir } from '../workspace/placement/store.js';
-import { tryArchiveHostSession } from './record-cleanup.js';
 import {
   REVIEW_NOTE_MAX_CHARS,
   normalizeReviewNote,
@@ -298,13 +302,16 @@ export const REVIEW_PERSISTENCE_STATES = Object.freeze({
 });
 
 /**
- * How long ONE review request waits for its durable write.
+ * How long ONE review request waits for its durable write (and, in isolated mode,
+ * candidate promotion + three-way merge back to the source checkout).
  *
  * A bound on the REQUEST, never on the write: exceeding it answers "still saving" and
- * leaves the write running, so a slow disk costs a deferred answer instead of a fabricated
- * failure — and the late outcome is what the engine publishes afterwards.
+ * leaves the write running, so a slow disk or large merge costs a deferred answer instead of a
+ * fabricated failure — and the late outcome is what the engine publishes afterwards.
+ * Kept 5s below the MCP client's 30s `DEFAULT_REQUEST_TIMEOUT_MS` so slow reviews still
+ * surface a structured `reviewPersistence.state === 'timed-out'` rather than an HTTP timeout.
  */
-const REVIEW_WRITE_TIMEOUT_MS = HISTORY_WRITE_TIMEOUT_MS;
+const REVIEW_WRITE_TIMEOUT_MS = 25_000;
 
 /** Returned by `raceOutcome` when its bound expired first. */
 const REVIEW_OUTCOME_TIMEOUT = Symbol('review-write-timeout');
@@ -4014,66 +4021,7 @@ export class JobEngine {
       return false;
     }
     this.settleReviewWrite(task, entry, true, null);
-    if (entry.decision === HOST_REVIEW_STATES.accepted) {
-      await this.archiveAcceptedSession(task);
-    }
     return true;
-  }
-
-  /**
-   * Best-effort auto-archive of the DSH session after a task is durably accepted.
-   * Never throws and never delays review confirmation beyond a tight bound.
-   * @param {object} taskOrRecord - live task or historical task row.
-   * @returns {Promise<boolean>} true when a host archive call succeeded.
-   */
-  async archiveAcceptedSession(taskOrRecord) {
-    if (this.deps?.autoArchiveAcceptedSessions === false) return false;
-    const firstId = (...values) => {
-      for (const value of values) {
-        if (typeof value === 'string' && value.trim() !== '') return value.trim();
-      }
-      return null;
-    };
-    let sessionId = firstId(
-      taskOrRecord?.execution?.sessionId,
-      taskOrRecord?.execution?.conversation?.sessionId,
-      taskOrRecord?.conversation?.sessionId,
-      taskOrRecord?.sessionId,
-    );
-    if (sessionId === null && typeof taskOrRecord?.taskId === 'string' && typeof this.deps?.sessionStore?.get === 'function') {
-      try {
-        const stored = await this.deps.sessionStore.get(taskOrRecord.taskId);
-        sessionId = firstId(stored?.sessionId);
-      } catch {
-        sessionId = null;
-      }
-    }
-    if (sessionId === null) return false;
-    const ownTaskId = typeof taskOrRecord?.taskId === 'string' ? taskOrRecord.taskId : null;
-    for (const live of this.tasks.values()) {
-      if (live.taskId === ownTaskId || TERMINAL.has(live.state)) continue;
-      const liveSessionId = firstId(
-        live.execution?.sessionId,
-        live.execution?.conversation?.sessionId,
-        live.conversation?.sessionId,
-      );
-      if (liveSessionId === sessionId) return false;
-    }
-    let timer = null;
-    try {
-      const archived = await Promise.race([
-        tryArchiveHostSession(this.deps, sessionId),
-        new Promise((resolveTimeout) => {
-          timer = setTimeout(() => resolveTimeout(false), 2_000);
-          timer.unref?.();
-        }),
-      ]);
-      return archived === true;
-    } catch {
-      return false;
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
   }
 
   /**
@@ -4664,13 +4612,15 @@ export class JobEngine {
           : null,
         signal: task.controller.signal,
         confirmNativeStop: task.runId !== null,
-        ...(task.requestKey ? { onBeforePrompt: async (placement) => {
+        onBeforePrompt: async (placement) => {
           await this.rememberConversation(task, placement);
-          if (task.conversationSaved === false) {
-            throw new JobError('JOB_SUBMISSION_IDENTITY_UNCONFIRMED', 'the native session identity could not be persisted');
+          if (task.requestKey) {
+            if (task.conversationSaved === false) {
+              throw new JobError('JOB_SUBMISSION_IDENTITY_UNCONFIRMED', 'the native session identity could not be persisted');
+            }
+            if (task.runId !== null) await this.assertRunActive(task.connectionId, task.runId);
           }
-          if (task.runId !== null) await this.assertRunActive(task.connectionId, task.runId);
-        } } : {}),
+        },
         // What this run does with its DSH conversation, frozen on the task at
         // creation: omitted means a new conversation, present means continue exactly
         // that task's thread. There is no directory-level mode to consult, so a
@@ -7168,9 +7118,6 @@ export class JobEngine {
       entry.confirmedAt = this.clock();
       entry.error = null;
     }
-    if (entry.decision === HOST_REVIEW_STATES.accepted) {
-      await this.archiveAcceptedSession(record);
-    }
     return true;
   }
 
@@ -7247,21 +7194,53 @@ export class JobEngine {
   async rememberConversation(task, placement = task.execution?.conversation ?? null) {
     const store = this.deps?.sessionStore ?? null;
     if (store === null || store === undefined || placement === null) return;
-    const identity = continuationIdentityOf(task, placement, task.effective?.worker?.isolation ?? null);
+    const isolation = task.effective?.worker?.isolation ?? null;
+    const identity = continuationIdentityOf(task, placement, isolation);
     task.continuationIdentityWritten = identity;
+    const trimmedTitle = typeof placement.workspaceTitle === 'string' && placement.workspaceTitle.trim() !== ''
+      ? placement.workspaceTitle.trim()
+      : null;
+    // When reusing a pre-existing isolated slot Workspace (e.g. created before explicit
+    // workspaceCredentials were introduced), verify on disk that the execution directory is
+    // genuinely a TaskBridge-managed isolated slot for this exact source repo and still has
+    // a managed isolated title before issuing a binding credential.
+    let verifiedManagedIsolatedWorkspace = false;
+    if (
+      placement.workspaceCreated !== true
+      && isolation === 'isolated'
+      && trimmedTitle !== null
+      && isManagedWorkspaceTitle(trimmedTitle)
+      && typeof task.executionPath === 'string'
+      && task.executionPath.trim() !== ''
+      && identity !== null
+      && isPathDigest(identity.sourcePathDigest)
+    ) {
+      const slotId = extractSlotIdFromPath(task.executionPath);
+      if (slotId !== null) {
+        const meta = await managedStoreMetadata(dirname(task.executionPath)).catch(() => null);
+        const slotEntry = meta?.slots?.[slotId] ?? null;
+        if (
+          meta !== null
+          && meta.sourcePathDigest === identity.sourcePathDigest
+          && typeof slotEntry?.slotPath === 'string'
+          && pathDigest(slotEntry.slotPath) === pathDigest(task.executionPath)
+        ) {
+          verifiedManagedIsolatedWorkspace = true;
+        }
+      }
+    }
     try {
       const saved = await rememberSession(store, {
         workspaceId: placement.workspaceId,
         workspaceCreated: placement.workspaceCreated === true,
-        ...(typeof placement.workspaceTitle === 'string' && placement.workspaceTitle.trim() !== ''
-          ? { workspaceTitle: placement.workspaceTitle.trim() }
-          : {}),
+        ...(verifiedManagedIsolatedWorkspace ? { verifiedManagedIsolatedWorkspace: true } : {}),
+        ...(trimmedTitle !== null ? { workspaceTitle: trimmedTitle } : {}),
         sessionId: placement.sessionId,
       }, {
         taskId: task.taskId,
         sourcePath: task.sourcePath,
         executionPath: task.executionPath,
-        isolation: task.effective?.worker?.isolation ?? null,
+        isolation,
         slotId: task.placement?.slotId ?? null,
         agentTeams: task.agentTeams ?? null,
       });

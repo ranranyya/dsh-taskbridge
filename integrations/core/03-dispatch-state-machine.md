@@ -175,7 +175,7 @@ diagnosis).
 ## 4. 标准派工状态机
 1. **检查与预检**（新任务链首轮执行；同链 `continueFromTaskId` 沿用已验证事实）：
    - 调用 `delegate_status` 确认总开关已开启；开关关闭或前置能力缺失时说明原因并暂停，勿自行开启。
-   - 调用 `delegate_preflight({ workspacePath })`（常规单仓新任务也可在 `delegate_submit` 直接传 `autoPreflight: true` 合并预检与提交）：
+   - 调用 `delegate_preflight({ workspacePath })`（常规单仓新任务也可省略独立预检，直接在 `delegate_submit` 传 `autoPreflight: true` 合并预检与提交；**已先调 `delegate_preflight` 时提交省略 `autoPreflight`**）：
      - `isolation: "isolated"`（2.0 默认隔离模式）：干净仓和脏仓均返回 `ok: true` 且 `autoPreflight: true` 直接放行（勿为隔离模式脏仓提前读 `rules-reference.md`）；Worker 在隔离槽位执行，签收时三方合并写回源仓工作树（不触碰源仓索引）。
      - `isolation: "shared"`：`PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`）；仅在预检确认 `isolation: "shared"` 且脏仓（`PREFLIGHT_DIRTY_REPOSITORY`）或返回 `facts.gitFile` 时再读 [rules-reference.md](./rules-reference.md)。
      - `block`（`PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS` 等）：停止并向用户报告原因码，严禁本地接管编码。
@@ -210,7 +210,7 @@ diagnosis).
 ## 执行步骤（遵循统一派工状态机）
 1. **核对入参**：确认主智能体提供的授权 `workspacePath`、短标题 `title`、派工方向与边界 `prompt`，以及可选的 `verificationPlan`（仅在主控明确提供时透传）和其他可选派工参数。
 2. **检查与预检（仅新任务链）**：
-   - 未传 `continueFromTaskId` 时，先调用 `delegate_status` 确认开关已开启，再调用 `delegate_preflight({ workspacePath })`（或在 `delegate_submit` 中直接启用 `autoPreflight: true`）。
+   - 未传 `continueFromTaskId` 时，先调用 `delegate_status` 确认开关已开启，再调用 `delegate_preflight({ workspacePath })`（或在 `delegate_submit` 中直接启用 `autoPreflight: true`；已先调 `delegate_preflight` 时提交省略 `autoPreflight`）。
    - 隔离与共享工作区模式均要求 `workspacePath` 是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**。
    - `isolation: "isolated"`（默认隔离模式）下干净仓与脏仓均直接放行；`isolation: "shared"` 模式下 `PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`），而 `PREFLIGHT_DIRTY_REPOSITORY` 脏仓确认仅在 `shared` 模式出现（组合调用返回 `submitted: false`，主智能体检查 `changedPaths`/`sensitivePaths` 并确认安全后省略 `autoPreflight` 再提交）。
    - 若开关关闭、仓库被其他 `block` 原因（如 `PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS`）拦截或风险不明确，立即回报原因码并停止，严禁擅自在本地改代码。

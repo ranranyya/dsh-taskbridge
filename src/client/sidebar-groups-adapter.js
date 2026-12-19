@@ -434,6 +434,10 @@ export function mountSidebarGrouping(area, deps = {}) {
     return area.querySelector('[data-sidebar-list-area]');
   }
 
+  const resolveUiWs = () => (typeof deps.uiWorkspace === 'function' ? deps.uiWorkspace() : deps.uiWorkspace);
+  const resolveWs = () => (typeof deps.workspaces === 'function' ? deps.workspaces() : deps.workspaces);
+  const resolveCtxMenus = () => (typeof deps.contextMenus === 'function' ? deps.contextMenus() : deps.contextMenus);
+
   function performAction(entry, menuPoint) {
     if (disposed) return;
     const fresh = read();
@@ -453,8 +457,9 @@ export function mountSidebarGrouping(area, deps = {}) {
       return;
     }
     if (menuPoint) {
-      if (typeof deps.contextMenus?.open === 'function') {
-        deps.contextMenus.open(
+      const ctxMenus = resolveCtxMenus();
+      if (typeof ctxMenus?.open === 'function') {
+        ctxMenus.open(
           {
             kind: 'session',
             value: { sessionId: verified.id, displayTitle: verified.rawTitle },
@@ -464,7 +469,7 @@ export function mountSidebarGrouping(area, deps = {}) {
       }
       return;
     }
-    locateSession(deps.uiWorkspace, verified.id, deps.workspaces).then((result) => {
+    locateSession(resolveUiWs(), verified.id, resolveWs()).then((result) => {
       if (!result.ok) onStatus(result.message);
     });
   }
@@ -508,12 +513,14 @@ export function mountSidebarGrouping(area, deps = {}) {
       && viewPrefs.archivedFilter === 'default'
       && !hasActiveSidebarSearch(listArea);
 
+    const uiWorkspace = resolveUiWs();
+    const contextMenus = resolveCtxMenus();
     if (
       !state?.ready
       || !viewCompatible
       || !checkReadingFlow()
-      || typeof deps.uiWorkspace?.openSession !== 'function'
-      || typeof deps.contextMenus?.open !== 'function'
+      || typeof uiWorkspace?.openSession !== 'function'
+      || typeof contextMenus?.open !== 'function'
     ) {
       metrics.yields += 1;
       return clearAll();
@@ -944,6 +951,7 @@ export function registerSidebarGrouping(ctx, options = {}) {
   let mountedArea = null;
   let mountedAdapter = null;
   let lastTasksRef = null;
+  let retryTimer = null;
 
   const serviceDisposers = [];
   const accessSubscriptions = new Map();
@@ -953,7 +961,9 @@ export function registerSidebarGrouping(ctx, options = {}) {
     const workspaces = resolveWorkspaces(ctx);
     const uiWorkspace = resolveUiWorkspace(ctx);
     const sessions = hostService(ctx, 'sessions');
-    const sessionStatus = hostService(ctx, 'uiSession.sessionStatus');
+    const sessionStatus = hostService(ctx, 'uiSession.sessionStatus')
+      ?? hostService(ctx, 'uiSession')?.sessionStatus
+      ?? null;
     const contextMenus = hostService(ctx, 'contextMenus');
     const remoteAccess = hostService(ctx, 'remoteAccess');
     return { workspaces, uiWorkspace, sessions, sessionStatus, contextMenus, remoteAccess };
@@ -1015,6 +1025,16 @@ export function registerSidebarGrouping(ctx, options = {}) {
     return inflight;
   }
 
+  function schedulePostWorkspaceRefresh() {
+    if (disposed || retryTimer !== null) return;
+    const setT = win?.setTimeout ?? globalThis.setTimeout;
+    if (typeof setT !== 'function') return;
+    retryTimer = setT(() => {
+      retryTimer = null;
+      if (!disposed) invalidateServerData();
+    }, 450);
+  }
+
   function invalidateServerData() {
     fetchGeneration += 1;
     inflight = null;
@@ -1022,6 +1042,7 @@ export function registerSidebarGrouping(ctx, options = {}) {
   }
 
   function readState() {
+    wireHostSubscriptions();
     const svc = resolveServices();
     const wsSnap = typeof svc.workspaces?.list?.getSnapshot === 'function'
       ? svc.workspaces.list.getSnapshot()
@@ -1055,11 +1076,25 @@ export function registerSidebarGrouping(ctx, options = {}) {
       for (const sid of Array.isArray(w.sessionIds) ? w.sessionIds : []) {
         const raw = sessSnap.byId?.[sid];
         if (!raw) continue;
+        // Mirror DSH 0.3.0-rc.4 `selectSessionDirectory`: `projectionsBySession` / `projectionValues`
+        // take precedence over optional `byId[sid].cwd` (same for projected title).
+        const projValues = sessSnap.projectionsBySession?.[sid]?.values
+          ?? raw.projectionValues
+          ?? null;
+        const resolvedCwd = (typeof projValues?.workingDirectory === 'string' && projValues.workingDirectory !== ''
+          ? projValues.workingDirectory
+          : null)
+          ?? (typeof raw.cwd === 'string' && raw.cwd !== '' ? raw.cwd : null);
+        const resolvedTitle = (typeof raw.title === 'string' && raw.title.trim() !== '' ? raw.title : null)
+          ?? (typeof projValues?.title === 'string' && projValues.title.trim() !== '' ? projValues.title : null)
+          ?? (typeof raw.displayTitle === 'string' && raw.displayTitle.trim() !== '' ? raw.displayTitle : null);
         // Distinguish unmounted vs unauthorized via DSH's `remoteAccess` (`session/events`).
         activeAccessKeys.add(`session\u0000${sid}\u0000session/events`);
         const access = ensureAccessSubscription(svc.remoteAccess, 'session', sid, 'session/events') === true;
         sessionsById.set(sid, {
           ...raw,
+          ...(resolvedCwd !== null ? { cwd: resolvedCwd } : {}),
+          ...(resolvedTitle !== null ? { title: resolvedTitle } : {}),
           access,
         });
       }
@@ -1098,8 +1133,11 @@ export function registerSidebarGrouping(ctx, options = {}) {
     };
     const onWorkspaceListChange = () => {
       if (disposed) return;
-      // New workspaces/sessions may correspond to a newly completed TaskBridge dispatch.
+      // New workspaces/sessions may correspond to a newly started or completed dispatch.
+      // Refresh immediately and schedule one short follow-up fetch so a workspace/session
+      // creation event arriving slightly before `onBeforePrompt` persists still converges.
       invalidateServerData();
+      schedulePostWorkspaceRefresh();
       mountedAdapter?.refresh();
     };
     if (typeof svc.workspaces?.list?.subscribe === 'function') {
@@ -1134,12 +1172,11 @@ export function registerSidebarGrouping(ctx, options = {}) {
       mountedAdapter = null;
     }
     mountedArea = listArea;
-    const svc = resolveServices();
     mountedAdapter = mountSidebarGrouping(listArea, {
       read: readState,
-      uiWorkspace: svc.uiWorkspace,
-      workspaces: svc.workspaces,
-      contextMenus: svc.contextMenus,
+      uiWorkspace: () => resolveServices().uiWorkspace,
+      workspaces: () => resolveServices().workspaces,
+      contextMenus: () => resolveServices().contextMenus,
       storage: win?.localStorage,
     });
     if (serverData === null) void refreshServerData();
@@ -1182,6 +1219,10 @@ export function registerSidebarGrouping(ctx, options = {}) {
     ? new MutationObs(() => {
       const current = doc.querySelector('[data-sidebar-list-area]');
       if (current !== mountedArea) syncMount();
+      else if (!wiredServices?.workspaces || !wiredServices?.sessions) {
+        wireHostSubscriptions();
+        mountedAdapter?.refresh();
+      }
     })
     : null;
   if (rootObserver) {
@@ -1193,6 +1234,11 @@ export function registerSidebarGrouping(ctx, options = {}) {
 
   return () => {
     disposed = true;
+    if (retryTimer !== null) {
+      const clearT = win?.clearTimeout ?? globalThis.clearTimeout;
+      clearT?.(retryTimer);
+      retryTimer = null;
+    }
     rootObserver?.disconnect();
     unsubscribeStore?.();
     unsubscribeReset?.();

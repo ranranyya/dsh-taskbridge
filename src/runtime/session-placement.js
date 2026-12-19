@@ -430,14 +430,16 @@ export async function ensureWorkspace(workspaces, path, options = {}) {
       const taskId = typeof options?.taskId === 'string' ? options.taskId : '';
       const suffix = (taskId || workspaceId).slice(-6);
       try {
+        let targetTitle = preferredTitle;
         let renamed;
         try {
-          renamed = await workspaces.rename({ workspaceId, title: preferredTitle });
+          renamed = await workspaces.rename({ workspaceId, title: targetTitle });
         } catch (error) {
           if (error?.code !== 'workspace/name-conflict') throw error;
-          renamed = await workspaces.rename({ workspaceId, title: `${preferredTitle} · ${suffix}` });
+          targetTitle = `${preferredTitle} · ${suffix}`;
+          renamed = await workspaces.rename({ workspaceId, title: targetTitle });
         }
-        workspaceTitle = renamed?.workspace?.title ?? preferredTitle;
+        workspaceTitle = renamed?.workspace?.title ?? targetTitle;
       } catch (error) {
         namingError = diagnostic(error?.message ?? error, 200);
       }
@@ -1035,15 +1037,22 @@ export class SessionStore {
     if (this.disposed) throw new Error('the session map has been disposed');
     const record = projectSessionRecord(entry, { backfillTimestamp: true });
     // Strict fail-closed ownership: ONLY an explicit boolean `workspaceCreated === true`
-    // proves TaskBridge created this Workspace. Missing or false values never claim it.
+    // (or a caller-verified pre-existing TaskBridge isolated slot workspace with managed
+    // isolated title) proves TaskBridge owns this Workspace. Missing or false values never claim it.
     const explicitlyCreated = entry?.workspaceCreated === true && record.workspaceId !== '';
+    const verifiedReusedIsolated = entry?.verifiedManagedIsolatedWorkspace === true
+      && record.workspaceId !== ''
+      && record.isolation === 'isolated'
+      && isManagedWorkspaceTitle(entry?.workspaceTitle)
+      && extractSlotIdFromPath(record.executionPath) !== null;
+    const shouldIssueCredential = explicitlyCreated || verifiedReusedIsolated;
     const run = this.enqueue(async () => {
       const base = await this.ensureLoaded();
       const next = base.filter((item) => item.taskId !== record.taskId);
       next.push(record);
       const nextOwned = new Set(this.ownedWorkspaceIds ?? []);
       const nextCredentials = new Map(this.workspaceCredentials ?? []);
-      if (explicitlyCreated) {
+      if (shouldIssueCredential) {
         nextOwned.add(record.workspaceId);
         const existing = nextCredentials.get(record.workspaceId) ?? null;
         const candidate = buildWorkspaceCredential(record, entry, existing);
@@ -1479,6 +1488,9 @@ async function rememberIdentity(store, placement, target, identity) {
     executionPathDigest: identity.executionPathDigest ?? pathDigest(executionPath),
     workspaceId: typeof placement.workspaceId === 'string' ? placement.workspaceId : '',
     workspaceCreated: placement.workspaceCreated === true,
+    ...(placement.verifiedManagedIsolatedWorkspace === true
+      ? { verifiedManagedIsolatedWorkspace: true }
+      : {}),
     workspaceTitle: typeof placement.workspaceTitle === 'string' && placement.workspaceTitle.trim() !== ''
       ? placement.workspaceTitle.trim()
       : null,
