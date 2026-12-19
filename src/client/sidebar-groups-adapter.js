@@ -8,8 +8,10 @@
 //     DSH 0.3.0-rc.4's `HoverCard` `<span>` wrapper around `[data-row-key^="session:"]`).
 //   * Renders accessible supplementary `<button role="treeitem">` rows ONLY for verified
 //     visible tasks whose native workspace is collapsed or truncated by the 5-row watermark.
-//   * Yields immediately on search, flat list, nested workspace-tree, archive filter,
-//     manual ordering, drag-reorder, unknown DOM, missing access proof, or user toggle.
+//   * Yields immediately on search, flat list, archive filter, manual ordering,
+//     drag-reorder, unknown DOM, missing access proof, or user toggle. Supports
+//     both DSH's `workspace` and `workspace-tree` grouped views (preserving native
+//     `未分组` sections and any ordinary nested `[role="group"]` workspaces).
 //   * Provides a one-click restore-to-native toggle persisted in TaskBridge's own key.
 
 import { createApi } from './api.js';
@@ -46,7 +48,8 @@ const SIDEBAR_GROUPS_CSS = `
   line-height: 20px;
   content: attr(data-tb-label);
 }
-[data-tb-item] [data-row-key] {
+[data-tb-item] [data-row-key],
+[data-tb-item][data-row-key] {
   --dsh-workspace-indent: 20px;
 }
 [data-tb-item] {
@@ -389,7 +392,7 @@ export function mountSidebarGrouping(area, deps = {}) {
   const expandedMore = new Set();
   const buttons = new Map();
   const marks = new Map();
-  const metrics = { passes: 0, failures: 0, yields: 0, activePasses: 0 };
+  const metrics = { passes: 0, failures: 0, yields: 0, activePasses: 0, lastYieldReason: null };
 
   let disposed = false;
   let scheduled = false;
@@ -398,6 +401,21 @@ export function mountSidebarGrouping(area, deps = {}) {
   let activeSessionId = null;
   let lastWorkspaceOrder = [];
   let lastSignature = '';
+
+  function readRawViewPref() {
+    try {
+      return typeof storage?.getItem === 'function' ? storage.getItem(DSH_VIEW_STORAGE_KEY) : null;
+    } catch {
+      return null;
+    }
+  }
+  let lastViewRaw = readRawViewPref();
+
+  function yieldWith(reason) {
+    metrics.yields += 1;
+    metrics.lastYieldReason = reason;
+    clearAll();
+  }
 
   function clearGroupingDom() {
     bar.remove();
@@ -489,8 +507,7 @@ export function mountSidebarGrouping(area, deps = {}) {
         const commonAfter = currentOrder.filter((id) => beforeSet.has(id));
         if (JSON.stringify(commonBefore) !== JSON.stringify(commonAfter)) {
           lastWorkspaceOrder = currentOrder;
-          metrics.yields += 1;
-          clearAll();
+          yieldWith('workspace-order-changed');
           setMode('native');
           return;
         }
@@ -500,52 +517,46 @@ export function mountSidebarGrouping(area, deps = {}) {
 
     const listArea = listAreaElement();
     if (!listArea) {
-      metrics.yields += 1;
-      return clearAll();
+      return yieldWith('missing-list-area');
     }
 
     if (dragging) return;
 
+    lastViewRaw = readRawViewPref();
     const viewPrefs = state?.viewPrefs ?? readDshWorkspaceView(storage);
+    const groupByCompatible = viewPrefs.groupBy === 'workspace' || viewPrefs.groupBy === 'workspace-tree';
     const viewCompatible = viewPrefs.valid === true
-      && viewPrefs.groupBy === 'workspace'
+      && groupByCompatible
       && viewPrefs.orderBy === 'updated'
       && viewPrefs.archivedFilter === 'default'
       && !hasActiveSidebarSearch(listArea);
 
     const uiWorkspace = resolveUiWs();
     const contextMenus = resolveCtxMenus();
-    if (
-      !state?.ready
-      || !viewCompatible
-      || !checkReadingFlow()
-      || typeof uiWorkspace?.openSession !== 'function'
-      || typeof contextMenus?.open !== 'function'
-    ) {
-      metrics.yields += 1;
-      return clearAll();
-    }
+    if (!state?.ready) return yieldWith('state-not-ready');
+    if (!viewCompatible) return yieldWith('view-incompatible');
+    if (!checkReadingFlow()) return yieldWith('no-reading-flow');
+    if (typeof uiWorkspace?.openSession !== 'function') return yieldWith('missing-ui-workspace');
+    if (typeof contextMenus?.open !== 'function') return yieldWith('missing-context-menus');
 
     const trees = listArea.querySelectorAll('[role="tree"]');
-    if (trees.length !== 1 || trees[0].querySelector('[role="group"]')) {
-      metrics.yields += 1;
-      return clearAll();
+    if (trees.length !== 1) {
+      return yieldWith('unexpected-tree-count');
     }
     const tree = trees[0];
     if (tree.querySelector('[data-row-key="empty"]')) {
-      metrics.yields += 1;
-      return clearAll();
+      return yieldWith('empty-tree');
     }
 
     const projection = projectSidebarGroups(state);
     if (!projection.active || projection.groups.length === 0) {
-      metrics.yields += 1;
-      return clearAll();
+      return yieldWith(`projection:${projection.reason ?? 'inactive'}`);
     }
 
     // If user chose native mode, keep the native list 100% untouched and show
     // only a quiet one-click button to re-enable grouping.
     if (mode === 'native') {
+      metrics.lastYieldReason = 'user-native-mode';
       clearGroupingDom();
       restoreBtn.textContent = '按仓库分组显示 TaskBridge 派工';
       restoreBtn.setAttribute('aria-pressed', 'false');
@@ -554,20 +565,26 @@ export function mountSidebarGrouping(area, deps = {}) {
     }
 
     // Verify native section DOM structure strictly (fail closed on unknown structure).
+    // DSH 0.3.0-rc.4 renders the native ungrouped bucket (`UNGROUPED_KEY = ""`, 「未分组」)
+    // as a top-level section with `data-row-key="workspace:"`: allow at most one and keep it native.
     const sections = new Map();
+    let seenUngrouped = false;
     for (const section of tree.children) {
       if (section === bar) continue;
       const head = unwrapRowElement(section.firstElementChild);
       const key = head?.dataset?.rowKey;
       const role = head?.getAttribute?.('role') ?? head?.role;
       if (typeof key !== 'string' || !key.startsWith('workspace:') || role !== 'treeitem') {
-        metrics.yields += 1;
-        return clearAll();
+        return yieldWith('unknown-section-head');
       }
       const wid = key.slice('workspace:'.length);
-      if (wid === '' || sections.has(wid)) {
-        metrics.yields += 1;
-        return clearAll();
+      if (wid === '') {
+        if (seenUngrouped) return yieldWith('duplicate-ungrouped-section');
+        seenUngrouped = true;
+        continue;
+      }
+      if (sections.has(wid)) {
+        return yieldWith('duplicate-workspace-section');
       }
       sections.set(wid, section);
     }
@@ -576,6 +593,9 @@ export function mountSidebarGrouping(area, deps = {}) {
     const eligible = [];
     for (const g of projection.groups) {
       if (!g.workspaces.every((wid) => sections.has(wid))) continue;
+      // In `workspace-tree` mode, leave any group whose managed workspace has nested
+      // child workspaces (`[role="group"]`) native without disturbing ordinary nested trees.
+      if (g.workspaces.some((wid) => sections.get(wid)?.querySelector('[role="group"]'))) continue;
       let groupDomValid = true;
       const groupObserved = new Map();
       for (const wid of g.workspaces) {
@@ -586,14 +606,12 @@ export function mountSidebarGrouping(area, deps = {}) {
           const key = inner?.dataset?.rowKey;
           const role = inner?.getAttribute?.('role') ?? inner?.role;
           if (typeof key !== 'string' || !key.startsWith('session:') || role !== 'treeitem') {
-            metrics.yields += 1;
-            return clearAll();
+            return yieldWith('unknown-session-row');
           }
           const sid = key.slice('session:'.length);
           const item = g.items.find((x) => x.id === sid && x.workspaceId === wid);
           if (!item || observed.has(sid) || groupObserved.has(sid)) {
-            metrics.yields += 1;
-            return clearAll();
+            return yieldWith('unmatched-or-duplicate-session-row');
           }
           const labelSpan = findNativeTitleSpan(inner, item.rawTitle);
           groupObserved.set(sid, { child, inner, labelSpan, item });
@@ -606,8 +624,7 @@ export function mountSidebarGrouping(area, deps = {}) {
     }
 
     if (eligible.length === 0) {
-      metrics.yields += 1;
-      return clearAll();
+      return yieldWith('no-eligible-dom-groups');
     }
 
     // Auto-expand the root and repo group when the active session switches into one of them.
@@ -853,6 +870,7 @@ export function mountSidebarGrouping(area, deps = {}) {
     dynamicStyle.textContent = orderRules.join('\n');
     if (bar.parentNode !== tree) tree.prepend(bar);
     lastSignature = sig;
+    metrics.lastYieldReason = null;
     metrics.activePasses += 1;
   }
 
@@ -895,12 +913,30 @@ export function mountSidebarGrouping(area, deps = {}) {
   const onStorage = (event) => {
     if (!event.key || event.key === DSH_VIEW_STORAGE_KEY || event.key === SIDEBAR_VIEW_PREF_KEY) {
       mode = readSidebarGroupingPreference(storage);
+      lastViewRaw = readRawViewPref();
       refresh();
     }
+  };
+  // Same-window `localStorage.setItem` (e.g. DSH's view options menu) does not fire
+  // the browser `storage` event. Re-check the persisted view key after menu clicks/keys.
+  const syncSameWindowViewPrefs = () => {
+    queueMicrotask(() => {
+      if (disposed) return;
+      const nextRaw = readRawViewPref();
+      if (nextRaw !== lastViewRaw) {
+        lastViewRaw = nextRaw;
+        refresh();
+      }
+    });
+  };
+  const onDocKeyDown = (event) => {
+    if (event.key === 'Enter' || event.key === ' ') syncSameWindowViewPrefs();
   };
 
   area.addEventListener('dragstart', onDragStart, true);
   area.addEventListener('input', onInput, true);
+  doc.addEventListener('click', syncSameWindowViewPrefs, false);
+  doc.addEventListener('keydown', onDocKeyDown, false);
   win.addEventListener?.('dragend', onDragEnd, true);
   win.addEventListener?.('drop', onDragEnd, true);
   win.addEventListener?.('storage', onStorage);
@@ -917,6 +953,8 @@ export function mountSidebarGrouping(area, deps = {}) {
       observer?.disconnect();
       area.removeEventListener('dragstart', onDragStart, true);
       area.removeEventListener('input', onInput, true);
+      doc.removeEventListener('click', syncSameWindowViewPrefs, false);
+      doc.removeEventListener('keydown', onDocKeyDown, false);
       win.removeEventListener?.('dragend', onDragEnd, true);
       win.removeEventListener?.('drop', onDragEnd, true);
       win.removeEventListener?.('storage', onStorage);
@@ -955,6 +993,8 @@ export function registerSidebarGrouping(ctx, options = {}) {
 
   const serviceDisposers = [];
   const accessSubscriptions = new Map();
+  const probedSessionIds = new Set();
+  let seenWorkspaceIds = null;
   let wiredServices = null;
 
   function resolveServices() {
@@ -1064,6 +1104,13 @@ export function registerSidebarGrouping(ctx, options = {}) {
     if (!ready) {
       return { ready: false };
     }
+    if (seenWorkspaceIds === null) {
+      seenWorkspaceIds = new Set(
+        (Array.isArray(wsSnap.items) ? wsSnap.items : [])
+          .map((w) => w?.workspaceId)
+          .filter((id) => typeof id === 'string' && id !== ''),
+      );
+    }
 
     const activeAccessKeys = new Set();
     const bindingIds = new Set(
@@ -1128,7 +1175,51 @@ export function registerSidebarGrouping(ctx, options = {}) {
       try { serviceDisposers.pop()?.(); } catch { /* ignore */ }
     }
     wiredServices = svc;
-    const onWorkspaceOrSessionChange = () => {
+    const onSessionListChange = () => {
+      if (disposed) return;
+      // If a non-blank session inside a bound workspace appears before `/sidebar-groups`
+      // has seen it (e.g. prompt persistence lagged past the initial workspace event),
+      // trigger one single-shot refresh per unseen session id without looping on ordinary chats.
+      if (serverData?.complete === true && Array.isArray(serverData.bindings)) {
+        const wsSnap = typeof svc.workspaces?.list?.getSnapshot === 'function'
+          ? svc.workspaces.list.getSnapshot()
+          : null;
+        const sessSnap = typeof svc.sessions?.list?.getSnapshot === 'function'
+          ? svc.sessions.list.getSnapshot()
+          : null;
+        if (wsSnap?.phase === 'ready' && sessSnap?.phase === 'ready') {
+          const boundIds = new Set(serverData.bindings.map((b) => b.workspaceId));
+          const knownTaskSessions = new Set(
+            (Array.isArray(serverData.tasks) ? serverData.tasks : []).map((t) => t.sessionId),
+          );
+          if (seenWorkspaceIds === null) {
+            seenWorkspaceIds = new Set(
+              (Array.isArray(wsSnap.items) ? wsSnap.items : [])
+                .map((w) => w?.workspaceId)
+                .filter((id) => typeof id === 'string' && id !== ''),
+            );
+          }
+          let hasNewUnmapped = false;
+          for (const w of Array.isArray(wsSnap.items) ? wsSnap.items : []) {
+            const wid = w?.workspaceId;
+            if (typeof wid !== 'string' || wid === '') continue;
+            const isBoundOrNew = boundIds.has(wid) || !seenWorkspaceIds.has(wid);
+            if (!isBoundOrNew) continue;
+            for (const sid of Array.isArray(w.sessionIds) ? w.sessionIds : []) {
+              if (knownTaskSessions.has(sid) || probedSessionIds.has(sid)) continue;
+              const raw = sessSnap.byId?.[sid];
+              if (!raw || raw.blank === true || raw.origin === 'subagent' || raw.origin === 'side') continue;
+              probedSessionIds.add(sid);
+              seenWorkspaceIds.add(wid);
+              hasNewUnmapped = true;
+            }
+          }
+          if (hasNewUnmapped) invalidateServerData();
+        }
+      }
+      mountedAdapter?.refresh();
+    };
+    const onStatusChange = () => {
       if (!disposed) mountedAdapter?.refresh();
     };
     const onWorkspaceListChange = () => {
@@ -1144,10 +1235,10 @@ export function registerSidebarGrouping(ctx, options = {}) {
       serviceDisposers.push(svc.workspaces.list.subscribe(onWorkspaceListChange));
     }
     if (typeof svc.sessions?.list?.subscribe === 'function') {
-      serviceDisposers.push(svc.sessions.list.subscribe(onWorkspaceOrSessionChange));
+      serviceDisposers.push(svc.sessions.list.subscribe(onSessionListChange));
     }
     if (typeof svc.sessionStatus?.subscribe === 'function') {
-      serviceDisposers.push(svc.sessionStatus.subscribe(onWorkspaceOrSessionChange));
+      serviceDisposers.push(svc.sessionStatus.subscribe(onStatusChange));
     }
   }
 
@@ -1205,6 +1296,8 @@ export function registerSidebarGrouping(ctx, options = {}) {
     try {
       unsubscribeReset = ctx.on('connection/reset', () => {
         serverData = null;
+        probedSessionIds.clear();
+        seenWorkspaceIds = null;
         clearAccessSubscriptions();
         invalidateServerData();
       });
