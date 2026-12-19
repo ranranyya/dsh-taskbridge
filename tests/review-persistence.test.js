@@ -390,7 +390,7 @@ test('a write that outlives the request reports saving, then lands in memory and
 });
 
 test('the DEFAULT request bound also answers saving when the write is slow', async () => {
-  // The 5 s boundary itself, with no `waitMs`: the request must answer on its own default
+  // The 25 s boundary itself, with no `waitMs`: the request must answer on its own default
   // bound while the write is still held, and must not be reported as failed.
   const h = await harness();
   try {
@@ -404,8 +404,8 @@ test('the DEFAULT request bound also answers saving when the write is slow', asy
     assert.equal(timed.reviewPersistence.state, REVIEW_PERSISTENCE_STATES.timedOut);
     assert.equal(timed.reviewPersistence.pending, true);
     assert.equal(timed.hostAcceptance, null);
-    assert.ok(elapsed >= 4_500, `the default bound must be the real 5 s one, waited ${elapsed} ms`);
-    assert.ok(elapsed < 15_000, `the request must stay bounded, waited ${elapsed} ms`);
+    assert.ok(elapsed >= 24_500, `the default bound must be the real 25 s one, waited ${elapsed} ms`);
+    assert.ok(elapsed < 30_000, `the request must stay bounded below MCP 30s timeout, waited ${elapsed} ms`);
 
     h.gated.state.release(0);
     await h.engine.reviewWriteDone(taskId);

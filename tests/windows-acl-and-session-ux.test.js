@@ -244,52 +244,7 @@ test('ensureWorkspace prefixes newly created Workspaces with TaskBridge · <repo
   assert.equal(existingRenames.length, 0);
 });
 
-test('JobEngine.archiveAcceptedSession archives on accepted and ignores active shared sessions or archive failures', async () => {
-  const archived = [];
-  const engine = new JobEngine({
-    workspaces: {
-      archiveSession: async (sessionId) => {
-        archived.push(sessionId);
-      },
-    },
-  });
-
-  const ok = await engine.archiveAcceptedSession({
-    taskId: 'task-done',
-    execution: { sessionId: 'session-123' },
-  });
-  assert.equal(ok, true);
-  assert.deepEqual(archived, [{ sessionId: 'session-123' }]);
-
-  // Another live non-terminal task sharing the same session prevents premature archival.
-  engine.tasks.set('task-live', {
-    taskId: 'task-live',
-    state: 'running',
-    execution: { sessionId: 'session-busy' },
-  });
-  const skipped = await engine.archiveAcceptedSession({
-    taskId: 'task-old',
-    execution: { sessionId: 'session-busy' },
-  });
-  assert.equal(skipped, false);
-  assert.deepEqual(archived, [{ sessionId: 'session-123' }]);
-
-  // Host archive failure never throws.
-  const failingEngine = new JobEngine({
-    workspaces: {
-      archiveSession: async () => {
-        throw new Error('host busy');
-      },
-    },
-  });
-  const failed = await failingEngine.archiveAcceptedSession({
-    taskId: 'task-err',
-    execution: { sessionId: 'session-err' },
-  });
-  assert.equal(failed, false);
-});
-
-test('JobEngine.writeReview auto-archives only on accepted decision and never on changes-requested', async () => {
+test('JobEngine.writeReview never auto-archives sessions on accepted or changes-requested', async () => {
   const archived = [];
   const saved = [];
   const engine = new JobEngine({
@@ -337,7 +292,7 @@ test('JobEngine.writeReview auto-archives only on accepted decision and never on
     decision: 'accepted',
     note: 'All checks passed',
   });
-  assert.deepEqual(archived, [{ sessionId: 'session-accept' }], 'accepted must auto-archive the session');
+  assert.deepEqual(archived, [], 'accepted must NOT auto-archive the session');
   assert.equal(saved.length, 2);
 });
 
