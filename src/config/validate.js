@@ -10,7 +10,6 @@ import { posix, win32 } from 'node:path';
 
 import {
   DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS,
-  DEFAULT_AUTO_APPROVE_FULL_ACCESS,
   DEFAULT_ISOLATION,
   DEFAULT_ISOLATION_LIMITS,
   DEFAULT_WORKER_SANDBOX_MODE,
@@ -792,7 +791,7 @@ export function validateMonitoringSettings(value) {
 /**
  * Validate TaskBridge's execution settings, using the defaults for omitted keys.
  * @param {unknown} value - candidate `execution` block.
- * @returns {{ agentTeamsDefault: boolean, autoApproveFullAccess: boolean, sandboxMode: string }} normalized block.
+ * @returns {{ agentTeamsDefault: boolean, sandboxMode: string }} normalized block.
  */
 export function validateExecutionSettings(value) {
   const block = value ?? {};
@@ -800,6 +799,10 @@ export function validateExecutionSettings(value) {
     throw new ConfigError('EXECUTION_SETTINGS_INVALID', 'execution settings must be an object', {
       field: 'execution',
     });
+  }
+  // Legacy flags are accepted on read but can no longer grant permissions or be persisted.
+  if (block.autoApproveFullAccess !== undefined) {
+    requireBool(block.autoApproveFullAccess, 'EXECUTION_SETTINGS_INVALID', 'execution.autoApproveFullAccess');
   }
   const supported = ['agentTeamsDefault', 'autoApproveFullAccess', 'sandboxMode', 'nativeReadApproval'];
   for (const key of Object.keys(block)) {
@@ -822,12 +825,6 @@ export function validateExecutionSettings(value) {
       block.agentTeamsDefault === undefined ? DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS : block.agentTeamsDefault,
       'EXECUTION_SETTINGS_INVALID',
       'execution.agentTeamsDefault',
-    ),
-    // Read legacy nativeReadApproval but never persist or act on it.
-    autoApproveFullAccess: requireBool(
-      block.autoApproveFullAccess === undefined ? DEFAULT_AUTO_APPROVE_FULL_ACCESS : block.autoApproveFullAccess,
-      'EXECUTION_SETTINGS_INVALID',
-      'execution.autoApproveFullAccess',
     ),
     sandboxMode,
   };

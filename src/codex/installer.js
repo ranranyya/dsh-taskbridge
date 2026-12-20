@@ -126,33 +126,16 @@ export const CODEX_ACTIONS = Object.freeze(['status', 'install', 'repair', 'remo
  * without shipping fake release hashes in product code.
  */
 export const KNOWN_SKILL_TEMPLATES = [
-  // Published 1.9.0 native Codex skill, in LF and CRLF.
+  // One digest per published LF template.
   { version: '1.9.0', sha256: '203e686fe12ee4827ea9c5bab404997f641a8f45d45daa37efc776b7e9620d71' },
-  { version: '1.9.0', sha256: '9a0eaf95266ad13e175d0223f954f19e0c41573d817cd6099112416156cc395f' },
-  // Published 1.9.1 native Codex skill, in LF and CRLF.
   { version: '1.9.1', sha256: 'a6459641eab745f7494976559f6da6e6b4d3431e41183cf0100ff86092797433' },
-  { version: '1.9.1', sha256: '90e40ae2a09cfcfd66b5f7264f086b79d923214805cf1073dd4eba0f86db7499' },
-  // Published 1.9.2 native Codex skill, in LF and CRLF.
   { version: '1.9.2', sha256: '5ffe75f582a48ea393611811cc74f3f313074ed9390a4681b1fcb6e023a60376' },
-  { version: '1.9.2', sha256: 'd7ce4f758d9db785dd395315ee635ac4931cf23085e3ec92ca22673ffedd0a79' },
-  // Published 1.9.3 native Codex skill, in LF and CRLF.
   { version: '1.9.3', sha256: '2b195109056f36b38b0797e196f71832b9f45ed211ecc5ec48339ed8a60104ac' },
-  { version: '1.9.3', sha256: '57f7ce378a40a9f0b9f32c8f3dc170fe0de788db46e41441e2ce3fbcdee92d00' },
-  // Published 1.9.4 native Codex skill, in LF and CRLF.
   { version: '1.9.4', sha256: '5d98f8f7cd8addf81882057d5ac4bb9607912c811483e5fec30f795469214db0' },
-  { version: '1.9.4', sha256: 'c1e1fcdd414c4dcf64f8c458629ccf46f193f0611267b5f845b1c45e421f8667' },
-  // Published 1.9.5 native Codex skill, in LF and CRLF.
   { version: '1.9.5', sha256: '784fd11f8bf5abd75f259879fa0d0baf08448c9b9acf6a6f6857b6eb11e31c45' },
-  { version: '1.9.5', sha256: '45e6f62dfbeec622ce07bf356a7262673332a6b85835f0e43b376bc9f5e3fdb9' },
-  // Published 1.9.6 native Codex skill, in LF and CRLF.
   { version: '1.9.6', sha256: 'f28e42307c1748dd0c35b4c2a2726092ff7d484ee96543e232161021a7668098' },
-  { version: '1.9.6', sha256: '9b6650c2ff88123b349cd251e779dac30cc876c03f015bf14dc24240304c9474' },
-  // Published 1.9.8 native Codex skill, in LF and CRLF.
-  { version: '1.9.8', sha256: 'bc7fadeadd39c78e19fa72e8f3f7620429d663968ed23767180e98a5404c0f85' },
-  { version: '1.9.8', sha256: 'c092cc9686db1de5c71a96944d60d9459b87f4c07ccfc8da79636d215ef0a7ff' },
-  // Published 1.9.7 native Codex skill, in LF and CRLF.
   { version: '1.9.7', sha256: 'c5974591d31f02bb937467545439d6e7ca1cf818d3ed87ac4f18f2b41243e04b' },
-  { version: '1.9.7', sha256: 'c99db18bb591ee4b3ae3bd85ac351f0a49ad1a910c356b1073038b089e1fa2fa' },
+  { version: '1.9.8', sha256: 'bc7fadeadd39c78e19fa72e8f3f7620429d663968ed23767180e98a5404c0f85' },
 ];
 
 /** The version provenance comment line inside a shipped Markdown Codex skill file. */
@@ -186,42 +169,13 @@ function sameAgentText(contents, template) {
   return normalizeLineEndings(contents) === normalizeLineEndings(template);
 }
 
-/**
- * Is this file one of the exact agent files an earlier release shipped?
- *
- * The only case where install may replace an existing file. The test is content identity: a
- * single changed character changes the digest, and the version line is deliberately *not*
- * used as proof.
- *
- * The one tolerated difference is the CRLF/LF spelling of the SAME text, which is why the
- * file is also matched as its whole text normalized to LF and as that text with every
- * terminator spelled CRLF. Both digests are compared against the SAME enumerated table above —
- * that table is never rebuilt, widened, re-versioned or emptied.
- *
- * That equivalent branch is only reachable when the normalized text still contains NO `\r` at
- * all. A `\r` left over after storing the CRLF/LF fold is a character of the file, not a
- * spelling: a file whose every line was rewritten to `\r\r\n` normalizes to text that already
- * looks CRLF, so without this guard it would match the published CRLF digest and be claimed as
- * ours (then overwritten). Such a file is an operator edit and stays `modified`.
- * Everything else still fails too: an added or removed line, a comment, a trailing space, a tab,
- * a BOM, a changed version line or any other edit hashes to nothing in the table.
- * @param {string} contents - installed file text.
- * @returns {boolean} true when the file is a known published build of this template.
- */
+// Normalize only line separators. A remaining CR, BOM or whitespace edit is user content.
 export function isKnownPriorTemplate(contents) {
   if (typeof contents !== 'string') return false;
-  const known = (text) => {
-    const sha256 = digest(text);
-    return KNOWN_SKILL_TEMPLATES.some((entry) => entry.sha256 === sha256);
-  };
-  if (known(contents)) return true;
   const lf = normalizeLineEndings(contents);
-  // A leftover `\r` means the file has a CR no spelling fold accounts for, so no equivalent
-  // digest may claim it.
   if (lf.includes('\r')) return false;
-  if (lf !== contents && known(lf)) return true;
-  const crlf = lf.replace(/\n/gu, '\r\n');
-  return crlf !== contents && known(crlf);
+  const hash = digest(lf);
+  return KNOWN_SKILL_TEMPLATES.some(entry => entry.sha256 === hash);
 }
 
 /** Stable states reported for the agent file. */

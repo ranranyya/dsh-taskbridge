@@ -24,18 +24,4 @@ Read the complete section for the current decision.
   (`status <taskId>` or `cancel <taskId>`); never call an unrelated script. Neither can submit a
   task, change a setting or touch other tasks. Otherwise stay silent and keep waiting.
 
-### Managed serial runs (explicit opt-in)
-
-Ordinary single-packet dispatches keep `delegate_submit`, `delegate_wait({ taskId })`, independent
-host verification, and `delegate_review` (omitting `verificationPlan` by default). Only when you
-explicitly choose a machine-gated multi-stage chain whose dependencies, scope, and checks are all
-frozen up front, authorize it once with `delegate_plan` action `start-run` and
-`run: { runId, planId, workspacePath, stages, integrationChecks }` (no Flash or reviewer handshake;
-keep `reviewPolicy: { final: "off" }`). Each stage has `nodeId`,
-`prompt` and `verificationPlan`, with the final stage checks plus integration checks totaling at
-most five. TaskBridge advances verified stages in the configured workspace mode. Wait via
-`delegate_wait({ runId })` on the same direct chain, handle any question/decision/blocking event
-by its `taskId`, then resume waiting on the same `runId`. Final `ready` is the one delivery for
-independent host review via `delegate_result` and `delegate_review` on the final `taskId`.
-
 {{CORE:03-dispatch-state-machine:host-contract}}

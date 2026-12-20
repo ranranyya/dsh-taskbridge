@@ -1,3 +1,4 @@
+import { resolveAccessor } from './accessor.js';
 // Detect and isolate TaskBridge's own host-control MCP tools when a user has
 // imported Codex/Antigravity's MCP config back into DSH Desktop (P1-03).
 //
@@ -72,24 +73,7 @@ export function dshPublicMcpToolName(serverName, rawName) {
   return `${normalized.slice(0, MAX_PUBLIC_NAME_LENGTH - HASH_LENGTH - 1)}_${hash}`;
 }
 
-function resolveAccessor(source) {
-  if (source === null || source === undefined) return null;
-  if (typeof source === 'function') {
-    try {
-      return source() ?? null;
-    } catch {
-      return null;
-    }
-  }
-  if (typeof source === 'object' && 'current' in source) {
-    try {
-      return source.current ?? null;
-    } catch {
-      return null;
-    }
-  }
-  return typeof source === 'object' ? source : null;
-}
+
 
 function stripExecutableExtension(name) {
   return name.replace(/\.(?:cmd|bat|exe|ps1|sh|mjs|cjs|js)$/iu, '').toLowerCase();

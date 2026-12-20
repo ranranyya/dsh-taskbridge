@@ -55,27 +55,6 @@ test('a question answer is counted on its OWN axis and never as a permission ref
   assert.equal(snapshot.questionAnswers.applied, 1);
   assert.equal(snapshot.questionAnswers.unknown, 1);
   assert.equal(snapshot.questionAnswers.refused, 0, 'a question answer is never a refusal');
-  // …and the permission buckets are untouched.
-  assert.equal(snapshot.decisions.count, 0, 'no permission decision was made');
-  assert.equal(snapshot.decisions.refused, 0);
-  assert.equal(snapshot.decisions.applied, 0);
-});
-
-test('a real permission decision still lands in the permission buckets', () => {
-  const metrics = census();
-  metrics.recordDecision({
-    receiptId: 'r1',
-    taskId: 't1',
-    requestId: 'permission-t1-1',
-    decision: 'reject',
-    fingerprint: 'sha256:abc',
-    applied: true,
-    confirmation: 'confirmed',
-  });
-  const snapshot = metrics.snapshot();
-  assert.equal(snapshot.decisions.count, 1);
-  assert.equal(snapshot.decisions.rejected, 1);
-  assert.equal(snapshot.questionAnswers.count, 0, 'a permission decision is not a question answer');
 });
 
 test('the snapshot DEFINES its question counters, so no reader mistakes them for grants', () => {

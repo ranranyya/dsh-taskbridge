@@ -10,14 +10,13 @@ import assert from 'node:assert/strict';
 
 import {
   bindAllowsExternalConnections,
+  parseRequestAuthority,
   fenceExternalConnection,
-  fenceUserPlane,
   isLoopbackAddress,
   isLoopbackHostname,
-  requestAuthority,
-  safeEqual,
-  sha256,
 } from '../src/auth/fence.js';
+
+const requestAuthority = host => parseRequestAuthority(host)?.authority ?? null;
 
 function request(overrides = {}) {
   return {
@@ -191,104 +190,4 @@ test('the execution fence is only allowed on a loopback bind', () => {
   const publicBind = bindAllowsExternalConnections('0.0.0.0');
   assert.equal(publicBind.ok, false);
   assert.equal(publicBind.code, 'CONNECTION_BIND_NOT_LOOPBACK');
-});
-
-test('the user plane requires a native authentication verdict, not a header', async () => {
-  const deniedByAuth = await fenceUserPlane(request(), () => false);
-  assert.equal(deniedByAuth.ok, false);
-  assert.equal(deniedByAuth.status, 401);
-  assert.equal(deniedByAuth.code, 'USER_PLANE_UNAUTHENTICATED');
-
-  const allowed = await fenceUserPlane(request(), () => true);
-  assert.deepEqual(allowed, { ok: true });
-});
-
-test('the user plane refuses a request with no Origin', async () => {
-  const verdict = await fenceUserPlane(request({ headers: { host: '127.0.0.1:3210' } }), () => true);
-  assert.equal(verdict.ok, false);
-  assert.equal(verdict.code, 'USER_PLANE_ORIGIN_REQUIRED');
-});
-
-test('an authenticated read may omit Origin, but is still authenticated', async () => {
-  for (const method of ['GET', 'HEAD', 'get']) {
-    const headers = { host: '127.0.0.1:3210' };
-    assert.deepEqual(await fenceUserPlane(request({ method, headers }), () => true), { ok: true }, method);
-    // Same-origin GET navigation sends no Origin, but that is not a substitute
-    // for the native session: an unauthenticated read is still refused.
-    const denied = await fenceUserPlane(request({ method, headers }), () => false);
-    assert.equal(denied.code, 'USER_PLANE_UNAUTHENTICATED');
-    assert.equal(denied.status, 401);
-  }
-});
-
-test('a write still requires Origin even when authenticated', async () => {
-  const readHeaders = { host: '127.0.0.1:3210', 'content-type': 'application/json' };
-  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
-    let authAsked = false;
-    const verdict = await fenceUserPlane(request({ method, headers: readHeaders }), () => { authAsked = true; return true; });
-    assert.equal(verdict.ok, false, method);
-    assert.equal(verdict.code, 'USER_PLANE_ORIGIN_REQUIRED');
-    // A browser write without Origin is refused before the session is consulted.
-    assert.equal(authAsked, false, method);
-  }
-});
-
-test('a GET with a supplied Origin still has to be same-origin', async () => {
-  const crossOrigin = await fenceUserPlane(request({
-    method: 'GET',
-    headers: { host: '127.0.0.1:3210', origin: 'http://evil.test' },
-  }), () => true);
-  assert.equal(crossOrigin.ok, false);
-  assert.equal(crossOrigin.code, 'USER_PLANE_CROSS_ORIGIN');
-});
-
-test('the user plane refuses cross-origin and cross-site requests before authentication', async () => {
-  let authAskCount = 0;
-  const countAuth = () => { authAskCount += 1; return true; };
-
-  const crossOrigin = await fenceUserPlane(request({
-    headers: { host: '127.0.0.1:3210', origin: 'http://evil.test' },
-  }), countAuth);
-  assert.equal(crossOrigin.code, 'USER_PLANE_CROSS_ORIGIN');
-
-  const crossSite = await fenceUserPlane(request({
-    headers: { host: '127.0.0.1:3210', origin: 'http://127.0.0.1:3210', 'sec-fetch-site': 'cross-site' },
-  }), countAuth);
-  assert.equal(crossSite.code, 'USER_PLANE_CROSS_SITE');
-
-  assert.equal(authAskCount, 0, 'the native authenticator must not be consulted for a refused origin');
-});
-
-test('the user plane requires JSON for a write', async () => {
-  const verdict = await fenceUserPlane(request({
-    method: 'POST',
-    headers: {
-      host: '127.0.0.1:3210',
-      origin: 'http://127.0.0.1:3210',
-      'sec-fetch-site': 'same-origin',
-      'content-type': 'application/x-www-form-urlencoded',
-    },
-  }), () => true);
-  assert.equal(verdict.ok, false);
-  assert.equal(verdict.status, 415);
-});
-
-test('an authenticator that throws is treated as unauthenticated', async () => {
-  const verdict = await fenceUserPlane(request(), () => { throw new Error('boom'); });
-  assert.equal(verdict.ok, false);
-  assert.equal(verdict.status, 401);
-});
-
-test('constant-time comparison is length-safe and exact', () => {
-  assert.equal(safeEqual('abc', 'abc'), true);
-  assert.equal(safeEqual('abc', 'abd'), false);
-  assert.equal(safeEqual('abc', 'abcd'), false);
-  assert.equal(safeEqual('', ''), true);
-  assert.equal(safeEqual(null, 'a'), false);
-});
-
-test('sha256 is stable hex', () => {
-  assert.equal(sha256('token'), sha256('token'));
-  assert.match(sha256('token'), /^[0-9a-f]{64}$/);
-  assert.notEqual(sha256('token'), sha256('token2'));
 });

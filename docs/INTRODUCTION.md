@@ -65,10 +65,8 @@ Frontier reasoning models excel at system design and code review, yet burning th
 
 - **L1 Host-native zero-polling adapters:**
   - **Codex (Native Skill):** Calls `delegate_*` MCP tools directly in the active session and waits on a single long-running `delegate_wait` chain (up to 3660s), automatically retiring untouched legacy `.toml` subagents.
-  - **Antigravity (Self-contained plugin):** Dispatches via MCP and waits in the background through the managed read-only `bin/wait.cmd` / `bin/wait.sh` CLI wrapper with zero wait tokens and no 180s MCP timeout ceiling (with Flash subagent fallback and optional `taskbridge-review.py` stage prereview).
 - **L2 Architect-style dispatch core:** Shared rules across hosts — split oversized work when needed, define clear contracts and scope boundaries without dictating line-by-line code, and consolidate real review blockers into a single rework pass.
 - **L3 Compact MCP protocol:** Combined preflight + submission, diff-free compact result summaries, and lightweight review receipts keep host context lean.
-- **L4 Shared-workspace engine, verification & multi-stage runs:** Structured delivery reports, accurate test observation, candidate snapshot checks, multi-stage `start-run` pipelines, and same-session `continueFromTaskId` follow-ups.
 
 ---
 
@@ -80,7 +78,6 @@ Frontier reasoning models excel at system design and code review, yet burning th
 | **Reuse DSH APIs, models & effort** | Select providers, worker models, and reasoning effort already configured in DSH; API keys never leave DSH. |
 | **Direct shared-repository execution** | Run directly in the authorized Git root under an exclusive per-repo lock while preserving native DSH workspace names. Separate repositories run concurrently. |
 | **Flexible permission controls** | New tasks default to full access (restoring `workspace-write` on exit), with global and per-project overrides (`inherit` / `workspace-write` / `danger-full-access`) plus deterministic policy gates in workspace-write mode. |
-| **Delivery verification & multi-stage runs** | Optional `verificationPlan`, candidate digest verification, operator-confirmed Desktop host verification, and 2–12 stage `start-run` pipelines. |
 | **Silent monitoring & linked cleanup** | 10-minute local read-only self-check, 40-minute progress check-in without aborting runs, deduplicated failure alerts, and linked task-chain cleanup. |
 
 ---

@@ -65,6 +65,10 @@ test('operator confirms a verified ancestor once, keeps slot identities and only
   assert.notEqual(parent.title, 'TaskBridge · 派工');
   const remove = confirm(await preview());
   assert.equal(remove.action, 'remove');
+  const child = map.get(workspaceId);
+  map.delete(workspaceId);
+  map.set(workspaceId, child);
+  assert.equal((await preview()).key, remove.key, 'reordering the same membership is harmless');
   parent.sessionIds.push('user-session');
   assert.equal((await call(remove)).status, 409);
   parent.sessionIds.pop();

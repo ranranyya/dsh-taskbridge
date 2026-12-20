@@ -84,7 +84,7 @@ formats, dependencies or test configuration change, or when the diff is missing 
 
 <!-- @block: antigravity-reference -->
 ### 审查边界、隔离写回异常与长注分页
-- **临时文件与复审边界**：普通共享任务已停止且只剩清理时，宿主可按精确路径可逆移出已证实由本任务新建、基线不存在的未跟踪普通文件。核实解析后的路径仍在授权仓库内，保留其他改动。先核对增量，用插件 `control reverify <taskId>` 从标准输入传原验收 `verificationPlan`、省略 `candidate`，通过后使用返回的摘要签收。复验阻断时保留可逆备份并报告，托管任务沿用其冻结候选流程。首审记录不变量与已约定的上限，复审验证同一契约；超过已约定上限的新样例记为后续发现。
+- **临时文件与复审边界**：普通共享任务已停止且只剩清理时，宿主可按精确路径可逆移出已证实由本任务新建、基线不存在的未跟踪普通文件。核实解析后的路径仍在授权仓库内，保留其他改动。先核对增量，用插件 `control reverify <taskId>` 从标准输入传原验收 `verificationPlan`、省略 `candidate`，通过后使用返回的摘要签收。复验阻断时保留可逆备份并报告。首审记录不变量与已约定的上限，复审验证同一契约；超过已约定上限的新样例记为后续发现。
 - **隔离写回与越界拒签处理（`JOB_PROMOTION_*` / `JOB_BOUNDARY_VIOLATION`）**：
   - `JOB_PROMOTION_CONFLICT`：仅 `resumable: true` 且固定 `conflictO` 时按 `conflictingPaths` 用 `continueFromTaskId` 续接，其他落盘冲突交用户处理后重试签收；
   - `JOB_PROMOTION_RETRY`：稍后重试签收；

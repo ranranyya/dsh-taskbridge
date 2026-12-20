@@ -39,7 +39,7 @@ Stay inside **Codex** or **Antigravity** to inspect repositories, define module 
 
 - **Cuts host model costs by `65%–75%` on real open-source tasks:** Across 7 end-to-end tasks built on real repositories (`croner`, `Sphinx`, and a 3-stage full-stack app), **Antigravity** host model spend drops by **75.52%** (\$19.37 → \$4.74, 99.71 avg score) and **Codex** host spend drops by **65.32%** (\$7.99 → \$2.77, 99.06 avg score) — saving **over 83%** on large multi-file features.
 - **Workspace choice** — use isolated slots and review before merging, or serialize edits directly in your checkout.
-- **Silent zero-polling waits, verified deliveries & multi-stage runs:** Wait up to 60 minutes per call without polling loops, inspect concise delivery summaries with exact test commands and candidate snapshots, run `start-run` multi-stage pipelines, and approve sensitive calls one at a time.
+- **Silent waits and delivery review**. Wait up to 60 minutes per call and review the candidate, checks and outstanding decisions before dispatching further work.
 
 > **Current Release `1.9.8`:** DSH `0.3.x` compatibility release (retaining `1.9.x` shared workspace & existing user configuration) — restores `/dsh-delegate/x/*` local execution under DSH `0.3.x` default route auth (`auth: 'anonymous'`, thanks to [@QiLechan](https://github.com/QiLechan) in [PR #2](https://github.com/ranranyya/dsh-taskbridge/pull/2)) while preserving all loopback/origin/switch/ownership fences and authenticated `/api/dsh-delegate/*` management routes, adds consistent transport diagnostics (`401`/`403`/`503`, HTTPS, stale PID, non-loopback, unconfirmed writes), guards against overlapping DSH native auto-resume and reverse-imported self-MCP recursion, fixes native Workspace `follow()` `baseline.value` parsing, ownership-verified empty-group cleanup, honest partial archive receipts with retryability, archived/`blocked` session handling, `outputBudget` provenance, and registers published `1.9.7` template digests for seamless upgrades. See [1.9.8 Release Notes (ZH)](docs/releases/1.9.8.zh.md) and [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md).
 
@@ -49,9 +49,9 @@ Stay inside **Codex** or **Antigravity** to inspect repositories, define module 
 
 ---
 
-## Local candidate 2.0.0-test6
+## Local candidate 2.0.0-test15
 
-Choose a model from the searchable DSH catalog in Execution Settings. All hosts use the saved choice for new tasks. Existing tasks and their continuations keep their selection. The TaskBridge answerer handles verified single-file read and search requests inside DSH without a Desktop prompt or a model call.
+Choose a DSH model in Execution Settings. Re-select a native model if upgrading from a custom profile. Finish managed chains before upgrading. The host now dispatches one task at a time, reviews each delivery and controls subsequent steps. DSH handles native approval.
 
 Install the local tarball through DSH Desktop and reload the host MCP connection. Restart stale clients reporting `MCP_ENDPOINT_INVALID`. Each integration uses its own credential on a private loopback port. Confirm the exact linked checkout before submitting. Reconcile an uncertain write by task ID before retrying. See [upgrade notes](docs/taskbridge-upgrade.md) and [acceptance](docs/ACCEPTANCE.md). Published downloads and historical benchmarks below refer to their original releases.
 
@@ -106,7 +106,7 @@ Once verified, hand off substantial implementation or refactoring packages from 
 | **Worker permissions & verification** | **Default full access (auto-restored) + 3-state overrides + candidate digest gate** | Follows host global policy | Rarely binds candidate digests or verification gates |
 | **Live visibility** | **Native project workspace sessions (badged) + Task board** | Mixed into main chat context | Main chat only sees a text summary |
 | **Out-of-sandbox approvals** | **Per-call `allow-once` bound to exact `tool/call` fingerprint & hash-pinned `task-command`** | Follows host global policy | Rarely verifies exact call fingerprints |
-| **Multi-stage pipelines** | **`delegate_plan` trees + `start-run` managed pipelines with optional prereview** | Manual prompt stitching | Manual stage handoff |
+| **Multi-stage work** | Host-managed packets with `delegate_plan` and per-task review | Manual context assembly | Manual progression |
 
 ## Why TaskBridge
 
@@ -114,10 +114,10 @@ Frontier reasoning models excel at system design and code review, yet burning th
 
 - **L1 Host-native zero-busy-wait adapters:**
   - **Codex (`1.9.0+` Native Skill):** Installs a compact entry `skills/dsh-taskbridge/SKILL.md` plus an on-demand reference appendix so the active Codex session calls `tools.mcp__dsh_delegate__*` directly in Code Mode (avoiding bulk `ALL_TOOLS` dumps) and drives a single `delegate_submit({ autoPreflight: true, wait: true })` + `delegate_wait` chain (`yield_time_ms: 1200000` with `tool_timeout_sec = 3660`), retiring untouched legacy `.toml` subagents automatically.
-  - **Antigravity (Self-contained plugin + zero-token CLI wait):** The host dispatches directly via MCP and waits in the background via the managed read-only `bin/wait.cmd` / `bin/wait.sh` wrapper (up to 3600s per call, **zero auxiliary wait tokens**, bypassing the 180s MCP tool timeout — with automatic 150s soft-timeout Flash subagent fallback when terminal access is unavailable and optional `taskbridge-review.py` Flash stage prereview).
+  - **Antigravity** uses the local wait wrapper with a task ID. It can use MCP waits when no terminal is available.
 - **L2 Shared architect-style dispatch core:** Unified single-source rules across hosts — **decompose large multi-subsystem goals (`delegate_plan`) + steer architecture, exported contracts, and scope redlines (never dictating line-by-line code or pseudocode in prompts) + enforce pragmatic checklist-driven review (consolidate real blockers into one rework round; never invent out-of-spec fuzz probes)**.
 - **L3 Bounded compact MCP protocol:** Single-line JSON payloads, one-call `autoPreflight` submission, compact diff-free result summaries (`compact: true, includeDiff: false`), and lightweight review receipts (`receiptOnly: true`).
-- **L4 Workspace engine, verification gates & `start-run` orchestration:** Structured worker handoffs (`submit_delivery_report`), accurate test observation (filtering OS Temp scratch probes, preventing piped exit-code masking, and naming stale suites), candidate SHA-256 drift checks, multi-stage `start-run` pipelines, and same-session `continueFromTaskId` continuations.
+- **Workspace and verification**. Review sealed isolated changes and the structured handoff, including unresolved checks, before accepting.
 
 ---
 
@@ -177,7 +177,7 @@ We evaluated TaskBridge across 7 end-to-end tasks built on real open-source repo
 | **Reuse DSH APIs, models & effort** | Select providers, worker models, and reasoning effort already configured in DSH; API keys never leave DSH. |
 | **Workspace modes** | Review isolated candidates before merging or choose direct serialized edits. |
 | **Default full access & three-state overrides** | New tasks default to `danger-full-access` (restoring `workspace-write` on exit), with global and per-project three-state overrides plus a zero-dependency L3 deterministic permission gate and hash-pinned `task-command` reuse in `workspace-write` mode. |
-| **Verification gates & multi-stage `start-run`** | Structured `submit_delivery_report` handoffs, optional `verificationPlan`, candidate SHA-256 digest verification, operator-confirmed Desktop `verify-on-host`, 2–12 stage managed pipelines, and optional Flash stage prereview. |
+| **Verification** | Structured handoff, verification plans, candidate snapshots, manual host verification and durable review. |
 | **Tiered silent monitoring & linked cleanup** | No default total execution cap; runs one local read-only self-check 10 minutes after start, checks in with the host after 40 minutes without a new delivery, deduplicates repeated tool-failure reminders, and supports linked task-chain cleanup. |
 | **Optional Agent Teams** | `agentTeams` is off by default and configurable globally or per dispatch; settings auto-save with reusable presets. |
 
@@ -189,7 +189,7 @@ We evaluated TaskBridge across 7 end-to-end tasks built on real open-source repo
 
 New tasks default to `danger-full-access` (requiring an armed native `ask` bridge and automatically restoring `workspace-write` on exit). Desktop settings allow switching the global mode or configuring three-state per-project overrides by Git root; continuations and managed stages respect their authorized ceilings. See [Worker session permissions](docs/worker-permissions.md).
 
-### Workspace modes
+DSH handles tool approval. The default isolated mode requires `danger-full-access`. Legacy restrictions remain in force until an explicit change. See [Worker permissions](docs/worker-permissions.md).
 
 The default `isolated` mode requires `danger-full-access`. TaskBridge snapshots the authorized Git root, including supported uncommitted changes, into a separate Store. Workers use reusable slots. The plugin leaves the source worktree and Git metadata untouched during execution. A full-access worker is not OS-confined. Review the sealed Store diff by task ID, never a reused slot. Acceptance three-way merges into the source worktree without staging or committing. Confirm `promotion.applied === true`, `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` before reporting success. Resume conflicts only with `resumable: true`. Preserve files on `needs-attention`. A failed receipt after application requires retrying the same acceptance.
 
@@ -276,7 +276,7 @@ The configuration UI mounts at `plugins.bundle.config` under **Plugins → Insta
 
 ### 4. MCP (`stdio`) Surface & Continuation Rules
 
-`bin/dsh-delegate-mcp.js` (`dsh-delegate-mcp` / `dsh-taskbridge-mcp`) exposes 11 bounded tools: `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_question_answer`, `delegate_decision`, `delegate_review`, `delegate_plan`, and `delegate_metrics` (the legacy `delegate_permission_decide` tool is retired and returns `PERMISSION_CHANNEL_RETIRED`).
+`bin/dsh-delegate-mcp.js` (`dsh-delegate-mcp` / `dsh-taskbridge-mcp`) exposes 10 bounded tools: `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_question_answer`, `delegate_decision`, `delegate_review`, and `delegate_plan` (the legacy `delegate_permission_decide` tool is retired and returns `PERMISSION_CHANNEL_RETIRED`).
 
 - **Loopback discovery:** Connects to DSH over loopback via `$DSH_HOME/data/dsh-delegate/runtime-endpoint.json` (re-read before every tool call, surviving DSH port changes across restarts without editing host configs).
 - **Session continuation (`continueFromTaskId`):** Omitting `continueFromTaskId` always opens a fresh DSH Session. A continuation requires the same authenticated `connectionId` (`local-mcp` for local stdio), source repository and a continuable parent. For an isolated task, the Store supplies the parent candidate if its slot has been reused. To resume a shared task after switching modes, explicitly select `shared`.
@@ -299,7 +299,7 @@ node bin/dsh-delegate-codex-agent.js remove    # Remove plugin-managed entries o
 ### 6. Out-of-Band Wait & Control CLIs (`dsh-delegate-wait` / `dsh-delegate-control`)
 
 - **`dsh-delegate-wait` (`bin/dsh-delegate-wait.js`):** Read-only background observer (up to 3600s per call) for `<taskId>` or `--run <runId>`, used by Antigravity's managed `bin/wait.*` wrapper for zero-token waiting without hitting MCP tool timeouts.
-- **`dsh-delegate-control` (`bin/dsh-delegate-control.js`):** Independent loopback CLI providing fast status/cancellation (`status <taskId>`, `cancel <taskId>`, ≤ 10s budget) as well as `1.9.6` managed-run lifecycle, stage prereview, reverification, and unconfirmed-submission reconciliation actions (`pause-run`, `resume-run`, `review-material`, `prereview`, `host-prereview`, `reviewer-ready`, `reviewer-heartbeat`, `reviewer-revoke`, `reverify`, `reconcile`, `retire-unconfirmed`).
+- **`dsh-delegate-control`** supports status, cancel, pause-run, resume-run, reverify, reconcile and retire-unconfirmed. Old managed chains cannot resume.
 
 ## 7.1 Worker Session Permissions (0.1.12+ for DSH 0.2.2)
 

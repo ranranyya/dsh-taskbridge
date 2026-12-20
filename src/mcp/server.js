@@ -14,7 +14,6 @@
 //   delegate_review            → POST /dsh-delegate/x/tasks/review
 //   delegate_plan              → POST /dsh-delegate/x/plans
 //   delegate_preflight         → POST /dsh-delegate/x/workspace/preflight
-//   delegate_metrics           → local process census (no plane route)
 //
 // `delegate_wait` is a read like `delegate_result`, and it is the one tool whose
 // single call may take a long time: it composes several BOUNDED observation
@@ -36,12 +35,6 @@
 // cannot approve a permission, change the switch, a provider, a model, the isolation
 // or a credential, or create work; it also cannot be reached by the worker's own
 // catalog.
-//
-// `delegate_metrics` is the one tool with NO plane route at all: it reports this MCP
-// process's own bounded accounting (tool calls, wait answers and their reasons, durations,
-// UTF-8 byte sizes, applied answers and the waits that followed them). It is a read of
-// a census this process kept — not of the host's model, whose turns, tokens and cost are
-// reported as `not-integrated` rather than as zero.
 //
 // `delegate_preflight` is the one addition that is not an authorization at all: it
 // is a read-only measurement of a workspace, and it exists so a dispatcher can
@@ -89,7 +82,7 @@ import {
   MAX_PLAN_BATCH,
   PLAN_TITLE_MAX_CHARS,
 } from '../jobs/plan-store.js';
-import { waitForRun, waitForTask } from './wait.js';
+import { waitForTask } from './wait.js';
 import { QUESTION_ANSWER_KIND, createCallMetrics, correlationId } from './metrics.js';
 // Legacy per-call permission approval is retired in TaskBridge 2.0.
 const PERMISSION_CHANNEL_RETIRED = 'PERMISSION_CHANNEL_RETIRED';
@@ -100,10 +93,6 @@ import { MAX_PATCH_PATHS, normalizePatchPaths } from '../workspace/placement/rev
 // The question answer's own bounds, re-exported so the MCP schema and the runtime agree on
 // the custom-text limit rather than restating it.
 import { QUESTION_BOUNDS } from '../runtime/questions.js';
-import {
-  START_RUN_SCHEMA,
-  normalizeStartRunInput,
-} from './run-review-protocol.js';
 
 /** Protocol revisions this server can speak, newest first (as the SDK lists them). */
 export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
@@ -122,7 +111,7 @@ export const LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0];
  * The version is read from the package manifest this file ships in, never written
  * here: a literal is a second copy of the same fact and the two drift, so a
  * pre-release tarball answered `initialize` with the last released number and a host
- * could not tell which build it was talking to. `delegate_metrics` and the exit
+ * could not tell which build it was talking to. The exit
  * diagnostics report the same value through {@link reportedVersion}.
  */
 const REPORTED = reportedVersion();
@@ -424,7 +413,7 @@ export const TOOLS = Object.freeze([
     name: 'delegate_wait',
     title: 'Wait for a task to need you',
     description: 'Block via delegate_wait({ taskId }) until actionable or 3600s wait-limit, returning { ok, actionable, terminal, reason, task } (actionable: false — call again). '
-      + 'Or pass runId for a managed run. Internal 25 seconds cadence is not a polling rate; heartbeats are hidden. '
+      + 'Internal 25 seconds cadence is not a polling rate; heartbeats are hidden. '
       + 'On client tool timeout, keep waiting on the same id and never submit a duplicate.',
     // A LONG read, and that is the point: `readOnlyHint` is what tells a
     // concurrency-aware client this call may be held for an hour without being a
@@ -447,7 +436,6 @@ export const TOOLS = Object.freeze([
       type: 'object',
       properties: {
         taskId: { type: 'string' },
-        runId: { type: 'string', minLength: 1, maxLength: 128 },
         waitSeconds: {
           type: 'integer',
           minimum: MIN_WAIT_SECONDS,
@@ -461,7 +449,7 @@ export const TOOLS = Object.freeze([
           description: 'Optional failure.eventId to ack redelivery.',
         },
       },
-      oneOf: [{ required: ['taskId'] }, { required: ['runId'] }],
+      required: ['taskId'],
       additionalProperties: false,
     }),
   }),
@@ -642,7 +630,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_plan',
     title: 'Manage multi-level task plan tree',
-    description: 'Create, read, update or review durable plan nodes. Use "start-run" with run to authorize an ordered plan in the effective isolation mode once.',
+    description: 'Create, read, update or review durable plan nodes.',
     annotations: Object.freeze({
       title: 'Manage multi-level task plan tree',
       readOnlyHint: false,
@@ -655,10 +643,9 @@ export const TOOLS = Object.freeze([
       properties: {
         action: {
           type: 'string',
-          enum: ['create', 'update', 'review', 'get', 'list', 'start-run'],
+          enum: ['create', 'update', 'review', 'get', 'list'],
           description: 'Plan operation.',
         },
-        run: START_RUN_SCHEMA,
         nodeId: {
           type: 'string',
           minLength: 1,
@@ -751,24 +738,6 @@ export const TOOLS = Object.freeze([
       additionalProperties: false,
     }),
   }),
-  Object.freeze({
-    name: 'delegate_metrics',
-    title: 'Read this MCP session\'s accounting',
-    description: 'Read this MCP process\'s in-memory census ({ ok, metrics }: tool-call counts, wait reasons/durations, decision counts, returned UTF-8 bytes; host model stats are "not-integrated"). '
-      + 'Use for session diagnostics; use delegate_status or delegate_result for tasks.',
-    annotations: Object.freeze({
-      title: 'Read this MCP session\'s accounting',
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: false,
-    }),
-    inputSchema: Object.freeze({
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    }),
-  }),
 ]);
 
 /**
@@ -807,7 +776,6 @@ const TOOL_ROUTES = Object.freeze({
   delegate_plan: 'plan',
   delegate_preflight: 'preflight',
   // No plane route: the census is this process's own and travels to no backend.
-  delegate_metrics: null,
 });
 
 /** Canonicalize a description argument (enforcing post-redaction code-point bound). */
@@ -929,9 +897,9 @@ function validateArgs(tool, args) {
     throw new McpError('MCP_ARGUMENTS_INVALID', `${tool.name} expects an object of arguments`);
   }
   const allowed = Object.keys(tool.inputSchema.properties ?? {});
-  if (tool.name === 'delegate_wait' && value.runId === undefined
+  if (tool.name === 'delegate_wait'
     && (typeof value.taskId !== 'string' || value.taskId.trim() === '')) {
-    throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_wait requires a non-empty taskId or runId');
+    throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_wait requires a non-empty taskId');
   }
   for (const key of Object.keys(value)) {
     if (!allowed.includes(key)) {
@@ -1037,9 +1005,6 @@ function validateArgs(tool, args) {
       throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_submit.waitSeconds requires wait: true');
     }
   }
-  if (tool.name === 'delegate_wait' && ((!out.taskId && !out.runId) || (out.taskId !== undefined && out.runId !== undefined))) {
-    throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_wait requires exactly one taskId or runId');
-  }
   if (tool.name === 'delegate_result') {
     if (out.patchPaths !== undefined) {
       try {
@@ -1071,21 +1036,8 @@ function validateArgs(tool, args) {
   return out;
 }
 
-function validateStartRunArgs(run) {
-  normalizeStartRunInput(run, {
-    errorFactory(kind, message, details) {
-      const code = kind === 'UNKNOWN' ? 'MCP_ARGUMENT_UNKNOWN'
-        : kind === 'REQUIRED' ? 'MCP_ARGUMENT_REQUIRED'
-          : kind === 'TYPE' ? 'MCP_ARGUMENT_TYPE'
-            : kind === 'RANGE' ? 'MCP_ARGUMENT_RANGE'
-              : 'MCP_ARGUMENTS_INVALID';
-      return new McpError(code, `delegate_plan.run: ${message}`, details ? { details } : {});
-    },
-  });
-}
 
 const PLAN_ACTION_ALLOWED = Object.freeze({
-  'start-run': Object.freeze(['action', 'run']),
   create: Object.freeze(['action', 'title', 'goalDescription', 'parentNodeId', 'workspacePath', 'nodes']),
   update: Object.freeze(['action', 'nodeId', 'title', 'goalDescription', 'workspacePath']),
   review: Object.freeze(['action', 'nodeId', 'decision', 'note', 'completionSummary']),
@@ -1100,13 +1052,6 @@ function validatePlanArgs(out) {
     if (!allowed.includes(key)) {
       throw new McpError('MCP_ARGUMENTS_INVALID', `delegate_plan action "${action}" does not accept ${JSON.stringify(key)}`);
     }
-  }
-  if (action === 'start-run') {
-    if (out.run === undefined) {
-      throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_plan start-run requires run');
-    }
-    validateStartRunArgs(out.run);
-    return;
   }
   if (action === 'create') {
     if (out.nodes !== undefined) {
@@ -2256,7 +2201,7 @@ export function createMcpServer(options) {
   // only shows up in the field.
   const calls = [];
   let initialized = false;
-  // The per-process census behind `delegate_metrics` and the exit diagnostics line.
+  // The per-process census behind The exit diagnostics line.
   // Counts, durations, byte sizes and closed-vocabulary reasons only.
   const metrics = createCallMetrics({
     now,
@@ -2339,10 +2284,7 @@ export function createMcpServer(options) {
     try {
       let result;
       if (name === 'delegate_wait') {
-        result = payload.runId === undefined ? await waitAnswer(payload, context) : await waitForRun({
-          callExecution, runId: payload.runId, signal: context?.signal, now,
-          waitMs: (payload.waitSeconds ?? defaultWaitSeconds) * 1000, ackFailureEventId: payload.ackFailureEventId,
-        });
+        result = await waitAnswer(payload, context);
       } else if (name === 'delegate_submit') {
         result = await submitAnswer(payload, context);
       } else if (name === 'delegate_result') {
@@ -2406,9 +2348,6 @@ export function createMcpServer(options) {
         }
       } else if (name === 'delegate_question_answer') {
         result = await answerQuestionCall(payload, context);
-      } else if (name === 'delegate_metrics') {
-        // A census of THIS process: no plane route, no task identity, nothing to change.
-        result = { ok: true, metrics: metrics.snapshot() };
       } else if (name === 'delegate_review') {
         const { receiptOnly, ...review } = payload;
         result = await callExecution(route, review);
@@ -2885,7 +2824,7 @@ export function createMcpServer(options) {
               + '(invalid paths are refused); delegate_preflight is a separate read-only check. '
               + 'Check isolation. Review the sealed Store diff for isolated tasks before accepting promotion. Shared tasks edit in place. Each submit starts a new '
               + 'task conversation unless continueFromTaskId reuses the parent session. NO default total execution timeout; '
-              + 'surfaces question/permission stops and completionSummary.',
+              + 'surfaces questions and pending decisions and completionSummary.',
           });
         }
         case 'notifications/initialized':
@@ -2929,7 +2868,7 @@ export function createMcpServer(options) {
     tools: TOOLS,
     calls,
     isInitialized: () => initialized,
-    /** The bounded census behind `delegate_metrics`; counts and sizes only. */
+    /** The bounded census for local diagnostics; counts and sizes only. */
     metrics: () => metrics.snapshot(),
     /** One line for the exit diagnostics; counts and byte totals, no task content. */
     diagnosticsLine: () => metrics.diagnosticsLine(),
@@ -3643,19 +3582,11 @@ function compactResultTask(task, omitPatch = false) {
       };
     }
   }
-  // Unified compact delivery view combining objective verification/failures/permission blocks
-  // with the worker's single structured handoff report (when present).
+  // Keep objective evidence in execution and permission only, even when a handoff is present.
   const delivery = {
     state: out.state ?? null,
     ...(out.execution?.outcome !== undefined ? { outcome: out.execution.outcome } : {}),
     ...(typeof out.diff?.fileCount === 'number' ? { changedFileCount: out.diff.fileCount } : {}),
-    ...(out.execution?.verification !== undefined ? { verification: out.execution.verification } : {}),
-    ...(Array.isArray(out.execution?.observedFailures) && out.execution.observedFailures.length > 0
-      ? { observedFailures: out.execution.observedFailures }
-      : {}),
-    ...(Array.isArray(out.permission?.nonAutoDecisions) && out.permission.nonAutoDecisions.length > 0
-      ? { permissionBlocks: out.permission.nonAutoDecisions }
-      : {}),
     ...(taskHandoff !== undefined ? { handoff: taskHandoff } : {}),
   };
   if (Object.keys(delivery).length > 1) {
@@ -3772,6 +3703,24 @@ function compactResultTask(task, omitPatch = false) {
         : null;
       return {
         ...boundSubmitFields({ state, taskId, executionWorkspacePath, sourcePath, isolation, sessionId, workspaceId }),
+        ...(out.decisions ? { decisions: {
+          blocked: out.decisions.blocked ?? null, corrupted: out.decisions.corrupted ?? null,
+          openCount: out.decisions.openCount ?? null, unknownCount: out.decisions.unknownCount ?? null,
+          totalCount: out.decisions.totalCount ?? null,
+          ...(out.decisions.active ? { active: {
+            decisionId: out.decisions.active.decisionId ?? null, revision: out.decisions.active.revision ?? null,
+            status: out.decisions.active.status ?? null,
+          } } : {}),
+        } } : {}),
+        ...(out.scopeEvaluation ? { scopeEvaluation: {
+          mode: out.scopeEvaluation.mode ?? null, checked: out.scopeEvaluation.checked ?? null,
+          blocking: out.scopeEvaluation.blocking ?? null, detailsOmitted: true,
+          manualReviewRequired: [out.scopeEvaluation.violations, out.scopeEvaluation.manualReviewReasons,
+            out.scopeEvaluation.ambiguousDirtyPaths].some(items => items?.length > 0),
+        } } : {}),
+        ...(out.question?.waiting || out.question?.pending ? { question: {
+          waiting: true, pending: { requestId: out.question.pending?.requestId ?? null }, detailsOmitted: true,
+        } } : {}),
         ...(route === undefined || !limits.includeMetadata ? {} : { route }),
         ...(compactConversation && Object.keys(compactConversation).length > 0 ? { conversation: compactConversation } : {}),
         ...(error ? { error: { code: error.code ?? 'JOB_ERROR', message: diagnostic(error.message, limits.errorLimit),

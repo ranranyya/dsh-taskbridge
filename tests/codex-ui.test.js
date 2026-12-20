@@ -112,14 +112,13 @@ function storeFixture(options = {}) {
 // 1. The store never writes unless an operator asks
 // ---------------------------------------------------------------------------
 
-test('init() only reads the Codex state: opening the page cannot install anything', async () => {
+test('init() defers reading the Codex state: opening the page cannot install anything', async () => {
   const { store, calls } = storeFixture();
   await store.init();
-  // `init` fires the diagnostic read without awaiting it.
-  await new Promise((resolve) => { setTimeout(resolve, 5); });
-
+  assert.ok(!calls.includes('GET codex'));
+  await store.refreshCodexStatus();
   assert.deepEqual(calls.filter((call) => call.startsWith('POST codex')), [], 'init must not perform an action');
-  assert.ok(calls.includes('GET codex'), 'init must read the status so the panel can render');
+  assert.ok(calls.includes('GET codex'), 'the explicit status read populates the panel');
   assert.equal(store.getSnapshot().codex.agent.state, 'not-installed');
 });
 
@@ -232,7 +231,7 @@ test('the page states the reload requirement, the limits, and that it never enab
   assert.match(PAGE_SOURCE, /首次安装只会由你点击触发/u);
   assert.match(PAGE_SOURCE, /不会自动创建技能文件或 MCP 条目/u);
   assert.match(PAGE_SOURCE, /安全移除旧文件/u);
-  assert.match(PAGE_SOURCE, /全套 11 个 delegate_\* 工具/u);
+  assert.match(PAGE_SOURCE, /全套 10 个 delegate_\* 工具/u);
   assert.match(PAGE_SOURCE, /不触碰非托管条目/u);
   assert.doesNotMatch(PAGE_SOURCE, /只有你点击才会写文件/u, 'the unconditional claim must be gone');
   assert.doesNotMatch(PAGE_SOURCE, /打开本页或安装插件都不会改动 Codex/u, 'the contradicting claim must be gone');

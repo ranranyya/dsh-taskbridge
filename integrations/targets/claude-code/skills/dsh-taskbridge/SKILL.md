@@ -13,7 +13,7 @@ If unavailable, report the integration error and stop. No nested agents.
 The host reads the source, fixes scope, dependencies and acceptance criteria before dispatch,
 then reviews evidence and decides whether to merge. DSH implements, runs checks and repairs
 within that packet. Escalate scope, product, interface and architectural decisions to the host.
-Never dispatch a second copy after a timeout. Resume the same taskId or runId.
+Never dispatch a second copy after a timeout. Resume the same taskId.
 For isolated review call delegate_result with compact: true and includeDiff: true; if the diff is
 still truncated, page with patchPage: 0 (reading totalPages and patchDigest), then nextPage until
 nextPage is null. Missing or withheld evidence requires independent review.
@@ -39,12 +39,7 @@ nextPage is null. Missing or withheld evidence requires independent review.
    reviewPersistence.state === "saved" and reviewPersistence.durable === true.
    Preserve concurrent user edits. Resume only resumable conflicts. Report task ID, checks,
    changed paths and limitations. Do not commit or push without explicit instruction.
-5. Use delegate_plan start-run for serial dependent stages, observe by runId and stop at
-   host gates. Do not invent a reviewer lease or let a worker perform final acceptance.
-
-- 启动前冻结各阶段范围、验证计划和验收条款。Worker 与预审员使用同一份条款。每条阻塞性发现都须引用本阶段登记过的 `criterionId`，每阶段最多自动返工一次。
-- 有实证的条款外崩溃、数据丢失、安全问题或越界修改，以 `needs-host` 和 `out-of-contract-critical` 交主控裁决。风格及可读性意见只写 `suggestions`。
-- 验收依据绑定当前候选摘要。终包预审仅提供建议，正式验收由主控通过 `delegate_review` 落盘。
+5. For dependent work, review each delivery before dispatching the next task.
 
 ## DO NOT IMPLEMENT LOCALLY WHILE A DELEGATED WORKER RUNS
 Never commit, stash, branch, reset or edit locally while a delegated task is running, waiting or

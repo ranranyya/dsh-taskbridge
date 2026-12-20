@@ -29,7 +29,7 @@ flowchart TD
 
 图中包含任务阶段和宿主操作。`state`、`hostAcceptance`、`promotion`、`reviewPersistence` 分别表示任务状态、审查决定、写回结果及决定的保存状态。界面和宿主应分别读取，不能用一个字段推断其余字段。
 
-- 同一授权根可提供多个隔离槽位。槽位占用租约覆盖执行和待宿主复验阶段，路径操作锁只覆盖对应操作。托管运行可跨阶段持有租约。
+- 同一授权根可提供多个隔离槽位。槽位占用租约覆盖执行和待宿主复验阶段，路径操作锁只覆盖对应操作。
 - 未确认停稳就保留租约。迟到的停止确认可触发释放。重启恢复会检查租约归属、活动运行、待复验任务和残留进程。
 - 隔离交付用任务 ID 定位 Store 中的基线 B 和封存提交 T。验证结果要绑定候选摘要与原计划。原槽位可被复用，不能以当前目录代替历史材料。
 - 独立目录不提供操作系统级限制。完全权限 Worker 仍可能越界，需检查越界记录。共享模式在源仓执行，退回审查不会撤销已有编辑。
@@ -66,6 +66,6 @@ flowchart TD
 | 租约、Store 归属和保留期 | `src/workspace/placement/slots.js`、`carry-and-env.js` | `tests/placement-test3.test.js` |
 | 封存与候选摘要 | `src/workspace/placement/tree-snapshot.js`、`isolated.js` | `tests/placement-test2.test.js` |
 | 合并、备份和恢复 | `src/workspace/placement/promote.js` | `tests/placement-promote.test.js` |
-| 多轮终审与重启 | `src/jobs/run-coordinator.js`、`history.js`、`execution-control.js` | `tests/placement-m2-managed-run-and-recovery.test.js` |
+| 多轮终审与重启 | `src/jobs/engine.js`、`history.js`、`execution-control.js` | `tests/placement-m2-managed-run-and-recovery.test.js` |
 
-托管冲突续接保留原终审任务和直接上游两个身份。后续每轮都要验证原始检查计划并继承越界记录。只有 `resumable: true` 可直接走冲突续接。清理记录时再次核对磁盘事务，保留未决写回和无法解释的备份。
+旧托管运行只读。普通冲突续接需要核对父任务及越界记录。只有 `resumable: true` 可直接走冲突续接。清理记录时再次核对磁盘事务，保留未决写回和无法解释的备份。

@@ -351,7 +351,8 @@ test('client store and built bundle expose Antigravity integration tab and actio
   };
   const store = createStore({ api });
   await store.init();
-  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(!calls.includes('GET antigravity'));
+  await store.refreshAntigravityStatus();
   assert.ok(calls.includes('GET antigravity'));
   assert.deepEqual(calls.filter((c) => c.startsWith('POST antigravity')), []);
 
@@ -498,11 +499,5 @@ test('KNOWN_PRIOR_ANTIGRAVITY_FILES includes published 1.9.3/1.9.4 SKILL.md and 
       '7d2957abffcd5811602887bef680897ab12a23be6acdbe26b64fec0717509cc3',
     ),
     'published 1.9.6 agents/dsh-taskbridge.md LF digest must be registered for seamless upgrade',
-  );
-  assert.ok(
-    KNOWN_PRIOR_ANTIGRAVITY_FILES['workflows/taskbridge-review.py'].includes(
-      'e24ab63e2d32f38aed7ed37bf00cf8dcc705d0e157aba78be460a086fe65e0f5',
-    ),
-    'published 1.9.6 workflows/taskbridge-review.py LF digest must be registered for seamless upgrade',
   );
 });

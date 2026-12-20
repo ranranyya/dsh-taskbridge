@@ -243,10 +243,7 @@ test('the client half declares platform web and a resolvable ./client export', (
     assert.ok(['react', 'react/jsx-runtime'].includes(specifier), `unexpected client module request: ${specifier}`);
   }
 
-  // The client source ships as-is: it is the artifact the built bundle is
-  // generated from, so it must be present in the archive (`src/**/*.jsx`) for the
-  // published source to match the published `lib/client.js`.
-  assert.ok(PACKED.includes('src/client/index.jsx'), 'JSX source must be published');
+  assert.ok(!PACKED.some(path => path.startsWith('src/client/')), 'runtime ships only the built client');
 });
 
 test('the client bundle registers the bundle configuration page, keyed exactly dsh-delegate', () => {
@@ -347,7 +344,7 @@ test('the stdio MCP executable is declared as a bin and points at a real script'
   assert.match(controlSource, /^#!\/usr\/bin\/env node/u, 'a bin needs a shebang');
   assert.match(controlSource, /CONTROL_ACTIONS = Object\.freeze\(\['status', 'cancel', 'pause-run', 'resume-run'/u,
     'the control channel retains status, scoped cancellation and guarded run recovery');
-  assert.ok(PACKED.includes('integrations/targets/antigravity/workflows/taskbridge-review.py'));
+  assert.ok(!PACKED.includes('integrations/targets/antigravity/workflows/taskbridge-review.py'));
   // The status read is the smallest POSITIVE wait: 0 is read downstream as "no bound
   // requested" and replaced by the 25 s long-poll default, which is what made a status
   // command outlive its own 10 s budget against a real plane.
@@ -687,10 +684,9 @@ test('the archive carries every install-critical file', () => {
     'src/mcp/server.js',
     'src/jobs/engine.js',
     'src/auth/fence.js',
-    // browser half: the built bundle plus the JSX source it is generated from
+    // browser half: the built bundle and its types
     'lib/client.js',
     'lib/client.d.ts',
-    'src/client/index.jsx',
     // stdio MCP adapter
     'bin/dsh-delegate-mcp.js',
     'bin/dsh-delegate-codex-agent.js',
@@ -705,11 +701,8 @@ test('the archive carries every install-critical file', () => {
     assert.ok(PACKED.includes(path), `missing from the package: ${path}`);
   }
 
-  // Every JS/JSX file under src/ must ship: an import that resolves here but not
-  // from the tarball is an install-time crash on a user's machine, and the JSX
-  // source is what the published bundle is built from.
   for (const path of KNOWN_FILES) {
-    if (!path.startsWith('src/') || !/\.(?:js|jsx)$/u.test(path)) continue;
+    if (!path.startsWith('src/') || path.startsWith('src/client/') || !/\.(?:js|jsx)$/u.test(path)) continue;
     assert.ok(PACKED.includes(path), `source module not published: ${path}`);
   }
 });

@@ -245,9 +245,9 @@ function ModelPicker({ snapshot, store }) {
   const [query, setQuery] = useState('');
   const value = snapshot.draft.worker;
   const idPrefix = 'dshdg-worker';
-  const legacy = snapshot.draft.providers.filter(p => p.source === 'custom');
-  const groups = [...(snapshot.nativeProvidersError ? [] : snapshot.nativeProviders ?? []).filter(p => !legacy.some(old => old.id === p.id)), ...legacy];
-  const provider = groups.find(p => p.id === value.providerId);
+  const legacy = snapshot.draft.providers.some(p => p.source === 'custom' && p.id === value.providerId);
+  const groups = snapshot.nativeProvidersError ? [] : snapshot.nativeProviders ?? [];
+  const provider = legacy ? null : groups.find(p => p.id === value.providerId);
   const model = provider?.models.find(m => m.id === value.model) ?? null;
   const efforts = model?.efforts ?? [];
   const busy = snapshot.loading?.nativeProviders === true;
@@ -258,8 +258,12 @@ function ModelPicker({ snapshot, store }) {
     const declaration = selected?.models.find(m => m.id === next.model);
     if (!declaration) return;
     store.editDraft(draft => {
-      if (selected.source !== 'custom') {
+      {
         let record = draft.providers.find(p => p.id === selected.id);
+        if (record?.source === 'custom') {
+          draft.providers = draft.providers.filter(p => p !== record);
+          record = null;
+        }
         if (!record) {
           record = { id: selected.id, source: 'native', protocol: null, baseUrl: null, credentialRef: null, models: [] };
           draft.providers.push(record);
@@ -284,7 +288,7 @@ function ModelPicker({ snapshot, store }) {
     </div>
     {snapshot.nativeProvidersError && <p role="alert">{snapshot.nativeProvidersError}</p>}
     {!busy && !model && value.model && <p className="dshdg-fail" role="alert">
-      当前模型 {value.providerId} / {value.model} 不可用，请在 DSH 中启用或选择其他模型。
+      {legacy && '旧版自建接口已退役，请重新选择 DSH 原生模型。'}当前模型 {value.providerId} / {value.model} 不可用，请在 DSH 中启用或选择其他模型。
     </p>}
     {!busy && !groups.some(p => p.models.length) && <p>请先在 DSH 的模型设置中启用提供方和模型。</p>}
     {model && value.reasoningEffort != null && !efforts.includes(value.reasoningEffort) &&
@@ -512,12 +516,9 @@ function EffectiveSummary({ label, effective, note }) {
  * @param {object} props - `store`, `snapshot`.
  * @returns {object} the sharing card.
  */
-function PresetsCard({ store, snapshot }) {
+function ProjectSettingsCard({ store, snapshot }) {
   const draft = snapshot.draft;
-  const presets = draft?.presets ?? [];
   const overrides = draft?.projectOverrides ?? {};
-  const [presetName, setPresetName] = useState('');
-  const [presetId, setPresetId] = useState('');
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState('');
   const [exportCopied, setExportCopied] = useState('');
@@ -534,87 +535,12 @@ function PresetsCard({ store, snapshot }) {
 
   return (
     <div className="dshdg-card">
-      <h4>预设、导出与项目覆盖</h4>
+      <h4>导入导出与项目覆盖</h4>
       <p className="dshdg-hint">
-        预设保存执行设置，导出的配置不含密钥。
+        导出的配置不含密钥。
         正在运行的任务保留它自己的生效快照，之后的修改不会改写历史。
       </p>
 
-      <div className="dshdg-row">
-        <input
-          type="text"
-          aria-label="预设名称"
-          placeholder="预设标识，例如 fast-local"
-          value={presetId}
-          onChange={(event) => setPresetId(event.target.value.trim().toLowerCase())}
-        />
-        <input
-          type="text"
-          aria-label="预设显示名"
-          placeholder="显示名"
-          value={presetName}
-          onChange={(event) => setPresetName(event.target.value)}
-        />
-        <button
-          type="button"
-          disabled={presetId === ''}
-          onClick={() => {
-            store.editDraft((current) => {
-              const existing = current.presets.find((entry) => entry.id === presetId);
-              const snapshotWorker = clone(current.worker);
-              if (existing === undefined) {
-                current.presets.push({
-                  id: presetId,
-                  name: presetName === '' ? presetId : presetName,
-                  worker: snapshotWorker,
-                });
-              } else {
-                existing.name = presetName === '' ? existing.name : presetName;
-                existing.worker = snapshotWorker;
-              }
-            });
-            setPresetId('');
-            setPresetName('');
-          }}
-        >
-          用当前设置保存预设
-        </button>
-      </div>
-
-      {presets.length === 0 ? <p className="dshdg-faint">还没有预设。</p> : (
-        <div className="dshdg-list">
-          {presets.map((preset) => (
-            <div className="dshdg-item" key={preset.id}>
-              <div className="dshdg-item-head">
-                <strong>{preset.name}</strong>
-                <span className="dshdg-mono dshdg-faint">{preset.id}</span>
-                <span className="dshdg-spacer" />
-                <button
-                  type="button"
-                  onClick={() => {
-                    store.editDraft((current) => {
-                      if (preset.worker !== null && preset.worker !== undefined) current.worker = { ...preset.worker, providerId: current.worker.providerId, model: current.worker.model, reasoningEffort: current.worker.reasoningEffort };
-                    });
-                  }}
-                >
-                  应用到草稿
-                </button>
-                <button
-                  type="button"
-                  className="dshdg-danger"
-                  onClick={() => {
-                    store.editDraft((current) => {
-                      current.presets = current.presets.filter((entry) => entry.id !== preset.id);
-                    });
-                  }}
-                >
-                  删除
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
 
       <Field label="导出（非敏感）" htmlFor="dshdg-export" hint="复制这段文本即可备份或在另一台机器恢复。">
         <textarea id="dshdg-export" readOnly rows={6} value={exportText} />
@@ -1543,7 +1469,7 @@ function ExecutionPanel({ store, snapshot }) {
           note="这是任务真正会用的配置快照；模型目录无法解析时会在这里显示拒绝原因。"
         />
       )}
-      <PresetsCard store={store} snapshot={snapshot} />
+      <ProjectSettingsCard store={store} snapshot={snapshot} />
     </div>
   );
 }
@@ -2061,6 +1987,7 @@ function TaskDetail({ store, task }) {
 }
 
 function IsolationCleanupCard({ store, snapshot }) {
+  useEffect(() => { void store.loadIsolationSlots?.(); }, [store]);
   const storage = snapshot.isolationStorage;
   const busy = snapshot.loading?.isolationCleanup === true;
   const refreshing = snapshot.loading?.isolationSlots === true;
@@ -2285,11 +2212,6 @@ const CHAIN_ROUNDS_VISIBLE = 3;
  * @param {Set<string>} collapsed - keys the operator closed.
  * @returns {boolean} true when the node itself should be drawn.
  */
-function isNodeVisible(node, collapsed) {
-  return !collapsed.has(node.nodeId);
-}
-
-/** Display title of one node: the host's own (a missing one is already labelled upstream). */
 function treeNodeTitle(node) {
   if (typeof node.displayTitle === 'string' && node.displayTitle !== '') return node.displayTitle;
   if (typeof node.title === 'string' && node.title !== '') return node.title;
@@ -3064,293 +2986,6 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
   );
 }
 
-/**
- * One editable batch row of the creation form.
- *
- * `parent` is one of:
- *   * `''`                  — a root row (a top-level node, unless the form's own
- *                             "关联父节点" selector attaches the batch);
- *   * `'row:<n>'`           — an EARLIER row of the same batch (by position);
- *   * a real plan `nodeId`  — an existing node the host returned.
- * Nothing else is expressible, which is what keeps a parent reference an identity
- * rather than a guess from a title.
- */
-function emptyPlanRow(overrides = {}) {
-  return {
-    title: '',
-    goalDescription: '',
-    parent: '',
-    ...overrides,
-  };
-}
-
-/**
- * The plan-creation form (G09 batch create).
- *
- * Rules it keeps:
- *   * the parent selector offers ONLY real ids the host returned (a plan node id) or
- *     a row position from the SAME batch — never a title, never a guessed parent;
- *   * a row may name another row as its parent (`parentKey` after projection), which
- *     is what makes "add one deeper level" possible without a second round trip;
- *   * the batch is created in ONE request, so the host's atomic validation decides:
- *     either every row exists or none does;
- *   * a refusal keeps every field exactly as typed and shows the host's reason;
- *   * success reads the records back through the normal refresh, so nothing here
- *     invents ids, order or statuses;
- *   * it never dispatches, authorizes or approves execution — the text says so.
- * @param {object} props - `createPlans`, `snapshot`, `view`.
- * @returns {object} the form.
- */
-function PlanCreateForm({ createPlans, snapshot, view }) {
-  const [hostType, setHostType] = useState('codex');
-  const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(() => ({
-    title: '',
-    goal: '',
-    parentNodeId: '',
-    workspacePath: '',
-    rows: [emptyPlanRow()],
-  }));
-  const [problems, setProblems] = useState([]);
-  const [saved, setSaved] = useState(null);
-  const openerRef = useRef(null);
-  const formRef = useRef(null);
-  const error = snapshot.planCreateError ?? null;
-  const busy = snapshot.loading?.planCreate === true;
-  const choices = planParentChoices(view);
-  // A parent picked from the tree keeps offering exactly that id even when the node is
-  // currently COLLAPSED (and therefore absent from the visible choices), so collapsing
-  // a subtree can never silently clear the parent the operator selected. The entry is
-  // still an id the host returned, never a title.
-  const selectedParent = draft.parentNodeId === '' || choices.some((choice) => choice.nodeId === draft.parentNodeId)
-    ? null
-    : { nodeId: draft.parentNodeId };
-  const close = () => {
-    setOpen(false);
-    // Focus returns to the button that opened the form, so a keyboard operator is
-    // never dropped back to the top of a long page (Escape does the same).
-    openerRef.current?.focus?.();
-  };
-  const openForm = () => {
-    setOpen(true);
-    setSaved(null);
-    setProblems([]);
-  };
-  const edit = (patchDraft) => setDraft((current) => ({ ...current, ...patchDraft }));
-  const updateRow = (index, patchRow) => {
-    setDraft((current) => ({
-      ...current,
-      rows: current.rows.map((row, at) => (at === index ? { ...row, ...patchRow } : row)),
-    }));
-  };
-  const addRow = () => {
-    setDraft((current) => (current.rows.length >= 32
-      // A new row is a CHILD of the row above by default: that is the "add a deeper
-      // level in one batch" gesture, and it is always expressed as a real row link.
-      ? current
-      : { ...current, rows: [...current.rows, emptyPlanRow({ parent: `row:${current.rows.length - 1}` })] }));
-  };
-  const removeRow = (index) => {
-    setDraft((current) => (current.rows.length <= 1
-      ? current
-      : {
-        ...current,
-        // Positions shift after a removal, so a link into a removed (or renumbered)
-        // row is dropped rather than left pointing at a different node.
-        rows: current.rows
-          .filter((_row, at) => at !== index)
-          .map((row) => (row.parent.startsWith('row:') && Number.parseInt(row.parent.slice(4), 10) >= index
-            ? { ...row, parent: '' }
-            : row)),
-      }));
-  };
-  const submit = async () => {
-    const request = planCreateRequest(draft);
-    setProblems(request.problems);
-    if (request.problems.length > 0) return;
-    const outcome = await createPlans(hostType === 'codex' ? request.body : { ...request.body, hostType });
-    if (outcome?.ok !== true) return;
-    // ONLY a confirmed create clears the form. A refusal keeps everything, so the
-    // operator fixes the one field the host objected to instead of retyping a batch.
-    setDraft({ title: '', goal: '', parentNodeId: '', workspacePath: '', rows: [emptyPlanRow()] });
-    setSaved(outcome.nodes ?? []);
-    setOpen(false);
-    openerRef.current?.focus?.();
-  };
-  return (
-    <section className="dshdg-card" aria-labelledby="dshdg-plan-create-title" data-dshdg-plan-create="">
-      <div className="dshdg-row">
-        <h3 id="dshdg-plan-create-title">规划任务节点</h3>
-        <span className="dshdg-spacer" />
-        <button
-          type="button"
-          ref={openerRef}
-          data-dshdg-plan-create-open=""
-          aria-expanded={open}
-          aria-controls="dshdg-plan-create-form"
-          disabled={busy}
-          onClick={() => { if (open) close(); else openForm(); }}
-        >
-          {open ? '关闭' : '新建规划'}
-        </button>
-      </div>
-      <p className="dshdg-hint">
-        这里只记录计划：创建节点不会派发任务、不会授权执行，也不会替你验收。
-      </p>
-      {saved === null ? null : (
-        <p className="dshdg-hint" role="status" data-dshdg-plan-create-result="">
-          {`已创建 ${saved.length} 个规划节点，可在上方任务树中查看。`}
-        </p>
-      )}
-      {error === null ? null : (
-        <p className="dshdg-warn" role="alert" data-dshdg-plan-create-error="">
-          {`创建失败：${describeError(error)} 已保留你填写的全部内容；整批没有保存任何节点。`}
-        </p>
-      )}
-      {problems.length === 0 ? null : (
-        <p className="dshdg-warn" role="alert" data-dshdg-plan-create-problems="">
-          {`请先修正：${problems.join('；')}。`}
-        </p>
-      )}
-      {open ? (
-        <div
-          id="dshdg-plan-create-form"
-          ref={formRef}
-          className="dshdg-card"
-          role="group"
-          aria-label="新建规划节点"
-          onKeyDown={(event) => {
-            // Escape closes the form from ANY field inside it, which is what a
-            // keyboard operator expects; the input is kept, only the form closes.
-            if (event.key === 'Escape') {
-              event.stopPropagation();
-              close();
-            }
-          }}
-        >
-          <div className="dshdg-grid">
-            <Field label="目标宿主" htmlFor="dshdg-plan-host" hint="父节点和后续派工需属于同一宿主">
-              <select id="dshdg-plan-host" value={hostType} disabled={busy} onChange={event => setHostType(event.target.value)}>
-                <option value="codex">Codex</option>
-                <option value="antigravity">Antigravity</option>
-                <option value="claude-code">Claude Code</option>
-              </select>
-            </Field>
-            <Field label="标题" htmlFor="dshdg-plan-title" hint="第一个根节点的名称（1–120 个字）">
-              <input
-                id="dshdg-plan-title"
-                type="text"
-                value={draft.title}
-                data-dshdg-plan-title=""
-                onChange={(event) => edit({ title: event.target.value })}
-              />
-            </Field>
-            <Field label="目标" htmlFor="dshdg-plan-goal" hint="可选：这个根节点要达成什么">
-              <input
-                id="dshdg-plan-goal"
-                type="text"
-                value={draft.goal}
-                data-dshdg-plan-goal=""
-                onChange={(event) => edit({ goal: event.target.value })}
-              />
-            </Field>
-            {draft.parentNodeId === '' ? <Field label="所属项目" htmlFor="dshdg-plan-project">
-              <select id="dshdg-plan-project" value={draft.workspacePath}
-                onChange={(event) => edit({ workspacePath: event.target.value })}>
-                <option value="">暂不指定</option>
-                {(view?.projects ?? []).filter((project) => project.sourcePath && !project.unverified).map((project) => (
-                  <option key={project.projectKey} value={project.sourcePath}>{project.name} {project.shortPath}</option>
-                ))}
-              </select>
-            </Field> : null}
-            <Field label="关联父节点" htmlFor="dshdg-plan-parent">
-              <select
-                id="dshdg-plan-parent"
-                value={draft.parentNodeId}
-                data-dshdg-plan-parent=""
-                onChange={(event) => edit({ parentNodeId: event.target.value, workspacePath: '' })}
-              >
-                <option value="">（不关联，作为顶层）</option>
-                {selectedParent === null ? null : (
-                  <option value={selectedParent.nodeId}>{`（已选，当前不可见）${selectedParent.nodeId}`}</option>
-                )}
-                {choices.map((choice) => (
-                  <option key={choice.nodeId} value={choice.nodeId}>
-                    {`${'　'.repeat(Math.min(choice.depth, 6))}${choice.label}（${choice.nodeId}）`}
-                  </option>
-                ))}
-              </select>
-            </Field>
-          </div>
-          <h4>同批节点</h4>
-          <ul className="dshdg-list">
-            {draft.rows.map((row, index) => (
-              <li className="dshdg-item" key={`plan-row-${index}`}>
-                <div className="dshdg-row">
-                  <span className="dshdg-faint dshdg-mono">{`第 ${index + 1} 行`}</span>
-                  <span className="dshdg-spacer" />
-                  <button type="button" disabled={draft.rows.length <= 1} onClick={() => removeRow(index)}>
-                    移除
-                  </button>
-                </div>
-                <div className="dshdg-grid">
-                  <Field label="节点标题" htmlFor={`dshdg-plan-row-title-${index}`}>
-                    <input
-                      id={`dshdg-plan-row-title-${index}`}
-                      type="text"
-                      value={row.title}
-                      data-dshdg-plan-row-title={index}
-                      onChange={(event) => updateRow(index, { title: event.target.value })}
-                    />
-                  </Field>
-                  <Field label="节点目标" htmlFor={`dshdg-plan-row-goal-${index}`}>
-                    <input
-                      id={`dshdg-plan-row-goal-${index}`}
-                      type="text"
-                      value={row.goalDescription}
-                      data-dshdg-plan-row-goal={index}
-                      onChange={(event) => updateRow(index, { goalDescription: event.target.value })}
-                    />
-                  </Field>
-                  <Field label="父节点" htmlFor={`dshdg-plan-row-parent-${index}`} hint="可选：选本批的另一行，可一次建出更深一级">
-                    <select
-                      id={`dshdg-plan-row-parent-${index}`}
-                      value={row.parent}
-                      data-dshdg-plan-row-parent={index}
-                      onChange={(event) => updateRow(index, { parent: event.target.value })}
-                    >
-                      <option value="">{index === 0 ? '（不关联，作为顶层）' : '（与第一行同级）'}</option>
-                      {draft.rows.map((_candidate, at) => (at === index ? null : (
-                        <option key={`row-option-${at}`} value={`row:${at}`}>{`第 ${at + 1} 行`}</option>
-                      )))}
-                    </select>
-                  </Field>
-                </div>
-              </li>
-            ))}
-          </ul>
-          <div className="dshdg-row">
-            <button type="button" data-dshdg-plan-add-row="" disabled={busy || draft.rows.length >= 32} onClick={addRow}>
-              再加一行（作为上一行的子节点）
-            </button>
-            <span className="dshdg-spacer" />
-            <button type="button" onClick={close}>取消</button>
-            <button
-              type="button"
-              className="dshdg-primary"
-              data-dshdg-plan-create-submit=""
-              disabled={busy}
-              onClick={() => { void submit(); }}
-            >
-              {busy ? '创建中…' : '创建规划'}
-            </button>
-          </div>
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
 function TasksPanel({ store, snapshot }) {
   const tasks = snapshot.tasks ?? [];
   const detail = snapshot.taskDetail;
@@ -3444,7 +3079,6 @@ function TasksPanel({ store, snapshot }) {
       )}
       <TaskTreePanel store={store} snapshot={snapshot} onOpen={openTask} />
       <IsolationCleanupCard store={store} snapshot={snapshot} />
-      <PlanCreateForm createPlans={store.createPlans} snapshot={snapshot} view={treeView} />
       {flatOnly && tasks.length === 0 ? <p className="dshdg-faint">还没有任务记录。</p> : null}
       {flatOnly ? (
         <div className="dshdg-list" data-dshdg-flat-list="">
@@ -3569,7 +3203,7 @@ function CodexPanel({ store, snapshot }) {
         <span className="dshdg-mono">rules-reference-*.md</span>
         {' 装进 Codex 目录，并在 Codex 的 '}
         <span className="dshdg-mono">config.toml</span>
-        {' 里登记本插件的 stdio MCP 服务（全套 11 个 delegate_* 工具：delegate_status / delegate_preflight / delegate_plan / delegate_submit / delegate_wait / delegate_permission_decide / delegate_question_answer / delegate_result / delegate_review / delegate_cancel / delegate_metrics）。'
+        {' 里登记本插件的 stdio MCP 服务（全套 10 个 delegate_* 工具：delegate_status / delegate_preflight / delegate_plan / delegate_submit / delegate_wait / delegate_decision / delegate_question_answer / delegate_result / delegate_review / delegate_cancel）。'
           + '首次安装只会由你点击触发：打开本页、安装或升级本插件都不会自动创建技能文件或 MCP 条目。'
           + '若目录里存在早期版本写入且未经你改动的旧子智能体文件（agents/dsh-taskbridge.toml / agents/dsh-delegate.toml），'
           + '插件会在升级或安装时自动迁移为原生技能并安全移除旧文件；你手动改过的旧文件会原样保留不删。'
@@ -3670,9 +3304,7 @@ function AntigravityPanel({ store, snapshot }) {
         <span className="dshdg-mono">bin/wait.*</span>
         {' / '}
         <span className="dshdg-mono">bin/control.*</span>
-        {'）、托管预审工作流 '}
-        <span className="dshdg-mono">workflows/taskbridge-review.py</span>
-        {'、兜底子智能体 '}
+        {'）、兜底子智能体 '}
         <span className="dshdg-mono">agents/dsh-taskbridge.md</span>
         {' 以及插件内独立 '}
         <span className="dshdg-mono">mcp_config.json</span>
@@ -3772,13 +3404,13 @@ function ClaudeCodePanel({ store, snapshot }) {
 /** Tab definitions: authorization is not a tab — it renders above the host tabs. */
 function HostIntegrations({ snapshot, store }) {
   const hosts = [
-    ['Codex', snapshot.codex, CodexPanel],
-    ['Antigravity', snapshot.antigravity, AntigravityPanel],
-    ['Claude Code', snapshot.claudeCode, ClaudeCodePanel],
+    ['Codex', snapshot.codex, CodexPanel, () => store.refreshCodexStatus()],
+    ['Antigravity', snapshot.antigravity, AntigravityPanel, () => store.refreshAntigravityStatus()],
+    ['Claude Code', snapshot.claudeCode, ClaudeCodePanel, () => store.claudeCode()],
   ];
   return <div className="dshdg-list">
     <p className="dshdg-hint">配置状态仅表示本机安装检查结果。更新后请重载对应宿主的 MCP，并通过 delegate_status 确认连接。</p>
-    {hosts.map(([name, status, Panel]) => <details key={name} className="dshdg-card">
+    {hosts.map(([name, status, Panel, refresh]) => <details key={name} onToggle={e => { if (e.currentTarget.open) void refresh(); }} className="dshdg-card">
       <summary><strong>{name}</strong> · {status == null ? '状态待检查' : status.ready ? '配置就绪' : '待安装或修复'}</summary>
       <Panel store={store} snapshot={snapshot} />
     </details>)}

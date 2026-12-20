@@ -193,7 +193,7 @@ function toolResult(callId = 'call-1', body = 'SECRET TOOL OUTPUT') {
   };
 }
 
-test('native pytest exit status steers repeated failures locally and stops only after persistent failure', () => {
+test('native pytest exit status counts repeated failures locally and stops only after persistent failure', () => {
   const stages = [];
   const monitor = new TaskMonitor(taskRecord(), {
     selfCheckSeconds: 0,
@@ -211,10 +211,10 @@ test('native pytest exit status steers repeated failures locally and stops only 
   };
   try {
     for (let index = 0; index < 3; index += 1) testRun(`first-${index}`, 1, 'test_a');
-    assert.deepEqual(stages, [['steer', 3, 1]]);
+    assert.deepEqual(stages, [['repeat', 3, 1]]);
     testRun('recovered', 0);
     for (let index = 0; index < 6; index += 1) testRun(`second-${index}`, 1, 'test_b');
-    assert.deepEqual(stages, [['steer', 3, 1], ['steer', 3, 1], ['stop', 5, 1]]);
+    assert.deepEqual(stages, [['repeat', 3, 1], ['repeat', 3, 1], ['stop', 5, 1]]);
     assert.equal(monitor.claimFailureReport(), null);
   } finally {
     monitor.dispose();
@@ -457,7 +457,6 @@ test('a run that produces nothing at all is still measured from its start', () =
     selfCheckSeconds: 600,
     attentionSeconds: 2400,
   });
-  assert.equal(monitor.idleOrigin(), 1_000_000, 'silence is measured from the run start');
   clock.advance(600_000);
   assert.equal(monitor.selfCheckDue(), true);
   clock.advance(1_800_000);
@@ -870,7 +869,7 @@ test('a real stage result opens the next interval; internal activity and diagnos
   // event-deduplicated seam. The observation below spans the WHOLE new interval: it must end
   // with that interval's report, not with a heartbeat.
   const deliveryAt = clock.clockMs;
-  const delivered = monitor.noteStageResult({ eventId: 'stage-1', deliveredAt: deliveryAt });
+  const delivered = monitor.noteDelivery(deliveryAt);
   assert.equal(delivered.counted, true, 'a genuine stage result opens the next interval');
   assert.equal(monitor.progressOrigin(), delivered.delivery, 'the new interval begins at the delivery');
   clock.advance(2_400_000 + 1_000);
@@ -882,52 +881,6 @@ test('a real stage result opens the next interval; internal activity and diagnos
   // Its own latch: that interval is spent as well.
   const cooledAgain = await monitor.observe({ waitMs: 1 });
   assert.equal(cooledAgain.reason, OBSERVE_REASONS.heartbeat, 'one interval, one report');
-});
-
-test('the reserved stage-result seam counts one event ONCE, and only a real delivery moves the clock', () => {
-  const { monitor, task, clock } = monitorFixture();
-  monitor.onEvent(textDelta('a'), clock.clockMs);
-
-  // The START is a baseline, not a delivery: a stage result dated there changes nothing.
-  assert.equal(monitor.noteStageResult({ eventId: 'at-start', deliveredAt: task.startedAt }).counted, false);
-  assert.equal(monitor.deliveries, 0);
-
-  // A malformed confirmation is refused, never treated as a delivery.
-  assert.equal(monitor.noteStageResult(null).reason, 'stage-required');
-  assert.equal(monitor.noteStageResult({ deliveredAt: clock.clockMs }).reason, 'event-id-required');
-  assert.equal(monitor.noteStageResult({ eventId: 's-x' }).reason, 'delivery-instant-required');
-  assert.equal(monitor.noteStageResult({ eventId: 's-x', deliveredAt: 'later' }).reason, 'delivery-instant-required');
-  assert.equal(monitor.deliveries, 0, 'nothing refused was ever counted');
-
-  // ONE genuine stage result advances the clock once.
-  clock.advance(120_000);
-  const first = monitor.noteStageResult({ eventId: 'stage-A', deliveredAt: clock.clockMs });
-  assert.equal(first.counted, true);
-  assert.equal(first.reason, null);
-  assert.equal(monitor.deliveries, 1);
-  const origin = monitor.progressOrigin();
-  assert.equal(origin, first.delivery);
-
-  // The SAME event replayed — even with a much later instant — is a duplicate: it must not
-  // open a second interval. An instant INSIDE this interval is refused too: accepting it would
-  // make the 40-minute clock depend on when a confirmation happened to be produced.
-  clock.advance(600_000);
-  const replay = monitor.noteStageResult({ eventId: 'stage-A', deliveredAt: clock.clockMs });
-  assert.equal(replay.counted, false);
-  assert.equal(replay.reason, 'duplicate');
-  assert.equal(monitor.progressOrigin(), origin, 'a replay never moves the clock');
-  assert.equal(monitor.deliveries, 1);
-  const insideInterval = monitor.noteStageResult({ eventId: 'stage-B', deliveredAt: origin - 1 });
-  assert.equal(insideInterval.counted, false);
-  assert.equal(insideInterval.reason, 'stale', 'an instant inside this interval is refused');
-  assert.equal(monitor.progressOrigin(), origin);
-
-  // A really NEW event after that does open the next interval, exactly once.
-  clock.advance(1_000);
-  const next = monitor.noteStageResult({ eventId: 'stage-B', deliveredAt: clock.clockMs });
-  assert.equal(next.counted, true, `refused with ${next.reason} at ${clock.clockMs} vs origin ${origin}`);
-  assert.equal(monitor.deliveries, 2);
-  assert.equal(monitor.noteStageResult({ eventId: 'stage-B', deliveredAt: clock.clockMs }).counted, false);
 });
 
 test('the two reminders are independently switchable on their own clocks', async () => {
@@ -1837,4 +1790,25 @@ test('an isError result with no structured error block still separates by conten
   assert.equal(outcome.failure.failureCode, 'TOOL_ERROR');
   assert.equal(outcome.failure.consecutive, 2);
   assert.equal(JSON.stringify(outcome.failure).includes('SECRET-CONTENT'), false);
+});
+
+test('engine stops persistent pytest failures without claiming an undelivered warning', async () => {
+  const { JobEngine } = await import('../src/jobs/engine.js');
+  const task = taskRecord({ effective: { monitoring: { selfCheckSeconds: 0, attentionSeconds: 0, repeatFailureThreshold: 3 } } });
+  let stopped = false;
+  const engine = Object.assign(Object.create(JobEngine.prototype), {
+    clock: () => 1000100, isCancelled: () => false, captureCandidate: () => null,
+    abortTask: () => { stopped = true; },
+  });
+  const monitor = engine.createMonitor(task);
+  try {
+    for (let i = 1; i <= 5; i++) {
+      const callId = 'case-' + i;
+      monitor.onEvent(toolCall('pwsh', callId, '{"command":"python -m pytest tests"}'));
+      monitor.onEvent({ type: 'job/settled', data: { toolCall: { callId }, status: 'completed', exitCode: 1 } });
+      monitor.onEvent(toolResult(callId, 'FAILED tests/test_math.py::a - AssertionError\n=== 1 failed in 0.1s ==='));
+      assert.equal(stopped, i === 5);
+    }
+    assert.match(task.localBlock.message, /repeat limit/);
+  } finally { monitor.dispose(); }
 });

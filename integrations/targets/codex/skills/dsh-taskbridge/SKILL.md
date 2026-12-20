@@ -13,8 +13,8 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Open [the reference](rules-reference-4db340fc1986f7ca56068d99685614ead15a56b9de365000a74f8ca6686cf3ba.md) BEFORE acting on
-multi-stage or `start-run` planning, a dirty source, an explicit teams choice, task continuation,
+Open [the reference](rules-reference-50f70c8cf714b388682d96b969e75b7f101fa263134a60eba90b38fc67d001c9.md) BEFORE acting on
+multi-stage planning, a dirty source, an explicit teams choice, task continuation,
 scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`,
 client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
 
@@ -55,7 +55,7 @@ text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
    `delegate_plan` when DSH can finish it in one shot; split only when cross-subsystem scope risks
    overloading the worker or independent modules can run in parallel.
    For manual dispatch in a heavy single repository, prefer one or two broad packets, with at
-   most three. A managed `start-run` takes 2–12 stages.
+   most three.
 2. Before dispatch, tell the operator which packet is next and why. Write a crisp, self-consistent
    contract brief in `delegate_submit.prompt` so the worker succeeds on the first try:
    (a) target outcome and spec/doc paths; (b) architectural direction, exact exported signatures,
@@ -100,7 +100,7 @@ text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
 2. **SUBMIT**. Set a short `title` (optional `goalDescription`), exact authorized `workspacePath`,
    and the P0 brief in `prompt`.
    - Omit `verificationPlan` by default on ordinary single packets; supply it (`argv`, relative
-     `cwd`, `minPassed`/`maxSkipped`) only when a post-delivery machine gate or `start-run` stage
+     `cwd`, `minPassed`/`maxSkipped`) only when a post-delivery machine gate
      requires it (ordinary plan trees stay independent).
    Never override the configured provider,
    model or reasoning effort, and never send `overrides.timeoutSeconds` unless the operator
@@ -143,7 +143,7 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
   (isolated: `compact: true, includeDiff: true`, shared: `compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
 - `question` / `decisionRequired` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
   receipt recovery (`waitError` / `confirmation: "unknown"`): **open and read the complete matching
-  section in [the reference](rules-reference-4db340fc1986f7ca56068d99685614ead15a56b9de365000a74f8ca6686cf3ba.md) BEFORE calling the tool** (the reference carries the exact
+  section in [the reference](rules-reference-50f70c8cf714b388682d96b969e75b7f101fa263134a60eba90b38fc67d001c9.md) BEFORE calling the tool** (the reference carries the exact
   `delegate_question_answer` / `delegate_decision` templates, revision / `waitAfterAnswer`
   rules, and recovery steps). Use its control section for an explicit stop/inspect request during a
   blocking wait.

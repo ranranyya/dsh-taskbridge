@@ -6,7 +6,6 @@
 // settings — an Origin string or a client-supplied boolean is not
 // evidence of anything and is never consulted for a decision.
 
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { isIPv4, isIPv6 } from 'node:net';
 
 /**
@@ -187,15 +186,6 @@ export function parseRequestAuthority(hostHeader) {
 }
 
 /**
- * Canonical `host:port` authority for a raw Host header value.
- * @param {unknown} hostHeader - raw Host header.
- * @returns {string | null} canonical authority, or null when unparsable.
- */
-export function requestAuthority(hostHeader) {
-  return parseRequestAuthority(hostHeader)?.authority ?? null;
-}
-
-/**
  * Whether a parsed browser Origin is this server's own origin.
  * @param {string} origin - raw Origin header.
  * @param {{ authority: string }} host - parsed Host header facts.
@@ -269,93 +259,4 @@ export function bindAllowsExternalConnections(bindHost) {
     ok: false,
     code: 'CONNECTION_BIND_NOT_LOOPBACK',
   };
-}
-
-/**
- * User-plane fence for the authenticated native control surface.
- *
- * Two independent facts must hold: the request is a first-party same-origin
- * request (no cross-site form or script can forge it), and the native browser
- * session says the request speaks for the operator. This function performs the
- * first check itself and delegates the second, so a caller cannot satisfy it by
- * sending a header.
- *
- * The Origin rule is asymmetric on purpose:
- *
- *  * a **write** (`POST` and anything else that is not `GET`/`HEAD`) must carry
- *    a same-origin `Origin` and a JSON content type. Browsers always send
- *    `Origin` on those requests, so a missing one is a non-browser caller trying
- *    to look like one, and a non-JSON type is a cross-site form post;
- *  * an authenticated **read** (`GET`/`HEAD`) may omit `Origin`, because
- *    same-origin `GET` navigations legitimately do not send it. It still has to
- *    pass the native authentication check, and a supplied `Origin` is still
- *    required to match this server.
- *
- * This helper is not wired to the live user plane: that plane is registered on
- * the native `connection.fetch` carrier, which applies the harness's own fence
- * and browser-session authentication before any handler runs. This function
- * exists for a future plain-node user plane and for tests of the rule itself.
- * @param {{method?: string, headers?: Record<string, unknown>, socket?: {remoteAddress?: string}}} request - node request-like object.
- * @param {(request: object) => boolean | Promise<boolean>} isNativeAuthenticated - native authentication verdict.
- * @returns {Promise<{ ok: true } | { ok: false, code: string, status: number }>} verdict.
- */
-export async function fenceUserPlane(request, isNativeAuthenticated) {
-  const remote = request?.socket?.remoteAddress;
-  if (!isLoopbackAddress(remote)) return { ok: false, code: 'USER_PLANE_NOT_LOCAL', status: 403 };
-  const host = parseRequestAuthority(request?.headers?.host);
-  if (host === null) return { ok: false, code: 'USER_PLANE_HOST_INVALID', status: 403 };
-  const method = String(request?.method ?? 'GET').toUpperCase();
-  const isRead = method === 'GET' || method === 'HEAD';
-  const origin = request?.headers?.origin;
-  if (typeof origin !== 'string' || origin === '') {
-    if (!isRead) {
-      // A browser write always carries Origin; a non-browser local tool must not
-      // reach this plane at all because it cannot prove a native session.
-      return { ok: false, code: 'USER_PLANE_ORIGIN_REQUIRED', status: 403 };
-    }
-  } else {
-    const verdict = originMatchesHost(origin, host, 'USER_PLANE');
-    if (verdict.ok !== true) return { ok: false, code: verdict.code, status: 403 };
-  }
-  const fetchSite = String(request?.headers?.['sec-fetch-site'] ?? '').toLowerCase();
-  if (fetchSite !== '' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
-    return { ok: false, code: 'USER_PLANE_CROSS_SITE', status: 403 };
-  }
-  if (!isRead) {
-    const contentType = String(request?.headers?.['content-type'] ?? '').toLowerCase();
-    if (!contentType.startsWith('application/json')) {
-      return { ok: false, code: 'USER_PLANE_CONTENT_TYPE', status: 415 };
-    }
-  }
-  let authenticated = false;
-  try {
-    authenticated = (await isNativeAuthenticated(request)) === true;
-  } catch {
-    authenticated = false;
-  }
-  if (!authenticated) return { ok: false, code: 'USER_PLANE_UNAUTHENTICATED', status: 401 };
-  return { ok: true };
-}
-
-/**
- * Constant-time comparison of two strings of arbitrary length.
- * @param {string} a - first value.
- * @param {string} b - second value.
- * @returns {boolean} true when equal.
- */
-export function safeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const left = Buffer.from(a, 'utf8');
-  const right = Buffer.from(b, 'utf8');
-  if (left.byteLength !== right.byteLength) return false;
-  return timingSafeEqual(left, right);
-}
-
-/**
- * SHA-256 of a value as lowercase hex. Only hashes of secrets are retained.
- * @param {string} value - value to digest.
- * @returns {string} hex digest.
- */
-export function sha256(value) {
-  return createHash('sha256').update(String(value), 'utf8').digest('hex');
 }

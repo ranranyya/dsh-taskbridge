@@ -18,7 +18,6 @@
 // obviously broken form, and every one of them is re-checked server-side.
 
 import {
-  DEFAULT_AUTO_APPROVE_FULL_ACCESS,
   DEFAULT_ISOLATION,
   DEFAULT_ISOLATION_LIMITS,
   DEFAULT_WORKER_SANDBOX_MODE,
@@ -110,11 +109,6 @@ export const ROUTES = Object.freeze({
   // Preview and explicit confirmation cleanup for verified-empty isolated DSH Workspaces.
   emptyWorkspacesPreview: `${USER_PLANE_PREFIX}/workspaces/empty-preview`,
   emptyWorkspacesCleanup: `${USER_PLANE_PREFIX}/workspaces/cleanup-empty`,
-  models: `${USER_PLANE_PREFIX}/models`,
-  credentialsStatus: `${USER_PLANE_PREFIX}/credentials/status`,
-  credentialsSet: `${USER_PLANE_PREFIX}/credentials/set`,
-  credentialsUnset: `${USER_PLANE_PREFIX}/credentials/unset`,
-  connectivity: `${USER_PLANE_PREFIX}/connectivity`,
   // One path, two methods: `GET` diagnoses, `POST` performs one explicit action.
   codex: `${USER_PLANE_PREFIX}/codex`,
   claudeCode: USER_PLANE_PREFIX + '/claude-code',
@@ -257,7 +251,7 @@ export function createApi(options = {}) {
      *
      * The host re-validates: the value must be a real boolean, and an absent block means
      * the documented OFF default. This cannot reach DSH's global agent-teams switch.
-     * @param {{ agentTeamsDefault?: boolean, autoApproveFullAccess?: boolean, sandboxMode?: string }} execution - execution preferences to update.
+     * @param {{ agentTeamsDefault?: boolean, sandboxMode?: string }} execution - execution preferences to update.
      * @returns {Promise<object>} `{ execution, settings }`.
      */
     async putExecution(execution) {
@@ -368,55 +362,6 @@ export function createApi(options = {}) {
     },
     async setDisplayArchive(nodeId, archived) {
       return await request('POST', ROUTES.displayArchive, { nodeId, archived });
-    },
-    /**
-     * Discover one provider's model list from its own API (remote discovery).
-     *
-     * The host performs one authenticated request to the provider's configured
-     * base URL with *that profile's* credential reference, so this answers "what
-     * does the endpoint say it serves" — not "what can the harness resolve" (that
-     * is `getCatalog`). A failed discovery still answers `ok: true` with
-     * `models: []` and a `discovery` diagnosis, so a caller must read
-     * `body.discovery?.failed` and `body.error` rather than treating an empty list
-     * as "the provider has no models".
-     * @param {string} providerId - configured provider id.
-     * @returns {Promise<object>} `{ models: [{ id, efforts }], source, discovery, error }`.
-     */
-    async fetchModels(providerId) {
-      return await request('POST', ROUTES.models, { providerId });
-    },
-    /**
-     * Read whether a provider's credential is configured (target route).
-     * @param {string} providerId - configured provider id.
-     * @returns {Promise<object>} `{ credential: { configured, source?, writable? } }`.
-     */
-    async credentialStatus(providerId) {
-      return await request('POST', ROUTES.credentialsStatus, { providerId });
-    },
-    /**
-     * Store a credential value through the separate authenticated seam.
-     * @param {string} providerId - configured provider id.
-     * @param {string} value - the literal value; never retained by the caller.
-     * @returns {Promise<object>} `{ credential }`.
-     */
-    async setCredential(providerId, value) {
-      return await request('POST', ROUTES.credentialsSet, { providerId, value });
-    },
-    /**
-     * Remove a stored credential value.
-     * @param {string} providerId - configured provider id.
-     * @returns {Promise<object>} `{ credential }`.
-     */
-    async unsetCredential(providerId) {
-      return await request('POST', ROUTES.credentialsUnset, { providerId });
-    },
-    /**
-     * Run the layered connectivity check.
-     * @param {object} body - `{ providerId, model?, reasoningEffort? }`.
-     * @returns {Promise<object>} `{ report }`.
-     */
-    async checkConnectivity(body) {
-      return await request('POST', ROUTES.connectivity, body);
     },
     /**
      * Diagnose the Codex integration. Read-only on the host.
@@ -852,7 +797,7 @@ export const AGENT_TEAMS_ORIGIN_LABELS = Object.freeze({
  *
  * Omitted values use the server defaults. Explicit values reach the draft check.
  * @param {object | null} source - served document, draft, or raw block.
- * @returns {{ agentTeamsDefault: unknown, autoApproveFullAccess: unknown, sandboxMode: unknown }} normalized block.
+ * @returns {{ agentTeamsDefault: unknown, sandboxMode: unknown }} normalized block.
  */
 export function executionOf(source) {
   const block = source?.execution;
@@ -861,9 +806,6 @@ export function executionOf(source) {
     agentTeamsDefault: value.agentTeamsDefault === undefined
       ? AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS
       : value.agentTeamsDefault,
-    autoApproveFullAccess: value.autoApproveFullAccess === undefined
-      ? DEFAULT_AUTO_APPROVE_FULL_ACCESS
-      : value.autoApproveFullAccess,
     sandboxMode: value.sandboxMode === undefined ? DEFAULT_WORKER_SANDBOX_MODE : value.sandboxMode,
   };
 }
@@ -1431,12 +1373,9 @@ export function precheckDraft(draft) {
   // The new-task Agent Teams default must be a real boolean. A UI switch can only ever
   // produce one, so this only fires for a hand-edited or imported document — and the
   // host would refuse it too, which is why the page says so before sending.
-  const { agentTeamsDefault: teamDefault, autoApproveFullAccess, sandboxMode } = executionOf(draft);
+  const { agentTeamsDefault: teamDefault, sandboxMode } = executionOf(draft);
   if (typeof teamDefault !== 'boolean') {
     problems.push('「新任务默认开启智能体协作」只能是开启或关闭');
-  }
-  if (typeof autoApproveFullAccess !== 'boolean') {
-    problems.push('「自动放行 Worker 的完全权限申请」只能是开启或关闭');
   }
   if (!WORKER_SANDBOX_MODES.includes(sandboxMode)) problems.push('请选择有效的全局 Worker 沙箱权限');
   if (draft?.worker?.isolation !== undefined && !ISOLATION_MODES.includes(draft.worker.isolation)) {
@@ -2810,8 +2749,6 @@ export function createStore(options = {}) {
      * recomposes `taskDetail`) never steals focus.
      */
     taskDetailView: 0,
-    credentials: {},
-    connectivity: {},
     // Codex integration. `codex` holds the last served status document,
     // `codexError` its last refusal, `codexOutcome` the last action's result. None
     // of them is a credential: the status document is a file/config diagnosis.
@@ -3198,229 +3135,6 @@ export function createStore(options = {}) {
     },
 
     /**
-     * Discover one provider's models from its own API, then keep the result.
-     *
-     * This is remote discovery, not a catalog read: the host calls the provider's
-     * configured endpoint with that provider's credential reference. Consequences
-     * this function has to honour:
-     *
-     *   * an empty list plus a `discovery` diagnosis is a *failure*, not "the
-     *     provider serves nothing", so it is reported as one and no merge is
-     *     attempted;
-     *   * discovery never returns capabilities. New ids arrive with `efforts: []`,
-     *     so the operator still has to declare what a model supports;
-     *   * a host that predates the route (a carrier 404) gets the old fallback,
-     *     which is then labelled honestly as a catalog read rather than as
-     *     discovery.
-     * @param {string} providerId - provider id.
-     */
-    async fetchModels(providerId) {
-      patch({ loading: { ...state.loading, [`models:${providerId}`]: true } });
-      try {
-        let models = [];
-        let source = 'remote';
-        let providerError = null;
-        let discovery = null;
-        try {
-          const body = await api.fetchModels(providerId);
-          models = Array.isArray(body.models) ? body.models : [];
-          providerError = body.error ?? null;
-          discovery = body.discovery ?? null;
-          source = typeof body.source === 'string' ? body.source : 'remote';
-        } catch (error) {
-          // Only a carrier-level 404 means "this host does not serve the route".
-          // Our own handler answers 404 with a JSON `PROVIDER_UNKNOWN` code, and
-          // that is a real refusal to report, not a reason to fall back.
-          const routeMissing = error?.code === 'HTTP_404' || error?.code === 'USER_PLANE_UNKNOWN_ROUTE';
-          if (!routeMissing) throw error;
-          const body = await api.getCatalog({});
-          const entry = (body.catalog ?? []).find((candidate) => candidate.providerId === providerId);
-          models = Array.isArray(entry?.models) ? entry.models : [];
-          providerError = entry?.error ?? null;
-          source = 'catalog';
-          discovery = {
-            attempted: false,
-            failed: providerError !== null,
-            code: providerError?.code ?? null,
-            message: 'this host does not serve model discovery yet; the configured catalog was read instead',
-          };
-        }
-        const failed = source === 'remote' && discovery?.failed === true;
-        patch({
-          modelCatalog: {
-            ...state.modelCatalog,
-            [providerId]: { models, source, error: providerError, discovery, fetchedAt: now() },
-          },
-        });
-        if (source === 'catalog') {
-          notify('info', '宿主尚未提供从提供方获取模型的接口，已改用模型目录结果（不是远程模型列表）。');
-        }
-        if (source === 'remote' && discovery?.failed !== true && providerError !== null) {
-          notify('error', `提供方「${providerId}」无法解析模型：${providerError.message ?? providerError.code ?? ''}`);
-        }
-        if (failed) {
-          notify('error', `从提供方「${providerId}」获取模型失败：${describeError(providerError ?? discovery)}`);
-          return { ok: false, models: [], source, error: providerError };
-        }
-        return { ok: true, models, source, discovery };
-      } catch (error) {
-        patch({
-          modelCatalog: {
-            ...state.modelCatalog,
-            [providerId]: {
-              models: [],
-              source: 'error',
-              error: { code: error?.code ?? '', message: describeError(error) },
-              discovery: { attempted: true, failed: true, code: error?.code ?? '' },
-              fetchedAt: now(),
-            },
-          },
-        });
-        notify('error', describeError(error));
-        return { ok: false, error };
-      } finally {
-        if (!disposed) patch({ loading: { ...state.loading, [`models:${providerId}`]: false } });
-      }
-    },
-
-    /**
-     * Merge discovered models into the draft provider, keeping manual-only entries.
-     *
-     * The asymmetry is the point: a model the operator already declared keeps its
-     * declared `efforts` (discovery cannot lend or revoke a capability), a newly
-     * discovered id arrives with no efforts at all, and an id the endpoint did not
-     * list is never removed — a manual entry stays configured.
-     * @param {string} providerId - provider id.
-     * @param {object[]} models - `[{ id, efforts }]`.
-     */
-    mergeModelsIntoDraft(providerId, models) {
-      store.editDraft((draft) => {
-        const provider = draft.providers.find((entry) => entry.id === providerId);
-        if (provider === undefined) return;
-        for (const model of models) {
-          if (typeof model?.id !== 'string' || model.id === '') continue;
-          const existing = provider.models.find((entry) => entry.id === model.id);
-          if (existing !== undefined) {
-            // Nothing to do: the operator's own declaration wins, and discovery
-            // never returns a capability to fill in.
-            continue;
-          }
-          const served = Array.isArray(model.efforts) ? [...model.efforts] : [];
-          provider.models.push({ id: model.id, efforts: served });
-        }
-      });
-    },
-
-    /**
-     * Read whether one provider's credential is configured.
-     * @param {string} providerId - provider id.
-     */
-    async credentialStatus(providerId) {
-      patch({ loading: { ...state.loading, [`credential:${providerId}`]: true } });
-      try {
-        const body = await api.credentialStatus(providerId);
-        patch({
-          credentials: {
-            ...state.credentials,
-            [providerId]: { ...(body.credential ?? {}), loaded: true },
-          },
-        });
-        return { ok: true, credential: body.credential };
-      } catch (error) {
-        patch({
-          credentials: {
-            ...state.credentials,
-            [providerId]: {
-              configured: null,
-              loaded: true,
-              unavailable: true,
-              reason: describeError(error),
-            },
-          },
-        });
-        return { ok: false, error };
-      } finally {
-        if (!disposed) patch({ loading: { ...state.loading, [`credential:${providerId}`]: false } });
-      }
-    },
-
-    /**
-     * Forward a credential value to the host and forget it.
-     * @param {string} providerId - provider id.
-     * @param {string} value - the literal; discarded immediately after the call.
-     */
-    async setCredential(providerId, value) {
-      const literal = typeof value === 'string' ? value : '';
-      if (literal.trim() === '') {
-        notify('error', describeError(new ApiError('CREDENTIAL_EMPTY', 'no value was entered')));
-        return { ok: false };
-      }
-      return await track(`credential:${providerId}`, async () => {
-        try {
-          const body = await api.setCredential(providerId, literal);
-          patch({
-            credentials: { ...state.credentials, [providerId]: { ...(body.credential ?? {}), loaded: true } },
-          });
-          notify('success', `已保存提供方「${providerId}」的密钥（值不会回显）。`);
-          return { ok: true, credential: body.credential };
-        } catch (error) {
-          // A carrier-level 404 is "this host has no credential route"; a JSON
-          // refusal with its own code is a real answer and is shown as such.
-          notify('error', error?.code === 'HTTP_404' || error?.code === 'USER_PLANE_UNKNOWN_ROUTE'
-            ? describeError(new ApiError('CREDENTIAL_SEAM_UNAVAILABLE', 'credential route unavailable'))
-            : describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /**
-     * Remove one provider's stored credential.
-     * @param {string} providerId - provider id.
-     */
-    async unsetCredential(providerId) {
-      return await track(`credential:${providerId}`, async () => {
-        try {
-          const body = await api.unsetCredential(providerId);
-          patch({
-            credentials: { ...state.credentials, [providerId]: { ...(body.credential ?? {}), loaded: true } },
-          });
-          notify('success', `已清除提供方「${providerId}」的密钥。`);
-          return { ok: true, credential: body.credential };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /**
-     * Run one provider's layered connectivity check.
-     * @param {object} form - `{ providerId, model, reasoningEffort }`.
-     */
-    async checkConnectivity(form) {
-      const providerId = String(form?.providerId ?? '');
-      if (providerId === '') {
-        notify('error', '请先选择提供方。');
-        return { ok: false };
-      }
-      return await track(`connectivity:${providerId}`, async () => {
-        try {
-          const body = { providerId };
-          if (typeof form.model === 'string' && form.model !== '') body.model = form.model;
-          if (typeof form.reasoningEffort === 'string' && form.reasoningEffort !== '') body.reasoningEffort = form.reasoningEffort;
-          const answer = await api.checkConnectivity(body);
-          patch({ connectivity: { ...state.connectivity, [providerId]: answer.report ?? null } });
-          return { ok: true, report: answer.report };
-        } catch (error) {
-          patch({ connectivity: { ...state.connectivity, [providerId]: null } });
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /**
      * Read the Codex integration status. Read-only: this is what `init()` calls,
      * so opening the page never writes to the Codex home.
      */
@@ -3633,11 +3347,6 @@ export function createStore(options = {}) {
         if (!WORKER_SANDBOX_MODES.includes(sandboxMode)) return { ok: false };
         return await saveExecutionPatch({ sandboxMode }, '全局 Worker 沙箱权限已保存。');
       },
-      async setAutoApproveFullAccess(enabled) {
-        if (typeof enabled !== 'boolean') return { ok: false };
-        return await saveExecutionPatch({ autoApproveFullAccess: enabled },
-          enabled ? 'Worker 完全权限自动放行已开启。' : 'Worker 完全权限自动放行已关闭。');
-      },
     },
 
     /**
@@ -3725,34 +3434,6 @@ export function createStore(options = {}) {
           notify('error', `无法更新展示归档。${describeError(error)}`);
           return { ok: false, error };
         }
-      });
-    },
-
-    async createPlans(body) {
-      return await track('planCreate', async () => {
-        let created = [];
-        try {
-          const answer = await api.createPlans(body);
-          created = Array.isArray(answer.nodes) ? answer.nodes : [];
-          patch({ planCreateError: null, planCreateResult: created.map((node) => node.nodeId) });
-          notify('success', `已创建 ${created.length} 个规划节点（只记录计划，不会执行）。`);
-        } catch (error) {
-          // The refusal is KEPT so the form can show why nothing was created and let
-          // the operator fix one field; nothing was written (the host validates the
-          // whole batch atomically).
-          patch({ planCreateError: error, planCreateResult: null });
-          notify('error', `创建规划失败：${describeError(error)}`);
-          return { ok: false, error };
-        }
-        // Re-read through the normal path. A failure here is reported separately: the
-        // nodes exist on disk even when this read failed, and saying otherwise would
-        // invite a duplicate create.
-        const refreshed = await store.refreshTasks('manual');
-        if (refreshed?.ok === false) {
-          notify('error', '规划已写入，但列表暂时读取失败；可点“刷新”重试（不要重复创建）。');
-          return { ok: true, nodes: created, refreshFailed: true };
-        }
-        return { ok: true, nodes: created };
       });
     },
 
@@ -4119,13 +3800,7 @@ export function createStore(options = {}) {
 
         await Promise.all([store.loadSettings(), store.loadNativeProviders(), store.loadTasks()]);
         if (disposed) return;
-        // Diagnostic read only. `init` must never perform a Codex write: installing
-        // files is an explicit operator action, not a side effect of opening a page.
-        void store.refreshCodexStatus();
-        void store.refreshAntigravityStatus();
-        void store.claudeCode();
         void store.loadCatalog();
-        if (typeof api.getIsolationSlots === 'function') void store.loadIsolationSlots();
       })().finally(() => {
         if (initInFlight === run) initInFlight = null;
       });

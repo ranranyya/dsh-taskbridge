@@ -58,8 +58,6 @@ path, query, fragment, backslash, comma or control character, and no numeric
 IPv4 shorthand that a URL parser would expand (`127.1`, `2130706433`,
 `0x7f.0.0.1`, `0177.0.0.1` and `127.0.0.256` are all refused).
 
-The user-plane helper (`fenceUserPlane`) is deliberately asymmetric: an
-authenticated read (`GET`/`HEAD`) may omit `Origin`, while any write must carry
-a same-origin `Origin` and a JSON content type. In production the user plane
+In production the user plane
 runs on DSH's native `connection.fetch` carrier, which applies the harness's
 own Host/Origin fence and browser-session authentication.

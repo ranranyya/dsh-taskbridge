@@ -467,13 +467,13 @@ test('Antigravity installer manages control wrapper across install, backfill, re
         env: { ...process.env, DSH_DELEGATE_BASE_URL: 'http://127.0.0.1:1' },
       });
       assert.match(helpOut, /Usage: dsh-delegate-control/u);
-      assert.match(helpOut, /host-prereview <runId>/u);
+      assert.match(helpOut, /resume-run <runId>/u);
 
-      // 3-arg review-material with missing discovery fails cleanly with JSON and exit 1 (not exit 2 args-invalid!)
+      // 3-arg resume-run with missing discovery fails cleanly with JSON and exit 1 (not exit 2 args-invalid!)
       let threeArgStatus = 0;
       let threeArgStdout = '';
       try {
-        execFileSync('cmd.exe', ['/d', '/c', controlPath, 'review-material', 'run-1', 'evt-1'], {
+        execFileSync('cmd.exe', ['/d', '/c', controlPath, 'resume-run', 'run-1', 'evt-1'], {
           encoding: 'utf8',
           env: { ...process.env, DSH_DELEGATE_BASE_URL: 'http://127.0.0.1:1' },
         });
@@ -483,15 +483,15 @@ test('Antigravity installer manages control wrapper across install, backfill, re
       }
       assert.equal(threeArgStatus, 1);
       const threeParsed = JSON.parse(threeArgStdout);
-      assert.equal(threeParsed.action, 'review-material');
+      assert.equal(threeParsed.action, 'resume-run');
       assert.equal(threeParsed.error.code, 'MCP_ENDPOINT_NOT_FOUND');
 
-      // 2-arg prereview with stdin JSON passes stdin through and reaches discovery check (proving exact 2 args & stdin forwarding)
+      // 2-arg reverify with stdin JSON passes stdin through and reaches discovery check (proving exact 2 args & stdin forwarding)
       let twoArgStatus = 0;
       let twoArgStdout = '';
       try {
-        execFileSync('cmd.exe', ['/d', '/c', controlPath, 'prereview', 'run-1'], {
-          input: JSON.stringify({ verdict: 'pass', findings: [] }),
+        execFileSync('cmd.exe', ['/d', '/c', controlPath, 'reverify', 'run-1'], {
+          input: JSON.stringify({ candidate: 'a'.repeat(64) }),
           encoding: 'utf8',
           env: { ...process.env, DSH_DELEGATE_BASE_URL: 'http://127.0.0.1:1' },
         });
@@ -501,7 +501,7 @@ test('Antigravity installer manages control wrapper across install, backfill, re
       }
       assert.equal(twoArgStatus, 1);
       const twoParsed = JSON.parse(twoArgStdout);
-      assert.equal(twoParsed.action, 'prereview');
+      assert.equal(twoParsed.action, 'reverify');
       assert.equal(twoParsed.error.code, 'MCP_ENDPOINT_NOT_FOUND');
     }
 

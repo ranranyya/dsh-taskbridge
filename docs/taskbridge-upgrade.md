@@ -1,5 +1,7 @@
 # 从 DSH Delegate／TaskDispatch 升级到 DSH TaskBridge
 
+> test15 升级前请先结束旧托管链、备份设置。旧链只读。自建模型请在 DSH 配置后重新选用，并刷新三宿主集成，重载 MCP。旧版遗留的预审脚本不再由插件调用，用户编辑过的文件保留。
+
 ## 从 1.9.8 或旧 2.0 测试版升级到 2.0 原生审批版
 
 日常设置已取消全局和项目级「完全权限 / 工作区写入」下拉框与单次自动提权开关，改为仅选择执行模型与工作区放置：
@@ -33,7 +35,7 @@
 
 - 数据与端点：`<DSH_HOME>/data/dsh-delegate`、`runtime-endpoint.json`。
 - 环境变量：`DSH_DELEGATE_*`。
-- MCP 工具（全套 11 个）：`delegate_status`、`delegate_preflight`、`delegate_plan`、`delegate_submit`、`delegate_wait`、`delegate_question_answer`、`delegate_decision`、`delegate_result`、`delegate_review`、`delegate_cancel`、`delegate_metrics`（旧 `delegate_permission_decide` 已退役）。
+- MCP 工具（全套 10 个）：`delegate_status`、`delegate_preflight`、`delegate_plan`、`delegate_submit`、`delegate_wait`、`delegate_question_answer`、`delegate_decision`、`delegate_result`、`delegate_review`、`delegate_cancel`（旧 `delegate_permission_decide` 已退役）。
 - Codex MCP 条目：`mcp_servers.dsh-delegate`。1.9.0 起 Codex 托管规则改为原生技能 `skills/dsh-taskbridge/SKILL.md` 及同目录附页 `rules-reference-<sha256>.md`（并自动安全退役未修改的旧版 `agents/dsh-taskbridge.toml` / `agents/dsh-delegate.toml`）。
 - MCP / 等待 / 控制程序：`bin/dsh-delegate-mcp.js`、`bin/dsh-delegate-wait.js`、`bin/dsh-delegate-control.js`（同时提供 `dsh-taskbridge-*` 同义 bin 入口）。
 
@@ -59,5 +61,5 @@ DSH 数据目录、Codex 配置目录和 Antigravity 配置目录。
   `{"verificationPlan":[{"argv":["node","--test","tests/contract.test.js"],"cwd":"."}]}`。
   检查通过后，终审的 `delegate_review` 必须带回重验回执中的 `candidate`。
   `verificationPlan` 可声明精确的额外文件 `inputs`，以及项目已确认与特定检查无关的
-  `unrelatedPaths`。托管运行复验沿用原终审检查。托管候选漂移后，启动新运行以重新验证各阶段。
+  `unrelatedPaths`。旧托管运行已退役。请重新规划未完成的任务以重新验证各阶段。
 

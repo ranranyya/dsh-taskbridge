@@ -14,7 +14,7 @@ description: >-
 # DSH TaskBridge — Codex Native Skill
 
 Open [the reference]({{CODEX_REFERENCE_FILE}}) BEFORE acting on
-multi-stage or `start-run` planning, a dirty source, an explicit teams choice, task continuation,
+multi-stage planning, a dirty source, an explicit teams choice, task continuation,
 scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`,
 client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
 

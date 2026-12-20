@@ -18,7 +18,7 @@
    `delegate_plan` when DSH can finish it in one shot; split only when cross-subsystem scope risks
    overloading the worker or independent modules can run in parallel.
    For manual dispatch in a heavy single repository, prefer one or two broad packets, with at
-   most three. A managed `start-run` takes 2–12 stages.
+   most three.
 2. Before dispatch, tell the operator which packet is next and why. Write a crisp, self-consistent
    contract brief in `delegate_submit.prompt` so the worker succeeds on the first try:
    (a) target outcome and spec/doc paths; (b) architectural direction, exact exported signatures,
@@ -69,7 +69,7 @@
 
 <!-- @block: antigravity -->
 ## 2. 派工前准备（拆大任务 + 指方向防跑偏）
-1. **大任务先拆包（能单包稳吃就不碎切）**：目标在单一内聚上下文内、DSH 单次能高把握写完并验证时，直接 **1 个工作包**提交，无需调用 `delegate_plan`；仅在跨子系统易超载或跨仓可并行时才拆包（手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包；托管 start-run 单独采用 2–12 阶段；拆包、`delegate_plan` 与多阶段编排细则见 [rules-reference.md](./rules-reference.md)）。
+1. **大任务先拆包（能单包稳吃就不碎切）**：目标在单一内聚上下文内、DSH 单次能高把握写完并验证时，直接 **1 个工作包**提交，无需调用 `delegate_plan`；仅在跨子系统易超载或跨仓可并行时才拆包（手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包；拆包、`delegate_plan` 与多阶段编排细则见 [rules-reference.md](./rules-reference.md)）。
 2. **指明方向与边界（Tech Lead 边界就绪核实）**：用 **1–3 轮并行只读工具**完成入口、规范与边界核实（严禁派工前多轮脚本全仓扫源码或替执行端细节排错）：
    - **直接依赖看实不看名**：核实直接导入的同模块支撑文件/导出是完整可用还是空壳缺口，写准允许改动清单；
    - **验收命令自洽红线与派工前锁定清单**：用户指定的回归测试原样列入；额外补充既有测试须确认契合范围且精确到具体文件/用例，严禁把未核实健康度的整个测试目录写进必过门禁。**派工前把可阻断签收的验收条件固定成可执行清单**（命令/步骤、预期结果与通过标准），高风险不变量须对应检查项，**后续审查沿用同一份清单**；

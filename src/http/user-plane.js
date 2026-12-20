@@ -33,9 +33,6 @@ import { publicSettings, resolveEffectiveConfig } from '../config/settings.js';
 import { redactDeep } from '../config/redact.js';
 import { describeCatalog } from '../model/routing.js';
 import { listNativeProviderCatalog } from '../model/native-catalog.js';
-import { discoverProviderModels } from '../model/discovery.js';
-import { checkProviderConnectivity } from '../model/connectivity.js';
-import { MAX_CREDENTIAL_VALUE_CHARS } from '../credentials/seam.js';
 import { CODEX_ACTIONS, publicCodexStatus, runCodexAction } from '../codex/installer.js';
 import { ANTIGRAVITY_ACTIONS, publicAntigravityStatus } from '../antigravity/installer.js';
 import { classifyError, HttpError, jsonResponse, readJsonRequest } from '../http/respond.js';
@@ -633,43 +630,6 @@ export function userPlaneRoutes(deps) {
       },
     },
     {
-      path: `${USER_PLANE_PREFIX}/runs/host-prereview`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        if (!deps.runCoordinator || typeof deps.runCoordinator.hostPrereview !== 'function') {
-          throw new HttpError(503, 'JOB_RUN_UNAVAILABLE', 'managed runs are unavailable');
-        }
-        const owner = await deps.engine.operatorTaskOwner?.(body.taskId) ?? USER_PLANE_PLAN_CONNECTION_ID;
-        const result = await deps.runCoordinator.hostPrereview(owner, {
-          ...body,
-          operatorSource: 'desktop-operator',
-          auditLabel: 'desktop-operator',
-        });
-        return jsonResponse(200, { ok: true, ...result });
-      },
-    },
-    {
-      path: `${USER_PLANE_PREFIX}/runs/reviewer/ready`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        const caps = deps.reviewerCapabilities ?? deps.runCoordinator?.reviewerCapabilities ?? null;
-        if (!caps || typeof caps.register !== 'function') {
-          throw new HttpError(503, 'JOB_RUN_REVIEWER_UNAVAILABLE', 'host reviewer readiness service is unavailable');
-        }
-        if (!body || Object.hasOwn(body, 'connectionId')) {
-          throw new HttpError(403, 'PLAN_CONNECTION_UNTRUSTED', 'A raw owner is not accepted.');
-        }
-        const result = caps.register(operatorHost(body), body, {
-          trustedSurface: 'user-plane',
-        });
-        return jsonResponse(200, { ok: true, ...result });
-      },
-    },
-    {
       path: `${USER_PLANE_PREFIX}/tasks/cancel`,
       methods: ['POST'],
       requestBody: BODY_MODE,
@@ -697,156 +657,6 @@ export function userPlaneRoutes(deps) {
         }
         const task = await deps.engine.cancel(taskId, 'operator');
         return jsonResponse(200, { ok: true, task });
-      },
-    },
-
-    // ---- provider model list -----------------------------------------------
-    // Remote discovery: one authenticated `GET <provider baseUrl>/models` against
-    // the provider the operator selected, using only *that profile's* credential
-    // reference, resolved through the DSH gateway for this request alone.
-    //
-    // This is not a native catalog read. An empty configured provider has no
-    // models to enumerate, and no native route is needed to ask its API what it
-    // serves — so discovery works whether or not the native routes registered,
-    // and a failure here is reported as a discovery failure, never as a fake
-    // native-list success. `/catalog` remains the surface that reports what the
-    // harness can actually resolve for the configured models.
-    //
-    // `POST` rather than `GET ?providerId=`: the request carries an operator action
-    // (spend one upstream call with their key), it must never be prefetched or
-    // cached by an intermediary, and the native registry cannot express `PUT`.
-    {
-      path: `${USER_PLANE_PREFIX}/models`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        const { provider } = await requireProvider(deps, body.providerId, 'models');
-        // The route-shaped facts, reported without touching the native registry:
-        // `route` is a *configured* resolution hint (the mapped native route, or
-        // null when there is none), never the bare profile id, so no caller can
-        // read it as "this list is routable".
-        const route = await configuredRoute(deps, provider.id);
-        const outcome = await discoverProviderModels({
-          provider,
-          credentials: deps.credentials,
-          ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
-          ...(body.signal === undefined || body.signal === null ? {} : { signal: body.signal }),
-        });
-        if (outcome.ok !== true) {
-          // A 200 with an explicit diagnosis: the operator keeps their manual
-          // configuration, and the empty list is explained rather than implied.
-          return jsonResponse(200, {
-            ok: true,
-            providerId: provider.id,
-            route,
-            models: [],
-            source: 'remote',
-            discovery: {
-              attempted: true,
-              failed: true,
-              code: outcome.diagnosis?.code ?? 'DISCOVERY_UNKNOWN',
-              message: outcome.diagnosis?.message ?? 'the model list could not be retrieved',
-              details: outcome.diagnosis?.details ?? {},
-            },
-            error: outcome.diagnosis ?? null,
-            registration: null,
-            secrets: { values_returned: false },
-          });
-        }
-        return jsonResponse(200, {
-          ok: true,
-          providerId: provider.id,
-          route,
-          models: outcome.models,
-          // Named so a caller never has to infer where ids came from.
-          source: 'remote',
-          discovery: {
-            attempted: true,
-            failed: false,
-            code: null,
-            message: null,
-            details: outcome.facts,
-            // The one thing a list cannot prove, stated instead of implied.
-            note: 'a model listing does not establish reasoning-effort support',
-          },
-          error: null,
-          registration: null,
-          secrets: { values_returned: false },
-        });
-      },
-    },
-
-    // ---- credential seam ---------------------------------------------------
-    // Three exact paths, because each is a distinct operator action with a
-    // distinct refusal. None of them can read a value back: the seam's
-    // `CredentialInfo` has no slot for one, and no handler below adds one.
-    {
-      path: `${USER_PLANE_PREFIX}/credentials/status`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        const { provider } = await requireProvider(deps, body.providerId, 'credential status');
-        const reference = requireCredentialRef(provider);
-        const credential = await requireSeam(deps).describe(reference);
-        return jsonResponse(200, {
-          ok: true,
-          providerId: provider.id,
-          reference,
-          credential,
-          secrets: { values_returned: false },
-        });
-      },
-    },
-    {
-      path: `${USER_PLANE_PREFIX}/credentials/set`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        const { provider } = await requireProvider(deps, body.providerId, 'credential write');
-        const reference = requireCredentialRef(provider);
-        const seam = requireSeam(deps);
-        // Bounds are checked here as well as inside the gateway. A route that
-        // delegated every check to an injected object would be trusting whatever
-        // was injected; the boundary that accepts the secret is the boundary that
-        // must refuse a bad one.
-        const value = requireCredentialValue(body.value, reference);
-        // The literal is forwarded and dropped here. It is never normalized
-        // (trimming would silently store a different secret), never echoed, never
-        // logged, and never placed in a refusal detail.
-        await seam.set(reference, value);
-        const credential = await seam.describe(reference);
-        // The value itself is not read back even to confirm the write: `describe`
-        // is the seam's own answer to "is it configured now".
-        return jsonResponse(200, {
-          ok: true,
-          providerId: provider.id,
-          reference,
-          credential,
-          secrets: { values_returned: false },
-        });
-      },
-    },
-    {
-      path: `${USER_PLANE_PREFIX}/credentials/unset`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        const { provider } = await requireProvider(deps, body.providerId, 'credential removal');
-        const reference = requireCredentialRef(provider);
-        const seam = requireSeam(deps);
-        await seam.unset(reference);
-        const credential = await seam.describe(reference);
-        return jsonResponse(200, {
-          ok: true,
-          providerId: provider.id,
-          reference,
-          credential,
-          secrets: { values_returned: false },
-        });
       },
     },
 
@@ -950,34 +760,6 @@ export function userPlaneRoutes(deps) {
       },
     },
 
-    // ---- layered connectivity ---------------------------------------------
-    // One provider per request. The report is the four-layer structure documented
-    // in `docs/native-integration-audit.md`; a layer that was not attempted is
-    // `ok: null`, never `ok: true`.
-    {
-      path: `${USER_PLANE_PREFIX}/connectivity`,
-      methods: ['POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        // An unknown provider is a 404 here, not a report: a report would need a
-        // profile to describe and would otherwise be a manufactured green row.
-        const { provider } = await requireProvider(deps, body.providerId, 'the connectivity check');
-        const report = await checkProviderConnectivity(deps, {
-          providerId: provider.id,
-          model: body.model,
-          reasoningEffort: body.reasoningEffort,
-        });
-        return jsonResponse(200, {
-          ok: true,
-          providerId: report.providerId,
-          // Redacted even though every producer here is already careful: this is
-          // the one response an operator pastes into a bug report.
-          report: redactDeep(report),
-          secrets: { values_returned: false },
-        });
-      },
-    },
   ];
 }
 
@@ -1575,97 +1357,6 @@ function compareNewestFirst(a, b) {
 }
 
 /**
- * Resolve one provider profile from the current settings document.
- *
- * Every route that names a provider starts here, so "a provider id that is not
- * configured" is one refusal with one code everywhere instead of three subtly
- * different behaviours.
- * @param {object} deps - dependency object with `settings`.
- * @param {unknown} providerId - caller-supplied profile id.
- * @param {string} operation - what was being attempted, for the message.
- * @returns {Promise<{ settings: object, provider: object }>} the profile and the snapshot it came from.
- */
-async function requireProvider(deps, providerId, operation) {
-  const id = typeof providerId === 'string' ? providerId.trim() : '';
-  if (id === '') {
-    throw new HttpError(400, 'PROVIDER_ID_REQUIRED', `providerId is required for ${operation}`);
-  }
-  const settings = await deps.settings.read();
-  const provider = settings.providers.find((entry) => entry.id === id);
-  if (provider === undefined) {
-    throw new HttpError(404, 'PROVIDER_UNKNOWN', `no provider profile named ${id}`, { providerId: id });
-  }
-  return { settings, provider };
-}
-
-/**
- * A credential operation needs a reference to name. A profile without one cannot
- * have a credential, and reporting that as "unconfigured" would hide the real fix.
- * @param {object} provider - validated provider profile.
- * @returns {string} the credential reference name.
- */
-function requireCredentialRef(provider) {
-  const reference = provider?.credentialRef;
-  if (typeof reference !== 'string' || reference === '') {
-    throw new HttpError(
-      400,
-      'PROVIDER_CREDENTIAL_REF_MISSING',
-      `provider ${provider?.id ?? ''} names no credential reference; set one before storing a secret`,
-      { providerId: provider?.id ?? null },
-    );
-  }
-  return reference;
-}
-
-/**
- * Validate a pasted secret at the route boundary.
- *
- * The refusal detail carries the bound, never the value or its length: a length
- * is a fingerprint of the secret and a provider key may be short.
- * @param {unknown} value - caller-supplied literal.
- * @param {string} reference - credential reference the value is for.
- * @returns {string} the literal, unchanged.
- */
-function requireCredentialValue(value, reference) {
-  if (typeof value !== 'string' || value.trim() === '') {
-    throw new HttpError(
-      400,
-      'CREDENTIAL_VALUE_REQUIRED',
-      'a credential value is required; use the clear action to remove one',
-      { reference },
-    );
-  }
-  if (value.length > MAX_CREDENTIAL_VALUE_CHARS) {
-    throw new HttpError(
-      400,
-      'CREDENTIAL_VALUE_TOO_LARGE',
-      'the credential value exceeds the accepted bound',
-      { reference, limit: MAX_CREDENTIAL_VALUE_CHARS },
-    );
-  }
-  return value;
-}
-
-/**
- * The credential gateway, or a refusal.
- * @param {object} deps - dependency object with an optional `credentials` gateway.
- * @returns {object} the gateway.
- */
-function requireSeam(deps) {
-  const seam = deps.credentials;
-  if (seam === null || seam === undefined || typeof seam.describe !== 'function') {
-    // The plugin loads without a credential service on purpose. That must read as
-    // an honest "this host cannot store secrets", not as a failed write.
-    throw new HttpError(
-      503,
-      'CREDENTIAL_SEAM_UNAVAILABLE',
-      'this harness exposes no credential service, so a secret cannot be stored or described',
-    );
-  }
-  return seam;
-}
-
-/**
  * Resolve the native route mapping for one snapshot, keeping the failure.
  *
  * Read paths (`/models`, `/catalog`) answer with a body rather than a thrown
@@ -1719,33 +1410,6 @@ async function resolveRoutes(deps, settings, operation) {
 async function resolveRoutesForCatalog(deps, settings) {
   if (settings.providers.length === 0) return { routes: new Map(), error: null };
   return await resolveRoutes(deps, settings, 'a catalog read');
-}
-
-/**
- * The native route this provider *would* be served under, for disclosure only.
- *
- * Discovery does not need a route and does not create one: it asks the provider's
- * own API. The route is still reported because an operator uses this row to reason
- * about the whole configuration, and the rule for reporting it is the same one
- * `/catalog` follows — the registered mapping wins, and its absence is `null`,
- * never the bare profile id (which may name an ambient route this plugin does not
- * own).
- * @param {object} deps - dependency object with an optional `resolveRoutes`.
- * @param {string} providerId - configured provider id.
- * @returns {Promise<string | null>} native route id, or null.
- */
-async function configuredRoute(deps, providerId) {
-  if (typeof deps.resolveRoutes !== 'function' && typeof deps.ensureRoutes !== 'function') return null;
-  try {
-    const settings = await deps.settings.read();
-    const resolved = await resolveRoutes(deps, settings, 'a model list');
-    const mapped = resolved.routes instanceof Map ? resolved.routes.get(providerId) : undefined;
-    return typeof mapped === 'string' && mapped !== '' ? mapped : null;
-  } catch {
-    // Registration failed: no route is reported, and model discovery is
-    // unaffected — it never depends on the native registry.
-    return null;
-  }
 }
 
 /**

@@ -57,13 +57,6 @@ export function createExecutionHandler(deps) {
     ['POST /tasks/cancel', cancelTask],
     ['POST /runs/pause', pauseRun],
     ['POST /runs/resume', resumeRun],
-    ['POST /runs/observe', observeRun],
-    ['POST /runs/material', runMaterial],
-    ['POST /runs/prereview', runPrereview],
-    ['POST /runs/host-prereview', runHostPrereview],
-    ['POST /runs/reviewer/ready', runReviewerReady],
-    ['POST /runs/reviewer/heartbeat', runReviewerHeartbeat],
-    ['POST /runs/reviewer/revoke', runReviewerRevoke],
     // A bounded long-poll read. It creates, settles and authorizes nothing: it
     // reports what a task looks like now, or returns when something about it that a
     // host must act on changes. Read availability follows `/tasks/get` exactly, so
@@ -138,8 +131,7 @@ export function createExecutionHandler(deps) {
       // switch off, exactly like reading or cancelling a task. Reads, cancel and
       // preflight are equally unaffected.
       const gated = key === 'POST /tasks' || key === 'POST /tasks/permission' || key === 'POST /tasks/question'
-        || key === 'POST /runs/resume' || key === 'POST /runs/prereview' || key === 'POST /runs/host-prereview'
-        || key === 'POST /runs/reviewer/ready' || key === 'POST /runs/reviewer/heartbeat'
+        || key === 'POST /runs/resume'
         || key === 'POST /tasks/reverify';
       if (gated && deps.engine.posture().authorized !== true) {
         sendJson(res, 403, {
@@ -299,81 +291,8 @@ async function pauseRun({ req, res, connection, deps }) {
 
 async function resumeRun({ req, res, connection, deps }) {
   const { runId, pauseId } = await readJsonBody(req);
-  const receipt = deps.runCoordinator && typeof deps.runCoordinator.resume === 'function'
-    ? await deps.runCoordinator.resume(connection.connectionId, runId, pauseId)
-    : await deps.engine.resumeRun(connection.connectionId, runId, pauseId);
+  const receipt = await deps.engine.resumeRun(connection.connectionId, runId, pauseId);
   sendJson(res, 200, { ok: true, ...receipt });
-}
-
-function runCoordinator(deps) {
-  if (!deps.runCoordinator) throw new HttpError(503, 'JOB_RUN_UNAVAILABLE', 'managed runs are unavailable');
-  return deps.runCoordinator;
-}
-
-async function observeRun({ req, res, connection, deps }) {
-  const body = await readJsonBody(req);
-  if (!Number.isInteger(body.waitMs) || body.waitMs < 1 || body.waitMs > MAX_OBSERVE_WAIT_MS
-    || (body.ackFailureEventId !== undefined && (typeof body.ackFailureEventId !== 'string'
-      || body.ackFailureEventId.length < 1 || body.ackFailureEventId.length > 64))) {
-    throw new HttpError(400, 'JOB_RUN_WAIT_INVALID', 'run observation requires a bounded wait and optional failure acknowledgement');
-  }
-  const abandonment = createAbandonment(req, res);
-  try {
-    const result = await runCoordinator(deps).observe(connection.connectionId, body, body.waitMs, abandonment.signal);
-    if (!abandonment.abandoned() && isWritable(res)) sendJson(res, 200, { ok: true, ...result });
-  } finally {
-    abandonment.dispose();
-  }
-}
-
-async function runMaterial({ req, res, connection, deps }) {
-  const { runId, eventId } = await readJsonBody(req);
-  const material = await runCoordinator(deps).material(connection.connectionId, runId, eventId);
-  sendJson(res, 200, { ok: true, ...material });
-}
-
-async function runPrereview({ req, res, connection, deps }) {
-  const body = await readJsonBody(req);
-  const result = await runCoordinator(deps).prereview(connection.connectionId, body);
-  sendJson(res, 200, { ok: true, ...result });
-}
-
-async function runHostPrereview({ req, res, connection, deps }) {
-  const body = await readJsonBody(req);
-  const result = await runCoordinator(deps).hostPrereview(connection.connectionId, {
-    ...body,
-    operatorSource: 'local-mcp',
-    auditLabel: typeof body.source === 'string' && body.source.trim() !== '' ? body.source.trim() : 'local-mcp',
-  });
-  sendJson(res, 200, { ok: true, ...result });
-}
-
-function reviewerCapabilities(deps) {
-  const caps = deps.reviewerCapabilities ?? deps.runCoordinator?.reviewerCapabilities ?? null;
-  if (!caps) {
-    throw new HttpError(503, 'JOB_RUN_REVIEWER_UNAVAILABLE', 'host reviewer readiness service is unavailable');
-  }
-  return caps;
-}
-
-async function runReviewerReady({ req, res, connection, deps }) {
-  const body = await readJsonBody(req);
-  const result = reviewerCapabilities(deps).register(connection.connectionId, body, {
-    trustedSurface: 'execution-plane',
-  });
-  sendJson(res, 200, { ok: true, ...result });
-}
-
-async function runReviewerHeartbeat({ req, res, connection, deps }) {
-  const body = await readJsonBody(req);
-  const result = reviewerCapabilities(deps).heartbeat(connection.connectionId, body);
-  sendJson(res, 200, { ok: true, ...result });
-}
-
-async function runReviewerRevoke({ req, res, connection, deps }) {
-  const body = await readJsonBody(req);
-  const result = reviewerCapabilities(deps).revoke(connection.connectionId, body);
-  sendJson(res, 200, { ok: true, ...result });
 }
 
 async function listTasks({ res, connection, deps }) {
@@ -971,7 +890,6 @@ async function preflight({ req, res, deps, connection }) {
 }
 
 const PLAN_ALLOWED_FIELDS = Object.freeze({
-  'start-run': Object.freeze(['action', 'run']),
   create: Object.freeze(['action', 'title', 'goalDescription', 'parentNodeId', 'workspacePath', 'nodes']),
   update: Object.freeze(['action', 'nodeId', 'title', 'goalDescription', 'workspacePath', 'parentNodeId']),
   review: Object.freeze(['action', 'nodeId', 'decision', 'note', 'completionSummary']),
@@ -993,12 +911,6 @@ async function managePlans({ req, res, connection, deps }) {
         field: key,
       });
     }
-  }
-
-  if (action === 'start-run') {
-    const result = await runCoordinator(deps).start(connection.connectionId, body.run);
-    sendJson(res, 200, { ok: true, ...result });
-    return;
   }
 
   if (action === 'create' || action === 'update') {

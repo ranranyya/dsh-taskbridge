@@ -9,7 +9,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 import { DEFAULT_ISOLATION, defaultSettings } from '../src/config/defaults.js';
-import { JobEngine, JOB_CODES, MANAGED_RUN_MARKER, MANAGED_RUN_SANDBOX_CEILING, TASK_STATES } from '../src/jobs/engine.js';
+import { JobEngine, JOB_CODES, TASK_STATES } from '../src/jobs/engine.js';
 import { HistoryStore } from '../src/jobs/history.js';
 import { executionIdentity } from '../src/jobs/execution-control.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-plane.js';
@@ -584,29 +584,6 @@ test('T-PERM-CAP: unified sourcePath + ceiling resolution refuses isolated under
         (err) => err.code === JOB_CODES.isolationRequiresFullAccess,
       );
       assert.equal(await pathExists(h.slotRoot), false, 'project override cap must refuse before creating Store/slot');
-    } finally {
-      await h.close();
-    }
-  }
-
-  // Case 3: Managed-run ceiling = workspace-write overrides global danger-full-access
-  {
-    const h = await createRealEngineHarness({
-      isolation: 'isolated',
-      sandboxMode: 'danger-full-access',
-    });
-    try {
-      await assert.rejects(
-        () => h.engine.start({
-          connectionId: 'conn-cap-3',
-          workspacePath: h.repoPath,
-          prompt: 'Managed run with workspace-write ceiling',
-          [MANAGED_RUN_MARKER]: true,
-          [MANAGED_RUN_SANDBOX_CEILING]: 'workspace-write',
-        }),
-        (err) => err.code === JOB_CODES.isolationRequiresFullAccess,
-      );
-      assert.equal(await pathExists(h.slotRoot), false);
     } finally {
       await h.close();
     }

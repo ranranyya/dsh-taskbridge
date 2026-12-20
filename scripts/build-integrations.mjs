@@ -55,11 +55,6 @@ export const INTEGRATION_TARGETS = Object.freeze([
     adapter: 'integrations/adapters/antigravity-subagent.adapter.md',
     output: 'integrations/targets/antigravity/agents/dsh-taskbridge.md',
   }),
-  Object.freeze({
-    id: 'antigravity-workflow',
-    adapter: 'integrations/adapters/antigravity-review-workflow.py',
-    output: 'integrations/targets/antigravity/workflows/taskbridge-review.py',
-  }),
 ]);
 
 function normalizeLf(text) {
@@ -101,7 +96,6 @@ const CODEX_RULE_SPLITS = {
   '03-dispatch-state-machine:codex-dispatch': {
     reference: [
       '   - Dirty repository (`PREFLIGHT_DIRTY_REPOSITORY`):',
-      '   - **Single packet vs `start-run`**:',
       '   - `agentTeams`:',
       '   - Task threads:',
     ],
@@ -234,6 +228,11 @@ function main(argv = process.argv.slice(2)) {
   const rendered = renderAllIntegrations(DEFAULT_ROOT);
   const drifted = [];
   const updated = [];
+  const stale = 'integrations/targets/antigravity/workflows/taskbridge-review.py';
+  if (existsSync(join(DEFAULT_ROOT, stale))) {
+    if (checkOnly) drifted.push(stale);
+    else unlinkSync(join(DEFAULT_ROOT, stale));
+  }
 
   for (const item of rendered) {
     const outPath = join(DEFAULT_ROOT, item.output);

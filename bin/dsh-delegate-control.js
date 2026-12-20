@@ -42,16 +42,10 @@ import { createExecutionClient, readConfig } from './dsh-delegate-mcp.js';
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
 /** Observation and scoped cancellation verbs. */
-export const CONTROL_ACTIONS = Object.freeze(['status', 'cancel', 'pause-run', 'resume-run', 'review-material', 'prereview',
-  'host-prereview', 'reviewer-ready', 'reviewer-heartbeat', 'reviewer-revoke', 'reverify', 'reconcile', 'retire-unconfirmed']);
+export const CONTROL_ACTIONS = Object.freeze(['status', 'cancel', 'pause-run', 'resume-run', 'reverify', 'reconcile', 'retire-unconfirmed']);
 const REVERIFY_BUDGET_MS = 26 * 60_000;
-/** Dedicated bounded budget for prereview material reads and prereview / host-prereview submissions. */
-export const PREREVIEW_CONTROL_TIMEOUT_MS = 45_000;
-/** Stdin byte budget for structured prereview / host-prereview JSON payloads (32 KiB). */
-export const PREREVIEW_INPUT_MAX_BYTES = 32 * 1024;
 /** Stdin byte budget for other JSON-reading control actions (8 KiB). */
 export const DEFAULT_INPUT_MAX_BYTES = 8 * 1024;
-const PREREVIEW_BUDGET_ACTIONS = new Set(['review-material', 'prereview', 'host-prereview']);
 
 /**
  * How long one control command may take END TO END, in ms.
@@ -137,7 +131,6 @@ const TASK_FIELDS = Object.freeze([
  */
 function actionCeilingMs(action) {
   if (action === 'reverify') return REVERIFY_BUDGET_MS;
-  if (PREREVIEW_BUDGET_ACTIONS.has(action)) return PREREVIEW_CONTROL_TIMEOUT_MS;
   return CONTROL_TIMEOUT_MS;
 }
 
@@ -159,7 +152,6 @@ export function readControlConfig(env = process.env, action = null) {
  *
  * Read from the configuration the run actually uses, and never above the action's
  * documented ceiling (`CONTROL_TIMEOUT_MS` for status/cancel/pause/resume,
- * `PREREVIEW_CONTROL_TIMEOUT_MS` for review-material/prereview/host-prereview,
  * `REVERIFY_BUDGET_MS` for reverify). A caller may only ever SHORTEN the command.
  * @param {object | undefined} config - the run's configuration.
  * @param {string | null} [action] - control action name.
@@ -258,7 +250,7 @@ export function compactControlTask(task) {
  */
 export function parseControlArgs(argv) {
   const [action, taskId, pauseId] = argv;
-  if (argv.length !== (action === 'resume-run' || action === 'review-material' ? 3 : 2)) {
+  if (argv.length !== (action === 'resume-run' ? 3 : 2)) {
     return {
       ok: false,
       code: 'CONTROL_ARGS_INVALID',
@@ -280,7 +272,7 @@ export function parseControlArgs(argv) {
   if (!/^[A-Za-z0-9_.:-]{1,200}$/u.test(taskId)) {
     return { ok: false, code: 'CONTROL_TASK_ID_INVALID', message: 'the task id is not a task identifier this CLI accepts' };
   }
-  if (action === 'resume-run' || action === 'review-material') {
+  if (action === 'resume-run') {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u.test(pauseId)) {
       return { ok: false, code: 'CONTROL_PAUSE_ID_INVALID', message: 'a valid pause id is required' };
     }
@@ -384,29 +376,6 @@ export async function runControl(argv, deps = {}) {
     } else if (parsed.action === 'resume-run') {
       const result = await callExecution('resumeRun', { runId: parsed.taskId, pauseId: parsed.pauseId }, context);
       outcome = { exitCode: EXIT.ok, output: { ...result, action: 'resume-run' } };
-    } else if (parsed.action === 'review-material' || parsed.action === 'prereview' || parsed.action === 'host-prereview') {
-      const payload = parsed.action === 'review-material'
-        ? { eventId: parsed.pauseId }
-        : await readReviewInput(deps.stdin ?? process.stdin, PREREVIEW_INPUT_MAX_BYTES);
-      const route = parsed.action === 'review-material'
-        ? 'runMaterial'
-        : parsed.action === 'host-prereview'
-          ? 'runHostPrereview'
-          : 'runPrereview';
-      const result = await callExecution(route, { ...payload, runId: parsed.taskId }, context);
-      outcome = { exitCode: EXIT.ok, output: { ...result, action: parsed.action } };
-    } else if (parsed.action === 'reviewer-ready' || parsed.action === 'reviewer-heartbeat' || parsed.action === 'reviewer-revoke') {
-      const payload = await readReviewInput(deps.stdin ?? process.stdin, DEFAULT_INPUT_MAX_BYTES, {
-        allowEmpty: parsed.action === 'reviewer-ready',
-      });
-      const body = { ...payload, runId: parsed.taskId };
-      const route = parsed.action === 'reviewer-ready'
-        ? 'runReviewerReady'
-        : parsed.action === 'reviewer-heartbeat'
-          ? 'runReviewerHeartbeat'
-          : 'runReviewerRevoke';
-      const result = await callExecution(route, body, context);
-      outcome = { exitCode: EXIT.ok, output: { ...result, action: parsed.action } };
     } else if (parsed.action === 'reverify' || parsed.action === 'reconcile' || parsed.action === 'retire-unconfirmed') {
       const input = parsed.action === 'reconcile' ? {} : await readReviewInput(deps.stdin ?? process.stdin, DEFAULT_INPUT_MAX_BYTES);
       const { candidate, verificationPlan } = input;
@@ -523,12 +492,6 @@ export const USAGE = [
   '  cancel <taskId>   ask the harness to stop exactly that task, then print its state',
   '  pause-run <runId> stop new submissions and cancel active tasks owned by that run',
   '  resume-run <runId> <pauseId> reopen the run after its native stop is confirmed',
-  '  review-material <runId> <eventId> read one candidate-bound prereview packet',
-  '  prereview <runId> submit one scoped prereview receipt as JSON on stdin',
-  '  host-prereview <runId> submit one host takeover prereview decision as JSON on stdin',
-  '  reviewer-ready <runId> register one short-lived host reviewer readiness handshake (JSON on stdin)',
-  '  reviewer-heartbeat <runId> renew one bound reviewer liveness lease (JSON on stdin)',
-  '  reviewer-revoke <runId> revoke one bound reviewer liveness lease (JSON on stdin)',
   '  reverify <taskId> retry registered checks by candidate or supply a verificationPlan (JSON on stdin)',
   '  reconcile <taskId> read a reserved submission and its known native identity',
   '  retire-unconfirmed <taskId> record a verified native stop with nativeStopped and note on stdin',

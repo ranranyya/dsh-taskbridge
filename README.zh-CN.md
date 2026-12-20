@@ -49,9 +49,9 @@
 
 ---
 
-## 2.0.0-test6 本地候选版
+## 2.0.0-test15 本地候选版
 
-在「执行设置」按提供方搜索并选择模型，设置推理强度。保存后所有宿主的新派工统一使用该选择，已启动任务和续接保留原模型。模型不可用时请在 DSH 中检查配置。工作区内已核实的普通单文件读和搜索审批由插件在 DSH 内一次性应答，无需桌面点击。危险操作仍受项目策略约束。
+在执行设置中选择 DSH 原生模型和推理强度。旧自建接口用户请配置 DSH 并重新选择模型。升级前先结束托管链，升级后由宿主逐包提交、审查和决定后续步骤。DSH 负责工具权限审查。
 
 本分支使用独立的本机认证端口。通过 DSH Desktop 管理页安装候选包后，重载宿主 MCP。旧连接报 `MCP_ENDPOINT_INVALID` 时请重新启动宿主。使用 Git 文件的检出目录需明确确认写回目标。遇到回执丢失时先查询原任务，避免重复提交。参考[升级说明](docs/taskbridge-upgrade.md)和[验收流程](docs/ACCEPTANCE.md)。下列公开版下载与历史跑分仍对应各自版本。
 
@@ -106,7 +106,7 @@ dsh-taskbridge
 | **Worker 权限与验证门控** | **默认完全权限（退出自动复原）+ 项目三态覆盖 + 候选摘要验证** | 跟随宿主全局放行策略 | 通常无候选快照与独立门禁 |
 | **执行过程可见性** | **原生项目工作区内实时可见（带「派工」标记）+ 任务看板** | 混在主对话流中消耗上下文 | 主对话仅看到文字总结 |
 | **敏感命令审批** | **按真实 `tool/call` 参数指纹逐次审批与哈希绑定 `task-command`** | 跟随宿主全局策略 | 通常无独立参数指纹复核 |
-| **多阶段长链路开发** | **`delegate_plan` 任务树 + `start-run` 托管推进与可选阶段预审** | 手工拼接上下文 | 手动推进阶段 |
+| **多阶段开发** | 宿主通过 `delegate_plan` 规划，逐包派发与审查 | 手工拼接上下文 | 手动推进阶段 |
 
 ## 为什么选择 TaskBridge
 
@@ -114,10 +114,10 @@ dsh-taskbridge
 
 - **L1 宿主因地制宜，零空转等待**：
   - **Codex 端（原生技能单链直等）**：安装紧凑入口 `skills/dsh-taskbridge/SKILL.md` 与按需读取附页，在 Code Mode 下直接调用 `tools.mcp__dsh_delegate__*`（免整组打印 `ALL_TOOLS` 防截断）并驱动 `delegate_submit({ autoPreflight: true, wait: true })` + 单链 `delegate_wait`（`yield_time_ms: 1200000` 配合 `tool_timeout_sec = 3660` 静默长等），自动安全退役未修改的旧 `.toml` 子智能体。
-  - **Antigravity 端（自包含插件 + 只读 CLI 零耗等待）**：主控直接调用 MCP 预检与派工，再通过插件托管的只读 `bin/wait.cmd`（Windows）/ `bin/wait.sh`（macOS/Linux）后台异步等待（单次最长 3600s、**0 辅助等待 Token**，彻底规避 MCP 180 秒硬超时；无终端权限时自动回退 150s 软超时 Flash 子智能体，托管多阶段任务可按需开启 `taskbridge-review.py` Flash 预审）。
+  - **Antigravity** 按任务 ID 调用本地只读等待脚本。无终端权限时可使用 MCP 等待。
 - **L2 架构师式派工，杜绝代写与洁癖返工**：双端共享单一真源派工内核——**按承载力合理拆包（`delegate_plan`）+ 指明架构骨架、导出契约与范围红线（严禁宿主在提示词中代写逐行实现代码或伪代码）+ 务实独立审查（基于派工前锁定的可执行验收清单合并一轮返工，拒绝超纲探针空耗）**。
 - **L3 紧凑有界 MCP 协议**：支持预检与提交一键合并、单行紧凑 JSON 载荷、省略补丁的紧凑结果（`compact: true, includeDiff: false`）与轻量签收回执（`receiptOnly: true`）。
-- **L4 工作区引擎、验证门禁与多阶段托管**：内置结构化交付报告（`submit_delivery_report`）、精准测试观测（排除 OS Temp 临时诊断、阻断管道遮蔽退出码、提示具体过期套件）、候选快照摘要防漂移校验、`start-run` 多阶段串行托管与 `continueFromTaskId` 原会话续修。
+- **隔离与验证**。提交结构化交付报告，宿主核对封存候选、测试事实及阻断决策后签收。
 
 ---
 
@@ -177,7 +177,7 @@ dsh-taskbridge
 | **复用 DSH 已有 API、模型与思考强度** | 直接选用 DSH 已启用的接口、执行模型与思考强度；API 密钥全程留在 DSH 内，不导出、不回显。 |
 | **工作区模式** | 隔离槽位复用依赖环境，签收后并入。共享模式直接串行修改源仓。 |
 | **默认完全权限与三态项目覆盖** | 新任务默认采用 `danger-full-access`（退出自动恢复 `workspace-write`），支持 Desktop 全局切换与按 Git 根目录三态覆盖（继承 / 工作区写入 / 完全权限）；工作区写入模式内置零依赖确定性策略门禁与哈希绑定 `task-command` 复用。 |
-| **验证门禁、结构化交接与多阶段托管** | 支持 `submit_delivery_report` 结构化交接、`verificationPlan` 与候选快照摘要防漂移校验、DSH Desktop 人工确认本机验证（`verify-on-host`）、`start-run` 2–12 阶段串行托管与可选阶段预审。 |
+| **交付验证** | 结构化交接、机器验证计划、候选摘要、人工复验与持久化签收。 |
 | **分级静默监控与联动清理** | 普通任务无默认总执行时长上限；默认开始运行满 10 分钟本机只读自检一次、连续 40 分钟未回传新成果时提醒宿主端检查、连续同类工具失败（默认 3 次）带 `eventId` 去重提醒；任务记录支持跳转原生会话或按链清理。 |
 | **可选智能体团队协作** | `agentTeams` 默认关闭，支持全局默认或按单次派工显式指定（续接自动继承）；设置改动自动保存并支持配置预设。 |
 
@@ -189,7 +189,7 @@ dsh-taskbridge
 
 ### Worker 权限与安全边界
 
-新任务默认采用 `danger-full-access`（运行期须绑定原生 `ask` 审批桥，任务结束自动恢复 `workspace-write`），顺畅支持原生构建、子进程与完整测试套件；Desktop 执行设置可切换全局模式并按 Git 根目录配置三态覆盖（继承 / 工作区写入 / 完全权限），续接与多阶段托管严格服从授权上限。详见 [Worker 会话权限](docs/worker-permissions.md)。
+工具审批由 DSH 处理。默认隔离执行要求 `danger-full-access`，旧受限配置需要明确迁移。详见 [Worker 会话权限](docs/worker-permissions.md)。
 
 ### 工作区模式
 
@@ -381,9 +381,9 @@ dsh --profile web
 
 ## 6. MCP（stdio）接入
 
-包内可执行文件 `bin/dsh-delegate-mcp.js`（bin 名 `dsh-delegate-mcp`）实现了十一个工具：
+包内可执行文件 `bin/dsh-delegate-mcp.js`（bin 名 `dsh-delegate-mcp`）实现了十个工具：
 `delegate_status` / `delegate_preflight` / `delegate_submit` / `delegate_wait` / `delegate_result` / `delegate_cancel` /
-`delegate_question_answer` / `delegate_decision` / `delegate_review` / `delegate_plan` / `delegate_metrics`。
+`delegate_question_answer` / `delegate_decision` / `delegate_review` / `delegate_plan`。
 它**不提供**授权、配置写入或凭据读写工具；旧版逐次审批工具 `delegate_permission_decide` 已在 2.0 退役（返回 `PERMISSION_CHANNEL_RETIRED`），常规工具风险审查完全交由 DSH 原生 Auto Review（`auto` + `never`）承接。`delegate_question_answer` 仅回答正在等待的业务/范围/设计问题，`delegate_decision` 仅用于低频离线决策收件箱（`list`/`get`/`resolve`），两者均**不授予**任何工具或沙箱权限。
 
 `delegate_review` 只记录已交付任务的宿主审查结论。宿主端检查结果和验证证据后，传入
@@ -409,8 +409,8 @@ dsh --profile web
   每次工具调用前都会重新读取，因此 DSH 重启并更换端口后无需改 Codex 配置。
 - 默认发现路径使用 `DSH_HOME`，未设置时为 `~/.dsh`。若 DSH 和 MCP 宿主使用不同的 DSH_HOME，
   可通过 `DSH_DELEGATE_DISCOVERY_FILE` 指向该发现文件。`DSH_DELEGATE_BASE_URL` 仅作为手动固定地址覆盖。
-- 工具共 11 个：`delegate_status`、`delegate_preflight`、`delegate_submit`、`delegate_wait`、`delegate_result`、
-  `delegate_cancel`、`delegate_question_answer`、`delegate_decision`、`delegate_review`、`delegate_plan` 与 `delegate_metrics`。
+- 工具共 10 个：`delegate_status`、`delegate_preflight`、`delegate_submit`、`delegate_wait`、`delegate_result`、
+  `delegate_cancel`、`delegate_question_answer`、`delegate_decision`、`delegate_review`、`delegate_plan`。
 - 开关关闭时，`delegate_submit` 返回 `DELEGATION_DISABLED`；状态、
   预检、结果、决策查询/处理和取消工具仍可使用。`delegate_preflight` 只读取工作区事实，不创建任何东西，因此不受
   开关和并发上限限制。
@@ -443,7 +443,7 @@ dsh --profile web
   `local-mcp` 并和其他连接一样**精确比对**；它既不等于"null"，也不代表"所有远程连接"。
   没有经过验证的连接身份的请求不能证明自己拥有任何一个持久化父任务，因此被拒绝，而不会被
   当成"任意归属"放行。
-- 续接仍使用父任务的原始 `workspacePath`。托管运行的下一阶段会校验前序封存候选或共享工作树。
+- 续接使用父任务的原始 `workspacePath`。旧托管任务仅供查阅。
 - **MCP 单次往返压缩（1.9.0 新增）**：`delegate_submit` 支持可选控制参数 `autoPreflight: true` 与 `wait: true`（在单次调用内完成预检、提交与首段长等待；若提交成功但后续等待中断，仍完整返回 `submitted: true`、`taskId`、`submitReceipt` 与 `waitError` 防止重复提交）；`delegate_result` 支持 `includeDiff: false` 省略重复大段补丁正文。
 
 **派工前预检（`delegate_preflight`）**只读检查授权路径是否为有提交记录的 Git 检出根目录，并返回未提交改动的事实。
@@ -462,10 +462,10 @@ Codex 支持一键安装集成。**「Codex 集成」**分页提供一个明确�
 1. 安装原生技能文件 `CODEX_HOME/skills/dsh-taskbridge/SKILL.md` 及同目录规则附页 `rules-reference-<sha256>.md`（未设置 `CODEX_HOME`
    时位于 `%USERPROFILE%\.codex\skills\dsh-taskbridge\`），并在核验新技能与附页落盘后安全移除未经用户修改的旧托管 `agents/dsh-taskbridge.toml` / `agents/dsh-delegate.toml`；
 2. 在 `CODEX_HOME/config.toml` 里登记本包自带的 stdio MCP 服务
-   `mcp_servers.dsh-delegate`（含 `tool_timeout_sec = 3660`），让当前 Codex 会话直接使用全套 11 个 `delegate_*` 工具
+   `mcp_servers.dsh-delegate`（含 `tool_timeout_sec = 3660`），让当前 Codex 会话直接使用全套 10 个 `delegate_*` 工具
    （`delegate_status` / `delegate_preflight` / `delegate_submit` / `delegate_wait` / `delegate_result` /
    `delegate_cancel` / `delegate_question_answer` / `delegate_decision` / `delegate_review` /
-   `delegate_plan` / `delegate_metrics`）。
+   `delegate_plan`）。
 
 需要说明的边界（分页里也有同样的提示）：
 
@@ -649,7 +649,7 @@ Codex 托管规则（1.1.0–1.8.x 为子智能体文件，1.9.0 起升级为原
     这里**不是** `waitMs: 0`：引擎和监控都把非正的等待当成“没指定上界”，会替换成 25 秒的默认长等待，
     那样一次状态查询就会超出这条命令自己的预算；
   - `cancel <taskId>`：只停止指定的那个任务。
-  - `1.9.6` 扩展动作：在上述基础查询与取消之外，新增托管运行生命周期、阶段预审、交付复验与未确认提交核账动作（`pause-run`、`resume-run`、`review-material`、`prereview`、`host-prereview`、`reviewer-ready`、`reviewer-heartbeat`、`reviewer-revoke`、`reverify`、`reconcile`、`retire-unconfirmed`；其中 `prereview` 系列与 `reverify` 使用各自独立的有界预算），并配套提供只读长等待入口 `bin/dsh-delegate-wait.js`（`dsh-delegate-wait`）。
+  - 支持 pause-run、resume-run、reverify、reconcile 和 retire-unconfirmed。旧托管链无法恢复。使用 dsh-delegate-wait 按任务 ID 等待。
   - 没有新任务提交、设置修改、总开关切换、批量取消或默认放行；不新增全局权限、开关、配置接口或常驻后台守护进程。
   - **整次命令一份总预算**：默认 **10 秒**，`DSH_DELEGATE_CONTROL_TIMEOUT_MS` 只能把它**调小**
     （填更大的值会被夹回 10 秒；缺省或不可用的 `timeoutMs` 同样按 10 秒算）。预算通过调用方

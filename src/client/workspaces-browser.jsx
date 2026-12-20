@@ -4,7 +4,7 @@
 // so every native workspace row, name, order, search box, menu and action stays untouched,
 // while conversations dispatched by TaskBridge carry a quiet inline badge.
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 
 import { createApi } from './api.js';
 import { taskSessionId } from './session-nav.js';
@@ -119,12 +119,21 @@ export function dispatchProof(identities, tasks) {
   for (const [sessionId, pair] of records.pairs) {
     bySession.set(sessionId, { ...bySession.get(sessionId), ...pair });
   }
+  const latest = new Map();
   // Preserve the durable workspace and isolation of historical dispatches.
   for (const row of Array.isArray(identities) ? identities : []) {
     if (row === null || typeof row !== 'object') continue;
     const sessionId = typeof row.sessionId === 'string' ? row.sessionId.trim() : '';
     if (sessionId === '') continue;
-    bySession.set(sessionId, { ...bySession.get(sessionId), ...row, sessionId });
+    const previous = latest.get(sessionId);
+    if (!previous || (row.updatedAt ?? 0) > (previous.updatedAt ?? 0)) latest.set(sessionId, row);
+  }
+  for (const [sessionId, row] of latest) {
+    const live = bySession.get(sessionId);
+    // Task cards can lack placement or timestamps. Do not erase a durable identity.
+    if (live?.isolation && live.updatedAt !== Number.MAX_SAFE_INTEGER
+      && live.updatedAt > (row.updatedAt ?? 0)) continue;
+    bySession.set(sessionId, { ...live, ...row, sessionId });
   }
   return { bySession, ready: identities !== null };
 }
@@ -160,6 +169,16 @@ function loadIdentityShared(loadIdentity) {
   return promise;
 }
 
+// All native rows reading the same immutable snapshots share the projection.
+const snapshots = new WeakMap();
+function sharedProof(identities, records) {
+  let cache = snapshots.get(records);
+  if (!cache) snapshots.set(records, cache = new WeakMap());
+  const key = identities ?? EMPTY_TASKS;
+  if (!cache.has(key)) cache.set(key, dispatchProof(identities, records));
+  return cache.get(key);
+}
+
 function SessionMarker({ sessionId, store, loadIdentity, tasks }) {
   const [identities, setIdentities] = useState(null);
   useEffect(() => {
@@ -187,7 +206,7 @@ function SessionMarker({ sessionId, store, loadIdentity, tasks }) {
   }, [store]);
   const records = useSyncExternalStore(subscribeRecords, getTasks, getTasks);
 
-  const proof = useMemo(() => dispatchProof(identities, records), [identities, records]);
+  const proof = sharedProof(identities, records);
   const identity = proof.bySession.get(sessionId) ?? null;
   if (identity === null) return null;
 

@@ -423,135 +423,16 @@ test('a second activation cannot refresh another Antigravity installation', asyn
   }
 });
 
-test('apply publishes a route resolver that registers the native adapter, not the facade', async () => {
+test('legacy custom settings never register an adapter or fall through to a same-name DSH route', async () => {
   const { published, llm, directory } = await applyWithRealRuntime();
   const { cleanup } = await import('./helpers/fakes.js');
   try {
-    assert.notEqual(published, null, 'the plugin face must be published');
-    assert.equal(typeof published.deps.ensureRoutes, 'function');
-
     const settings = await published.settings.read();
-    const mapped = await published.deps.ensureRoutes(settings);
-    assert.deepEqual([...mapped], [['relay', 'dsh-delegate:relay']]);
-
-    // The harness stored a route that can actually resolve a model.
-    const listed = llm.listProviders();
-    assert.deepEqual(listed.map((provider) => provider.id), ['dsh-delegate:relay']);
-    assert.equal(listed[0].name, 'Local relay', 'the configured display name must be captured at registration');
-    const info = await llm.resolveModelInfo('dsh-delegate:relay', 'deepseek-chat');
-    assert.equal(info.id, 'deepseek-chat');
-    // Exactly the declared axis from `validSettings()`: nothing added, nothing dropped.
-    assert.deepEqual(
-      info.reasoning.efforts.map((effort) => effort.id).sort(),
-      ['high', 'low', 'medium', 'off'],
-    );
-
-    // The ambient profile id is not a route.
-    await assert.rejects(
-      () => llm.resolveModelInfo('relay', 'deepseek-chat'),
-      (error) => error.code === 'NO_ADAPTER',
-    );
-  } finally {
-    await cleanup(directory);
-  }
-});
-
-test('apply publishes a resolver whose registered routes agree with the adapter snapshot', async () => {
-  const { published, directory } = await applyWithRealRuntime();
-  const { cleanup } = await import('./helpers/fakes.js');
-  try {
-    const settings = await published.settings.read();
-    const mapped = await published.deps.ensureRoutes(settings);
-    const snapshot = published.deps.adapterSnapshot();
-    assert.deepEqual([...snapshot.routes], [...mapped], 'the adapter must serve exactly the registered mapping');
-    assert.deepEqual(snapshot.models.get('dsh-delegate:relay'), ['deepseek-chat', 'deepseek-reasoner']);
-  } finally {
-    await cleanup(directory);
-  }
-});
-
-test('apply\'s route resolver reports a refusal instead of substituting an ambient route', async () => {
-  const { published, llm, directory } = await applyWithRealRuntime();
-  const { cleanup } = await import('./helpers/fakes.js');
-  try {
-    const stored = await published.settings.read();
-    const mapped = await published.deps.ensureRoutes(stored);
-    assert.equal(mapped.get('relay'), 'dsh-delegate:relay');
-
-    // Break registration from underneath: a disposed registry cannot ensure
-    // routes, which is exactly how a refused registration reaches the read paths.
-    published.providerRegistry.dispose();
-    const outcome = await published.deps.resolveRoutes(stored, 'a test read');
-    assert.equal(outcome.routes, null, 'a disposed registry must not yield a mapping');
-    assert.equal(outcome.error.code, 'provider_registry');
-    assert.equal(typeof outcome.error.message, 'string');
-
-    // Nothing is left registered, and no ambient route answers for the profile.
+    await assert.rejects(published.deps.ensureRoutes(settings), { code: 'CUSTOM_PROVIDER_RETIRED' });
     assert.deepEqual(llm.listProviders(), []);
-    await assert.rejects(
-      () => llm.resolveModelInfo('relay', 'deepseek-chat'),
-      (error) => error.code === 'NO_ADAPTER',
-    );
-  } finally {
-    await cleanup(directory);
-  }
-});
-
-test('a blocked re-registration through apply leaves the old routes and the old snapshot in place', async () => {
-  const { published, llm, directory } = await applyWithRealRuntime();
-  const { cleanup } = await import('./helpers/fakes.js');
-  const { createProviderRegistry } = await import('../src/model/providers.js');
-  try {
-    // Generation 1 is registered and working through the entry's own resolver.
-    const first = await published.settings.read();
-    const mapped = await published.deps.ensureRoutes(first);
-    assert.deepEqual([...mapped], [['relay', 'dsh-delegate:relay']]);
-    await llm.resolveModelInfo('dsh-delegate:relay', 'deepseek-chat');
-    const before = published.deps.adapterSnapshot();
-    assert.deepEqual([...before.models.get('dsh-delegate:relay')], ['deepseek-chat', 'deepseek-reasoner']);
-
-    // A second owner takes a route the plugin's namespace also derives. It is
-    // created from the *same* adapter and runtime, so only route ownership can
-    // make the plugin's re-registration fail.
-    const rival = createProviderRegistry({ llm, adapter: published.deps.providerRegistry.nativeAdapter() });
-    rival.commitRoutes(new Map([['rival', 'dsh-delegate:rival']]));
-
-    // The plugin's own re-registration now needs `dsh-delegate:rival` too: the core
-    // refuses it with DUPLICATE_ADAPTER, after the adapter had published the
-    // candidate. The resolver must report the refusal and leave both sides alone.
-    const outcome = await published.deps.resolveRoutes({
-      ...first,
-      providers: [...first.providers, {
-        id: 'rival',
-        name: 'Rival (candidate)',
-        protocol: 'openai-chat',
-        baseUrl: 'http://127.0.0.1:1/v1',
-        credentialRef: 'RIVAL_KEY',
-        models: [{ id: 'deepseek-chat', efforts: ['low'] }],
-      }],
-    }, 'a blocked re-registration');
-
-    assert.equal(outcome.routes, null, 'a refused re-registration must yield no mapping');
-    assert.equal(outcome.error.code, 'DUPLICATE_ADAPTER');
-
-    // Native side: the working generation is still described by the core, under
-    // its old name and old models.
-    const byId = new Map(llm.listProviders().map((entry) => [entry.id, entry.name]));
-    assert.equal(byId.get('dsh-delegate:relay'), 'Local relay');
-    assert.equal(byId.get('dsh-delegate:rival'), 'dsh-delegate:rival');
-    const info = await llm.resolveModelInfo('dsh-delegate:relay', 'deepseek-reasoner');
-    assert.equal(info.id, 'deepseek-reasoner');
-
-    // Facade side: the old snapshot, names and models �?not the candidate's.
-    const after = published.deps.adapterSnapshot();
-    assert.deepEqual([...after.routes], [...before.routes]);
-    assert.deepEqual(after.providerIds, before.providerIds);
-    assert.deepEqual([...after.models], [...before.models]);
-    assert.equal(after.routes.has('rival'), false);
-    assert.equal(after.models.has('dsh-delegate:rival'), false);
-  } finally {
-    await cleanup(directory);
-  }
+    assert.equal(published.credentials, undefined);
+    assert.equal(published.providerRegistry, undefined);
+  } finally { await cleanup(directory); }
 });
 
 test('an empty provider configuration stays inert through apply', async () => {
@@ -568,7 +449,6 @@ test('an empty provider configuration stays inert through apply', async () => {
     const mapped = await published.deps.ensureRoutes(settings);
     assert.deepEqual([...mapped], []);
     assert.deepEqual(llm.listProviders(), [], 'an empty configuration must register nothing natively');
-    assert.deepEqual([...published.deps.adapterSnapshot().routes], []);
     // And it stays that way on a second ensure: still nothing registered.
     assert.deepEqual([...(await published.deps.ensureRoutes(settings))], []);
     assert.deepEqual(llm.listProviders(), []);

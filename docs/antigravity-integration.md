@@ -28,10 +28,9 @@ plugins/dsh-taskbridge/
 │   ├── SKILL.md                    # Progressive-disclosure commander entry manual
 │   └── rules-reference.md          # On-demand low-frequency & managed-run reference
 ├── agents/dsh-taskbridge.md        # Background dispatcher & watcher subagent
-├── workflows/taskbridge-review.py  # Fixed Flash + CLI background run observer
 └── bin/
     ├── wait.cmd / wait.sh          # Managed read-only background wait CLI wrapper
-    └── control.cmd / control.sh    # Managed local control CLI wrapper (prereview/host-prereview/pause-run/resume-run)
+    └── control.cmd / control.sh    # Status, cancellation, verification and recovery
 ```
 
 TaskBridge **never modifies** `~/.gemini/config/mcp_config.json` or `~/.gemini/config/config.json`. Enabling or disabling the `dsh-taskbridge` plugin inside Antigravity controls the entire bundle (MCP tools, Skill, Subagent, Workflow, and CLI wrappers) as one unit. Do **not** import or enable TaskBridge's own MCP server (`dsh-taskbridge` / `dsh-delegate` / `bin/dsh-delegate-mcp.js`) inside DSH Desktop's Connectors / MCP Servers settings; host dispatch, approval, and review tools belong exclusively to the outer host (Codex / Antigravity).
@@ -43,11 +42,7 @@ Actual managed control wrapper paths (replace the config root when `ANTIGRAVITY_
 
 Both `bin/control.cmd` and `bin/control.sh` pin the same DSH instance's absolute Node binary, package `dsh-delegate-control.js`, and `DSH_DELEGATE_DISCOVERY_FILE`, and clear any inherited `DSH_DELEGATE_BASE_URL`. On Windows, `control.cmd` forwards `%*` directly so exact argument counts (2 or 3 arguments), stdin JSON payloads, JSON stdout, and exit codes are preserved.
 
-Status reports MCP and wait readiness in `ready` (`plugin.installed && mcp.configured && waitWrapper.configured`) and Flash control wrapper readiness in `flashControlReady` (`ready && controlWrapper.configured`). A customized `control.cmd` or `control.sh` sets `flashControlReady: false` and skips control-wrapper writes during same-instance refresh. A wrapper managed by a different DSH instance requires repair.
-
-The Flash workflow requires a working `python3 >= 3.8` on Antigravity's inherited `PATH`. The Windows Store `WindowsApps\python3.exe` alias can exit with code 9009, and a working `python` alone does not establish `python3` availability. If Python is unavailable, start managed runs with no intermediate prereview and `final: "off"`. Use `bin/wait.cmd --run <runId>` or `bin/wait.sh --run <runId>` for read-only waiting. For a run already waiting on prereview, use the control wrapper to hand the pending candidate to the host.
-
-For v2 managed runs (`reviewPolicy: { final?: "off" | "advisory", reviewerReadyId? }` with per-stage `acceptanceCriteria`), `final` defaults to `"off"` and intermediate `prereview: true` requires a short-lived one-shot readiness handshake registered via the trusted DSH user plane (`POST /api/dsh-delegate/runs/reviewer/ready`) or the local managed `control` CLI (`reviewer-ready`, `reviewer-heartbeat`, `reviewer-revoke`). Local execution-plane handshake verification uses a `0o600` per-activation `reviewer-auth.json` beside `runtime-endpoint.json`; neither `registrationSecret` nor per-run `leaseToken` is ever placed in `runtime-endpoint.json`, MCP outputs, workflow logs, or review prompts.
+Use the wait wrapper with a task ID. Antigravity owns each review and dispatches dependent work only after acceptance. Older workflow files are inert and may remain in existing installations.
 
 ## 2. Config directory resolution & link boundaries
 
@@ -73,5 +68,5 @@ For v2 managed runs (`reviewPolicy: { final?: "off" | "advisory", reviewerReadyI
 
 ## 5. Layered rule maintenance (source repository)
 
-- `integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md`, `integrations/targets/antigravity/skills/dsh-taskbridge/rules-reference.md`, `integrations/targets/antigravity/agents/dsh-taskbridge.md`, and `integrations/targets/antigravity/workflows/taskbridge-review.py` (along with `integrations/targets/codex/skills/dsh-taskbridge/SKILL.md` and its co-located `rules-reference-<sha256>.md`) are generated from the layered single-source definitions under `integrations/core/` (Layer 2 shared commander core `01–05`: activation redlines, decompose-and-steer planning philosophy, dispatch state machine, pragmatic review, and managed-run frozen criteria & stage prereview) and `integrations/adapters/` (Layer 1 host-specific thin adapters and review workflow).
+- The skill, reference and fallback agent are generated from `integrations/core/` and `integrations/adapters/`.
 - After editing layered sources, run `npm run build:integrations`; `npm run check:integrations` and `tests/integrations-layering.test.js` verify byte-for-byte sync.

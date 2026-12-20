@@ -61,7 +61,6 @@ export const WORKER_SANDBOX_MODES = Object.freeze([
   WORKSPACE_WRITE_SANDBOX_MODE,
   FULL_WORKER_SANDBOX_MODE,
 ]);
-export const DEFAULT_AUTO_APPROVE_FULL_ACCESS = true;
 
 /**
  * The retired directory-level conversation mode, kept only as accepted input.
@@ -216,7 +215,6 @@ export function defaultSettings() {
     // Operator preferences for TaskBridge worker execution and approvals.
     execution: {
       agentTeamsDefault: DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS,
-      autoApproveFullAccess: DEFAULT_AUTO_APPROVE_FULL_ACCESS,
       sandboxMode: DEFAULT_WORKER_SANDBOX_MODE,
     },
     // Silence thresholds for a running task. Absent in documents written before

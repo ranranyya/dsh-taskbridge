@@ -86,8 +86,6 @@ const SKILL_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antig
 const SKILL_REFERENCE_KEY = 'skills/dsh-taskbridge/rules-reference.md';
 const SKILL_REFERENCE_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', SKILL_REFERENCE_KEY);
 const AGENT_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', 'agents', 'dsh-taskbridge.md');
-const WORKFLOW_KEY = 'workflows/taskbridge-review.py';
-const WORKFLOW_TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'antigravity', WORKFLOW_KEY);
 const LOGO_TEMPLATE_PATH = join(PACKAGE_ROOT, 'icon.svg');
 
 const PLUGIN_FILE_KEYS = Object.freeze([
@@ -96,7 +94,6 @@ const PLUGIN_FILE_KEYS = Object.freeze([
   SKILL_REFERENCE_KEY,
   'agents/dsh-taskbridge.md',
   'assets/logo.svg',
-  WORKFLOW_KEY,
 ]);
 
 const MCP_FILE_KEY = 'mcp_config.json';
@@ -194,12 +191,11 @@ export async function readAntigravityTemplates(versionOverride = null) {
   const version = typeof versionOverride === 'string' && versionOverride.trim() !== ''
     ? versionOverride.trim()
     : await readPackageVersion();
-  const [skill, skillReference, agent, logo, workflow] = await Promise.all([
+  const [skill, skillReference, agent, logo] = await Promise.all([
     readFile(SKILL_TEMPLATE_PATH, 'utf8'),
     readFile(SKILL_REFERENCE_TEMPLATE_PATH, 'utf8'),
     readFile(AGENT_TEMPLATE_PATH, 'utf8'),
     readFile(LOGO_TEMPLATE_PATH, 'utf8'),
-    readFile(WORKFLOW_TEMPLATE_PATH, 'utf8'),
   ]);
   return {
     version,
@@ -209,7 +205,6 @@ export async function readAntigravityTemplates(versionOverride = null) {
       [SKILL_REFERENCE_KEY]: normalizeLf(skillReference),
       'agents/dsh-taskbridge.md': normalizeLf(agent),
       'assets/logo.svg': normalizeLf(logo),
-      [WORKFLOW_KEY]: normalizeLf(workflow),
     },
   };
 }
@@ -230,7 +225,6 @@ function pluginPathsFor(realHome, platform = process.platform) {
       [SKILL_REFERENCE_KEY]: join(pluginDir, 'skills', 'dsh-taskbridge', 'rules-reference.md'),
       'agents/dsh-taskbridge.md': join(pluginDir, 'agents', 'dsh-taskbridge.md'),
       'assets/logo.svg': join(pluginDir, 'assets', 'logo.svg'),
-      [WORKFLOW_KEY]: join(pluginDir, WORKFLOW_KEY),
     },
     mcpPath: join(pluginDir, MCP_FILE_KEY),
     waitWrapperKey,
@@ -244,7 +238,6 @@ function pluginPathsFor(realHome, platform = process.platform) {
       join(pluginDir, 'skills', 'dsh-taskbridge'),
       join(pluginDir, 'agents'),
       join(pluginDir, 'assets'),
-      join(pluginDir, 'workflows'),
       join(pluginDir, 'bin'),
     ],
   };
@@ -1024,10 +1017,6 @@ export const KNOWN_PRIOR_ANTIGRAVITY_FILES = Object.freeze({
     'a7286d02283ea6852fe7cc6250ad17df72a999330e347e269d09b4334f2c51ae',
     // Published 1.9.6 / 1.9.7 agents/dsh-taskbridge.md (LF)
     '7d2957abffcd5811602887bef680897ab12a23be6acdbe26b64fec0717509cc3',
-  ]),
-  'workflows/taskbridge-review.py': Object.freeze([
-    // Published 1.9.6 / 1.9.7 workflows/taskbridge-review.py (LF)
-    'e24ab63e2d32f38aed7ed37bf00cf8dcc705d0e157aba78be460a086fe65e0f5',
   ]),
 });
 

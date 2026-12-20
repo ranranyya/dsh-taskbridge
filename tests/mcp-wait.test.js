@@ -190,8 +190,8 @@ async function callWait(server, args) {
 test('delegate_wait is declared with a closed schema and an optional bounded waitSeconds', () => {
   const tool = TOOLS.find((entry) => entry.name === 'delegate_wait');
   assert.ok(tool !== undefined, 'delegate_wait must be advertised');
-  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['ackFailureEventId', 'runId', 'taskId', 'waitSeconds']);
-  assert.deepEqual(tool.inputSchema.oneOf, [{ required: ['taskId'] }, { required: ['runId'] }]);
+  assert.deepEqual(Object.keys(tool.inputSchema.properties).sort(), ['ackFailureEventId', 'taskId', 'waitSeconds']);
+  assert.deepEqual(tool.inputSchema.required, ['taskId']);
   assert.equal(tool.inputSchema.additionalProperties, false);
   const field = tool.inputSchema.properties.waitSeconds;
   assert.equal(field.type, 'integer');
@@ -1340,7 +1340,7 @@ test('delegate_result keeps its own schema and behaviour beside the new tool', a
   const listed = await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const names = listed.result.tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [
-    'delegate_cancel', 'delegate_decision', 'delegate_metrics', 'delegate_plan',
+    'delegate_cancel', 'delegate_decision', 'delegate_plan',
     'delegate_preflight', 'delegate_question_answer', 'delegate_result', 'delegate_review',
     'delegate_status', 'delegate_submit', 'delegate_wait',
   ]);

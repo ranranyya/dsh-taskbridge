@@ -56,9 +56,6 @@ export declare function readConfig(env: Record<string, string | undefined>): Mcp
  * inspection behind `delegate_preflight`, and it creates nothing. `question` answers an
  * ordinary question a worker asked — it settles one paused call and grants nothing, which
  * is why it is NOT a second permission route.
- *
- * There is deliberately NO route for `delegate_metrics`: that tool reports this process's
- * own census and never reaches the plane.
  */
 export type ExecutionRoute =
   | 'submit'

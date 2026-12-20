@@ -35,7 +35,7 @@ import {
   OBSERVE_WAIT_MS,
   boundedJson,
 } from '../src/mcp/server.js';
-import { waitForRun, waitForTask } from '../src/mcp/wait.js';
+import { waitForTask } from '../src/mcp/wait.js';
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
@@ -56,7 +56,6 @@ const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 export const USAGE = [
   'Usage: dsh-delegate-wait <taskId> [--wait-seconds <1..3600>] [--ack-failure-event-id <eventId>]',
   '       dsh-delegate-wait --task <taskId> [--wait-seconds <1..3600>] [--ack-failure-event-id <eventId>]',
-  '       dsh-delegate-wait --run <runId> [--wait-seconds <1..3600>] [--ack-failure-event-id <eventId>]',
   '',
   'Read-only blocking wait for one DSH TaskBridge task.',
   'Exits when the task becomes actionable (ready/permission/question/attention/failed/cancelled/interrupted)',
@@ -72,13 +71,12 @@ export const USAGE = [
 export function parseWaitArgs(argv) {
   const tokens = (Array.isArray(argv) ? argv : []).filter((item) => typeof item === 'string' && item !== '');
   let taskId = null;
-  let run = false;
   let waitSeconds = DEFAULT_CLI_WAIT_SECONDS;
   let ackFailureEventId = null;
 
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
-    if (token === '--task' || token === '-t' || token === '--run') {
+    if (token === '--task' || token === '-t') {
       const next = tokens[i + 1];
       if (next === undefined) {
         return { ok: false, code: 'WAIT_ARGS_INVALID', message: `${token} requires a taskId value` };
@@ -87,7 +85,6 @@ export function parseWaitArgs(argv) {
         return { ok: false, code: 'WAIT_ARGS_INVALID', message: 'taskId was supplied more than once' };
       }
       taskId = next;
-      run = token === '--run';
       i += 1;
       continue;
     }
@@ -135,7 +132,7 @@ export function parseWaitArgs(argv) {
   if (!SAFE_ID_RE.test(taskId)) {
     return { ok: false, code: 'WAIT_TASK_ID_INVALID', message: 'taskId contains invalid characters' };
   }
-  return { ok: true, ...(run ? { runId: taskId } : { taskId }), waitSeconds, ackFailureEventId };
+  return { ok: true, taskId, waitSeconds, ackFailureEventId };
 }
 
 /**
@@ -203,12 +200,11 @@ export async function runWaitCli(argv, deps = {}) {
   };
 
   try {
-    const waiter = parsed.runId ? waitForRun : waitForTask;
+    const waiter = waitForTask;
     const answer = await waiter({
       progressAware: true,
       callExecution: observeOnlyClient,
       taskId: parsed.taskId,
-      runId: parsed.runId,
       waitMs: parsed.waitSeconds * 1_000,
       observeWaitMs: deps.observeWaitMs ?? OBSERVE_WAIT_MS,
       signal: deps.signal,

@@ -1,5 +1,5 @@
 // The metrics budget regression: a LONG session (>= 200 waits and >= 200 decisions)
-// must still be able to answer `delegate_metrics` — the cumulative counters are the
+// must still be able to answer `internal diagnostics` — the cumulative counters are the
 // whole point of the census, and refusing the entire read because the audit SAMPLE
 // is large would leave the operator with nothing but an error.
 //
@@ -124,10 +124,11 @@ async function longSessionFixture(options = {}) {
   return { server, call };
 }
 
-test('metrics-budget: a 200-wait 200-decision session still answers delegate_metrics within the tool-text bound', async () => {
-  const { call } = await longSessionFixture({ waits: 200, decisions: 200 });
+test('metrics-budget: a 200-wait 200-decision session still answers internal diagnostics within the tool-text bound', async () => {
+  const { server } = await longSessionFixture({ waits: 200, decisions: 200 });
 
-  const { body, text } = await call('delegate_metrics', {}, 'metrics-final');
+  const body = { ok: true, metrics: server.metrics() };
+  const text = JSON.stringify(body);
   assert.equal(body.ok, true, `the census must be readable on a long session (was: ${body.error?.code ?? 'ok'})`);
   assert.ok(Buffer.byteLength(text, 'utf8') <= MAX_TOOL_TEXT_CHARS,
     `the metrics answer must fit the tool-text bound (${Buffer.byteLength(text, 'utf8')} > ${MAX_TOOL_TEXT_CHARS})`);
@@ -165,7 +166,7 @@ test('metrics-budget: a 200-wait 200-decision session still answers delegate_met
   assert.equal(omitted.waits, body.metrics.waits.count - recentWaits.length);
   assert.equal(
     omitted.decisions,
-    (body.metrics.decisions.count + body.metrics.questionAnswers.count) - recentDecisions.length,
+    body.metrics.questionAnswers.count - recentDecisions.length,
   );
   assert.equal(omitted.waits > 0 && omitted.decisions > 0, true, 'the omission is real on a long session');
 
@@ -210,8 +211,9 @@ test('metrics-budget: question answers share the sample axis, so the omitted sta
   // session would silently understate what the reader cannot see. A SHORT session
   // (under the 64-entry ring) makes the cumulative basis visible: the omitted
   // count must be exact against what was recorded, not against the ring size.
-  const { call } = await longSessionFixture({ waits: 2, decisions: 3, questions: 5 });
-  const { body, text } = await call('delegate_metrics', {}, 'metrics-mixed');
+  const { server } = await longSessionFixture({ waits: 2, decisions: 3, questions: 5 });
+  const body = { ok: true, metrics: server.metrics() };
+  const text = JSON.stringify(body);
   assert.equal(body.ok, true);
   assert.ok(Buffer.byteLength(text, 'utf8') <= MAX_TOOL_TEXT_CHARS);
 

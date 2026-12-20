@@ -7,7 +7,6 @@ import { writeFileAtomic } from '../src/config/store.js';
 import { createClaudeCodeIntegration } from '../src/claude-code/installer.js';
 import { canAutoSubmit, checkoutConfirmation } from '../src/workspace/preflight.js';
 import { publishRuntimeEndpoint, readRuntimeEndpoint } from '../src/runtime/endpoint-discovery.js';
-import { publishReviewerAuth, readReviewerAuth } from '../src/runtime/run-reviewer-capabilities.js';
 import { listenForHosts } from '../src/runtime/host-transport.js';
 import { readWaitConfig } from '../bin/dsh-delegate-wait.js';
 import { readControlConfig } from '../bin/dsh-delegate-control.js';
@@ -84,7 +83,6 @@ test('disposal competing with publication cannot remove newer endpoint or review
   const { home } = await temporary(t);
   for (const [publish, read, name] of [
     [publishRuntimeEndpoint, readRuntimeEndpoint, 'runtime-endpoint.json'],
-    [publishReviewerAuth, readReviewerAuth, 'reviewer-auth.json'],
   ]) {
     const filePath = join(home, name);
     const create = instanceId => publish({ filePath, host: '127.0.0.1', port: 1234,

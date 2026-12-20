@@ -1,3 +1,4 @@
+import { resolveExistingRealpath } from '../existing-realpath.js';
 // Tool-call trajectory boundary detection for isolated placement (Spec §8.2).
 //
 // Deliberately does NOT fingerprint the source repository (the user may edit S
@@ -9,7 +10,6 @@
 //                    together with a write-like operation pattern.
 
 import { dirname, basename, isAbsolute, relative, resolve } from 'node:path';
-import { realpathSync } from 'node:fs';
 
 import { diagnostic, redactText } from '../../config/redact.js';
 import { isWorkspaceCommandDirectory } from '../../jobs/verification-observation.js';
@@ -61,20 +61,7 @@ const WRITE_OP_PATTERN = new RegExp(
   'iu',
 );
 
-function resolveExistingRealpath(target) {
-  let current = resolve(target);
-  const tail = [];
-  while (true) {
-    try {
-      return resolve(realpathSync(current), ...tail.reverse());
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) return resolve(target);
-      tail.push(basename(current));
-      current = parent;
-    }
-  }
-}
+
 
 function isWithinRoot(rootPath, candidatePath) {
   if (typeof rootPath !== 'string' || rootPath.trim() === '') return false;

@@ -48,21 +48,6 @@ export interface DelegateError {
   details?: Record<string, unknown>;
 }
 
-/** Per-provider connectivity report: HTTP, auth and catalog layers reported separately from the model probe. */
-export interface DelegateProviderConnectivity {
-  providerId: string;
-  providerName?: string;
-  error?: DelegateError | null;
-  [layer: string]: unknown;
-}
-
-/** Whole-configuration connectivity report produced by {@link checkConnectivity}. */
-export interface DelegateConnectivityReport {
-  ok: boolean;
-  providers: DelegateProviderConnectivity[];
-  error?: DelegateError;
-}
-
 /**
  * Dependency object the exported helpers accept. Only the fields they read are
  * required; the plugin's own engine passes a much wider object.
@@ -324,9 +309,7 @@ export interface DelegateQuestion {
   /**
    * The caller's presentation intent, when it declared one.
    *
-   * `'approval'` questions are REFUSED on this channel: a permission decision belongs to
-   * `delegate_permission_decide`, which binds one exact tool call. `'plan-review'` is an
-   * information answer and grants nothing either.
+   * Approval requests are refused. Question answers cannot grant access.
    */
   intent: 'plan-review' | 'approval' | null;
 }
@@ -732,81 +715,6 @@ export interface DelegateHostAcceptance {
 }
 
 /**
- * The receipt of ONE per-call permission decision.
- *
- * `applied` is the only field that answers "did this take effect", and it is deliberately
- * three-valued: `null` with `confirmation: 'unknown'` means the decision could not be
- * confirmed — the call failed before the harness answered, OR the answer lacked the identity
- * and outcome evidence, OR it CONTRADICTED the request that was decided. Such a decision must
- * never be resent without reading the task's real state first.
- *
- * `applied: true` is claimed ONLY from a permission answer that names the SAME task, the SAME
- * request and the SAME operation fingerprint the decision was bound to, reports a settled
- * `state`, and carries the outcome this decision asked for (`allowed-once` for an allow,
- * `rejected` for a reject). An allow additionally needs its `verified` evidence; a reject
- * needs none. The quoted fingerprint is never replaced by a conflicting backend value.
- */
-export interface DelegateDecisionReceipt {
-  taskId: string | null;
-  requestId: string | null;
-  decision: 'allow-once' | 'reject' | null;
-  /** The exact operation the decision was bound to; `null` when none could be proven. */
-  fingerprint: string | null;
-  /** `true` only for a confirmed decision; `false` for a harness refusal; `null` if unknown. */
-  applied: boolean | null;
-  confirmation: 'applied' | 'unknown' | 'refused';
-  /** The closed native outcome, when the harness reported one. */
-  outcome?: DelegatePendingPermission['outcome'];
-  /** Which checks an `allowed-once` actually passed. Absent for a reject. */
-  verified?: DelegatePendingPermission['verified'];
-  decidedAt?: number;
-  grant?: DelegatePendingPermission['grant'];
-  /** Whether the rejection reason reached the executor; the note itself is not repeated. */
-  rejectionFeedback?: { delivered: boolean; reason: string | null } | null;
-  /** Why the decision is not confirmed. Present only when `confirmation` is not `applied`. */
-  reason?: string;
-  /**
-   * The contradicting evidence, when the answer disagreed with what was decided. Present only
-   * for an `unknown` outcome, and bounded.
-   */
-  evidence?: Record<string, unknown>;
-  /** Present only when a bound forced the bulky evidence out of a rescued receipt. */
-  evidenceOmitted?: true;
-  /** Present only for an unconfirmed decision: the failure that prevented confirmation. */
-  error?: { code: string; message: string };
-}
-
-/**
- * The answer of `delegate_permission_decide({ waitAfterDecision: true })`.
- *
- * It is the SAME flat shape {@link DelegateObservation} publishes for a wait — a plain
- * `delegate_wait` answer plus `decisionReceipt` — so a host reads one vocabulary for both.
- * There is no nested follow-up block: the top-level `permission` is the live pending
- * operation, and `boundedJson` keeps it (and the receipt) even when the answer must be cut.
- *
- * When the decision WAS applied but the following wait failed, was interrupted or was
- * cancelled, this is still a SUCCESS carrying `decisionReceipt` (`applied: true`) plus
- * `reason: null`, `actionable: false` and a `waitError` block: the decision stands, only the
- * waiting ended, and the execution was not stopped. The receipt is never swallowed.
- */
-export interface DelegateDecisionWithWait extends DelegateObservation {
-  decisionReceipt: DelegateDecisionReceipt;
-  /** Present only when the applied decision's follow-up wait ended in a refusal. */
-  waitError?: { code: string; message: string; phase: 'follow-up-wait' };
-}
-
-/**
- * The refusal of a decision whose outcome nobody established or confirmed.
- *
- * `applied` is `null`, `confirmation` is `'unknown'`, and the caller must read the task with
- * `delegate_result` before deciding whether to send the decision again. Nothing is retried
- * automatically and no wait is started.
- */
-export interface DelegateUnconfirmedDecisionFacts {
-  decisionReceipt: DelegateDecisionReceipt;
-}
-
-/**
  * One bounded accounting census of an MCP process.
  *
  * These are counts of the PROGRAM — the tool calls a host made and the waits it ran — never
@@ -837,18 +745,10 @@ export interface DelegateMcpMetrics {
     observations: number;
     reasons: Record<string, number>;
   };
-  decisions: {
-    count: number;
-    applied: number;
-    unknown: number;
-    refused: number;
-    allowed: number;
-    rejected: number;
   };
   questionAnswers: { count: number; applied: number; unknown: number; refused: number };
   correlation: {
     waitsAfterDecisions: number;
-    waitQuestionsAnswered: number;
     recentWaits: Array<{
       waitId: string | null;
       afterDecisionId: string | null;
@@ -865,7 +765,7 @@ export interface DelegateMcpMetrics {
       receiptId: string | null;
       taskId: string | null;
       requestId: string | null;
-      decision: 'allow-once' | 'reject' | 'question-answer' | null;
+      decision: 'question-answer';
       fingerprint: string | null;
       /**
        * The same three-valued fact the permission receipt publishes: `true` for `applied`,
@@ -956,9 +856,6 @@ export interface DelegateObservation {
  * @param config - plugin config.
  */
 export declare function apply(ctx: unknown, config?: { dataDir?: string }): Promise<void>;
-
-/** Whole-configuration connectivity report; one entry per configured provider. */
-export declare function checkConnectivity(deps: DelegateRuntimeDeps): Promise<DelegateConnectivityReport>;
 
 /** Resolve and validate one explicit selection against the native LLM service. */
 export declare function resolveRoute(

@@ -4,7 +4,6 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { MANAGED_RUN_MARKER, MANAGED_RUN_PLACEMENT, MANAGED_RUN_SANDBOX_CEILING } from '../src/jobs/engine.js';
 import { collectExpiredCandidates, deleteIsolatedRepoStore, managedStoreMetadata } from '../src/workspace/placement/carry-and-env.js';
 import { ensureStore, readStoreRef, withStoreAccess } from '../src/workspace/placement/store.js';
 import { reapSlotProcesses } from '../src/workspace/placement/slots.js';
@@ -64,31 +63,6 @@ test('T-CARRY-MISSING: new ignored and ordinary carry paths are reported and rec
   for (const p of ['.env.local', 'local.dat']) {
     assert.equal(await pathExists(join(b.executionWorkspacePath, p)), false);
   }
-});
-
-test('T-RUN-ADMIT, T-RUN-STOP: failed handoff compensates, live native prevents release', async t => {
-  const h = await harness(t, { executionControl: true });
-  const owner = 'run-owner';
-  let facts;
-  await assert.rejects(h.submit({
-    runId: owner, [MANAGED_RUN_MARKER]: true, [MANAGED_RUN_SANDBOX_CEILING]: 'danger-full-access',
-    [MANAGED_RUN_PLACEMENT]: { isFirstStage: true, leaseOwner: owner, takeLease: async (id, placement) => {
-      facts = placement;
-      throw new Error('simulated handoff failure');
-    } },
-  }), /handoff failure/u);
-  const pool = h.engine.slotPool;
-  const repoDir = dirname(facts.storePath);
-  const store = await ensureStore(h.repoPath, { configuredSlotRoot: h.slotRoot });
-  assert.equal((await pool.getSlot(repoDir, facts.slotId)).state, 'idle');
-  await pool.leaseSlot(store, owner);
-  const task = [...h.engine.tasks.values()][0];
-  task.native = { started: true, settled: false };
-  assert.equal(await h.engine.releaseManagedRunSlot(facts, owner, h.repoPath), false);
-  assert.equal(await pool.isSlotLeasedBy(repoDir, facts.slotId, owner), true);
-  task.native.settled = true;
-  await h.engine.releaseManagedRunSlot(facts, owner, h.repoPath);
-  assert.equal((await h.deliver()).state, 'awaiting-host-review');
 });
 
 test('T-HISTORY-PLAN and T-AUTH-DRIFT: frozen inputs survive history, revocation blocks merged checks', async t => {

@@ -1,3 +1,4 @@
+import { renameWithRetry } from './rename.js';
 // Bounded durable planning-node store (`plan.json`).
 //
 // Planning nodes exist independently of execution records (`history.json`) so a
@@ -50,7 +51,7 @@ const MAX_ID_CHARS = 256;
 const MAX_KEY_CHARS = 64;
 const MAX_PATH_CHARS = 4096;
 const MAX_SAFE_TIMESTAMP = 8.64e15;
-const WINDOWS_TRANSIENT_RENAME = new Set(['EACCES', 'EBUSY', 'EPERM']);
+
 
 export const PLAN_CODES = Object.freeze({
   unreadable: 'PLAN_UNREADABLE',
@@ -1085,19 +1086,4 @@ function isPlainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
-}
-
-async function renameWithRetry(fs, temp, target) {
-  let delay = 20;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await fs.rename(temp, target);
-      return;
-    } catch (error) {
-      const transient = process.platform === 'win32' && WINDOWS_TRANSIENT_RENAME.has(error?.code ?? '');
-      if (!transient || attempt >= 8) throw error;
-    }
-    await new Promise((resolve) => { setTimeout(resolve, delay); });
-    delay = Math.min(delay * 2, 200);
-  }
 }

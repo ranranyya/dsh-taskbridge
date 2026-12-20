@@ -361,9 +361,9 @@ test('delegate_result({ compact: true }) surfaces single deduplicated delivery.h
   assert.equal(body.task.execution.text, '', 'chat-box prose must be omitted when structured delivery.handoff is present');
   assert.equal(body.task.execution.handoff, undefined, 'handoff must not be duplicated under execution');
   assert.equal(body.task.delivery.changedFileCount, 1);
-  assert.equal(body.task.delivery.verification.status, 'failed');
-  assert.equal(body.task.delivery.observedFailures[0].failedCases[0], 'test_html_download');
-  assert.equal(body.task.delivery.permissionBlocks[0].decidedBy, 'policy-reject');
+  assert.equal(body.task.execution.verification.status, 'failed');
+  assert.equal(body.task.execution.observedFailures[0].failedCases[0], 'test_html_download');
+  assert.equal(body.task.permission.nonAutoDecisions[0].decidedBy, 'policy-reject');
   assert.equal(body.task.delivery.handoff.source, 'tool');
   assert.equal(body.task.delivery.handoff.summary, 'Implemented core interfaces; 134/134 regression passed.');
   assert.deepEqual(body.task.delivery.handoff.needsHostDecision, ['Expand scope to C domain?']);
@@ -426,7 +426,7 @@ test('delegate_result({ compact: true }) surfaces single deduplicated delivery.h
   });
   const hugeBody = JSON.parse(hugeRes.result.content[0].text);
   assert.equal(hugeBody.ok, true);
-  assert.equal(hugeBody.task.detailsOmitted, true);
+  assert.equal(hugeBody.task.detailsOmitted, undefined);
   assert.ok(Buffer.byteLength(JSON.stringify(hugeBody.task)) <= 6000);
   assert.equal(hugeBody.task.execution.sessionId, 'sess-kanban-huge');
   assert.equal(hugeBody.task.conversation?.sessionId, 'sess-kanban-huge');
@@ -479,4 +479,38 @@ test('parseWorkerHandoff ignores ordinary single-heading prose and parses Summar
   const blockersOnly = parseWorkerHandoff('## Problems\nMissing dependency\n## Needs Host Decision\nAuthorize dependency upgrade');
   assert.equal(blockersOnly?.summary, 'Missing dependency; Authorize dependency upgrade');
   assert.deepEqual(normalizeHandoffRecord(blockersOnly), blockersOnly);
+});
+
+test('compact result keeps decision and scope gates when multibyte evidence overflows', async () => {
+  const active = { decisionId: 'dec-1', revision: 3, status: 'pending_offline' };
+  const task = { taskId: 'task-result-1', state: 'awaiting-host-review',
+    decisions: { blocked: true, corrupted: false, openCount: 1, active },
+    question: { waiting: true, pending: { requestId: 'q-1' } },
+    scopeEvaluation: { checked: true, blocking: true, violations: ['x'] },
+    execution: { outcome: 'completed', verification: { status: 'failed' },
+      observedFailures: [{ excerpt: '错'.repeat(3000), command: 'pytest' }] } };
+  const server = createMcpServer({ callExecution: async () => ({ ok: true, task }) });
+  await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  async function read() {
+    const res = await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'delegate_result', arguments: { taskId: task.taskId, compact: true } } });
+    const body = JSON.parse(res.result.content[0].text);
+    assert.ok(body.ok, JSON.stringify(body.error));
+    return body.task;
+  }
+  const result = await read();
+  assert.equal(result.detailsOmitted, true);
+  assert.deepEqual(result.decisions.active, active);
+  assert.equal(result.decisions.blocked, true);
+  assert.equal(result.scopeEvaluation.blocking, true);
+  assert.equal(result.question.pending.requestId, 'q-1');
+  task.execution.observedFailures[0].excerpt = 'x';
+  const budget = 6000 - Buffer.byteLength(JSON.stringify(await read())) + 1;
+  for (const delta of [-1, 0, 1]) {
+    task.execution.observedFailures[0].excerpt = 'x'.repeat(budget + delta);
+    const view = await read();
+    assert.equal(!!view.detailsOmitted, delta > 0);
+    assert.equal(view.delivery?.verification, undefined);
+    assert.deepEqual(view.decisions.active, active);
+  }
 });

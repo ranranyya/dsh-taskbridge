@@ -3,7 +3,7 @@ import { FULL_WORKER_SANDBOX_MODE, WORKSPACE_WRITE_SANDBOX_MODE } from '../confi
 /**
  * Build the delegation prompt for one task.
  * @param {object} input - `taskId`, `prompt`, `workspacePath`, `isolation`, `diff`, `baseline`,
- *   `sandboxMode`, optional frozen `stageAcceptanceCriteria` for managed stages,
+ *   `sandboxMode`,
  *   optional `continuation` (true ONLY when continuing an existing DSH session via `continueFromTaskId`)
  *   and `continueFromTaskId`.
  * @returns {string} assembled prompt.
@@ -42,11 +42,6 @@ export function buildWorkerPrompt(input) {
   lines.push(isContinuation ? '## Follow-up task' : '## Task');
   lines.push(String(input.prompt ?? '').trim());
   lines.push('');
-  if (Array.isArray(input.stageAcceptanceCriteria) && input.stageAcceptanceCriteria.length > 0) {
-    lines.push('## Frozen stage acceptance criteria');
-    lines.push(JSON.stringify(input.stageAcceptanceCriteria));
-    lines.push('');
-  }
   if (input.taskScope && typeof input.taskScope === 'object') {
     lines.push(`## Machine-checked task scope (revision ${input.taskScope.revision})`);
     if (Array.isArray(input.taskScope.writeRoots) && input.taskScope.writeRoots.length > 0) {

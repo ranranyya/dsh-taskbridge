@@ -1023,7 +1023,7 @@ test('an upgraded document with no execution block loads the new-task default as
   const legacy = validSettings();
   delete legacy.execution;
   const settings = validateSettings(legacy);
-  assert.deepEqual(settings.execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(settings.execution, { agentTeamsDefault: false, sandboxMode: 'danger-full-access' });
 });
 
 test('a fresh install defaults the new-task Agent Teams choice to OFF', async () => {
@@ -1032,7 +1032,7 @@ test('a fresh install defaults the new-task Agent Teams choice to OFF', async ()
     // A directory with no document at all is the first-install case.
     const service = new SettingsService(dir);
     const settings = await service.read();
-    assert.deepEqual(settings.execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+    assert.deepEqual(settings.execution, { agentTeamsDefault: false, sandboxMode: 'danger-full-access' });
   } finally {
     await cleanup(dir);
   }
@@ -1040,9 +1040,9 @@ test('a fresh install defaults the new-task Agent Teams choice to OFF', async ()
 
 test('the new-task Agent Teams choice round-trips, and both values are real decisions', () => {
   const on = validateSettings({ ...validSettings(), execution: { agentTeamsDefault: true } });
-  assert.deepEqual(on.execution, { agentTeamsDefault: true, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(on.execution, { agentTeamsDefault: true, sandboxMode: 'danger-full-access' });
   const off = validateSettings({ ...validSettings(), execution: { agentTeamsDefault: false } });
-  assert.deepEqual(off.execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(off.execution, { agentTeamsDefault: false, sandboxMode: 'danger-full-access' });
 });
 
 test('a non-boolean or unknown execution value is refused rather than coerced', () => {
@@ -1068,7 +1068,7 @@ test('a non-boolean or unknown execution value is refused rather than coerced', 
 });
 
 test('the public projection and export carry both execution choices', () => {
-  const execution = { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'workspace-write' };
+  const execution = { agentTeamsDefault: true, sandboxMode: 'workspace-write' };
   const settings = validateSettings({ ...validSettings(), execution });
   assert.deepEqual(publicSettings(settings).execution, execution);
   assert.deepEqual(exportSettings(settings).execution, execution);
@@ -1088,7 +1088,7 @@ test('setExecution validates before writing, persists, and does not lose a concu
     assert.deepEqual((await service.read()).execution, before.execution, 'a refused write changes nothing');
 
     const committed = await service.setExecution({ agentTeamsDefault: true });
-    assert.deepEqual(committed.execution, { agentTeamsDefault: true, autoApproveFullAccess: true, sandboxMode: 'workspace-write' });
+    assert.deepEqual(committed.execution, { agentTeamsDefault: true, sandboxMode: 'workspace-write' });
 
     // A narrow save and a worker edit queued together both survive.
     await Promise.all([
@@ -1097,20 +1097,20 @@ test('setExecution validates before writing, persists, and does not lose a concu
       service.setWorker({ providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high', timeoutSeconds: 900 }),
     ]);
     const settings = await service.read();
-    assert.deepEqual(settings.execution, { agentTeamsDefault: false, autoApproveFullAccess: false, sandboxMode: 'workspace-write' });
+    assert.deepEqual(settings.execution, { agentTeamsDefault: false, sandboxMode: 'workspace-write' });
     assert.equal(settings.worker.model, 'deepseek-reasoner', 'the concurrent worker edit survived');
 
     // An older settings page can save the whole document without resetting the approval choice.
     await service.replaceConfiguration({ ...settings, execution: { agentTeamsDefault: true } });
     await service.replaceConfiguration({
       ...settings,
-      execution: { agentTeamsDefault: true, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' },
+      execution: { agentTeamsDefault: true, sandboxMode: 'danger-full-access' },
     });
-    assert.equal(service.autoApproveFullAccess, false, 'a stale whole-document save cannot enable automatic approval');
+    assert.equal(service.autoApproveFullAccess, undefined, 'a stale whole-document save cannot enable automatic approval');
 
     // A fresh service over the same directory sees it, so the choice is durable.
     const reopened = new SettingsService(dir);
-    assert.deepEqual((await reopened.read()).execution, { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'workspace-write' });
+    assert.deepEqual((await reopened.read()).execution, { agentTeamsDefault: true, sandboxMode: 'workspace-write' });
   } finally {
     await cleanup(dir);
   }

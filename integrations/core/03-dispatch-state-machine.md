@@ -36,12 +36,8 @@
      (and any reported repository root), and never take over coding locally.
 2. **SUBMIT**. Set a short `title` (optional `goalDescription`), exact authorized `workspacePath`,
    and the P0 brief in `prompt`.
-   - **Single packet vs `start-run`**: prefer one packet whenever it can deliver; use `start-run`
-     only when multiple stages are truly needed and dependencies, scope, and checks are frozen up
-     front (investigative or decision-dependent chains stay packet-by-packet; stage count alone is
-     not a reason). Registered checks guard regressions, and Codex owns final `delegate_review`.
    - Omit `verificationPlan` by default on ordinary single packets; supply it (`argv`, relative
-     `cwd`, `minPassed`/`maxSkipped`) only when a post-delivery machine gate or `start-run` stage
+     `cwd`, `minPassed`/`maxSkipped`) only when a post-delivery machine gate
      requires it (ordinary plan trees stay independent).
    Never override the configured provider,
    model or reasoning effort, and never send `overrides.timeoutSeconds` unless the operator
@@ -181,27 +177,26 @@ diagnosis).
      - `block`（`PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS` 等）：停止并向用户报告原因码，严禁本地接管编码。
 2. **提交与核对回执**：
    - 调用 `delegate_submit({ workspacePath, title, prompt, ... })`（**切勿传 `wait: true`**，避免撞 180 秒 MCP 超时丢 `taskId`）；不覆盖插件模型/思考强度，不随意传 `overrides.timeoutSeconds`。
-   - 普通单包默认省略 `verificationPlan` 与 `agentTeams`（仅在明确需要机器门禁、显式指定团队开关或启动托管 `start-run` 时按 [rules-reference.md](./rules-reference.md) 配置）。
+   - 普通单包默认省略 `verificationPlan` 与 `agentTeams`（仅在明确需要机器门禁、显式指定团队开关 时按 [rules-reference.md](./rules-reference.md) 配置）。
    - 独立包与承接上游的下游子包不传 `continueFromTaskId`；同一任务的返工修正必须传最新 `continueFromTaskId` 与原授权 `workspacePath`。
    - 从 `delegate_submit` 与首个可操作回执核对来源仓、`executionWorkspacePath`、`isolation`、DSH 工作区/会话归属与 `agentTeams`/`agentTeamsOrigin`/`team.applied`/`team.enabled`；归属不符立即暂停并回报。
 3. **静默等待与事件分流**：
    - 拿到 `taskId` 后按第 3 节挂后台只读 `wait.cmd`/`wait.sh` 并结束回合等待唤醒；期间保持静默、不轮询 `delegate_result`/`delegate_status`、不改目标代码（单写者红线）。
    - `ready` / `failed` / `cancelled` / 终态 `interrupted`（`terminal: true`）：进入第 5 节取证审查或报告；
    - `wait-limit` / `heartbeat` / 非终态 `interrupted`（`terminal: false`）：对同一 `taskId` 再次挂后台等待，切勿重复提交、取消或本地接管；状态不明（unknown）先调一次 `delegate_result({ taskId, compact: true, includeDiff: false })` 核实；
-   - `question` / `needs-verification` / `attention` / 离线 `delegate_decision` / `outcomeConfirmed=false` / 托管运行事件 / 瞬时断线恢复：**先读取同目录 [rules-reference.md](./rules-reference.md) 对应章节再执行**。
+   - `question` / `needs-verification` / `attention` / 离线 `delegate_decision` / `outcomeConfirmed=false` / 瞬时断线恢复：**先读取同目录 [rules-reference.md](./rules-reference.md) 对应章节再执行**。
 <!-- @endblock -->
 
 <!-- @block: antigravity-reference -->
 ### 预检、派工特例与事件处置细则
 - **共享模式脏仓确认**（仅 `isolation: "shared"` 出现 `PREFLIGHT_DIRTY_REPOSITORY`）：`autoPreflight: true` 返回 `submitted: false`；检查 `facts.changedPaths` / `facts.sensitivePaths`（必要时独立调 `delegate_preflight`），确认原地执行安全后省略 `autoPreflight` 与 `overrides` 直接提交并要求 Worker 保留无关改动；风险不明先问用户。
 - **linked worktree / `.git` 文件检出与未确认回执**：预检返回 `facts.gitFile` 时先向用户确认 `facts.writeTarget`，显式提交或启动 run 时将 `facts.checkoutConfirmation` 传入 `checkoutConfirmation` 并关闭 `autoPreflight`。`outcomeConfirmed=false` 时先按原 ID 对账再决定下一步。
-- **`agentTeams` 与 `verificationPlan`**：仅在用户明确指定开启或关闭团队时传 `agentTeams: true/false`；宿主不支持时显式传参会被直接拒绝，须原样回报切勿改值重试，默认关闭未生效时报 `applied: false`。仅在明确要求交付后机器门禁或 `start-run` 托管阶段时附 `verificationPlan`（准确 `argv`、仓库相对 `cwd`、`minPassed`/`maxSkipped`）。若兼容路径手动传 `wait: true` 返回 `submitted: true` 伴 `waitError`，切勿重复提交，直接用 `submitReceipt.taskId` 续等。
-- **单包优先与 `start-run` 门槛**：单包能交付就走单包；仅在确实需要分阶段且依赖、范围与验收条件全部可提前冻结时才使用 `delegate_plan` 的 `start-run`（依赖前包调查或决策的链条逐包续接）。
+- **`agentTeams` 与 `verificationPlan`**：仅在用户明确指定开启或关闭团队时传 `agentTeams: true/false`；宿主不支持时显式传参会被直接拒绝，须原样回报切勿改值重试，默认关闭未生效时报 `applied: false`。仅在明确要求交付后机器门禁时附 `verificationPlan`（准确 `argv`、仓库相对 `cwd`、`minPassed`/`maxSkipped`）。若兼容路径手动传 `wait: true` 返回 `submitted: true` 伴 `waitError`，切勿重复提交，直接用 `submitReceipt.taskId` 续等。
 - **`question`（任务决策与离线待办）**：普通工具权限由 DSH 原生 Auto Review（`never` 终态拒绝）处理，问答绝不授予权限。Worker 因真实任务决策（需求澄清、关键方案变更、范围变化、用户选择、受阻替代方案）暂停时，核对任务归属、`decisionId`、`decisionRevision`、`liveDeadlineAt` 与 `questionAnswerable: true`（残缺/脱敏问题严禁作答；缺用户授权先问用户）：
   - **原计划内澄清**：调 `delegate_question_answer({ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers, waitAfterAnswer: false })`（纯 MCP 兜底可设 `waitAfterAnswer: true`），答完立即再挂后台 CLI wait；若 `answerReceipt.applied === true` 且附 `waitError`，切勿重发，直接继续等待；若 `confirmation === "unknown"` 先调 `delegate_result` 或 `delegate_decision({ action: "get", taskId })` 核实。
   - **扩圈、改方案或终止**：不得用实时回答放宽范围；先调 `delegate_decision({ action: "resolve", taskId, decisionId, revision, resolution: "stop_for_redispatch" | "terminate", note })` 停止旧轮并确认停止，再按新边界提交后续任务。
   - **离线/超时/交付待办**（`decisionRequired: true`、`answerable: false` 或重连后 `openDecisionCount > 0`）：用 `delegate_decision({ action: "list" | "get" | "resolve" })` 拉取并结案，绝不重放已过期实时调用。
-- **`needs-verification` 与计数/策略阻断**：核对环境阻塞与候选摘要；原生沙箱可重跑后，调用插件托管控制脚本（Windows `%USERPROFILE%\.gemini\config\plugins\dsh-taskbridge\bin\control.cmd reverify <taskId>`，macOS/Linux `"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/control.sh" reverify <taskId>`，设置了 `ANTIGRAVITY_CONFIG_DIR`/`GEMINI_CONFIG_DIR` 则替换前缀）经 stdin 传入 `{"candidate":"<digest>"}`。持续环境错误请操作者在 DSH Desktop 确认宿主复验，通过后对同一 `taskId`/`runId` 续等。遇 `JOB_VERIFICATION_COUNT_MISMATCH` / `AUTO_REVIEW_DRIFT` / `AUTO_REVIEW_FAILED` / `JOB_LOCAL_EXECUTION_BLOCKED` 核对回执，不降级重试，由主控决策。
+- **`needs-verification` 与计数/策略阻断**：核对环境阻塞与候选摘要；原生沙箱可重跑后，调用插件托管控制脚本（Windows `%USERPROFILE%\.gemini\config\plugins\dsh-taskbridge\bin\control.cmd reverify <taskId>`，macOS/Linux `"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/control.sh" reverify <taskId>`，设置了 `ANTIGRAVITY_CONFIG_DIR`/`GEMINI_CONFIG_DIR` 则替换前缀）经 stdin 传入 `{"candidate":"<digest>"}`。持续环境错误请操作者在 DSH Desktop 确认宿主复验，通过后对同一 `taskId` 续等。遇 `JOB_VERIFICATION_COUNT_MISMATCH` / `AUTO_REVIEW_DRIFT` / `AUTO_REVIEW_FAILED` / `JOB_LOCAL_EXECUTION_BLOCKED` 核对回执，不降级重试，由主控决策。
 - **`attention`**：`checkpoint: "failure"` 时决策后挂后台等待追加 `--ack-failure-event-id <eventId>`（或纯 MCP `delegate_wait({ taskId, ackFailureEventId })`）；`checkpoint: "progress"` 时查看 `progress` 确认无实质异常则继续等待（DSH 内部运行与本机自检不会重置该计时）。
 - **瞬时断线与故障恢复**：失败阶段最多顺序重试 3 次；提交回执丢失时，已知 `taskId` 就续等，持有原 `requestId` 用同一 ID 与原参数重放，其余先查只读事实；3 次仍失败时，将检查点事实（目标与验收、各次报错、`taskId`、来源/执行路径、工作区模式、DSH 工作区与会话 ID、已完成与剩余工作）保存到工作区再暂停。
 <!-- @endblock -->
@@ -230,7 +225,7 @@ diagnosis).
 The host reads the source, fixes scope, dependencies and acceptance criteria before dispatch,
 then reviews evidence and decides whether to merge. DSH implements, runs checks and repairs
 within that packet. Escalate scope, product, interface and architectural decisions to the host.
-Never dispatch a second copy after a timeout. Resume the same taskId or runId.
+Never dispatch a second copy after a timeout. Resume the same taskId.
 For isolated review call delegate_result with compact: true and includeDiff: true; if the diff is
 still truncated, page with patchPage: 0 (reading totalPages and patchDigest), then nextPage until
 nextPage is null. Missing or withheld evidence requires independent review.

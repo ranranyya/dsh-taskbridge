@@ -57,23 +57,23 @@ function validSettingsDoc(extra = {}) {
 test('a draft from a document that predates the block opens the default OFF', () => {
   // `validSettingsDoc()` has no `execution` key: this is the upgraded-install shape.
   const draft = draftFromSettings(validSettingsDoc());
-  assert.deepEqual(draft.execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(draft.execution, { agentTeamsDefault: false, sandboxMode: 'danger-full-access' });
   assert.equal(AGENT_TEAMS_DEFAULT_FOR_NEW_TASKS, false, 'and that is the documented default');
 });
 
 test('a fresh draft and the served value agree, so the control never shows a phantom edit', () => {
-  assert.deepEqual(defaultDraft().execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(defaultDraft().execution, { agentTeamsDefault: false, sandboxMode: 'danger-full-access' });
   const on = draftFromSettings(validSettingsDoc({ execution: { agentTeamsDefault: true } }));
-  assert.deepEqual(on.execution, { agentTeamsDefault: true, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(on.execution, { agentTeamsDefault: true, sandboxMode: 'danger-full-access' });
   const off = draftFromSettings(validSettingsDoc({ execution: { agentTeamsDefault: false, autoApproveFullAccess: false } }));
-  assert.deepEqual(off.execution, { agentTeamsDefault: false, autoApproveFullAccess: false, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(off.execution, { agentTeamsDefault: false, sandboxMode: 'danger-full-access' });
 });
 
 test('an explicit OFF round-trips as OFF instead of being re-defaulted', () => {
   const doc = documentFromDraft({ ...draftFromSettings(validSettingsDoc()), execution: { agentTeamsDefault: false } });
-  assert.deepEqual(doc.execution, { agentTeamsDefault: false, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(doc.execution, { agentTeamsDefault: false, sandboxMode: 'danger-full-access' });
   const onDoc = documentFromDraft({ ...draftFromSettings(validSettingsDoc()), execution: { agentTeamsDefault: true } });
-  assert.deepEqual(onDoc.execution, { agentTeamsDefault: true, autoApproveFullAccess: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(onDoc.execution, { agentTeamsDefault: true, sandboxMode: 'danger-full-access' });
 });
 
 test('a hand-edited non-boolean is refused by the precheck instead of silently reading as OFF', () => {
@@ -95,7 +95,7 @@ test('the narrow execution route exists and is the only write for this block', (
 
 test('saving the default writes through the narrow route and adopts the committed document', async () => {
   const puts = [];
-  const retained = { autoApproveFullAccess: false, sandboxMode: 'danger-full-access' };
+  const retained = { sandboxMode: 'danger-full-access' };
   const api = {
     async getStatus() { return { ok: true }; },
     async getSettings() { return { ok: true, settings: validSettingsDoc({ execution: retained }) }; },
@@ -117,8 +117,8 @@ test('saving the default writes through the narrow route and adopts the committe
   const outcome = await store.saveAgentTeamsDefault(true);
   assert.equal(outcome.ok, true);
   assert.deepEqual(puts, [{ agentTeamsDefault: true }], 'one narrow write, only this block');
-  assert.deepEqual(store.getSnapshot().settings.execution, { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'danger-full-access' });
-  assert.deepEqual(store.getSnapshot().draft.execution, { agentTeamsDefault: true, autoApproveFullAccess: false, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(store.getSnapshot().settings.execution, { agentTeamsDefault: true, sandboxMode: 'danger-full-access' });
+  assert.deepEqual(store.getSnapshot().draft.execution, { agentTeamsDefault: true, sandboxMode: 'danger-full-access' });
 });
 
 test('a non-boolean is refused locally, so no request is sent for it', async () => {

@@ -10,7 +10,7 @@ description: >-
 
 DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽位由 DSH 插件管理）。你作为**顶层指挥官**，负责规划、边界与独立验收；普通工具风险由 DSH 原生 Auto Review 处理，不要代写实现代码，也不要自行改写正在由 DSH 执行的目标代码。
 
-> 仅在确认命中以下低频场景后再读取同目录 [rules-reference.md](./rules-reference.md)（**切勿在预检前提前读取**）：多阶段 `delegate_plan`/`start-run` 与 Flash 预审、无终端权限子智能体兜底、预检确认 `isolation: "shared"` 脏仓、`facts.gitFile`、`question`/`delegate_decision`/`needs-verification`/`attention`/断线恢复、`JOB_PROMOTION_*` 拒签或临时文件清理。
+> 仅在确认命中以下低频场景后再读取同目录 [rules-reference.md](./rules-reference.md)（**切勿在预检前提前读取**）：多阶段 `delegate_plan`、无终端权限子智能体兜底、预检确认 `isolation: "shared"` 脏仓、`facts.gitFile`、`question`/`delegate_decision`/`needs-verification`/`attention`/断线恢复、`JOB_PROMOTION_*` 拒签或临时文件清理。
 
 {{CORE:01-activation-and-redlines:antigravity}}
 
@@ -25,7 +25,7 @@ DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽�
    - `delegate_question_answer`: `{ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers: [{ id, selected?, custom? }], waitAfterAnswer: false }`
    - `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?: "record_decision" | "stop_for_redispatch" | "terminate" | "mark_non_blocking" | "link_followup", note?, idempotencyKey?, followUpTaskId? }`
    - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true }`
-   - `delegate_plan`: `{ action: "create" | "review" | "start-run", workspacePath?, title?, goalDescription?, nodes?, nodeId?, decision?, note?, run? }`
+   - `delegate_plan`: `{ action: "create" | "review", workspacePath?, title?, goalDescription?, nodes?, nodeId?, decision?, note?, run? }`
 2. **后台零 Token 阻塞等待**：拿到 `taskId` 后，用 `run_command`（设 `WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 2700`）挂后台运行插件只读等待脚本，随后**立即结束当前回合**被动等待唤醒（若设置了 `ANTIGRAVITY_CONFIG_DIR` / `GEMINI_CONFIG_DIR` 则替换 `$HOME/.gemini/config` 前缀）：
    - Windows（PowerShell）：`& "$HOME\.gemini\config\plugins\dsh-taskbridge\bin\wait.cmd" <taskId>`
    - macOS / Linux：`"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/wait.sh" <taskId>`

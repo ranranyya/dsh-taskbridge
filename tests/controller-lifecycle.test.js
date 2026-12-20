@@ -86,11 +86,12 @@ async function mountWithoutControllers(options = {}) {
   // The installed native runtime, as `entry.test.js` uses it: `apply` builds its
   // route registry against `ctx.llm.registerAdapter`, so a stub would test a
   // plugin that could never have been mounted.
-  const { LlmRuntime } = await import('@deepseek-ai/dsh-llm');
+  const { fakeLlm, llmTable } = await import('./helpers/fakes.js');
   const directory = await makeTempDir();
   const settingsDir = join(directory, 'dsh-delegate');
   await mkdir(settingsDir, { recursive: true, mode: 0o700 });
   const document = options.providers ?? validSettings();
+  document.providers = document.providers.map(({ id, name, models }) => ({ id, name, models, source: 'native' }));
   await writeFile(join(settingsDir, 'settings.json'), JSON.stringify(document), 'utf8');
 
   const services = new Map(Object.entries(options.controllers ?? {}));
@@ -152,7 +153,7 @@ async function mountWithoutControllers(options = {}) {
     },
   };
 
-  ctx.llm = new LlmRuntime(ctx);
+  ctx.llm = fakeLlm({ providers: llmTable() });
 
   const restoreHomes = isolatePluginHomes(directory);
   let published = null;

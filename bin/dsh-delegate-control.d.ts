@@ -7,14 +7,8 @@
 import type { ExecutionCallContext, ExecutionAnswer, ExecutionRoute, McpConfig } from './dsh-delegate-mcp.js';
 
 /** Observation and scoped cancellation verbs. */
-export declare const CONTROL_ACTIONS: readonly ['status', 'cancel', 'pause-run', 'resume-run', 'review-material', 'prereview',
-  'host-prereview', 'reviewer-ready', 'reviewer-heartbeat', 'reviewer-revoke', 'reverify', 'reconcile', 'retire-unconfirmed'];
+export declare const CONTROL_ACTIONS: readonly ['status', 'cancel', 'pause-run', 'resume-run', 'reverify', 'reconcile', 'retire-unconfirmed'];
 
-/** Dedicated bounded budget for prereview material reads and prereview / host-prereview submissions (45 s). */
-export declare const PREREVIEW_CONTROL_TIMEOUT_MS: number;
-
-/** Stdin byte budget for structured prereview / host-prereview JSON payloads (32 KiB). */
-export declare const PREREVIEW_INPUT_MAX_BYTES: number;
 
 /** Stdin byte budget for other JSON-reading control actions (8 KiB). */
 export declare const DEFAULT_INPUT_MAX_BYTES: number;
@@ -63,12 +57,11 @@ export declare function parseControlArgs(
   argv: string[],
 ): {
   ok: true,
-  action: 'status' | 'cancel' | 'pause-run' | 'prereview' | 'host-prereview'
-    | 'reviewer-ready' | 'reviewer-heartbeat' | 'reviewer-revoke'
+  action: 'status' | 'cancel' | 'pause-run'
     | 'reverify' | 'reconcile' | 'retire-unconfirmed',
   taskId: string,
 }
-  | { ok: true, action: 'resume-run' | 'review-material', taskId: string, pauseId: string }
+  | { ok: true, action: 'resume-run', taskId: string, pauseId: string }
   | { ok: false, code: string, message: string };
 
 /** One answer: the exit code and the single JSON document for stdout. */

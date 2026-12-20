@@ -17,7 +17,6 @@ import { Session, SessionId } from '@deepseek-ai/dsh-session';
 import { JobEngine, JOB_CODES } from '../src/jobs/engine.js';
 import { HistoryStore } from '../src/jobs/history.js';
 import { ExecutionControl } from '../src/jobs/execution-control.js';
-import { RunCoordinator } from '../src/jobs/run-coordinator.js';
 import { userPlaneRoutes } from '../src/http/user-plane.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-plane.js';
 import { PlanStore } from '../src/jobs/plan-store.js';
@@ -152,7 +151,6 @@ async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox,
     ...(managedRun ? { executionControl: new ExecutionControl(dataDir) } : {}),
   };
   const engine = new JobEngine(deps);
-  if (managedRun) deps.runCoordinator = new RunCoordinator({ ...deps, engine });
   engine.setDelegationEnabled(true);
   async function waitReady(taskId, connectionId = 'local-mcp') {
     const obs = await engine.observeTask(taskId, { connectionId, waitMs: 10_000 });
@@ -502,27 +500,6 @@ test('direct shared submission refuses a subdirectory of the Git checkout', asyn
   assert.equal(await readFile(join(fx.sourcePath, 'value.cjs'), 'utf8'), FIXTURE_SOURCE);
 });
 
-test('a managed stage refuses to start when the preceding verified workspace changes', async (t) => {
-  const fx = await verificationFixture(t, { managedRun: true, wrapCheck: (argv) => ({ argv, enforcement: 'full' }) });
-  const owner = 'local-mcp';
-  const runId = 'managed-handoff-drift';
-  const value = join(fx.sourcePath, 'value.cjs');
-  const start = fx.engine.start.bind(fx.engine);
-  fx.engine.start = async (request) => {
-    if (request.previousStage) await writeFile(value, 'changed between stages');
-    return await start(request);
-  };
-  const { nodes } = await fx.plans.create({ connectionId: owner, workspacePath: fx.sourcePath,
-    nodes: [{ title: 'Goal', key: 'root' }, { title: 'A', parentKey: 'root' }, { title: 'B', parentKey: 'root' }] });
-  await fx.coordinator.start(owner, { runId, planId: nodes[0].nodeId, workspacePath: fx.sourcePath,
-    stages: nodes.slice(1).map(({ nodeId }) => ({ nodeId, prompt: 'Change the value', verificationPlan: [VERIFIED_FIXTURE_CHECK] })),
-    integrationChecks: [VERIFIED_FIXTURE_CHECK] });
-  const result = await fx.coordinator.observe(owner, { runId }, 30_000);
-  assert.equal(result.reason, 'blocked', JSON.stringify(result));
-  assert.equal(result.block.code, 'JOB_CANDIDATE_DRIFT');
-  assert.equal(await readFile(value, 'utf8'), 'changed between stages');
-});
-
 test('live and restored reviews validate a registered candidate and preserve durable replay', async (t) => {
   const fx = await verificationFixture(t, { wrapCheck: (argv) => ({ argv, enforcement: 'full' }) });
   const task = await fx.start();
@@ -543,48 +520,6 @@ test('live and restored reviews validate a registered candidate and preserve dur
     verificationPlan: [VERIFIED_FIXTURE_CHECK] }), { code: JOB_CODES.reviewNotReviewable });
   assert.equal((await restoreReview(task.diff.candidate.digest)).hostAcceptance?.accepted, true);
 });
-
-test('Windows shared runs accept partial confinement across managed stages and require final review',
-  { skip: process.platform !== 'win32' }, async (t) => {
-    const fx = await verificationFixture(t, { managedRun: true });
-    const owner = 'local-mcp';
-    const { nodes } = await fx.plans.create({ connectionId: owner, workspacePath: fx.sourcePath,
-      nodes: [{ title: 'Goal', key: 'root' }, { title: 'A', parentKey: 'root' }, { title: 'B', parentKey: 'root' }] });
-    const runId = 'windows-unattended';
-    await fx.coordinator.start(owner, { runId, planId: nodes[0].nodeId, workspacePath: fx.sourcePath,
-      flash: true, stages: nodes.slice(1).map(({ nodeId }) => ({ nodeId, prompt: 'Change the value', verificationPlan: [WINDOWS_PILOT_CHECK] })),
-      integrationChecks: [WINDOWS_PILOT_CHECK] });
-    const event = await fx.coordinator.observe(owner, { runId }, 30_000);
-    assert.equal(event.reason, 'needs-prereview', JSON.stringify(event));
-    assert.equal(event.prereview.kind, 'final');
-    assert.equal(event.stage, 2);
-    const rows = await fx.history.load();
-    assert.equal(rows.length, 2);
-    assert.equal(new Set(rows.map((row) => row.executionWorkspacePath)).size, 1);
-    for (const row of rows) {
-      const verification = row.execution.verification;
-      assert.equal(verification.snapshot, row.diff.candidate.digest);
-      for (const check of verification.checks) {
-        assert.deepEqual(check.argv, WINDOWS_PILOT_CHECK.argv);
-        assert.equal(check.exitCode, 0);
-        assert.equal(check.passed, 1);
-        assert.equal(check.sandboxEnforcement, 'partial');
-      }
-    }
-    const material = await fx.coordinator.material(owner, runId, event.prereview.eventId);
-    assert.equal(material.candidate, event.candidate);
-    await fx.coordinator.prereview(owner, { runId, ...event.prereview, key: material.key, verdict: 'pass', findings: [] });
-    const ready = await fx.coordinator.observe(owner, { runId }, 1000);
-    assert.equal(ready.reason, 'ready');
-    const review = { connectionId: owner, decision: 'accepted', note: 'Verified integration candidate' };
-    const intermediate = rows.find(({ taskId }) => taskId !== ready.taskId);
-    await assert.rejects(() => fx.engine.recordHostReview({ ...review, taskId: intermediate.taskId }),
-      { code: 'JOB_RUN_FINAL_REVIEW_REQUIRED' });
-    const sourceFile = join(fx.sourcePath, 'value.cjs');
-    const acceptance = await fx.engine.recordHostReview({ ...review, taskId: ready.taskId, candidate: ready.candidate });
-    assert.equal(acceptance.sourceSync, undefined);
-    assert.equal((await readFile(sourceFile, 'utf8')).replace(/\r\n/gu, '\n'), FIXTURE_DELIVERY);
-  });
 
 test('Windows test failures block acceptance, while shared ACL preparation failures allow host verification',
   { skip: process.platform !== 'win32' }, async (t) => {
@@ -1287,7 +1222,6 @@ test('worker-prompt, layered rules, and Antigravity test5 upgrade recognition al
   // Exact published 1.9.3 Codex SKILL.md LF & CRLF digests are registered for seamless upgrade.
   for (const sha of [
     '2b195109056f36b38b0797e196f71832b9f45ed211ecc5ec48339ed8a60104ac',
-    '57f7ce378a40a9f0b9f32c8f3dc170fe0de788db46e41441e2ce3fbcdee92d00',
   ]) {
     assert.ok(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === '1.9.3' && entry.sha256 === sha));
   }
@@ -1388,7 +1322,7 @@ test('compact delegate_result over 6000 bytes retains passed checks, counts, thr
             }],
             handoff: {
               source: 'tool',
-              completed: Array.from({ length: 20 }, (_, i) => `Completed step ${i}: ${'x'.repeat(120)}`),
+              completed: Array.from({ length: 40 }, (_, i) => `Completed step ${i}: ${'x'.repeat(120)}`),
               checks: ['node --test passed 32/32'],
               problems: [],
               needsHostDecision: [],

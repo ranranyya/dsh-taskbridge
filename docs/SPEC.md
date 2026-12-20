@@ -17,8 +17,8 @@
    - Execution routes register only when DSH's webserver binds a loopback address (`src/auth/fence.js`). The switch is an operator capability gate, not per-process OS isolation against other processes running under the same OS account.
 
 2. **Bounded MCP & CLI control surface (11 MCP tools, zero secret/config mutation):**
-   - `bin/dsh-delegate-mcp.js` exposes `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_permission_decide`, `delegate_question_answer`, `delegate_review`, `delegate_plan`, and `delegate_metrics`.
-   - MCP tools never expose configuration writes, switch toggles, or credentials, and never return DSH secrets in public config, MCP, job history or logs (`src/credentials/seam.js`, `src/config/redact.js`, [`docs/redaction-contract.md`](./redaction-contract.md)).
+   - `bin/dsh-delegate-mcp.js` exposes `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_decision`, `delegate_question_answer`, `delegate_review` and `delegate_plan`.
+   - MCP tools never expose configuration writes, switch toggles, or credentials, and never return DSH secrets in public config, MCP, job history or logs (`src/config/redact.js`, [`docs/redaction-contract.md`](./redaction-contract.md)).
    - Out-of-band local CLIs (`bin/dsh-delegate-wait.js` and `bin/dsh-delegate-control.js`) use the same loopback execution plane and bounded authentication rules.
 
 3. **Explicit DSH provider, model & effort routing (`no silent fallback`):**
@@ -33,13 +33,13 @@
    - Shared audit pins the initial HEAD and excludes sensitive paths. For isolated tasks, fetch the sealed Store diff by task ID with `includeDiff: true`. A slot can be reused while review is pending. Acceptance merges baseline B, current source O and sealed candidate T into the source worktree without staging or committing. Require `promotion.applied === true` for isolated success and `reviewPersistence.state === "saved"` plus `reviewPersistence.durable === true` in both modes. See [recovery and continuation](./placement-lifecycle.md).
 
 5. **Worker permissions, three-state overrides & bounded approval bridge:**
-   - New tasks default to `danger-full-access` (requiring a verified native `ask` approval bridge and restoring `workspace-write` + `never` automatically on task exit), avoiding Windows sandbox `stdio: 'pipe'` and Python `0o700` ACL blocks during standard builds and test runs.
-   - Desktop Execution Settings allow switching the global default (`danger-full-access` / `workspace-write`) and configuring three-state per-project overrides (`inherit` / `workspace-write` / `danger-full-access`) keyed by canonical Git root. Continuations and managed stages obey their authorized permission ceiling.
-   - `delegate_permission_decide` settles only an already-pending native `tool/call` request verified by exact Session-log arguments and SHA-256 fingerprint (`allow-once` or `reject`, with optional hash-pinned `task-command` reuse for eligible non-destructive commands). See [`docs/worker-permissions.md`](./worker-permissions.md).
+   - DSH handles native tool approval. TaskBridge applies the configured sandbox and verifies its effective policy.
+   - Honor per-project restrictions and the original permission ceiling on continuation. Do not elevate old workspace-write configurations without explicit consent.
+   - The legacy permission channel is retired. Question answers and durable host decisions grant no tool permissions. See [Worker permissions](./worker-permissions.md).
 
-6. **Verification gates, structured handoffs & multi-stage `start-run` orchestration:**
+6. **Verification gates, structured handoffs and host review:**
    - Workers deliver structured summaries (`submit_delivery_report`) alongside objective test observations that filter OS Temp scratch probes, prevent piped exit-code masking, and flag stale suites.
-   - Optional `verificationPlan` and candidate SHA-256 content snapshots prevent post-test drift across single tasks and 2–12 stage `delegate_plan({ action: "start-run" })` pipelines (with pause/resume and optional candidate-bound stage prereview).
+   - Optional `verificationPlan` and candidate SHA-256 content snapshots prevent post-test drift. Hosts review each delivery before dispatching dependent tasks.
    - Eligible deliveries enter `awaiting-host-review`. A pending host check can hold the slot in `awaiting-host-verification`. The host records its decision via `delegate_review`. A task state alone cannot establish durable acceptance.
 
 7. **Proven session continuations & tiered silent waiting:**

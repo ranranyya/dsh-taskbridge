@@ -25,7 +25,6 @@ import {
   McpError,
 } from '../src/mcp/server.js';
 import { dirname, join } from 'node:path';
-import { REVIEWER_AUTH_FILE, readReviewerAuth } from '../src/runtime/run-reviewer-capabilities.js';
 import { localAuthorization, isProcessRunning, readRuntimeEndpoint, resolveEndpointDiscoveryPath } from '../src/runtime/endpoint-discovery.js';
 
 /**
@@ -95,13 +94,6 @@ const ROUTES = Object.freeze({
   cancel: Object.freeze({ method: 'POST', path: '/tasks/cancel' }),
   pauseRun: Object.freeze({ method: 'POST', path: '/runs/pause' }),
   resumeRun: Object.freeze({ method: 'POST', path: '/runs/resume' }),
-  observeRun: Object.freeze({ method: 'POST', path: '/runs/observe' }),
-  runMaterial: Object.freeze({ method: 'POST', path: '/runs/material' }),
-  runPrereview: Object.freeze({ method: 'POST', path: '/runs/prereview' }),
-  runHostPrereview: Object.freeze({ method: 'POST', path: '/runs/host-prereview' }),
-  runReviewerReady: Object.freeze({ method: 'POST', path: '/runs/reviewer/ready' }),
-  runReviewerHeartbeat: Object.freeze({ method: 'POST', path: '/runs/reviewer/heartbeat' }),
-  runReviewerRevoke: Object.freeze({ method: 'POST', path: '/runs/reviewer/revoke' }),
   reverify: Object.freeze({ method: 'POST', path: '/tasks/reverify' }),
   reconcile: Object.freeze({ method: 'POST', path: '/tasks/reconcile' }),
   // A bounded long-poll read used by `delegate_wait`. Spelled out like every other
@@ -184,8 +176,6 @@ const NON_IDEMPOTENT_WRITE_ROUTES = new Set([
   'question',
   'review',
   'resumeRun',
-  'runPrereview',
-  'runHostPrereview',
   'reverify',
   'plan',
 ]);
@@ -312,15 +302,6 @@ export function createExecutionClient(config, options = {}) {
     const authorization = discovered?.authenticated
       ? await localAuthorization(configValue.discoveryFile, discovered, configValue.hostType)
       : null;
-    // Resolve reviewer credentials against the same verified instance as
-    // the Bearer, including fixed URL overrides. Never forward to another port.
-    if (route === 'runReviewerReady' && authorization) {
-      const auth = await readReviewerAuth(join(dirname(configValue.discoveryFile), REVIEWER_AUTH_FILE));
-      if (auth?.instanceId !== discovered.instanceId) {
-        throw new McpError('MCP_HOST_AUTH_UNAVAILABLE', 'Reload the host reviewer for this TaskBridge instance.');
-      }
-      payload = { instanceId: auth.instanceId, registrationSecret: auth.registrationSecret, ...payload };
-    }
     const baseUrl = usingOverride ? configValue.baseUrl : discovered.baseUrl;
     const endpointSource = usingOverride ? 'env-override' : 'discovery';
     const isHttps = typeof baseUrl === 'string' && baseUrl.toLowerCase().startsWith('https:');

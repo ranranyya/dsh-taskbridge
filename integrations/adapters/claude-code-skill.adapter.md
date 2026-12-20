@@ -33,10 +33,7 @@ If unavailable, report the integration error and stop. No nested agents.
    reviewPersistence.state === "saved" and reviewPersistence.durable === true.
    Preserve concurrent user edits. Resume only resumable conflicts. Report task ID, checks,
    changed paths and limitations. Do not commit or push without explicit instruction.
-5. Use delegate_plan start-run for serial dependent stages, observe by runId and stop at
-   host gates. Do not invent a reviewer lease or let a worker perform final acceptance.
-
-{{CORE:05-managed-run-prereview:rules}}
+5. For dependent work, review each delivery before dispatching the next task.
 
 {{CORE:03-dispatch-state-machine:codex-single-writer}}
 

@@ -1,3 +1,4 @@
+import { resolveAccessor } from './accessor.js';
 // Guard against overlapping execution with DSH's native session auto-resume or an
 // already-running native session in the same checkout (P1-02).
 //
@@ -25,24 +26,7 @@ export const NATIVE_RESUME_CODES = Object.freeze({
 /** `SessionAutoResumeStatus` values that mean DSH has not settled restoration yet. */
 const PENDING_RESUME_STATUSES = new Set(['awaiting-decision', 'queued', 'resuming']);
 
-function resolveAccessor(source) {
-  if (source === null || source === undefined) return null;
-  if (typeof source === 'function') {
-    try {
-      return source() ?? null;
-    } catch {
-      return null;
-    }
-  }
-  if (typeof source === 'object' && 'current' in source) {
-    try {
-      return source.current ?? null;
-    } catch {
-      return null;
-    }
-  }
-  return typeof source === 'object' ? source : null;
-}
+
 
 /**
  * Read one passive baseline snapshot from `@deepseek-ai/dsh-session-auto-resume`

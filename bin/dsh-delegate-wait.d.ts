@@ -17,7 +17,6 @@ export declare function readWaitConfig(env?: Record<string, string | undefined>)
 export declare function parseWaitArgs(
   argv: string[],
 ): { ok: true, taskId: string, waitSeconds: number, ackFailureEventId: string | null }
-  | { ok: true, runId: string, waitSeconds: number, ackFailureEventId: string | null }
   | { ok: false, code: string, message: string };
 
 export interface WaitCliOutcome {

@@ -372,7 +372,6 @@ const MAX_TRACKED_CALL_IDS = 64;
  * An id is remembered only after a stage result really advanced the clock, so the bound costs
  * nothing but memory: past it, the oldest identity is forgotten and would count once more.
  */
-const MAX_TRACKED_STAGE_EVENTS = 64;
 
 /**
  * Session event types that are PROGRESS, keyed to the evidence they carry.
@@ -1354,7 +1353,6 @@ export class TaskMonitor {
      * retried or replayed confirmation with the same event id is a duplicate and moves nothing.
      * @type {Set<string>}
      */
-    this.stageEvents = new Set();
     /**
      * Every observation currently waiting, so each one owns its own controller and
      * one observer can never cancel another. Bounded by the number of callers; an
@@ -1479,7 +1477,7 @@ export class TaskMonitor {
       this.pytestFailures.set(call.suite, { signature, count });
       if (this.pytestFailures.size > MAX_TRACKED_FAILURES) this.pytestFailures.delete(this.pytestFailures.keys().next().value);
       if (count === this.failures.threshold || count === this.failures.threshold + 2) {
-        this.onTestStall(count === this.failures.threshold ? 'steer' : 'stop', {
+        this.onTestStall(count === this.failures.threshold ? 'repeat' : 'stop', {
           operationDigest: call.suite,
           exitCode: call.exitCode,
           failedCases: failures.length,
@@ -1838,44 +1836,6 @@ export class TaskMonitor {
     return { ...result };
   }
 
-  /**
-   * The instant the current idle episode began.
-   *
-   * Before the executor has produced anything, the episode begins when its run
-   * began — a model that never streams a token is silent from the start, and
-   * measuring from "never" would hide it.
-   *
-   * This is the EXECUTOR's silence measure. It describes the run ("quiet for 90 s", the
-   * idle tool span) and it no longer arms anything: the ten-minute self-check runs from
-   * {@link runOrigin} and the forty-minute check from {@link progressOrigin}, because
-   * neither may be postponed by internal model activity.
-   * @returns {number} epoch milliseconds.
-   */
-  idleOrigin() {
-    if (this.activity.lastActivityAt !== null) return this.activity.lastActivityAt;
-    const now = this.now();
-    // A run whose recorded start was already inconsistent with this monitor's clock gets
-    // ONE fixed origin — the instant that was first ruled unusable. Re-deriving it on
-    // every read would slide the origin forward with the clock, and a sliding origin can
-    // never become old enough for the threshold.
-    if (this.originFallback !== null) return this.originFallback;
-    // Before any real progress has been observed, the silence is measured from the run's
-    // recorded start — but ONLY if that start is usable by THIS monitor's clock. The
-    // engine stamps `startedAt`/`createdAt` from the wall clock, while this monitor reads
-    // its injected `now`; a start in the future (a frozen or offset clock) or one so far
-    // in the past that the threshold would look long spent must not be taken literally,
-    // or a silence span would be invented. In production the two clocks agree and the
-    // recorded start is used verbatim.
-    for (const candidate of [this.task?.startedAt, this.task?.createdAt]) {
-      if (!Number.isFinite(candidate) || candidate <= 0) continue;
-      if (candidate > now || now - candidate > MAX_PLAUSIBLE_IDLE_MS) {
-        this.originFallback = now;
-        return this.originFallback;
-      }
-      return candidate;
-    }
-    return now;
-  }
 
   /**
    * Whether this run's ONE self-check is due.
@@ -2246,7 +2206,6 @@ export class TaskMonitor {
   //     facts the plugin already holds is not work returned to anyone, and letting it reset
   //     the clock would let the run's own inspection hide the stall it exists to notice;
   //   * DSH-internal model steps, streamed text, reasoning, tool calls and tool results
-  //     (they keep `idleOrigin`, the "how silent is the executor" measure, separate);
   //   * heartbeats, empty polls, `wait-limit`, page refreshes and a plain state read;
   //   * permission and ordinary-question waits;
   //   * the repeated-failure reminder, and the 40-minute check itself.
@@ -2409,57 +2368,6 @@ export class TaskMonitor {
     return { counted: true, delivery: instant, reason: null };
   }
 
-  /**
-   * The INTERNAL entry point for a stage result that was really handed to the commander.
-   *
-   * This is the only way a mid-run result can advance the clock, and it is deliberately
-   * minimal and closed:
-   *
-   *  * it reads an opaque `eventId` and a `deliveredAt` instant, and NOTHING else — no content,
-   *    no prose, no diagnostics, so no transcript can travel through it;
-   *  * a stage result is counted AT MOST ONCE BY ITS EVENT: replaying the same `eventId` is a
-   *    duplicate and moves nothing, whatever instant the replay carries;
-   *  * it is accepted only for an event that already happened (`deliveredAt`); a missing or
-   *    unusable value is refused, because an unconfirmed result is not news anyone received;
-   *  * it is NOT an MCP argument, a tool schema, a settings field or a client route — no
-   *    public interface is widened by it.
-   *
-   * Nothing in this build produces such a stage result: the wait channel delivers the run's
-   * result when the task ENDS. A caller that later has one (a real host-side delivery) may
-   * confirm it here; tests drive this seam directly, which is what proves the rule.
-   * @param {{ eventId?: unknown, deliveredAt?: unknown } | null} stage - the delivered stage result.
-   * @returns {{ counted: boolean, delivery: number | null, reason: string | null }} result.
-   */
-  noteStageResult(stage) {
-    if (stage === null || typeof stage !== 'object' || Array.isArray(stage)) {
-      return { counted: false, delivery: null, reason: 'stage-required' };
-    }
-    const eventId = typeof stage.eventId === 'string' && stage.eventId !== '' ? stage.eventId : null;
-    if (eventId === null) {
-      return { counted: false, delivery: null, reason: 'event-id-required' };
-    }
-    const at = stage.deliveredAt;
-    if (!Number.isFinite(at) || at <= 0) {
-      return { counted: false, delivery: null, reason: 'delivery-instant-required' };
-    }
-    // Per-event deduplication: ONE stage result advances the clock once, however often it is
-    // replayed or retried. The set is bounded, and only event identities are kept.
-    if (this.stageEvents.has(eventId)) {
-      return { counted: false, delivery: this.progressOrigin(), reason: 'duplicate' };
-    }
-    const result = this.noteDelivery(at);
-    if (result.counted === true) {
-      this.stageEvents.add(eventId);
-      while (this.stageEvents.size > MAX_TRACKED_STAGE_EVENTS) {
-        const oldest = this.stageEvents.values().next();
-        if (oldest.done === true) break;
-        this.stageEvents.delete(oldest.value);
-      }
-    }
-    // The refusal reason is passed through, so a caller can tell "counted", "duplicate" and
-    // "stale instant" apart instead of reading `counted: false` blindly.
-    return { counted: result.counted, delivery: result.delivery, reason: result.reason };
-  }
 
   /**
    * Build the bounded diagnostic carried by the run progress check.

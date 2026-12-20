@@ -93,7 +93,6 @@ function fixture(options = {}) {
 const EXPECTED_TOOLS = [
   'delegate_cancel',
   'delegate_decision',
-  'delegate_metrics',
   'delegate_plan',
   'delegate_preflight',
   // Answers an ordinary question a worker asked. It is not an approval and grants
@@ -110,9 +109,9 @@ const EXPECTED_TOOLS = [
 // 1. The exposed surface cannot authorize, configure or touch credentials
 // ---------------------------------------------------------------------------
 
-test('the MCP surface exposes exactly eleven bounded tools and no control-plane tool', () => {
+test('the MCP surface exposes exactly ten bounded tools and no control-plane tool', () => {
   assert.deepEqual(TOOLS.map((tool) => tool.name).sort(), EXPECTED_TOOLS);
-  assert.equal(TOOLS.length, 11);
+  assert.equal(TOOLS.length, 10);
   // Named explicitly so the reason is in the failure message, not only in a diff.
   for (const forbidden of ['connection', 'grant', 'settings', 'credential', 'secret', 'authorize']) {
     for (const tool of TOOLS) {
@@ -147,11 +146,6 @@ test('the MCP surface exposes exactly eleven bounded tools and no control-plane 
   assert.equal(answer.inputSchema.properties.answers.items.additionalProperties, false);
   // The census tool reads this process and nothing else: no argument can name a task,
   // a connection or a route, and it hands out no control-plane write.
-  const metrics = TOOLS.find((tool) => tool.name === 'delegate_metrics');
-  assert.ok(metrics !== undefined);
-  assert.deepEqual(Object.keys(metrics.inputSchema.properties), []);
-  assert.equal(metrics.inputSchema.additionalProperties, false);
-  assert.equal(metrics.annotations.readOnlyHint, true);
 });
 
 test('no tool argument can carry a connection token, a credential value or a settings document', () => {
@@ -204,8 +198,6 @@ test('every tool carries accurate MCP annotations, and the long wait is not anno
   assert.equal(byName.get('delegate_question_answer').destructiveHint, false);
   assert.equal(byName.get('delegate_question_answer').idempotentHint, false, 'an answer is single-use');
   // The census is a pure read of THIS process: it changes nothing and names no task.
-  assert.equal(byName.get('delegate_metrics').readOnlyHint, true);
-  assert.equal(byName.get('delegate_metrics').destructiveHint, false);
   // The catalog published over the protocol carries them through unchanged.
   assert.deepEqual(
     TOOLS.map((tool) => [tool.name, tool.annotations.readOnlyHint]),
@@ -220,7 +212,6 @@ test('every tool carries accurate MCP annotations, and the long wait is not anno
       ['delegate_review', false],
       ['delegate_plan', false],
       ['delegate_preflight', true],
-      ['delegate_metrics', true],
     ],
   );
 });

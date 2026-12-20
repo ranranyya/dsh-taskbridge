@@ -422,10 +422,6 @@ export class SettingsService {
     return await this.loading;
   }
 
-  get autoApproveFullAccess() {
-    return this.cached?.execution?.autoApproveFullAccess === true;
-  }
-
   /**
    * Load and validate the document without queuing.
    *
@@ -567,7 +563,6 @@ export class SettingsService {
         delegationEnabled: previous.delegationEnabled,
         execution: {
           ...validateExecutionSettings(candidate.execution),
-          autoApproveFullAccess: previous.execution.autoApproveFullAccess,
           sandboxMode: previous.execution.sandboxMode,
         },
         ...(previous.isolationMigratedAt === undefined ? {} : { isolationMigratedAt: previous.isolationMigratedAt }),

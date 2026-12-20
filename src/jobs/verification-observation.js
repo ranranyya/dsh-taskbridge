@@ -1,5 +1,6 @@
+import { resolveExistingRealpath } from '../workspace/existing-realpath.js';
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,20 +50,7 @@ export function isWorkspaceCommandDirectory(workspacePath, toolCwd) {
     && isWithin(resolveExistingRealpath(workspacePath), resolveExistingRealpath(resolve(workspacePath, toolCwd)));
 }
 
-function resolveExistingRealpath(target) {
-  let current = resolve(target);
-  const tail = [];
-  while (true) {
-    try {
-      return resolve(realpathSync(current), ...tail.reverse());
-    } catch {
-      const parent = dirname(current);
-      if (parent === current) return resolve(target);
-      tail.push(basename(current));
-      current = parent;
-    }
-  }
-}
+
 
 function tempRoots() {
   return [tmpdir(), process.env.TEMP, process.env.TMP, process.env.TMPDIR]

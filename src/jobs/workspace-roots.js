@@ -67,7 +67,9 @@ async function inspect(root, deps, snapshot, rows, owned) {
   entry.stores = stores.length;
   if (parent) entry.identity = digest([parent.workspaceId]);
   entry.action = parent ? 'remove' : 'register';
-  entry.key = digest([entry, stores.sort(), items]);
+  const membership = items.map(w => [w.workspaceId, w.path, w.title, [...(w.sessionIds ?? [])].sort()])
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  entry.key = digest([root, entry.action, stores.sort(), membership]);
   return entry;
 }
 

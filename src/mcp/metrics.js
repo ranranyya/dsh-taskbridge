@@ -2,7 +2,7 @@
 //
 // What this module is, in one sentence: a bounded census of what this MCP PROCESS did —
 // which tools were exercised, how many waits it ran and why they returned, how many
-// per-call permission decisions were applied, and how many bytes of tool text it handed
+// questions were answered, and how many bytes of tool text it handed
 // back — with each post-decision wait tied to the decision that led into it.
 //
 // What it deliberately is NOT:
@@ -72,8 +72,6 @@ export function createCallMetrics(options = {}) {
   /** Cumulative wait returns by reason. */
   const waitReturns = new Map();
   /** Cumulative decision outcomes by state, and by decision kind for the applied ones. */
-  const decisionStates = new Map();
-  const appliedDecisions = new Map();
   /** Question answers, kept out of the permission buckets. */
   const questionAnswerStates = new Map();
 
@@ -84,9 +82,7 @@ export function createCallMetrics(options = {}) {
   let waits = 0;
   let waitedTotalMs = 0;
   let waitObservations = 0;
-  let decisions = 0;
   let waitsAfterDecisions = 0;
-  let waitQuestionsAnswered = 0;
   let questionAnswers = 0;
 
   /** Bounded audit samples, newest last. */
@@ -168,7 +164,6 @@ export function createCallMetrics(options = {}) {
       waitObservations += count(summary?.observationRequests);
       bump(waitReturns, reason);
       if (afterDecisionId !== null) waitsAfterDecisions += 1;
-      if (afterDecisionId !== null && reason === 'permission') waitQuestionsAnswered += 1;
       recentWaits.push({
         waitId,
         afterDecisionId,
@@ -184,31 +179,11 @@ export function createCallMetrics(options = {}) {
       if (recentWaits.length > limit) recentWaits.shift();
     },
 
-    /**
-     * Record one ACTUAL permission decision and how far it got.
-     *
-     * Only the decision path calls this, and only with what the receipt could prove:
-     * `applied` for a confirmed decision, `unknown` when the call failed without an answer,
-     * `refused` when the harness said no. A refused or unconfirmed attempt is counted as an
-     * attempt and never as an authorization.
-     *
-     * The `applied` field of the recorded sample is the SAME three-valued fact the permission
-     * receipt publishes, not a boolean derived from the state label: `true` for `applied`,
-     * `false` for `refused`, and `null` for `unknown`. An unconfirmed attempt whose sample
-     * said `false` would contradict both the receipt (`applied: null`) and the cumulative
-     * `decisions.unknown` counter, and a reader could take "not applied" for a fact nobody
-     * established.
-     * @param {object} entry - `taskId`, `requestId`, `decision`, `fingerprint`, `applied`,
-     *   `confirmation`, optional `receiptId`, `at`.
-     * @returns {void}
-     */
+    /** Record only question answer receipts. */
     recordDecision(entry) {
       const state = METRIC_DECISION_STATES.includes(entry?.confirmation)
         ? entry.confirmation
         : (entry?.applied === true ? 'applied' : entry?.applied === false ? 'refused' : 'unknown');
-      // A QUESTION ANSWER is not a permission decision: it grants nothing, so it is counted
-      // on its own axis and NEVER touches the permission buckets (its verb is neither
-      // allow-once nor reject, which would otherwise have been reported as a refusal).
       if (entry?.decision === QUESTION_ANSWER_KIND) {
         questionAnswers += 1;
         bump(questionAnswerStates, state);
@@ -225,23 +200,6 @@ export function createCallMetrics(options = {}) {
         if (recentDecisions.length > limit) recentDecisions.shift();
         return;
       }
-      const decision = entry?.decision === 'allow-once' || entry?.decision === 'reject' ? entry.decision : null;
-      decisions += 1;
-      bump(decisionStates, state);
-      if (state === 'applied' && decision !== null) bump(appliedDecisions, decision);
-      recentDecisions.push({
-        receiptId: typeof entry?.receiptId === 'string' ? entry.receiptId : null,
-        taskId: typeof entry?.taskId === 'string' ? entry.taskId : null,
-        requestId: typeof entry?.requestId === 'string' ? entry.requestId : null,
-        decision,
-        // A digest of the arguments the decision was bound to, never the arguments.
-        fingerprint: typeof entry?.fingerprint === 'string' ? entry.fingerprint : null,
-        // Three-valued on purpose: unknown is `null`, never `false`.
-        applied: state === 'applied' ? true : state === 'refused' ? false : null,
-        state,
-        at: Number.isFinite(entry?.at) ? entry.at : now(),
-      });
-      if (recentDecisions.length > limit) recentDecisions.shift();
     },
 
     /**
@@ -271,10 +229,8 @@ export function createCallMetrics(options = {}) {
           returnedText: 'answers this process handed back, and their UTF-8 bytes as handed to the transport',
           waitReturns: 'wait answers by reason; one per host call, NOT a model wake-up',
           waitObservations: 'internal bounded observations issued by the wait loop; program-internal',
-          decisions: 'permission decisions by outcome; only `applied` authorized anything',
           questionAnswers: 'ordinary question answers by outcome; they authorize NOTHING',
-          waitsAfterDecisions: 'waits that continued inside the same call as a permission decision',
-          waitQuestionsAnswered: 'post-decision waits that returned ANOTHER pending permission request',
+          waitsAfterDecisions: 'waits that continued inside the same call as a question answer',
           hostModelResponses: 'host model turns; cannot be observed from this process',
           hostTokenUsage: 'host token usage; cannot be observed from this process',
         },
@@ -299,17 +255,6 @@ export function createCallMetrics(options = {}) {
           observations: waitObservations,
           reasons: Object.fromEntries([...waitReturns.entries()].sort(([a], [b]) => a.localeCompare(b))),
         },
-        decisions: {
-          // Cumulative, not derived from the samples below: a 65th decision still counts.
-          count: decisions,
-          applied: decisionStates.get('applied') ?? 0,
-          unknown: decisionStates.get('unknown') ?? 0,
-          refused: decisionStates.get('refused') ?? 0,
-          allowed: appliedDecisions.get('allow-once') ?? 0,
-          rejected: appliedDecisions.get('reject') ?? 0,
-        },
-        // Ordinary question answers, reported apart from permission decisions because they
-        // authorize nothing. A question answer is never counted as a refusal.
         questionAnswers: {
           count: questionAnswers,
           applied: questionAnswerStates.get('applied') ?? 0,
@@ -318,7 +263,6 @@ export function createCallMetrics(options = {}) {
         },
         correlation: {
           waitsAfterDecisions,
-          waitQuestionsAnswered,
           // The bounded sample is what makes the counts auditable: one identifier per wait,
           // its reason, its duration, and the decision it followed. Published with an
           // explicit omission statement, so a partial sample is never mistaken for the
@@ -331,7 +275,7 @@ export function createCallMetrics(options = {}) {
           recentDecisions: keptDecisions.map((entry) => ({ ...entry })),
           omitted: {
             waits: waits - keptWaits.length,
-            decisions: (decisions + questionAnswers) - keptDecisions.length,
+            decisions: questionAnswers - keptDecisions.length,
           },
         },
       };
@@ -340,8 +284,7 @@ export function createCallMetrics(options = {}) {
     /**
      * One bounded line for the exit diagnostics.
      *
-     * Counts and byte totals only. Printed when the process ends, so an operator who never
-     * called `delegate_metrics` still learns how much this MCP process did — and that the
+     * Counts and byte totals only. Printed when the process ends, so an operator sees how much this MCP process did — and that the
      * host's own model activity is NOT part of it.
      * @returns {string} single line, no task content.
      */
@@ -349,7 +292,7 @@ export function createCallMetrics(options = {}) {
       const reasons = [...waitReturns.entries()].map(([key, value]) => `${key}=${value}`).join(',') || 'none';
       const total = [...toolCalls.values()].reduce((sum, value) => sum + value, 0);
       return `dsh-delegate-mcp: calls=${total} returns=${returns} returnBytes=${returnBytes} `
-        + `waits=${waits} returns(${reasons}) decisions=${decisions} applied=${decisionStates.get('applied') ?? 0} `
+        + `waits=${waits} returns(${reasons}) answers=${questionAnswers} applied=${questionAnswerStates.get('applied') ?? 0} `
         + `waitsAfterDecisions=${waitsAfterDecisions} hostModelResponses=${NOT_INTEGRATED}`;
     },
   };

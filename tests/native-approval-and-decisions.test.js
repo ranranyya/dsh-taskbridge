@@ -310,7 +310,7 @@ test('P07: verification-policy retains command inspection and build config snaps
 test('M02/retired permission channel: MCP catalog omits delegate_permission_decide, stays within budget, and legacy calls return explicit retirement error without granting access', async () => {
   assert.equal(TOOLS.some((t) => t.name === 'delegate_permission_decide'), false);
   assert.equal(TOOLS.some((t) => t.name === 'delegate_decision'), true);
-  assert.equal(TOOLS.length, 11);
+  assert.equal(TOOLS.length, 10);
   assert.ok(JSON.stringify(TOOLS).length <= 15500, `TOOLS JSON length ${JSON.stringify(TOOLS).length} exceeds 15500`);
 
   let executionCalled = false;

@@ -47,24 +47,13 @@ import { TaskDisplayStore } from './jobs/task-display.js';
 import { WorkspaceLocks } from './workspace/locks.js';
 import { createGitRunner } from './workspace/audit.js';
 import { ensureWindowsWorkspaceWriteOwner } from './workspace/windows-acl.js';
-import { createCredentialGateway } from './credentials/seam.js';
-import { createOpenAiAdapter } from './model/openai-adapter.js';
-import { createProviderRegistry, nativeProvidersOf, managedProvidersOf } from './model/providers.js';
 import { describeCatalog, resolveRoute } from './model/routing.js';
-import { checkProviderConnectivity } from './model/connectivity.js';
-import { probeModel } from './model/probe.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from './http/execution-plane.js';
 import { wrapUserPlaneRoutes } from './http/user-plane.js';
 import { diagnostic } from './runtime/agent-runner.js';
 import { SessionStore, liveControllerAccessor } from './runtime/session-placement.js';
 import { listenForHosts } from './runtime/host-transport.js';
 import { ENDPOINT_DISCOVERY_FILE, publishRuntimeEndpoint } from './runtime/endpoint-discovery.js';
-import {
-  REVIEWER_AUTH_FILE,
-  RunReviewerCapabilities,
-  publishReviewerAuth,
-} from './runtime/run-reviewer-capabilities.js';
-import { RunCoordinator } from './jobs/run-coordinator.js';
 import { resolveCodexActionSeam } from './codex/seam.js';
 import { createClaudeCodeIntegration } from './claude-code/installer.js';
 import { resolveAntigravityActionSeam } from './antigravity/seam.js';
@@ -83,11 +72,8 @@ export const name = 'dsh-taskbridge';
 /**
  * Injected native services. Listing them explicitly means the plugin is not
  * activated until each one exists, so no handler can run against a half-built
- * harness. Two services are deliberately NOT injected:
+ * harness. Optional service:
  *
- *   * `credentials` — the plugin must load and report state in a harness with no
- *     credential seam, and it only touches that seam when an operator asks about a
- *     reference or presses save;
  *   * `agentPresets` — a run works without a preset registry (it asks the runtime
  *     for its configured default), so a missing registry must not disable
  *     configuration.
@@ -140,30 +126,10 @@ export async function apply(ctx, config = {}) {
   const initialSettings = await settings.read();
 
   // Optional services, read non-strictly so their absence is a fact and not a throw.
-  const credentialsService = ctx.get('credentials', false) ?? null;
   const agentPresets = ctx.get('agentPresets', false) ?? null;
 
   const locks = new WorkspaceLocks();
   const runGit = createGitRunner();
-
-  // The credential gateway is what both the native adapter and the user plane use.
-  // It reads the seam lazily, so a service that appears (or disappears) after load
-  // is observed on the next operation instead of being frozen at startup.
-  const credentials = createCredentialGateway(() => ctx.get('credentials', false) ?? credentialsService);
-
-  // Native adapter + route registry. Without these a dispatch must refuse
-  // (`JOB_PROVIDER_REGISTRY_REQUIRED`) rather than silently route to a profile id
-  // that the harness never registered.
-  //
-  // `createOpenAiAdapter` returns a *management facade* around one `PiAiAdapter`.
-  // The registry is given the facade and unwraps it, because the only object the
-  // native core may be handed is the adapter itself: it calls
-  // `providerInfo`/`providerRetryPolicy` during registration and `prepareCall`/
-  // `stream` on every request. Registering the facade produced exactly the
-  // observed failure — the route existed, and every model call on it resolved
-  // `ROUTING_MODEL_UNRESOLVED` because no streamable adapter was ever attached.
-  const adapter = createOpenAiAdapter({ credentials });
-  const providerRegistry = createProviderRegistry({ llm: ctx.llm, adapter });
 
   const history = new HistoryStore(dataDir);
   const decisions = new DecisionStore(dataDir, { logger });
@@ -233,8 +199,6 @@ export async function apply(ctx, config = {}) {
     getSandbox: () => ctx.get('sandbox', false),
     plans,
     taskDisplay,
-    providerRegistry,
-    credentials,
     logger,
     delegationEnabled: initialSettings.delegationEnabled === true,
     // Startup only refreshes an agent file whose bytes match a shipped template.
@@ -275,46 +239,15 @@ export async function apply(ctx, config = {}) {
     antigravityStartupRefresh: null,
   };
 
-  /**
-   * Bring the native routes and the adapter's served snapshot to the state this
-   * settings snapshot describes, and return the mapping both sides agree on.
-   *
-   * One registration owns the route set. The whole transition below is a single
-   * synchronous section — `transaction()` never awaits, and the registry refuses
-   * a callback that returns a thenable — because the two sides must move together:
-   *
-   *   1. `registry.register(providers, adapt)` validates the candidate list, then
-   *      checks that no candidate route is owned by another registration;
-   *   2. `adapt` publishes the matching snapshot on the adapter
-   *      (`prepareRoutes`), which is the state `prepareRoutes()` in the core reads
-   *      synchronously when it validates the routes;
-   *   3. `adapt` calls the `commit()` the registry handed it, which is where the
-   *      core validates and commits — synchronously, still inside `adapt`'s own
-   *      stack — so no native observer, and no second ensure, can see the adapter
-   *      serving a generation the core has not accepted;
-   *   4. a refusal at step 3 rolls the snapshot back to the generation it
-   *      displaced before the error leaves this function, so a failed
-   *      re-registration leaves both the native route set and the adapter on the
-   *      old generation.
-   *
-   * There is no fallback: a failed registration throws, and every caller
-   * (job preflight, `/models`, `/catalog`, connectivity) turns that into an
-   * honest refusal instead of routing to an ambient `relay`/`workbuddy` route.
-   *
-   * The native/custom split is {@link managedProvidersOf}, the same helper
-   * `JobEngine.leaseProviders()` uses. That is load bearing, not tidiness: the
-   * registry fingerprints whichever list it is given, so the task's long-lived
-   * lease and this registration have to describe one set. A native-only
-   * configuration therefore leases and registers the same empty custom set
-   * instead of leasing `[workbuddy]` and then being refused by its own lease when
-   * it registers `[]`.
-   * @param {object} snapshot - validated settings snapshot.
-   * @returns {Promise<Map<string, string>>} public provider id -> native route id.
-   */
   const ensureRoutes = async (snapshot) => {
     const providers = Array.isArray(snapshot?.providers) ? snapshot.providers : [];
-    const nativeProviders = nativeProvidersOf(providers);
-    const customProviders = managedProvidersOf(providers);
+    if (providers.some(p => p.source === 'custom' && p.id === snapshot.worker?.providerId)) {
+      const error = new Error('旧版自建接口已退役，请在 DSH 设置提供方并重新选择执行模型。');
+      error.code = 'CUSTOM_PROVIDER_RETIRED';
+      throw error;
+    }
+    const nativeProviders = providers.filter(p => p.source === 'native');
+    if (!nativeProviders.length) return new Map();
     const registered = await ctx.llm.listProviders();
     const available = new Set((Array.isArray(registered) ? registered : []).map((entry) => typeof entry === 'string' ? entry : entry.id));
     const routes = new Map();
@@ -336,38 +269,6 @@ export async function apply(ctx, config = {}) {
       }
       routes.set(provider.id, provider.id);
     }
-    if (customProviders.length === 0) {
-      await providerRegistry.register([], () => {});
-      return routes;
-    }
-    /**
-     * The transaction body. Everything here is synchronous on purpose: the adapter
-     * is the only party that may restore the snapshot, and it must have done so
-     * before the registry's callback returns and the error propagates.
-     *
-     * `commit()` is called by the registry at this point in the sequence, from
-     * inside this callback's own stack, so the native registration can never land
-     * in a microtask after a publication that a second ensure could already have
-     * displaced.
-     * @param {Map<string, string>} routes - the candidate mapping to register.
-     * @param {() => void} commit - perform the native registration.
-     * @returns {void}
-     */
-    const adapt = (routes, commit) => {
-      const prepared = adapter.prepareRoutes({ providers: customProviders, routes });
-      if (!adapter.describes(prepared, routes)) {
-        prepared.rollback();
-        throw new Error('dsh-delegate: the adapter and the registry planned different route sets');
-      }
-      try {
-        commit();
-      } catch (error) {
-        prepared.rollback();
-        throw error;
-      }
-    };
-    const ensured = await providerRegistry.register(customProviders, adapt);
-    for (const [id, route] of ensured.routes) routes.set(id, route);
     return routes;
   };
   deps.ensureRoutes = ensureRoutes;
@@ -390,9 +291,6 @@ export async function apply(ctx, config = {}) {
       return { routes: null, error: outcome };
     }
   };
-  /** The adapter's own view of what it serves; used only for diagnostics/tests. */
-  deps.adapterSnapshot = () => adapter.snapshot();
-  deps.probeModel = (route, options) => probeModel(deps, route, options ?? {});
 
   const decisionRecovery = await decisions.loadOnStartup().catch((error) => {
     logger?.warn?.(`dsh-delegate: decision recovery encountered an issue (${diagnostic(error?.message ?? error, 200)})`);
@@ -403,9 +301,6 @@ export async function apply(ctx, config = {}) {
   }
   const engine = new JobEngine(deps);
   deps.engine = engine;
-  deps.reviewerCapabilities = new RunReviewerCapabilities();
-  deps.runCoordinator = new RunCoordinator(deps);
-  await deps.runCoordinator.recover();
   const desktopVersion = await readFile(join(process.resourcesPath ?? join(process.execPath, '..', 'resources'),
     'runtime', 'primary-runtime', 'runtime.json'), 'utf8')
     .then(text => JSON.parse(text).desktopVersion).catch(() => null);
@@ -434,7 +329,6 @@ export async function apply(ctx, config = {}) {
       port: ctx.webServer?.port ?? null,
       executionPlane: EXECUTION_PREFIX,
       executionPlaneLocalOnly: ctx.webServer?.host === '127.0.0.1',
-      credentialSeam: credentialsService === null ? 'unavailable' : 'available',
       presetRegistry: agentPresets === null ? 'unavailable' : 'available',
       workspaceController: deps.workspaces?.current === null ? 'unavailable' : 'available',
       sessionController: deps.sessionController?.current === null ? 'unavailable' : 'available',
@@ -468,17 +362,6 @@ export async function apply(ctx, config = {}) {
       ctx.effect(() => async () => {
         try { await endpointLease.dispose(); } finally { await listener.dispose(); }
       });
-      deps.reviewerCapabilities.setInstanceId(endpointLease.instanceId);
-      try {
-        const reviewerAuthLease = await publishReviewerAuth({
-          filePath: resolve(dataDir, REVIEWER_AUTH_FILE),
-          instanceId: endpointLease.instanceId,
-          registrationSecret: deps.reviewerCapabilities.registrationSecret,
-        });
-        ctx.effect(() => () => reviewerAuthLease.dispose());
-      } catch (error) {
-        logger?.warn?.(`dsh-delegate: could not publish local reviewer handshake auth (${diagnostic(error?.message, 200)})`);
-      }
     } catch (error) {
       await listener?.dispose();
       hostPort = null;
@@ -495,7 +378,6 @@ export async function apply(ctx, config = {}) {
 
   // ---- stop everything on unload ------------------------------------------
   ctx.effect(() => async () => {
-    deps.runCoordinator.dispose();
     await engine.dispose();
     // History is flushed before the store is closed so a task that finished during
     // teardown is still durable. The session map is flushed on the same terms.
@@ -503,7 +385,6 @@ export async function apply(ctx, config = {}) {
     decisions.dispose();
     await plans.dispose();
     await sessionStore.dispose();
-    providerRegistry.dispose();
     locks.releaseAll();
   });
 
@@ -520,8 +401,6 @@ export async function apply(ctx, config = {}) {
     decisions,
     plans,
     sessionStore,
-    providerRegistry,
-    credentials,
     deps,
   });
 
@@ -686,55 +565,6 @@ function defaultHome() {
   const fromEnv = typeof process.env.DSH_HOME === 'string' ? process.env.DSH_HOME.trim() : '';
   if (fromEnv !== '') return fromEnv;
   return join(homedir(), '.dsh');
-}
-
-/**
- * Whole-configuration connectivity report.
- *
- * Kept as an exported function because it is the shape an operator-facing
- * diagnostic and a test both want: one call, every configured provider, no HTTP
- * surface involved. The per-provider implementation lives in
- * `src/model/connectivity.js`; this function is the fan-out over the document.
- *
- * The four layers are reported independently because they fail for different
- * reasons and a caller must not conclude "the model is broken" from "the endpoint
- * is unreachable". The model layer sends a real, short request with a usable token
- * budget and treats a reasoning-only answer as success — reasoning models that
- * spend their budget thinking are working, not timing out.
- * @param {object} deps - dependency object with `settings`, `credentials`,
- *   `ensureRoutes`, `llm`, `probeModel`.
- * @returns {Promise<object>} `{ settings: object, providers: object[] }` report.
- */
-export async function checkConnectivity(deps) {
-  let snapshot;
-  try {
-    snapshot = await deps.settings.read();
-  } catch (error) {
-    return {
-      ok: false,
-      providers: [],
-      error: { code: error?.code ?? 'SETTINGS_UNREADABLE', message: diagnostic(error?.message, 300) },
-    };
-  }
-  const providers = [];
-  for (const provider of snapshot.providers) {
-    try {
-      providers.push(await checkProviderConnectivity(deps, { providerId: provider.id }));
-    } catch (error) {
-      providers.push({
-        providerId: provider.id,
-        providerName: provider.name,
-        error: {
-          code: typeof error?.code === 'string' ? error.code : 'CONNECTIVITY_FAILED',
-          message: diagnostic(error?.message, 300),
-        },
-      });
-    }
-  }
-  return {
-    ok: providers.length > 0 && providers.every((entry) => entry.error === undefined || entry.error === null),
-    providers,
-  };
 }
 
 export { describeCatalog, resolveRoute };

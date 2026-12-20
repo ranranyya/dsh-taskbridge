@@ -50,10 +50,10 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   // Shared planning philosophy (decompose + direction/guardrails, forbid dictating line-by-line code)
   assert.match(codex, /Do NOT dictate line-by-line implementation code/u);
   assert.match(codex, /delegate_plan/u);
-  assert.match(codex, /manual dispatch in a heavy single repository.*at most three.*2–12 stages/u);
+  assert.match(codex, /manual dispatch in a heavy single repository.*at most three/u);
   assert.match(agy, /大任务先拆包/u);
   assert.match(agy, /禁止代写具体实现/u);
-  assert.match(agy, /手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包；托管 start-run 单独采用 2–12 阶段/u);
+  assert.match(agy, /手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包/u);
 
   // Shared pragmatic review bar (prevent nitpick rework while guarding real bugs/spec)
   assert.match(codex, /Pragmatic acceptance bar \(prevent nitpick rework\)/u);

@@ -2003,50 +2003,6 @@ test('an observation returns a compact summary with the self-check diagnostic', 
   }
 });
 
-test('a pending permission is reported with its full decidable view', async () => {
-  const clock = observedClock();
-  const h = await harness({ sessionController: busySessionController(), now: clock.now, wait: clock.wait });
-  try {
-    const { connectionId, grant } = h.authorize();
-    const started = await h.engine.start({
-      connectionId,
-      grantId: grant.grantId,
-      workspacePath: h.workspace,
-      prompt: 'long job',
-    });
-    const task = await waitForExecute(h.engine, started.taskId);
-    const pendingView = {
-      requestId: 'permission-1',
-      taskId: started.taskId,
-      toolName: 'bash',
-      callId: 'call-1',
-      state: 'pending',
-      arguments: '{"command":"npm test"}',
-      argumentsRedacted: true,
-      completeness: 'complete',
-      argumentsComplete: true,
-      boundsApplied: [],
-      allowBlocked: null,
-      fingerprint: 'f'.repeat(64),
-      standingModeUnchanged: true,
-    };
-    h.engine.onPermissionPending(task, pendingView);
-
-    const observation = await h.engine.observeTask(started.taskId, { connectionId, waitMs: 25_000 });
-    assert.equal(observation.reason, OBSERVE_TASK_REASONS.permission);
-    assert.ok(observation.permission !== null, 'the permission reason must carry the request');
-    // The WHLE operation travels: without the fingerprint and completeness facts a
-    // decision could not be made.
-    assert.equal(observation.permission.fingerprint, 'f'.repeat(64));
-    assert.equal(observation.permission.completeness, 'complete');
-    assert.equal(observation.permission.arguments, '{"command":"npm test"}');
-    assert.equal(observation.permission.callId, 'call-1');
-    assert.equal(observation.permission.toolName, 'bash');
-    await h.engine.cancel(started.taskId, 'test-end');
-  } finally {
-    await h.close();
-  }
-});
 
 test('a terminal task reports its outcome, never a heartbeat', async () => {
   const h = await harness();
@@ -2376,41 +2332,6 @@ test('events that carry no execution evidence do not assert execution', async ()
   }
 });
 
-test('a pending permission wait is never overwritten by a late event', async () => {
-  const h = await harness({ sessionController: busySessionController() });
-  try {
-    const task = await startedLongTask(h);
-    h.engine.onExecutionEvent(task, { type: 'turn/start', data: {} });
-    assert.equal(task.phase, 'execute');
-
-    // The worker pauses on a per-call decision: the phase now states the WAIT.
-    h.engine.onPermissionPending(task, {
-      requestId: 'permission-phase', taskId: task.taskId, callId: 'c-1', toolName: 'write', state: 'pending',
-    });
-    assert.equal(task.phase, 'awaiting-permission');
-
-    // A late event belongs to the paused call, not to a resumption.
-    h.engine.onExecutionEvent(task, { type: 'tool/result', data: { message: { toolCallId: 'c-1' } } });
-    h.engine.onExecutionEvent(task, { type: 'step/start', data: {} });
-    assert.equal(task.phase, 'awaiting-permission', 'a late event never overwrites the permission wait');
-    assert.equal(task.state, TASK_STATES.running, 'waiting is not a new state');
-
-    // Settling returns the task to execution.
-    h.engine.onPermissionSettled(task, {
-      requestId: 'permission-phase', outcome: 'allowed-once', state: 'decided', decidedBy: 'commander',
-    });
-    assert.equal(task.phase, 'execute');
-    // The internal record has no `waiting` field (that is a projection concern), so the
-    // internal assertion is on the pending slot itself; `waiting` is checked on the
-    // public view, which is where the engine actually derives it.
-    assert.equal(task.permission.pending, null);
-    assert.equal(h.engine.get(task.taskId).permission.waiting, false);
-
-    await h.engine.cancel(task.taskId, 'test-end');
-  } finally {
-    await h.close();
-  }
-});
 
 test('a failed execution publishes the failed phase while keeping its own error', async () => {
   const agents = fakeAgents({ respond: { error: new Error('provider exploded') } });

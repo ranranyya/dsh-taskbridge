@@ -508,7 +508,7 @@ test('DOM G09: collapse survives a background refresh, a refresh steals no focus
     assert.equal(toggle.getAttribute('aria-expanded'), 'true');
     const controlled = toggle.getAttribute('aria-controls');
     assert.equal(page.root.querySelector(`#${controlled}`) !== null, true, 'aria-controls names a real element');
-    const outside = page.root.querySelector('[data-dshdg-plan-create-open]');
+    const outside = page.root.querySelector('#dshdg-tab-tasks');
     await page.act(async () => {
       outside.focus();
       toggle.focus();
@@ -521,7 +521,7 @@ test('DOM G09: collapse survives a background refresh, a refresh steals no focus
     assert.equal(page.childNodes('plan-logic').length, 0, 'a collapsed node hides its children');
 
     // Focus something else, then let a background refresh replace every node object.
-    const elsewhere = page.root.querySelector('[data-dshdg-plan-create-open]');
+    const elsewhere = page.root.querySelector('#dshdg-tab-tasks');
     await page.act(async () => { elsewhere.focus(); await settle(); });
     await page.act(async () => { await store.refreshTasks('auto'); });
     await page.settle();
@@ -622,7 +622,7 @@ test('DOM G09: an older host without a tree falls back to the flat list; a refus
     assert.ok(flat !== null, 'and the flat list is still there');
     assert.equal(flat.querySelectorAll('.dshdg-item').length, BODY.tasks.length, 'every record is listed');
     // The creation form is still offered: creating a plan does not need a tree.
-    assert.ok(page.root.querySelector('[data-dshdg-plan-create]') !== null);
+    assert.equal(page.root.querySelector('[data-dshdg-plan-create]'), null);
     await page.unmount();
     legacy.store.dispose();
 
@@ -889,229 +889,6 @@ test('DOM dates: an end-only range does not pull in tasks whose creation time wa
 // 5. Batch plan creation
 // ---------------------------------------------------------------------------
 
-test('DOM G09: the create form sends a real parent id and a batch, then reads the nodes back from the host', async () => {
-  const dom = installDom();
-  let served = tasksBody();
-  let created = null;
-  const { store, calls } = await makeStore({
-    listTasks: async () => served,
-    createPlans: async (body) => {
-      created = body;
-      // The host stores the nodes; the NEXT list read serves them.
-      const nodes = body.nodes.map((node, index) => ({
-        nodeId: `plan-created-${index + 1}`,
-        parentNodeId: node.parentKey === undefined ? (body.parentNodeId ?? null) : 'plan-created-1',
-        title: node.title,
-        sequence: 100 + index,
-        createdAt: 1_763_300_000_000 + index,
-        updatedAt: 1_763_300_000_000 + index,
-        connectionId: 'local-mcp',
-        hostAcceptance: null,
-        sourcePath: null,
-        sourcePathDigest: null,
-      }));
-      served = {
-        ...tasksBody(),
-        tree: {
-          ...tasksBody().tree,
-          roots: [
-            ...tasksBody().tree.roots,
-            {
-              kind: 'plan',
-              nodeId: 'plan-created-1',
-              title: nodes[0].title,
-              displayTitle: nodes[0].title,
-              parentNodeId: nodes[0].parentNodeId,
-              nodeStatus: 'planned',
-              executed: false,
-              children: [{
-                kind: 'plan',
-                nodeId: 'plan-created-2',
-                title: nodes[1].title,
-                displayTitle: nodes[1].title,
-                parentNodeId: 'plan-created-1',
-                nodeStatus: 'planned',
-                executed: false,
-                children: [],
-                orphan: null,
-                projectKey: 'unverified',
-              }],
-              orphan: null,
-              projectKey: 'unverified',
-            },
-          ],
-        },
-      };
-      return { ok: true, nodes, executed: false, switch: { authorized: true, changedByThisAction: false } };
-    },
-  });
-  try {
-    const page = await renderPage(store);
-    await page.openTasksTab();
-    // Collapsing the goal makes its child plans invisible on the tree; a parent chosen
-    // from the tree can still be the goal itself, so the form is exercised against a
-    // VISIBLE child too.
-    assert.ok(page.node('plan-goal') !== null);
-    await page.click(page.root.querySelector('[data-dshdg-plan-create-open]'));
-    assert.ok(page.root.querySelector('#dshdg-plan-title') !== null, 'the form opened');
-
-    // The batch is built from ROWS: the first row is the batch's root, and the parent
-    // selector attaches that existing node to it (by id) when it is chosen.
-    await page.fill(page.root.querySelector('[data-dshdg-plan-row-title="0"]'), '发布前验收');
-    await page.fill(page.root.querySelector('[data-dshdg-plan-row-goal="0"]'), '把验收清单跑一遍');
-    const parentSelect = page.root.querySelector('#dshdg-plan-parent');
-    await page.fill(parentSelect, 'plan-goal');
-    // The two single fields are a shorthand for the first ROOT row, not a second node.
-    await page.fill(page.root.querySelector('#dshdg-plan-title'), '发布前验收');
-    await page.fill(page.root.querySelector('#dshdg-plan-goal'), '把验收清单跑一遍');
-
-    // The second row is added as a CHILD of the first row, in the same batch.
-    await page.click(page.root.querySelector('[data-dshdg-plan-add-row]'));
-    await page.fill(page.root.querySelector('[data-dshdg-plan-row-title="1"]'), '补充边界用例');
-    assert.equal(page.root.querySelectorAll('[data-dshdg-plan-row-title]').length, 2);
-
-    await page.click(page.root.querySelector('[data-dshdg-plan-create-submit]'));
-
-    assert.equal(calls.createPlans.length, 1, 'exactly ONE request carried the whole batch');
-    assert.equal(created.parentNodeId, 'plan-goal', 'the parent was sent as the REAL node id');
-    assert.equal(Object.hasOwn(created, 'connectionId'), false, 'the page never names a connection');
-    assert.equal(created.nodes.length, 2);
-    assert.equal(created.nodes[0].title, '发布前验收');
-    assert.equal(created.nodes[0].goalDescription, '把验收清单跑一遍');
-    assert.equal(created.nodes[0].parentKey, undefined, 'the root row has no in-batch parent');
-    assert.equal(created.nodes[1].title, '补充边界用例');
-    assert.equal(created.nodes[1].parentKey, created.nodes[0].key, 'the second row hangs off the first row by key');
-
-    // Success: the form closed and cleared, and the nodes came back through the
-    // EXISTING refresh path (one more list read), not from a local guess.
-    assert.equal(page.root.querySelector('#dshdg-plan-title'), null, 'the form closed after a successful create');
-    const result = page.root.querySelector('[data-dshdg-plan-create-result]');
-    assert.ok(result !== null);
-    assert.match(result.textContent, /已创建 2 个规划节点/u);
-    assert.ok(page.node('plan-created-1') !== null, 'the new node is shown from the refreshed host answer');
-    assert.equal(page.node('plan-created-1').getAttribute('data-dshdg-node-kind'), 'plan');
-
-    await page.unmount();
-  } finally {
-    store.dispose();
-    dom.restore();
-  }
-});
-
-test('DOM G09: a refused create keeps every field, states the host reason, and nothing is half-saved', async () => {
-  const dom = installDom();
-  const { store, calls } = await makeStore({
-    createPlans: async () => {
-      throw Object.assign(new Error('plan tree depth 17 exceeds the maximum of 16'), {
-        code: 'PLAN_DEPTH_EXCEEDED',
-        status: 400,
-        details: { depth: 17 },
-      });
-    },
-  });
-  try {
-    const page = await renderPage(store);
-    await page.openTasksTab();
-    await page.click(page.root.querySelector('[data-dshdg-plan-create-open]'));
-    await page.fill(page.root.querySelector('[data-dshdg-plan-row-title="0"]'), '过深的计划');
-    await page.fill(page.root.querySelector('[data-dshdg-plan-row-goal="0"]'), '会被拒绝');
-    await page.fill(page.root.querySelector('#dshdg-plan-title'), '过深的计划');
-    await page.fill(page.root.querySelector('#dshdg-plan-goal'), '会被拒绝');
-    await page.click(page.root.querySelector('[data-dshdg-plan-add-row]'));
-    await page.fill(page.root.querySelector('[data-dshdg-plan-row-title="1"]'), '第二层');
-    await page.click(page.root.querySelector('[data-dshdg-plan-create-submit]'));
-
-    assert.equal(calls.createPlans.length, 1);
-    const failure = page.root.querySelector('[data-dshdg-plan-create-error]');
-    assert.ok(failure !== null, 'the refusal is shown');
-    assert.match(failure.textContent, /创建失败/u);
-    assert.match(failure.textContent, /整批没有保存/u);
-    // EVERY field is still there, so the operator corrects one thing and resubmits.
-    assert.equal(page.root.querySelector('#dshdg-plan-title').value, '过深的计划');
-    assert.equal(page.root.querySelector('#dshdg-plan-goal').value, '会被拒绝');
-    assert.equal(page.root.querySelector('[data-dshdg-plan-row-title="0"]').value, '过深的计划');
-    assert.equal(page.root.querySelector('[data-dshdg-plan-row-title="1"]').value, '第二层');
-    assert.equal(page.root.querySelector('[data-dshdg-plan-create-result]'), null, 'no success is claimed');
-
-    await page.unmount();
-  } finally {
-    store.dispose();
-    dom.restore();
-  }
-});
-test('DOM G09: a locally impossible batch never reaches the host, and Escape closes the form with the input kept', async () => {
-  const dom = installDom();
-  const { store, calls } = await makeStore();
-  try {
-    const page = await renderPage(store);
-    await page.openTasksTab();
-    const opener = page.root.querySelector('[data-dshdg-plan-create-open]');
-    await page.click(opener);
-
-    // Empty batch: refused locally, with the field named.
-    await page.click(page.root.querySelector('[data-dshdg-plan-create-submit]'));
-    assert.equal(calls.createPlans.length, 0, 'nothing was sent');
-    const problems = page.root.querySelector('[data-dshdg-plan-create-problems]');
-    assert.ok(problems !== null);
-    assert.match(problems.textContent, /至少填写一个节点标题/u);
-
-    await page.fill(page.root.querySelector('#dshdg-plan-title'), '保留我的输入');
-    // The rendered parent selector offers exactly the tree's PLAN ids — real ids, one
-    // option per node even when two nodes share a title — and never a task id.
-    const optionIds = [...page.root.querySelectorAll('#dshdg-plan-parent option')]
-      .map((option) => option.value)
-      .filter((value) => value !== '');
-    assert.ok(optionIds.includes('plan-goal'), 'an existing plan node is a selectable parent');
-    assert.ok(optionIds.includes('plan-logic'), 'a nested plan node is a selectable parent');
-    assert.ok(!optionIds.includes('task-legacy'), 'a task node is not offered as a parent');
-    assert.equal(new Set(optionIds).size, optionIds.length, 'each node is one distinct option');
-    assert.equal(optionIds.filter((value) => value.startsWith('plan-ui')).length, 2, 'two same-titled plans stay two options');
-
-    // The pure projection the form renders from: a row may not name ITSELF, and a link
-    // to another batch row becomes a real `parentKey`.
-    const { planCreateRequest } = await import('../src/client/api.js');
-    const selfLinked = planCreateRequest({
-      rows: [{ title: '甲', parent: 'row:0' }],
-    });
-    assert.deepEqual(selfLinked.problems, ['第 1 行不能作为自己的父节点']);
-    const twoLevels = planCreateRequest({
-      title: '甲',
-      rows: [{ title: '甲' }, { title: '乙', parent: 'row:0' }],
-    });
-    assert.deepEqual(twoLevels.problems, []);
-    assert.equal(twoLevels.body.nodes[1].parentKey, twoLevels.body.nodes[0].key, 'a row link becomes a batch parentKey');
-    assert.equal(twoLevels.body.connectionId, undefined, 'the page never names a connection');
-
-    // A row may not name itself either through the real form, and nothing is sent.
-    await page.click(page.root.querySelector('[data-dshdg-plan-add-row]'));
-    await page.fill(page.root.querySelector('[data-dshdg-plan-row-title="1"]'), '子项');
-    await page.fill(page.root.querySelector('[data-dshdg-plan-row-parent="0"]'), 'row:1');
-    await page.click(page.root.querySelector('[data-dshdg-plan-create-submit]'));
-    assert.equal(calls.createPlans.length, 0, 'an impossible batch is never sent');
-    assert.match(page.root.querySelector('[data-dshdg-plan-create-problems]').textContent, /父节点/u);
-
-    // Escape from a field closes the form; the draft is kept for the next open.
-    const field = page.root.querySelector('#dshdg-plan-title');
-    await page.act(async () => {
-      field.dispatchEvent(new globalThis.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-      await settle();
-    });
-    assert.equal(page.root.querySelector('#dshdg-plan-title'), null, 'Escape closed the form');
-    assert.equal(globalThis.document.activeElement, opener, 'focus returned to the button that opened it');
-    await page.click(opener);
-    assert.equal(page.root.querySelector('#dshdg-plan-title').value, '保留我的输入', 'the draft survived closing');
-
-    await page.unmount();
-  } finally {
-    store.dispose();
-    dom.restore();
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 6. The store contract the page relies on
-// ---------------------------------------------------------------------------
-
 test('store: the tree is data from the host, and the three read outcomes stay distinguishable', async () => {
   const { createStore, taskTreeView, rootsFromFlatNodes } = await import('../src/client/api.js');
   const makeApi = (listTasks) => ({
@@ -1160,43 +937,4 @@ test('store: the tree is data from the host, and the three read outcomes stay di
   ]);
   assert.deepEqual(nested.map((node) => node.nodeId), ['a', 'c'], 'a missing resolved parent stays at the root');
   assert.deepEqual(nested[0].children.map((node) => node.nodeId), ['b'], 'identical titles do not merge nodes');
-});
-
-test('store: createPlans reports a refusal, keeps the error, and refreshes only after a success', async () => {
-  const { createStore } = await import('../src/client/api.js');
-  const calls = [];
-  let fail = true;
-  const api = {
-    async listTasks() { calls.push('list'); return tasksBody(); },
-    async createPlans(body) {
-      calls.push(body);
-      if (fail) throw Object.assign(new Error('refused'), { code: 'PLAN_SOURCE_MISMATCH' });
-      return { ok: true, nodes: [{ nodeId: 'plan-x', title: 'x', parentNodeId: null }], executed: false };
-    },
-  };
-  const store = createStore({ api });
-  const refused = await store.createPlans({ nodes: [{ title: 'x' }] });
-  assert.equal(refused.ok, false);
-  assert.equal(store.getSnapshot().planCreateError?.code, 'PLAN_SOURCE_MISMATCH');
-  assert.equal(calls.filter((entry) => entry === 'list').length, 0, 'a refused create reads nothing back');
-  assert.match(store.getSnapshot().notices.at(-1).text, /创建规划失败/u);
-
-  fail = false;
-  const created = await store.createPlans({ nodes: [{ title: 'x' }] });
-  assert.equal(created.ok, true);
-  assert.equal(calls.filter((entry) => entry === 'list').length, 1, 'a successful create re-reads through the normal path');
-  assert.equal(store.getSnapshot().planCreateError, null);
-  assert.deepEqual(store.getSnapshot().planCreateResult, ['plan-x']);
-  store.dispose();
-});
-
-test('store: nothing in the plan-create surface can dispatch or authorize execution', async () => {
-  const { createStore, ROUTES } = await import('../src/client/api.js');
-  const api = { async listTasks() { return tasksBody(); } };
-  const store = createStore({ api });
-  for (const name of Object.keys(store)) {
-    assert.doesNotMatch(name, /submit|dispatch|authori[sz]e|approve|execute/iu, `the store must not expose ${name}`);
-  }
-  assert.equal(ROUTES.plans, '/api/dsh-delegate/plans');
-  store.dispose();
 });

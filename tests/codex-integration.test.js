@@ -3259,23 +3259,14 @@ test('a changed or non-integer tool_timeout_sec is never silently adopted', () =
 test('published 1.9.0-1.9.8 native skill digests are registered in KNOWN_SKILL_TEMPLATES without local test builds', () => {
   const expected = [
     ['1.9.0', '203e686fe12ee4827ea9c5bab404997f641a8f45d45daa37efc776b7e9620d71'],
-    ['1.9.0', '9a0eaf95266ad13e175d0223f954f19e0c41573d817cd6099112416156cc395f'],
     ['1.9.1', 'a6459641eab745f7494976559f6da6e6b4d3431e41183cf0100ff86092797433'],
-    ['1.9.1', '90e40ae2a09cfcfd66b5f7264f086b79d923214805cf1073dd4eba0f86db7499'],
     ['1.9.2', '5ffe75f582a48ea393611811cc74f3f313074ed9390a4681b1fcb6e023a60376'],
-    ['1.9.2', 'd7ce4f758d9db785dd395315ee635ac4931cf23085e3ec92ca22673ffedd0a79'],
     ['1.9.3', '2b195109056f36b38b0797e196f71832b9f45ed211ecc5ec48339ed8a60104ac'],
-    ['1.9.3', '57f7ce378a40a9f0b9f32c8f3dc170fe0de788db46e41441e2ce3fbcdee92d00'],
     ['1.9.4', '5d98f8f7cd8addf81882057d5ac4bb9607912c811483e5fec30f795469214db0'],
-    ['1.9.4', 'c1e1fcdd414c4dcf64f8c458629ccf46f193f0611267b5f845b1c45e421f8667'],
     ['1.9.5', '784fd11f8bf5abd75f259879fa0d0baf08448c9b9acf6a6f6857b6eb11e31c45'],
-    ['1.9.5', '45e6f62dfbeec622ce07bf356a7262673332a6b85835f0e43b376bc9f5e3fdb9'],
     ['1.9.6', 'f28e42307c1748dd0c35b4c2a2726092ff7d484ee96543e232161021a7668098'],
-    ['1.9.6', '9b6650c2ff88123b349cd251e779dac30cc876c03f015bf14dc24240304c9474'],
     ['1.9.7', 'c5974591d31f02bb937467545439d6e7ca1cf818d3ed87ac4f18f2b41243e04b'],
-    ['1.9.7', 'c99db18bb591ee4b3ae3bd85ac351f0a49ad1a910c356b1073038b089e1fa2fa'],
     ['1.9.8', 'bc7fadeadd39c78e19fa72e8f3f7620429d663968ed23767180e98a5404c0f85'],
-    ['1.9.8', 'c092cc9686db1de5c71a96944d60d9459b87f4c07ccfc8da79636d215ef0a7ff'],
   ];
   for (const [version, sha256] of expected) {
     assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === version && entry.sha256 === sha256), true, `${version} ${sha256.slice(0, 8)} must stay enumerated`);

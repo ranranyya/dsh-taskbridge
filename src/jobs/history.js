@@ -1,3 +1,4 @@
+import { renameWithRetry } from './rename.js';
 // Bounded durable job history.
 //
 // What may be stored is decided by explicit projection, not by whatever the
@@ -111,7 +112,7 @@ export const HISTORY_CODES = Object.freeze({
 export const HISTORY_DELETE_MAX_TASKS = 500;
 
 /** Windows rename races are transient: retry them briefly before refusing. */
-const WINDOWS_TRANSIENT_RENAME = new Set(['EACCES', 'EBUSY', 'EPERM']);
+
 
 /** Raised for every history refusal. `details` is bounded and secret-free. */
 export class HistoryError extends Error {
@@ -2427,17 +2428,3 @@ function byteLength(value) {
  * @param {string} target - destination path.
  * @returns {Promise<void>} resolves after the rename.
  */
-async function renameWithRetry(fs, temp, target) {
-  let delay = 20;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await fs.rename(temp, target);
-      return;
-    } catch (error) {
-      const transient = process.platform === 'win32' && WINDOWS_TRANSIENT_RENAME.has(error?.code ?? '');
-      if (!transient || attempt >= 8) throw error;
-    }
-    await new Promise((resolve) => { setTimeout(resolve, delay); });
-    delay = Math.min(delay * 2, 200);
-  }
-}

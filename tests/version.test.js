@@ -114,12 +114,12 @@ test('a manifest that cannot be read yields a stated fallback, never a plausible
 });
 
 test('the manifest and its module are published, so an installed copy can read them', () => {
-  // `version.js` must be inside `src/` (the allowlist covers `src/**/*.js`) and
+  // `version.js` must be inside `src/` (the allowlist covers `src/*.js`) and
   // `package.json` is force-included by npm, which is what makes the read work from a
   // tarball. Assert the allowlist really covers the module, since a file outside it
   // would make the version unreadable exactly in the installed case.
   const allowlist = MANIFEST.files;
-  assert.ok(allowlist.includes('src/**/*.js'), 'src modules must be published');
+  assert.ok(allowlist.includes('src/*.js'), 'src modules must be published');
   assert.equal(allowlist.some((pattern) => pattern === 'package.json'), false,
     'package.json is force-included by npm; it needs no allowlist entry');
   // The module itself really exists at the location the allowlist covers, and the

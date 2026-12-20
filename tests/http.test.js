@@ -537,125 +537,6 @@ function dummyCredentials(table = { DSH_DELEGATE_RELAY_KEY: MODELS_DUMMY_KEY }) 
   };
 }
 
-test('POST /models is remote discovery: it reports the provider\'s real ids from its API', async () => {
-  const { dir, deps } = await fixture();
-  try {
-    const llm = mappedLlm(NATIVE);
-    deps.llm = llm;
-    deps.credentials = dummyCredentials();
-    const fetchImpl = discoveryFetch({
-      body: { object: 'list', data: [{ id: 'deepseek-chat', owned_by: 'vendor' }, { id: 'fresh-model' }] },
-    });
-    deps.fetchImpl = fetchImpl;
-    deps.ensureRoutes = async () => new Map([['relay', 'dsh-delegate:relay']]);
-
-    const result = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/models`, { providerId: 'relay' });
-    assert.equal(result.status, 200);
-    assert.equal(result.body.source, 'remote');
-    assert.equal(result.body.error, null);
-    assert.equal(result.body.registration, null);
-    assert.equal(result.body.route, 'dsh-delegate:relay', 'the configured route is disclosed, not used for discovery');
-    // The ids come from the endpoint; `owned_by` and every other upstream field is dropped.
-    assert.deepEqual(result.body.models, [
-      { id: 'deepseek-chat', efforts: [] },
-      { id: 'fresh-model', efforts: [] },
-    ]);
-    // Discovery is not a catalog read: the native seam is never asked for models.
-    assert.deepEqual(llm.calls, []);
-    assert.equal(fetchImpl.calls.length, 1);
-    assert.equal(fetchImpl.calls[0].url, 'http://127.0.0.1:8443/v1/models');
-    assert.equal(fetchImpl.calls[0].authorization, `Bearer ${MODELS_DUMMY_KEY}`);
-    assert.equal(JSON.stringify(result.body).includes(MODELS_DUMMY_KEY), false);
-  } finally {
-    await cleanup(dir);
-  }
-});
-
-test('POST /models reports a discovery failure as its own diagnosis, never as a catalog error', async () => {
-  const { dir, deps, settings } = await fixture();
-  try {
-    const llm = mappedLlm(NATIVE);
-    deps.llm = llm;
-    deps.credentials = dummyCredentials();
-    deps.fetchImpl = discoveryFetch({ fail: new TypeError('fetch failed: getaddrinfo ENOTFOUND example.invalid') });
-    deps.ensureRoutes = async () => {
-      throw Object.assign(new Error('the provider routes could not be ensured'), { code: 'provider_registry' });
-    };
-    const before = await settings.read();
-
-    const result = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/models`, { providerId: 'relay' });
-    // The request itself is answered: a failed discovery is a diagnosis, not a crash.
-    assert.equal(result.status, 200);
-    assert.equal(result.body.route, null, 'a refused registration must not answer with the profile id');
-    assert.deepEqual(result.body.models, [], 'no list is invented');
-    assert.equal(result.body.source, 'remote');
-    // The failure is discovery's own code, not a routing/catalog code.
-    assert.equal(result.body.error.code, 'DISCOVERY_NETWORK_FAILED');
-    assert.equal(result.body.discovery.failed, true);
-    assert.equal(result.body.discovery.code, 'DISCOVERY_NETWORK_FAILED');
-    assert.equal(result.body.registration, null, 'discovery claims nothing about native registration');
-    // The upstream message names the operator's host and is not forwarded.
-    assert.equal(JSON.stringify(result.body).includes('ENOTFOUND'), false);
-    assert.equal(JSON.stringify(result.body).includes('example.invalid'), false);
-    assert.deepEqual(llm.calls.filter((entry) => entry[0] === 'resolveModelInfo'), []);
-    // Read-only: the stored document is unchanged, so manual entries stay usable.
-    assert.deepEqual(await settings.read(), before);
-  } finally {
-    await cleanup(dir);
-  }
-});
-
-test('POST /models of an empty configured provider discovers ids and reports no route', async () => {
-  const { dir, deps, settings } = await fixture();
-  try {
-    // The configuration this feature exists for: a provider with no models and no
-    // native route, which the old `/models` could only answer with `models: []`.
-    const empty = validSettings();
-    empty.providers[0] = { ...empty.providers[0], models: [] };
-    empty.worker = { providerId: null, model: null, reasoningEffort: null, timeoutSeconds: 600, maxParallelism: 1, isolation: 'shared' };
-    await settings.replace(empty);
-    deps.llm = mappedLlm({});
-    deps.credentials = dummyCredentials();
-    deps.fetchImpl = discoveryFetch({ body: { data: [{ id: 'real-remote-id' }] } });
-    // A host that cannot register routes at all: discovery must not care.
-    const result = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/models`, { providerId: 'relay' });
-    assert.equal(result.status, 200);
-    assert.equal(result.body.route, null);
-    assert.deepEqual(result.body.models.map((model) => model.id), ['real-remote-id']);
-    assert.equal(result.body.error, null);
-    assert.equal(result.body.discovery.failed, false);
-    assert.equal(result.body.discovery.note, 'a model listing does not establish reasoning-effort support');
-  } finally {
-    await cleanup(dir);
-  }
-});
-
-test('POST /models refuses an unknown provider and never borrows another provider\'s credential', async () => {
-  const { dir, deps } = await fixture();
-  try {
-    const fetchImpl = discoveryFetch();
-    deps.fetchImpl = fetchImpl;
-    // No credential gateway at all: even discovery cannot invent one.
-    const unknown = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/models`, { providerId: 'nope' });
-    assert.equal(unknown.status, 404);
-    assert.equal(unknown.body.error.code, 'PROVIDER_UNKNOWN');
-    assert.equal(fetchImpl.calls.length, 0);
-
-    const missing = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/models`, {});
-    assert.equal(missing.status, 400);
-    assert.equal(missing.body.error.code, 'PROVIDER_ID_REQUIRED');
-
-    // With no seam the answer is an explicit, non-secret diagnosis and no request.
-    const noSeam = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/models`, { providerId: 'relay' });
-    assert.equal(noSeam.status, 200);
-    assert.equal(noSeam.body.error.code, 'DISCOVERY_CREDENTIAL_SEAM_UNAVAILABLE');
-    assert.deepEqual(noSeam.body.models, []);
-    assert.equal(fetchImpl.calls.length, 0);
-  } finally {
-    await cleanup(dir);
-  }
-});
-
 test('POST /catalog maps every row to its registered route', async () => {
   const { dir, deps, settings } = await fixture();
   try {
@@ -737,7 +618,7 @@ test('POST /catalog of an empty document registers nothing', async () => {
   }
 });
 
-test('both read paths use the entry point resolver when it is injected', async () => {
+test('catalog uses the entry point resolver when it is injected', async () => {
   const { dir, deps } = await fixture();
   try {
     const asked = [];
@@ -750,50 +631,14 @@ test('both read paths use the entry point resolver when it is injected', async (
     };
     const routes = wrapUserPlaneRoutes(deps);
 
-    await call(routes, 'POST', `${USER_PLANE_PREFIX}/models`, { providerId: 'relay' });
+    assert.equal(routes.some(r => /\/(models|credentials|connectivity)(\/|$)/u.test(r.path)), false);
     await call(routes, 'POST', `${USER_PLANE_PREFIX}/catalog`, {});
-    assert.equal(asked.length, 2);
-    assert.deepEqual(asked.map((entry) => entry[1]), ['a model list', 'a catalog read']);
+    assert.equal(asked.length, 1);
+    assert.deepEqual(asked.map((entry) => entry[1]), ['a catalog read']);
   } finally {
     await cleanup(dir);
   }
 });
-
-test('a refused native registration does not block remote discovery', async () => {
-  const { dir, deps } = await fixture();
-  try {
-    // `/catalog` reports the refusal (`registration`) and no rows; `/models` still
-    // answers with what the provider's own API serves, because discovery never
-    // depended on the native registry. The two surfaces disagree honestly.
-    deps.llm = mappedLlm(NATIVE);
-    deps.credentials = dummyCredentials();
-    deps.fetchImpl = discoveryFetch({ body: { data: [{ id: 'discovered-anyway' }] } });
-    deps.resolveRoutes = async () => ({
-      routes: null,
-      error: { code: 'INVALID_ADAPTER', message: 'the native provider routes could not be registered' },
-    });
-    const routes = wrapUserPlaneRoutes(deps);
-
-    const catalog = await call(routes, 'POST', `${USER_PLANE_PREFIX}/catalog`, {});
-    assert.equal(catalog.body.registration.code, 'INVALID_ADAPTER');
-    // Every catalog row is unmapped: the configured models are not reported as routable.
-    for (const entry of catalog.body.catalog) {
-      assert.equal(entry.route, null);
-      assert.deepEqual(entry.models, []);
-    }
-
-    const models = await call(routes, 'POST', `${USER_PLANE_PREFIX}/models`, { providerId: 'relay' });
-    assert.equal(models.body.route, null);
-    assert.deepEqual(models.body.models.map((model) => model.id), ['discovered-anyway']);
-    assert.equal(models.body.error, null);
-  } finally {
-    await cleanup(dir);
-  }
-});
-
-// ---------------------------------------------------------------------------
-// Monitoring settings route
-// ---------------------------------------------------------------------------
 
 test('the monitoring route writes only the reminders and the failure count, and returns the committed document', async () => {
   const { dir, deps, settings } = await fixture();
