@@ -285,10 +285,10 @@ test('T-BOUNDARY: boundary observer detects hard/soft signals, blocks acceptance
 });
 
 test('T-REAP & K9: residual slot background process is reaped on slot reuse, and isolated workspaces get K9 titles', async () => {
-  // K9 pure title checks.
-  assert.equal(isolatedWorkspaceTitle('E:\\projects\\croner', 'slot-1'), 'croner · 隔离区');
-  assert.equal(isolatedWorkspaceTitle('E:\\projects\\croner', 'slot-2'), 'croner · 隔离区 2');
-  assert.equal(isolatedWorkspaceTitle('/work/sphinx', 'slot-3'), 'sphinx · 隔离区 3');
+  // Isolated workspace title checks (`[TB] 任务简述 · 项目名`).
+  assert.equal(isolatedWorkspaceTitle('E:\\projects\\croner', '修复跨周计算'), '[TB] 修复跨周计算 · croner');
+  assert.equal(isolatedWorkspaceTitle('E:\\projects\\MyWebsite', ''), '[TB] 委派任务 · MyWebsite');
+  assert.equal(isolatedWorkspaceTitle('/work/Sphinx', '[TB] 补充单测 · Sphinx'), '[TB] 补充单测 · Sphinx');
 
   let bgChild = null;
   let capturedSlotPath = null;
@@ -327,8 +327,8 @@ test('T-REAP & K9: residual slot background process is reaped on slot reuse, and
     });
     const s1 = await h.waitForSettled(t1.taskId);
     assert.equal(s1.state, TASK_STATES.awaitingHostReview);
-    // K9: Workspace title for isolated slot-1 MUST be `<repoName> · 隔离区` (repo dir is named `repo`).
-    assert.equal(s1.execution?.conversation?.workspaceTitle, 'repo · 隔离区');
+    // Workspace title for isolated slot-1 MUST be `[TB] <summary> · <repoName>` (repo dir is named `repo`).
+    assert.equal(s1.execution?.conversation?.workspaceTitle, '[TB] Round 1 with residual background pr… · repo');
 
     // Verify background process is still alive right after task 1, then run task 2 to reuse the same slot ->
     // Layer 3 `reapSlotProcesses` MUST terminate `bgChild`, preserve `node_modules/`, and clean `untracked-junk.tmp`!

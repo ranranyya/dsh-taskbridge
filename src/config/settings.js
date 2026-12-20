@@ -352,18 +352,6 @@ export function publicSettings(settings) {
   });
 }
 
-/**
- * Export envelope for settings.
- *
- * Deliberately identical to {@link publicSettings}: one projection, one place
- * where a field could leak, one test surface. Nonsecret presets are included.
- * @param {object} settings - validated settings.
- * @returns {object} deep-frozen export document.
- */
-export function exportSettings(settings) {
-  return publicSettings(settings);
-}
-
 /** Refusal codes surfaced by the settings service. */
 export const SETTINGS_CODES = Object.freeze({
   invalid: 'SETTINGS_INVALID',

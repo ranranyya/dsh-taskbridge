@@ -105,7 +105,6 @@ export const ROUTES = Object.freeze({
   // The durable task → Workspace/Session identity map, narrowed to identity fields.
   // The native session-row marker reads it to identify dispatches.
   sessionMap: `${USER_PLANE_PREFIX}/session-map`,
-  workspaceRoots: `${USER_PLANE_PREFIX}/workspaces/roots`,
   // Preview and explicit confirmation cleanup for verified-empty isolated DSH Workspaces.
   emptyWorkspacesPreview: `${USER_PLANE_PREFIX}/workspaces/empty-preview`,
   emptyWorkspacesCleanup: `${USER_PLANE_PREFIX}/workspaces/cleanup-empty`,
@@ -296,8 +295,6 @@ export function createApi(options = {}) {
     async getSessionMap() {
       return await request('GET', ROUTES.sessionMap);
     },
-    previewWorkspaceRoots: () => request('GET', ROUTES.workspaceRoots),
-    changeWorkspaceRoot: (key, action) => request('POST', ROUTES.workspaceRoots, { key, action, confirm: true }),
     /**
      * Strictly read-only preview of verified-empty isolated DSH Workspaces.
      * @returns {Promise<object>} `{ snapshotAvailable, removable, retained }`.
@@ -1203,19 +1200,6 @@ export function documentFromDraft(draft) {
 }
 
 /**
- * Nonsecret export text without machine-local project trust.
- *
- * There is no credential value anywhere in a settings document, so an export is
- * safe by construction; the label says so to stop anyone assuming otherwise.
- * @param {object} draft - editable document.
- * @returns {string} JSON text with a trailing newline.
- */
-export function exportDocument(draft) {
-  const document = documentFromDraft(draft);
-  return `${JSON.stringify(document, null, 2)}\n`;
-}
-
-/**
  * Compose the effective execution snapshot for display.
  *
  * This mirrors `resolveEffectiveConfig` closely enough to show the operator what
@@ -1224,12 +1208,16 @@ export function exportDocument(draft) {
  * immutable snapshot a running job took.
  * @param {object} draft - editable document.
  * @param {string | null} [projectPath] - optional project layer.
- * @returns {{ worker: object, monitoring: object, applied: string[] }} preview.
+ * @returns {{ worker: object, monitoring: object, isolation: object, applied: string[] }} preview.
  */
 export function previewEffective(draft, projectPath = null) {
   const applied = [];
   let worker = { ...(draft?.worker ?? {}) };
   let sandboxMode = executionOf(draft).sandboxMode;
+  const globalIso = isolationOf(draft);
+  let carryPaths = clone(globalIso.carryPaths ?? []);
+  let setupCommand = globalIso.setupCommand ?? null;
+  let maxSlotsPerRepo = globalIso.maxSlotsPerRepo;
   const overrides = draft?.projectOverrides ?? {};
   if (typeof projectPath === 'string' && projectPath.trim() !== '') {
     const wanted = previewProjectKey(projectPath);
@@ -1250,9 +1238,18 @@ export function previewEffective(draft, projectPath = null) {
         sandboxMode = block.sandboxMode;
         applied.push('项目覆盖：Worker 沙箱权限');
       }
-      if (block.carryPaths !== undefined) applied.push('项目覆盖：携带清单');
-      if (block.setupCommand !== undefined) applied.push('项目覆盖：环境初始化命令');
-      if (block.maxSlotsPerRepo !== undefined) applied.push('项目覆盖：槽位上限');
+      if (block.carryPaths !== undefined) {
+        carryPaths = clone(block.carryPaths);
+        applied.push('项目覆盖：携带清单');
+      }
+      if (block.setupCommand !== undefined) {
+        setupCommand = block.setupCommand;
+        applied.push('项目覆盖：环境初始化命令');
+      }
+      if (block.maxSlotsPerRepo !== undefined) {
+        maxSlotsPerRepo = block.maxSlotsPerRepo;
+        applied.push('项目覆盖：槽位上限');
+      }
     }
   }
   return {
@@ -1268,11 +1265,16 @@ export function previewEffective(draft, projectPath = null) {
     // Global-only, like the host's own snapshot: no project or per-job layer can
     // retime a task, so the preview reports the same pair the task would freeze.
     monitoring: monitoringOf(draft),
+    isolation: {
+      setupCommand,
+      carryPaths,
+      maxSlotsPerRepo,
+    },
     applied,
   };
 }
 
-function previewProjectKey(value) {
+export function previewProjectKey(value) {
   let path = value.trim();
   const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(path);
   if (windows) path = path.replaceAll('\\', '/').toLowerCase();
@@ -1290,9 +1292,7 @@ function previewProjectKey(value) {
 }
 
 /**
- * Reusable presets and project overrides live inside the same settings document,
- * so the export above already carries them.
-
+ * Reusable presets and project overrides live inside the same settings document.
  * @param {object} draft - editable document.
  * @returns {string[]} duplicate provider ids.
  */
@@ -2977,8 +2977,6 @@ export function createStore(options = {}) {
   }
 
   const store = {
-    previewWorkspaceRoots: api.previewWorkspaceRoots,
-    changeWorkspaceRoot: api.changeWorkspaceRoot,
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -3965,11 +3963,19 @@ export async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter,
     }
   }
 
+  const expectedTitles = cleaned.ownedWorkspaceExpectedTitles && typeof cleaned.ownedWorkspaceExpectedTitles === 'object'
+    ? cleaned.ownedWorkspaceExpectedTitles
+    : null;
   const byId = new Map(snapshot.items.filter((item) => item && typeof item.workspaceId === 'string').map((item) => [item.workspaceId, item]));
   for (const workspaceId of candidates) {
     if (alreadyRemoved.has(workspaceId) || activeWorkspaces.has(workspaceId)) continue;
     const item = byId.get(workspaceId);
-    if (!item || !isManagedWorkspaceTitleClient(item.title)) continue;
+    if (!item) continue;
+    if (expectedTitles !== null && Object.hasOwn(expectedTitles, workspaceId)) {
+      if (typeof expectedTitles[workspaceId] !== 'string' || item.title !== expectedTitles[workspaceId]) continue;
+    } else if (!isManagedWorkspaceTitleClient(item.title)) {
+      continue;
+    }
     if (!Array.isArray(item.sessionIds)) continue;
     if (item.sessionIds.some((sid) => !archivedSet.has(sid))) continue;
     if (await tryClientDeleteWorkspace(wsService, workspaceId)) {

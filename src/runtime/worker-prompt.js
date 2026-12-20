@@ -22,7 +22,7 @@ export function buildWorkerPrompt(input) {
     lines.push('Continue as the delegated worker in this session.');
   } else {
     if (title !== '') {
-      lines.push(`[TaskBridge] ${title}`);
+      lines.push(input.isolation === 'isolated' ? title : `[TaskBridge] ${title}`);
     }
     lines.push('You are a delegated worker.');
   }

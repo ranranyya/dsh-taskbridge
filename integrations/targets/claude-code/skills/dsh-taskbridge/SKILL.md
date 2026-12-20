@@ -21,7 +21,8 @@ nextPage is null. Missing or withheld evidence requires independent review.
 1. Read project instructions and inspect the Git root and branch. For a linked worktree,
    verify the intended authorized SOURCE and merge target. Never substitute the common Git
    directory or another checkout. Call delegate_preflight when unsure. Stop on refusal.
-2. Call delegate_submit once with workspacePath, prompt, a unique stable requestId (and
+2. Call delegate_submit once with workspacePath, a concise `title` in the user's language (verb + object,
+   without project prefix), prompt, a unique stable requestId (and
    verificationPlan only when a post-delivery machine gate is required). Prefer isolated. Use shared only on explicit authorization.
    Read the actual placement. Shared writes directly to SOURCE under an exclusive lease.
 3. Wait on a single delegate_wait chain. On wait-limit silently renew the same ID.

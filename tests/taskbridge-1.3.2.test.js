@@ -25,13 +25,13 @@ test('task titles leave the workspace named for its repository', async () => {
       { workspaces, sessionController },
       { path: join(root, 'project'), title: '单次共享任务标题', taskId: 'task-789012' },
     );
-    assert.equal(placement.workspaceTitle, 'TaskBridge · project');
+    assert.equal(placement.workspaceTitle, 'project');
     const next = await placeSession(
       { workspaces, sessionController },
       { path: join(root, 'project'), title: '另一个任务标题', taskId: 'task-789013' },
     );
     assert.equal(next.workspaceId, placement.workspaceId);
-    assert.deepEqual(workspaces.renames.map(({ title }) => title), ['TaskBridge · project']);
+    assert.deepEqual(workspaces.renames, []);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

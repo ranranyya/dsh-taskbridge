@@ -182,7 +182,6 @@ export declare function DelegateConfigPage(props: Record<string, unknown>): unkn
 /** Re-exported client helpers that the page and the tests both use. */
 export declare const documentFromDraft: (...args: unknown[]) => unknown;
 export declare const describeError: (...args: unknown[]) => string;
-export declare const exportDocument: (...args: unknown[]) => unknown;
 
 /**
  * The plan-creation form state, as one editable batch plus the batch's parent.
@@ -478,7 +477,6 @@ export interface DelegateClientModule {
   DelegateConfigPage: typeof DelegateConfigPage;
   documentFromDraft: typeof documentFromDraft;
   describeError: typeof describeError;
-  exportDocument: typeof exportDocument;
   ROUTES: typeof ROUTES;
   CODEX_ACTIONS: typeof CODEX_ACTIONS;
   codexTargetView: typeof codexTargetView;

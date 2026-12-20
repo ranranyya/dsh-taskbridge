@@ -82,7 +82,6 @@ import {
   describeError,
   documentFromDraft,
   draftFromSettings,
-  exportDocument,
   formatBytes,
   formatTime,
   isCancellable,
@@ -109,6 +108,7 @@ import {
   precheckDraft,
   precheckMonitoring,
   previewEffective,
+  previewProjectKey,
   repeatFailureLine,
   secondsToMinutes,
   SELF_CHECK_LABELS,
@@ -123,7 +123,6 @@ import { injectStyles } from './styles.js';
 import {
   locateSession, resolveService, resolveUiWorkspace, resolveWorkspaces, taskSessionId,
 } from './session-nav.js';
-import { WorkspaceRoots } from './workspace-roots.jsx';
 import { registerSessionRowMarker } from './workspaces-browser.jsx';
 import {
   cleanupCandidates,
@@ -469,6 +468,12 @@ function AuthorizationPanel({ store, snapshot }) {
  */
 function EffectiveSummary({ label, effective, note }) {
   const worker = effective?.worker ?? {};
+  const iso = effective?.isolation ?? null;
+  const carrySummary = iso === null
+    ? null
+    : (!Array.isArray(iso.carryPaths) || iso.carryPaths.length === 0
+      ? '不携带'
+      : iso.carryPaths.map((entry) => (typeof entry === 'string' ? entry : entry.path)).join('、'));
   return (
     <div className="dshdg-card">
       <h4>{label}</h4>
@@ -491,6 +496,14 @@ function EffectiveSummary({ label, effective, note }) {
         <dd>{ISOLATION_LABELS[worker.isolation] ?? worker.isolation ?? '—'}</dd>
         <dt>Worker 沙箱权限</dt>
         <dd>{WORKER_SANDBOX_LABELS[worker.sandboxMode] ?? '未采集到'}</dd>
+        {iso === null ? null : (
+          <>
+            <dt>环境初始化命令</dt>
+            <dd className="dshdg-mono">{iso.setupCommand || '（默认由 Worker 准备）'}</dd>
+            <dt>携带文件</dt>
+            <dd className="dshdg-mono">{carrySummary}</dd>
+          </>
+        )}
         <dt>对话</dt>
         <dd>{CONVERSATION_POLICY_LABEL}</dd>
         <dt>静默监控</dt>
@@ -508,319 +521,682 @@ function EffectiveSummary({ label, effective, note }) {
   );
 }
 
+function projectDisplayName(path) {
+  if (typeof path !== 'string') return '';
+  const trimmed = path.trim().replace(/[\\/]+$/u, '');
+  if (trimmed === '') return '';
+  const seg = trimmed.split(/[\\/]/u).pop()?.trim() ?? '';
+  return seg || trimmed;
+}
+
+function formatCarryListSummary(list) {
+  if (!Array.isArray(list) || list.length === 0) return '不携带';
+  return list.map((entry) => (typeof entry === 'string' ? entry : entry.path)).join('、');
+}
+
+function validateClientCarryRelativePath(rawInput) {
+  const trimmed = String(rawInput ?? '').trim();
+  if (trimmed === '') return { ok: false, error: '请输入仓库内相对路径。', normalized: '' };
+  if (/[\0\r\n]/u.test(trimmed)) return { ok: false, error: '携带路径不能包含控制字符。', normalized: '' };
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/u.test(trimmed)) {
+    return { ok: false, error: '携带路径必须是仓库内相对路径，且不能包含 ..', normalized: '' };
+  }
+  let normalized = trimmed.replaceAll('\\', '/').replace(/\/+$/u, '');
+  while (normalized.startsWith('./')) normalized = normalized.slice(2);
+  if (normalized === '' || normalized === '.') {
+    return { ok: false, error: '携带路径必须指向仓库内具体文件或目录。', normalized: '' };
+  }
+  const parts = normalized.split('/');
+  if (parts.some((part) => part === '' || part === '.' || part === '..')) {
+    return { ok: false, error: '携带路径必须是仓库内相对路径，且不能包含 ..', normalized: '' };
+  }
+  if (parts[0].toLowerCase() === '.git') {
+    return { ok: false, error: '携带路径不能指向 .git 目录。', normalized: '' };
+  }
+  return { ok: true, error: '', normalized };
+}
+
+function collectProjectCandidates(draft, settings, tasks, selectedProjectPath) {
+  const byKey = new Map();
+  const draftOverrides = draft?.projectOverrides ?? {};
+  const savedOverrides = settings?.projectOverrides ?? {};
+  const add = (rawPath, source) => {
+    if (typeof rawPath !== 'string') return;
+    const trimmed = rawPath.trim();
+    if (trimmed === '') return;
+    const key = previewProjectKey(trimmed);
+    const existing = byKey.get(key);
+    if (existing === undefined) {
+      byKey.set(key, {
+        key,
+        path: trimmed,
+        name: projectDisplayName(trimmed),
+        hasOverride: source === 'draft' || source === 'saved',
+      });
+    } else if (source === 'draft') {
+      existing.path = trimmed;
+      existing.hasOverride = true;
+    } else if (source === 'saved') {
+      existing.hasOverride = true;
+    }
+  };
+  for (const path of Object.keys(draftOverrides)) add(path, 'draft');
+  for (const path of Object.keys(savedOverrides)) add(path, 'saved');
+  if (typeof selectedProjectPath === 'string' && selectedProjectPath.trim() !== '') {
+    add(selectedProjectPath, 'selected');
+  }
+  for (const task of Array.isArray(tasks) ? tasks : []) {
+    if (typeof task?.sourcePath === 'string' && task.sourcePath.trim() !== '') {
+      add(task.sourcePath, 'task');
+    } else if (task?.isolation === 'shared' && typeof task?.workspacePath === 'string' && task.workspacePath.trim() !== '') {
+      add(task.workspacePath, 'task');
+    }
+  }
+  const list = [...byKey.values()];
+  const nameCounts = new Map();
+  for (const item of list) {
+    const folded = item.name.toLowerCase();
+    nameCounts.set(folded, (nameCounts.get(folded) ?? 0) + 1);
+  }
+  return list.map((item) => ({
+    ...item,
+    duplicateName: (nameCounts.get(item.name.toLowerCase()) ?? 0) > 1,
+  }));
+}
+
+function findOverrideEntry(overrides, targetPath) {
+  if (!overrides || typeof overrides !== 'object' || typeof targetPath !== 'string' || targetPath.trim() === '') {
+    return { key: null, block: null };
+  }
+  const wanted = previewProjectKey(targetPath);
+  const foundKey = Object.keys(overrides).find((candidate) => previewProjectKey(candidate) === wanted) ?? null;
+  return foundKey === null ? { key: null, block: null } : { key: foundKey, block: overrides[foundKey] ?? null };
+}
+
+function deriveProjectForm(block) {
+  if (!block || typeof block !== 'object') {
+    return {
+      isolation: '',
+      setupCommand: '',
+      carryMode: 'inherit',
+      carryPaths: [],
+    };
+  }
+  let carryMode = 'inherit';
+  let carryPaths = [];
+  if (block.carryPaths !== undefined) {
+    if (Array.isArray(block.carryPaths) && block.carryPaths.length === 0) {
+      carryMode = 'none';
+    } else if (Array.isArray(block.carryPaths)) {
+      carryMode = 'custom';
+      carryPaths = clone(block.carryPaths);
+    }
+  }
+  return {
+    isolation: typeof block.isolation === 'string' ? block.isolation : '',
+    setupCommand: typeof block.setupCommand === 'string' ? block.setupCommand : '',
+    carryMode,
+    carryPaths,
+  };
+}
+
 /**
- * Presets, non-secret export and project overrides.
- * @param {object} props - `store`, `snapshot`.
- * @returns {object} the sharing card.
+ * Simplified per-project exception settings: collapsed by default, shares one
+ * project selector with effective preview, edits only workspace mode, setup
+ * command and carry files, preserves legacy limits, and requires explicit save
+ * or restore confirmation.
+ * @param {object} props - `store`, `snapshot`, `selectedProjectPath`, `onSelectProject`, `candidates`.
+ * @returns {object} the project settings card.
  */
-function ProjectSettingsCard({ store, snapshot }) {
+function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectProject, candidates }) {
   const draft = snapshot.draft;
   const overrides = draft?.projectOverrides ?? {};
-  const [importText, setImportText] = useState('');
-  const [importError, setImportError] = useState('');
-  const [exportCopied, setExportCopied] = useState('');
-  const [overridePath, setOverridePath] = useState('');
-  const [overrideIsolation, setOverrideIsolation] = useState('');
-  const [overrideSandboxMode, setOverrideSandboxMode] = useState('');
-  const [migratingProjectPath, setMigratingProjectPath] = useState('');
-  const [overrideSetupCommand, setOverrideSetupCommand] = useState('');
-  const [overrideJson, setOverrideJson] = useState('');
-  const [overrideError, setOverrideError] = useState('');
-  const [editingPath, setEditingPath] = useState('');
+  const overrideCount = Object.keys(overrides).length;
+  const globalIso = isolationOf(draft);
+  const globalIsolation = draft?.worker?.isolation ?? 'isolated';
+  const globalSandbox = executionOf(snapshot.settings).sandboxMode;
 
-  const exportText = useMemo(() => (draft === null ? '' : exportDocument(draft)), [draft]);
+  const [expanded, setExpanded] = useState(false);
+  const [formIsolation, setFormIsolation] = useState('');
+  const [formSetupCommand, setFormSetupCommand] = useState('');
+  const [formCarryMode, setFormCarryMode] = useState('inherit');
+  const [formCarryPaths, setFormCarryPaths] = useState([]);
+  const [carryInput, setCarryInput] = useState('');
+  const [carrySensitiveChecked, setCarrySensitiveChecked] = useState(false);
+  const [formError, setFormError] = useState('');
+  const [formNotice, setFormNotice] = useState('');
+  const [confirmingRestore, setConfirmingRestore] = useState(false);
+  const [confirmingMigrate, setConfirmingMigrate] = useState(false);
+
+  const selectedKey = typeof selectedProjectPath === 'string' && selectedProjectPath.trim() !== ''
+    ? previewProjectKey(selectedProjectPath)
+    : '';
+  const activeCandidate = candidates.find((item) => item.key === selectedKey) ?? null;
+  const { key: storedKey, block: existingBlock } = findOverrideEntry(overrides, activeCandidate?.path ?? null);
+  const hasExistingOverride = storedKey !== null && existingBlock !== null;
+
+  const hydrateFromBlock = useCallback((block) => {
+    const next = deriveProjectForm(block);
+    setFormIsolation(next.isolation);
+    setFormSetupCommand(next.setupCommand);
+    setFormCarryMode(next.carryMode);
+    setFormCarryPaths(next.carryPaths);
+    setCarryInput('');
+    setCarrySensitiveChecked(false);
+    setFormError('');
+    setConfirmingRestore(false);
+    setConfirmingMigrate(false);
+  }, []);
+
+  const loadedKeyRef = useRef('');
+  useEffect(() => {
+    if (selectedKey !== loadedKeyRef.current) {
+      loadedKeyRef.current = selectedKey;
+      hydrateFromBlock(existingBlock);
+      setFormNotice('');
+    }
+  }, [selectedKey, existingBlock, hydrateFromBlock]);
+
+  const selectProject = (nextPath) => {
+    const targetPath = typeof nextPath === 'string' && nextPath.trim() !== '' ? nextPath.trim() : null;
+    const nextKey = targetPath === null ? '' : previewProjectKey(targetPath);
+    loadedKeyRef.current = nextKey;
+    const { block } = findOverrideEntry(overrides, targetPath);
+    hydrateFromBlock(block);
+    setFormNotice('');
+    onSelectProject(targetPath);
+  };
+
+  const toggleExpanded = () => {
+    const nextOpen = !expanded;
+    setExpanded(nextOpen);
+    if (nextOpen && snapshot.tasksLoaded !== true && snapshot.loading?.tasks !== true) {
+      void store.refreshTasks?.();
+    }
+  };
+
+  const carryCheck = carryInput.trim() === '' ? null : validateClientCarryRelativePath(carryInput);
+  const sensitiveCandidate = carryCheck?.ok === true && isSensitivePath(carryCheck.normalized);
+
+  const addProjectCarryPath = () => {
+    const checked = validateClientCarryRelativePath(carryInput);
+    if (!checked.ok) {
+      setFormError(checked.error);
+      return;
+    }
+    if (isSensitivePath(checked.normalized) && !carrySensitiveChecked) {
+      setFormError('该路径命中敏感文件规则，请先勾选下方确认项再添加。');
+      return;
+    }
+    setFormError('');
+    setFormCarryPaths((prev) => {
+      const exists = prev.some((entry) => (typeof entry === 'string' ? entry : entry.path) === checked.normalized);
+      if (exists) return prev;
+      return [...prev, isSensitivePath(checked.normalized)
+        ? { path: checked.normalized, allowSensitive: true }
+        : checked.normalized];
+    });
+    setCarryInput('');
+    setCarrySensitiveChecked(false);
+  };
+
+  const saveProjectSettings = () => {
+    if (activeCandidate === null) return;
+    if (formCarryMode === 'custom' && carryInput.trim() !== '') {
+      const checked = validateClientCarryRelativePath(carryInput);
+      if (!checked.ok) {
+        setFormError(checked.error);
+        return;
+      }
+      if (isSensitivePath(checked.normalized) && !carrySensitiveChecked) {
+        setFormError('输入栏中还有未确认添加的敏感文件路径，请先确认添加或清空输入栏。');
+        return;
+      }
+      setFormError('输入栏中还有尚未点击「添加携带路径」的内容，请先添加或清空后再保存。');
+      return;
+    }
+    if (formCarryMode === 'custom') {
+      for (const entry of formCarryPaths) {
+        const rel = typeof entry === 'string' ? entry : entry?.path;
+        const checked = validateClientCarryRelativePath(rel);
+        if (!checked.ok) {
+          setFormError(checked.error);
+          return;
+        }
+        if (isSensitivePath(checked.normalized) && !(typeof entry === 'object' && entry.allowSensitive === true)) {
+          setFormError(`敏感路径 ${checked.normalized} 缺少显式确认。`);
+          return;
+        }
+      }
+    }
+    setFormError('');
+    const targetPath = storedKey ?? activeCandidate.path;
+    const trimmedSetup = formSetupCommand.trim();
+    let savedEmpty = false;
+    store.editDraft((current) => {
+      const copy = { ...(current.projectOverrides ?? {}) };
+      const currentFound = findOverrideEntry(copy, targetPath);
+      const writeKey = currentFound.key ?? targetPath;
+      const merged = currentFound.block ? clone(currentFound.block) : {};
+      if (formIsolation === '') delete merged.isolation;
+      else merged.isolation = formIsolation;
+      if (trimmedSetup === '') delete merged.setupCommand;
+      else merged.setupCommand = trimmedSetup;
+      if (formCarryMode === 'inherit') delete merged.carryPaths;
+      else if (formCarryMode === 'none') merged.carryPaths = [];
+      else merged.carryPaths = clone(formCarryPaths);
+      if (Object.keys(merged).length === 0) {
+        delete copy[writeKey];
+        savedEmpty = true;
+      } else {
+        copy[writeKey] = merged;
+      }
+      current.projectOverrides = copy;
+    }, { immediate: true });
+    setConfirmingRestore(false);
+    setFormNotice(savedEmpty ? '已保存：当前项目全部沿用全局设置。' : '已保存项目设置。');
+  };
+
+  const confirmRestoreGlobal = () => {
+    if (activeCandidate === null || !hasExistingOverride) return;
+    const removeKey = storedKey;
+    store.editDraft((current) => {
+      const copy = { ...(current.projectOverrides ?? {}) };
+      const currentFound = findOverrideEntry(copy, removeKey);
+      if (currentFound.key !== null) delete copy[currentFound.key];
+      current.projectOverrides = copy;
+    }, { immediate: true });
+    hydrateFromBlock(null);
+    setFormNotice('已恢复为全局设置。');
+  };
+
+  const effectiveProjectIsolation = formIsolation || globalIsolation;
+  const legacyNotices = [];
+  if (existingBlock?.sandboxMode === 'workspace-write') {
+    legacyNotices.push('执行保护：沿用工作区写入限制（workspace-write）');
+  } else if (existingBlock?.sandboxMode === 'danger-full-access') {
+    legacyNotices.push('执行保护：已单独设为 DSH 自动审查');
+  }
+  if (existingBlock?.worker?.maxParallelism != null) {
+    legacyNotices.push(`历史最大并发限制：${existingBlock.worker.maxParallelism}`);
+  }
+  if (existingBlock?.maxSlotsPerRepo != null) {
+    legacyNotices.push(`历史单项目最多并行任务数：${existingBlock.maxSlotsPerRepo}`);
+  }
+
+  const restoreChanges = [];
+  if (hasExistingOverride && existingBlock) {
+    if (existingBlock.isolation !== undefined) {
+      restoreChanges.push({
+        label: '工作区模式',
+        detail: `${ISOLATION_LABELS[existingBlock.isolation] ?? existingBlock.isolation} → 沿用全局（${ISOLATION_LABELS[globalIsolation] ?? globalIsolation}）`,
+        warn: false,
+      });
+    }
+    if (existingBlock.sandboxMode !== undefined) {
+      const liftingRestriction = existingBlock.sandboxMode === 'workspace-write' && globalSandbox !== 'workspace-write';
+      restoreChanges.push({
+        label: '执行保护权限',
+        detail: liftingRestriction
+          ? `将解除工作区写入限制（workspace-write），改为沿用全局（${WORKER_SANDBOX_LABELS[globalSandbox] ?? globalSandbox}）`
+          : `${WORKER_SANDBOX_LABELS[existingBlock.sandboxMode] ?? existingBlock.sandboxMode} → 沿用全局（${WORKER_SANDBOX_LABELS[globalSandbox] ?? globalSandbox}）`,
+        warn: liftingRestriction,
+      });
+    }
+    if (existingBlock.setupCommand !== undefined) {
+      restoreChanges.push({
+        label: '环境初始化命令',
+        detail: `${existingBlock.setupCommand} → 沿用全局（${globalIso.setupCommand || '留空由 Worker 自建'}）`,
+        warn: false,
+      });
+    }
+    if (existingBlock.carryPaths !== undefined) {
+      const globalHasCarry = Array.isArray(globalIso.carryPaths) && globalIso.carryPaths.length > 0;
+      restoreChanges.push({
+        label: '携带文件',
+        detail: globalHasCarry
+          ? `${formatCarryListSummary(existingBlock.carryPaths)} → 重新继承全局携带清单（${formatCarryListSummary(globalIso.carryPaths)}）`
+          : `${formatCarryListSummary(existingBlock.carryPaths)} → 沿用全局（不携带）`,
+        warn: globalHasCarry,
+      });
+    }
+    if (existingBlock.worker?.maxParallelism != null) {
+      restoreChanges.push({
+        label: '最大并发',
+        detail: `${existingBlock.worker.maxParallelism} → 沿用全局（${draft?.worker?.maxParallelism ?? '—'}）`,
+        warn: true,
+      });
+    }
+    if (existingBlock.maxSlotsPerRepo != null) {
+      restoreChanges.push({
+        label: '单个项目最多并行任务数',
+        detail: `${existingBlock.maxSlotsPerRepo} → 沿用全局（${globalIso.maxSlotsPerRepo ?? '—'}）`,
+        warn: true,
+      });
+    }
+  }
 
   return (
-    <div className="dshdg-card">
-      <h4>导入导出与项目覆盖</h4>
-      <p className="dshdg-hint">
-        导出的配置不含密钥。
-        正在运行的任务保留它自己的生效快照，之后的修改不会改写历史。
-      </p>
-
-
-      <Field label="导出（非敏感）" htmlFor="dshdg-export" hint="复制这段文本即可备份或在另一台机器恢复。">
-        <textarea id="dshdg-export" readOnly rows={6} value={exportText} />
-      </Field>
+    <div className="dshdg-card" data-dshdg-project-settings="">
       <div className="dshdg-row">
         <button
           type="button"
-          onClick={async () => {
-            try {
-              await globalThis.navigator?.clipboard?.writeText(exportText);
-              setExportCopied('已复制');
-            } catch {
-              setExportCopied('无法访问剪贴板，请手动复制');
-            }
-          }}
+          data-dshdg-project-settings-toggle=""
+          aria-expanded={expanded}
+          onClick={toggleExpanded}
         >
-          复制导出内容
+          {expanded ? '▾ 项目设置（高级）' : '▸ 项目设置（高级）'}
         </button>
-        {exportCopied === '' ? null : <span className="dshdg-hint">{exportCopied}</span>}
         <span className="dshdg-spacer" />
-        <button
-          type="button"
-          onClick={async () => {
-            try {
-              const text = await globalThis.navigator?.clipboard?.readText?.();
-              if (typeof text === 'string') setImportText(text);
-            } catch {
-              setExportCopied('无法访问剪贴板，请手动粘贴');
-            }
-          }}
-        >
-          从剪贴板粘贴
-        </button>
+        {overrideCount > 0 ? (
+          <span className="dshdg-hint" data-dshdg-project-override-count="">
+            {`${overrideCount} 个项目单独设置`}
+          </span>
+        ) : null}
       </div>
 
-      <Field
-        label="导入（覆盖草稿，保存后才生效）"
-        htmlFor="dshdg-import"
-        hint="只接受本插件导出的非敏感文档；包含密钥的字段会被宿主拒绝。"
-      >
-        <textarea
-          id="dshdg-import"
-          rows={6}
-          value={importText}
-          onChange={(event) => { setImportText(event.target.value); setImportError(''); }}
-        />
-      </Field>
-      <div className="dshdg-row">
-        <button
-          type="button"
-          onClick={() => {
-            try {
-              const parsed = JSON.parse(importText);
-              const next = draftFromSettings(parsed);
-              store.editDraft((current) => {
-                current.providers = next.providers;
-                current.worker = next.worker;
-                current.projectOverrides = next.projectOverrides;
-                current.presets = next.presets;
-              });
-              setImportError('');
-            } catch (error) {
-              setImportError(`无法解析：${String(error?.message ?? error).slice(0, 160)}`);
-            }
-          }}
-          disabled={importText.trim() === ''}
-        >
-          解析并应用到草稿
-        </button>
-        {importError === '' ? null : <span className="dshdg-fail">{importError}</span>}
-      </div>
+      {expanded ? (
+        <div className="dshdg-list" data-dshdg-project-settings-body="">
+          <p className="dshdg-hint">
+            只为有特殊要求的仓库单独设置工作区模式、环境初始化命令或携带文件；模型与推理强度统一在上方全局设置中管理。切换项目仅用于浏览，点击「保存项目设置」才会写入。
+          </p>
 
-      <h4>项目覆盖</h4>
-      <p className="dshdg-hint">按 Git 根目录设置工作区放置、环境初始化和并发上限；日常无需配置权限档位。</p>
-      {Object.keys(overrides).length === 0 ? <p className="dshdg-faint">还没有项目覆盖。</p> : (
-        <div className="dshdg-list">
-          {Object.entries(overrides).map(([path, block]) => {
-            const effectiveProjectSandbox = block.sandboxMode ?? executionOf(snapshot.settings).sandboxMode;
-            const isLegacyRestricted = block.sandboxMode === 'workspace-write';
-            const confirmingMigrate = migratingProjectPath === path;
-            return (
-              <div className="dshdg-item" key={path}>
-                <div className="dshdg-item-head">
-                  <span className="dshdg-mono">{path}</span>
-                  <span>{ISOLATION_LABELS[block.isolation] ?? '工作区模式：继承全局'}</span>
-                  <span>
-                    {effectiveProjectSandbox === 'workspace-write'
-                      ? '沿用工作区写入限制，超出范围的操作会被拒绝'
-                      : '由 DSH 自动审查，未通过的操作不会执行'}
-                  </span>
-                  <span className="dshdg-spacer" />
-                  {isLegacyRestricted ? (
-                    <button
-                      type="button"
-                      onClick={() => setMigratingProjectPath(confirmingMigrate ? '' : path)}
-                    >
-                      {confirmingMigrate ? '取消迁移' : '迁移至 DSH 自动审查'}
-                    </button>
+          {candidates.length === 0 ? (
+            <p className="dshdg-faint" data-dshdg-project-empty="">
+              首次派工后可在这里单独设置项目
+            </p>
+          ) : (
+            <>
+              <Field label="项目" htmlFor="dshdg-project-select">
+                <select
+                  id="dshdg-project-select"
+                  value={activeCandidate?.key ?? ''}
+                  onChange={(event) => {
+                    const nextKey = event.target.value;
+                    const found = candidates.find((item) => item.key === nextKey) ?? null;
+                    selectProject(found?.path ?? null);
+                  }}
+                >
+                  <option value="">全局设置（不单独选项目）</option>
+                  {candidates.map((item) => (
+                    <option key={item.key} value={item.key}>
+                      {`${item.duplicateName ? `${item.name} — ${item.path}` : item.name}${item.hasOverride ? '（已单独设置）' : ''}`}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+
+              {activeCandidate === null ? (
+                <p className="dshdg-hint">选择一个项目以查看或修改该项目的单独设置；未选择时上方预览显示全局设置。</p>
+              ) : (
+                <div className="dshdg-item" data-dshdg-project-editor={activeCandidate.path}>
+                  <div className="dshdg-item-head">
+                    <strong>{activeCandidate.name}</strong>
+                    <span className="dshdg-mono dshdg-hint">{activeCandidate.path}</span>
+                    <span className="dshdg-spacer" />
+                    <Badge tone={hasExistingOverride ? 'on' : 'off'}>
+                      {hasExistingOverride ? '有单独设置' : '沿用全局设置'}
+                    </Badge>
+                  </div>
+
+                  {legacyNotices.length > 0 ? (
+                    <div className="dshdg-warn" data-dshdg-project-legacy-limits="">
+                      <p>
+                        {`该项目保留的历史限制：${legacyNotices.join('；')}。保存工作区模式、初始化命令或携带文件时会自动保留这些限制。`}
+                      </p>
+                      {existingBlock?.sandboxMode === 'workspace-write' ? (
+                        confirmingMigrate ? (
+                          <div data-dshdg-project-migrate-confirm={storedKey}>
+                            <p>
+                              {`确认解除该项目（${activeCandidate.path}）的工作区写入限制？迁移后将由 DSH 自动审查工具调用；审查通过后可使用本机完整权限，隔离工作区用于隔离代码变更。`}
+                            </p>
+                            <div className="dshdg-row">
+                              <button
+                                type="button"
+                                className="dshdg-danger"
+                                onClick={() => {
+                                  store.editDraft((current) => {
+                                    const copy = { ...(current.projectOverrides ?? {}) };
+                                    const currentFound = findOverrideEntry(copy, storedKey);
+                                    const writeKey = currentFound.key ?? storedKey;
+                                    copy[writeKey] = { ...(currentFound.block ?? {}), sandboxMode: 'danger-full-access' };
+                                    current.projectOverrides = copy;
+                                  }, { immediate: true });
+                                  setConfirmingMigrate(false);
+                                  setFormNotice('已迁移该项目至 DSH 自动审查。');
+                                }}
+                              >
+                                确认迁移该项目
+                              </button>
+                              <button type="button" onClick={() => setConfirmingMigrate(false)}>
+                                取消迁移
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <button type="button" onClick={() => setConfirmingMigrate(true)}>
+                            迁移至 DSH 自动审查
+                          </button>
+                        )
+                      ) : null}
+                    </div>
                   ) : null}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingPath(path);
-                      setOverridePath(path);
-                      setOverrideIsolation(block.isolation ?? '');
-                      setOverrideSandboxMode(block.sandboxMode ?? '');
-                      setOverrideSetupCommand(block.setupCommand ?? '');
-                      const extra = {};
-                      if (block.worker?.maxParallelism != null) extra.worker = { maxParallelism: block.worker.maxParallelism };
-                      if (block.carryPaths !== undefined) extra.carryPaths = block.carryPaths;
-                      if (block.maxSlotsPerRepo !== undefined) extra.maxSlotsPerRepo = block.maxSlotsPerRepo;
-                      setOverrideJson(`${JSON.stringify(extra, null, 2)}\n`);
-                      setOverrideError('');
-                    }}
+
+                  <Field
+                    label="工作区模式"
+                    htmlFor="dshdg-project-isolation"
+                    hint={existingBlock?.isolation !== undefined
+                      ? `来自本项目设置（全局默认：${ISOLATION_LABELS[globalIsolation] ?? globalIsolation}）`
+                      : `沿用全局默认（${ISOLATION_LABELS[globalIsolation] ?? globalIsolation}）`}
                   >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    className="dshdg-danger"
-                    onClick={() => {
-                      store.editDraft((current) => {
-                        const copy = { ...current.projectOverrides };
-                        delete copy[path];
-                        current.projectOverrides = copy;
-                      });
-                      if (editingPath === path) setEditingPath('');
-                      if (migratingProjectPath === path) setMigratingProjectPath('');
-                    }}
-                  >
-                    删除
-                  </button>
-                </div>
-                {confirmingMigrate ? (
-                  <div className="dshdg-warn" data-dshdg-project-migrate-confirm={path}>
-                    <p>
-                      确认解除该项目（{path}）的工作区写入限制？迁移后将由 DSH 自动审查工具调用；审查通过后可使用本机完整权限，隔离工作区用于隔离代码变更。
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        store.editDraft((current) => {
-                          const copy = { ...current.projectOverrides };
-                          const existing = copy[path] ?? {};
-                          copy[path] = { ...existing, sandboxMode: 'danger-full-access' };
-                          current.projectOverrides = copy;
-                        }, { immediate: true });
-                        setMigratingProjectPath('');
+                    <select
+                      id="dshdg-project-isolation"
+                      value={formIsolation}
+                      onChange={(event) => {
+                        setFormIsolation(event.target.value);
+                        setFormNotice('');
                       }}
                     >
-                      确认迁移该项目
+                      <option value="">继承全局</option>
+                      <option value="isolated">隔离后并入</option>
+                      <option value="shared">原地直改</option>
+                    </select>
+                  </Field>
+
+                  {effectiveProjectIsolation === 'shared' ? (
+                    <p className="dshdg-hint" data-dshdg-project-shared-note="">
+                      原地直改模式下，隔离环境初始化命令和携带文件不生效；切换工作区模式不会清空原有值。
+                    </p>
+                  ) : null}
+
+                  <Field
+                    label="环境初始化命令"
+                    htmlFor="dshdg-project-setup-command"
+                    hint={existingBlock?.setupCommand !== undefined
+                      ? '来自本项目设置；留空并保存将恢复继承全局。'
+                      : `沿用全局（${globalIso.setupCommand || '留空由 Worker 自动准备'}）`}
+                  >
+                    <input
+                      id="dshdg-project-setup-command"
+                      type="text"
+                      value={formSetupCommand}
+                      placeholder={globalIso.setupCommand ? `继承全局（${globalIso.setupCommand}）` : '留空继承全局，例如 npm ci'}
+                      onChange={(event) => {
+                        setFormSetupCommand(event.target.value);
+                        setFormNotice('');
+                      }}
+                    />
+                  </Field>
+
+                  <Field
+                    label="携带文件"
+                    htmlFor="dshdg-project-carry-mode"
+                    hint={existingBlock?.carryPaths !== undefined
+                      ? '来自本项目设置。'
+                      : `沿用全局（${formatCarryListSummary(globalIso.carryPaths)}）`}
+                  >
+                    <select
+                      id="dshdg-project-carry-mode"
+                      value={formCarryMode}
+                      onChange={(event) => {
+                        setFormCarryMode(event.target.value);
+                        setFormError('');
+                        setFormNotice('');
+                      }}
+                    >
+                      <option value="inherit">继承全局</option>
+                      <option value="none">不携带</option>
+                      <option value="custom">自定义</option>
+                    </select>
+                  </Field>
+
+                  {formCarryMode === 'inherit' ? (
+                    <p className="dshdg-hint">
+                      {`当前继承全局携带文件：${formatCarryListSummary(globalIso.carryPaths)}。`}
+                    </p>
+                  ) : null}
+                  {formCarryMode === 'none' ? (
+                    <p className="dshdg-hint">
+                      {globalIso.carryPaths.length > 0
+                        ? '该项目将不携带任何额外文件，覆盖全局携带清单。'
+                        : '该项目不携带额外文件。'}
+                    </p>
+                  ) : null}
+                  {formCarryMode === 'custom' ? (
+                    <div className="dshdg-list" data-dshdg-project-carry-custom="">
+                      <div className="dshdg-row">
+                        <input
+                          id="dshdg-project-carry-input"
+                          type="text"
+                          value={carryInput}
+                          placeholder="仓库相对路径，例如 .env.local 或 fixtures/local.bin"
+                          onChange={(event) => {
+                            setCarryInput(event.target.value);
+                            setCarrySensitiveChecked(false);
+                            setFormError('');
+                          }}
+                        />
+                        <button
+                          type="button"
+                          data-dshdg-project-carry-add=""
+                          disabled={carryInput.trim() === ''}
+                          onClick={addProjectCarryPath}
+                        >
+                          添加携带路径
+                        </button>
+                      </div>
+                      {sensitiveCandidate ? (
+                        <label className="dshdg-row" htmlFor="dshdg-project-carry-sensitive-confirm">
+                          <input
+                            id="dshdg-project-carry-sensitive-confirm"
+                            type="checkbox"
+                            checked={carrySensitiveChecked}
+                            onChange={(event) => {
+                              setCarrySensitiveChecked(event.target.checked);
+                              setFormError('');
+                            }}
+                          />
+                          <span className="dshdg-warn">我明确确认将该敏感文件携入该项目的隔离工作区（不会进入审查快照或写回源仓）</span>
+                        </label>
+                      ) : null}
+                      {formCarryPaths.length === 0 ? (
+                        <p className="dshdg-faint">尚未添加自定义携带路径；直接保存将等效为不携带。</p>
+                      ) : (
+                        <ul className="dshdg-list" data-dshdg-project-carry-list="">
+                          {formCarryPaths.map((entry) => {
+                            const relPath = typeof entry === 'string' ? entry : entry.path;
+                            const isSens = typeof entry === 'object' && entry.allowSensitive === true;
+                            return (
+                              <li className="dshdg-item-head" key={relPath}>
+                                <span className="dshdg-mono">{relPath}</span>
+                                {isSens ? <Badge tone="warn">已显式确认敏感文件</Badge> : null}
+                                <span className="dshdg-spacer" />
+                                <button
+                                  type="button"
+                                  className="dshdg-danger"
+                                  onClick={() => {
+                                    setFormCarryPaths((prev) => prev.filter((item) => (typeof item === 'string' ? item : item.path) !== relPath));
+                                    setFormNotice('');
+                                  }}
+                                >
+                                  移除
+                                </button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  ) : null}
+
+                  {formError === '' ? null : <p className="dshdg-fail" role="alert">{formError}</p>}
+                  {formNotice === '' ? null : <p className="dshdg-hint" role="status">{formNotice}</p>}
+
+                  <div className="dshdg-row">
+                    <button
+                      type="button"
+                      className="dshdg-primary"
+                      data-dshdg-project-save=""
+                      onClick={saveProjectSettings}
+                    >
+                      保存项目设置
+                    </button>
+                    <button
+                      type="button"
+                      className="dshdg-danger"
+                      data-dshdg-project-restore=""
+                      disabled={!hasExistingOverride}
+                      onClick={() => {
+                        setConfirmingRestore(true);
+                        setFormNotice('');
+                      }}
+                    >
+                      恢复全局设置
                     </button>
                   </div>
-                ) : null}
-                <pre className="dshdg-pre">{boundedText(block, 4000)}</pre>
-              </div>
-            );
-          })}
+
+                  {confirmingRestore && hasExistingOverride ? (
+                    <div className="dshdg-warn" data-dshdg-project-restore-confirm="">
+                      <p>
+                        <strong>{`确认将项目「${activeCandidate.name}」（${activeCandidate.path}）恢复为全局设置？`}</strong>
+                      </p>
+                      {restoreChanges.length === 0 ? (
+                        <p className="dshdg-hint">将清除该项目的空配置项，后续全部沿用全局设置。</p>
+                      ) : (
+                        <ul>
+                          {restoreChanges.map((change) => (
+                            <li key={change.label} className={change.warn ? 'dshdg-fail' : undefined}>
+                              {`${change.label}：${change.detail}`}
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      <p className="dshdg-hint">仅清除该项目的单独设置，不会删除项目文件、工作区或历史任务。</p>
+                      <div className="dshdg-row">
+                        <button
+                          type="button"
+                          className="dshdg-danger"
+                          data-dshdg-project-restore-submit=""
+                          onClick={confirmRestoreGlobal}
+                        >
+                          确认恢复全局设置
+                        </button>
+                        <button
+                          type="button"
+                          data-dshdg-project-restore-cancel=""
+                          onClick={() => setConfirmingRestore(false)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </>
+          )}
         </div>
-      )}
-      <Field
-        label={editingPath === '' ? '新增覆盖：绝对路径' : `编辑覆盖：${editingPath}`}
-        htmlFor="dshdg-override-path"
-      >
-        <input
-          id="dshdg-override-path"
-          type="text"
-          value={overridePath}
-          readOnly={editingPath !== ''}
-          placeholder="C:\\work\\project"
-          onChange={(event) => setOverridePath(event.target.value)}
-        />
-      </Field>
-      <Field label="工作区模式" htmlFor="dshdg-override-isolation">
-        <select
-          id="dshdg-override-isolation"
-          value={overrideIsolation}
-          onChange={(event) => setOverrideIsolation(event.target.value)}
-        >
-          <option value="">继承全局</option>
-          <option value="isolated">隔离后并入</option>
-          <option value="shared">原地直改</option>
-        </select>
-      </Field>
-      <Field label="执行保护方式" htmlFor="dshdg-override-protection">
-        <p id="dshdg-override-protection" className="dshdg-hint">
-          {overrideSandboxMode === 'workspace-write'
-            ? '沿用工作区写入限制，超出范围的操作会被拒绝（保存其他项目字段时会自动保留该限制）。'
-            : '由 DSH 自动审查，未通过的操作不会执行；审查通过后可使用本机完整权限。'}
-        </p>
-      </Field>
-      <Field
-        label="环境初始化命令（可选）"
-        htmlFor="dshdg-override-setup-command"
-        hint="留空继承全局或由 Worker 在隔离区自建环境。"
-      >
-        <input
-          id="dshdg-override-setup-command"
-          type="text"
-          value={overrideSetupCommand}
-          placeholder="例如 npm ci"
-          onChange={(event) => setOverrideSetupCommand(event.target.value)}
-        />
-      </Field>
-      <Field
-        label="执行覆盖内容（JSON）"
-        htmlFor="dshdg-override-json"
-        hint={'支持 worker / carryPaths / maxSlotsPerRepo，例如 {"carryPaths":[{"path":".env.local","allowSensitive":true}]}'}
-      >
-        <textarea
-          id="dshdg-override-json"
-          rows={5}
-          value={overrideJson}
-          onChange={(event) => { setOverrideJson(event.target.value); setOverrideError(''); }}
-        />
-      </Field>
-      <div className="dshdg-row">
-        <button
-          type="button"
-          disabled={overridePath.trim() === ''}
-          onClick={() => {
-            let parsed;
-            try {
-              parsed = overrideJson.trim() === '' ? {} : JSON.parse(overrideJson);
-            } catch (error) {
-              setOverrideError(`无法解析：${String(error?.message ?? error).slice(0, 160)}`);
-              return;
-            }
-            if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-              setOverrideError('执行覆盖内容必须是 JSON 对象。');
-              return;
-            }
-            if (parsed.worker && ['providerId', 'model', 'reasoningEffort'].some(key => Object.hasOwn(parsed.worker, key))) {
-              setOverrideError('模型与推理强度统一在执行设置中选择。');
-              return;
-            }
-            const allowedKeys = new Set(['worker', 'carryPaths', 'maxSlotsPerRepo']);
-            const unknown = Object.keys(parsed).filter((key) => !allowedKeys.has(key));
-            if (unknown.length > 0) {
-              setOverrideError(`不支持的字段：${unknown.join('、')}`);
-              return;
-            }
-            setOverrideError('');
-            const path = overridePath.trim();
-            store.editDraft((current) => {
-              const copy = { ...current.projectOverrides };
-              if (editingPath !== '' && editingPath !== path) delete copy[editingPath];
-              copy[path] = {
-                ...parsed,
-                ...(overrideIsolation === '' ? {} : { isolation: overrideIsolation }),
-                ...(overrideSandboxMode === '' ? {} : { sandboxMode: overrideSandboxMode }),
-                ...(overrideSetupCommand.trim() === '' ? {} : { setupCommand: overrideSetupCommand.trim() }),
-              };
-              current.projectOverrides = copy;
-            });
-            setEditingPath('');
-            setOverrideJson('');
-            setOverridePath('');
-            setOverrideIsolation('');
-            setOverrideSandboxMode('');
-            setOverrideSetupCommand('');
-          }}
-        >
-          {editingPath === '' ? '添加覆盖' : '保存覆盖'}
-        </button>
-        {editingPath === '' ? null : (
-          <button
-            type="button"
-            onClick={() => {
-              setEditingPath('');
-              setOverrideJson('');
-              setOverridePath('');
-              setOverrideError('');
-              setOverrideIsolation('');
-              setOverrideSandboxMode('');
-              setOverrideSetupCommand('');
-            }}
-          >
-            取消编辑
-          </button>
-        )}
-        {overrideError === '' ? null : <span className="dshdg-fail">{overrideError}</span>}
-      </div>
+      ) : null}
     </div>
   );
 }
@@ -1128,11 +1504,11 @@ function IsolationSettingsCard({ store, snapshot }) {
     <div className="dshdg-card" data-dshdg-isolation-settings="">
       <h4>隔离工作区参数</h4>
       <p className="dshdg-hint">
-        隔离模式下，派工会在独立槽位中执行并由 Store 保存不可变快照；审查通过时再通过三方合并写回源仓工作树，不触碰源仓 Git 索引。
+        隔离模式下，派工会在独立执行环境中运行并保存不可变审查快照；审查通过后再通过三方合并写回源仓工作树，不触碰源仓 Git 索引。
       </p>
       <div className="dshdg-grid">
         <Field
-          label="槽位根目录（可选）"
+          label="隔离工作区根目录（可选）"
           htmlFor="dshdg-isolation-slot-root"
           hint="留空使用默认位置（Windows 为源仓所在盘 \\.dsh-taskbridge\\slots，macOS/Linux 为 ~/.dsh/data/dsh-delegate/slots）；必须与源仓互不包含。"
         >
@@ -1149,11 +1525,11 @@ function IsolationSettingsCard({ store, snapshot }) {
         </Field>
         <IntegerField
           id="dshdg-isolation-max-slots"
-          label="单仓最大槽位数"
+          label="单个项目最多并行任务数"
           value={iso.maxSlotsPerRepo}
           min={1}
           max={4}
-          hint="1–4；实际同仓并行上限取 min(最大并发, 单仓最大槽位数)。"
+          hint="1–4；单个项目同时运行的任务数取全局最大并发与此项中的较小值。"
           onChange={(value) => {
             editIso((next) => { next.maxSlotsPerRepo = value; });
           }}
@@ -1161,7 +1537,7 @@ function IsolationSettingsCard({ store, snapshot }) {
         <Field
           label="环境初始化命令（可选）"
           htmlFor="dshdg-isolation-setup-command"
-          hint="槽位首次创建、重建或依赖锁文件变化时在槽位内执行；留空则由 Worker 自动在隔离区建环境。"
+          hint="执行环境首次创建、重建或依赖锁文件变化时在隔离工作区内执行；留空则由 Worker 自动准备环境。"
         >
           <input
             id="dshdg-isolation-setup-command"
@@ -1217,12 +1593,12 @@ function IsolationSettingsCard({ store, snapshot }) {
         <span>源仓发生漂移后，先在隔离区复验合并结果再写回源仓</span>
       </label>
       <p className="dshdg-hint">
-        默认关闭。开启后，若审查期间源仓被修改且任务有登记验收命令，签收前会在槽位检出合并结果重跑验收命令，通过后才写回。
+        默认关闭。开启后，若审查期间源仓被修改且任务有登记验收命令，签收前会在执行环境检出合并结果重跑验收命令，通过后才写回。
       </p>
 
-      <h4>携带清单（carryPaths）</h4>
+      <h4>携带文件（carryPaths）</h4>
       <p className="dshdg-hint">
-        用于运行时必需、但不进入快照和 diff 的本地文件（如 <code>.env.local</code> 或大体积测试数据）。B/O/T 全流程统一排除，绝不会覆盖源仓文件。
+        用于运行时必需、但不进入审查快照和 diff 的本地文件（如 <code>.env.local</code> 或大体积测试数据），绝不会覆盖源仓文件。
       </p>
       <div className="dshdg-row">
         <input
@@ -1288,17 +1664,21 @@ function IsolationSettingsCard({ store, snapshot }) {
 /** @param {object} props @returns {object} the execution settings panel. */
 function ExecutionPanel({ store, snapshot }) {
   const [confirmingGlobalMigrate, setConfirmingGlobalMigrate] = useState(false);
+  const [selectedProjectPath, setSelectedProjectPath] = useState(snapshot.catalogProjectPath ?? null);
   const draft = snapshot.draft;
   const worker = draft?.worker ?? {};
   // There is no conversation-mode control any more: the policy is per submission
   // (new by default, continue only the task named by `continueFromTaskId`), so the
   // panel states it instead of offering a setting that no longer exists.
-  const projectPath = snapshot.catalogProjectPath ?? null;
-  const projectPaths = new Set([
-    ...Object.keys(draft?.projectOverrides ?? {}),
-    ...Object.keys(snapshot.settings?.projectOverrides ?? {}),
-  ]);
-  if (projectPath !== null) projectPaths.add(projectPath);
+  const projectPath = selectedProjectPath ?? snapshot.catalogProjectPath ?? null;
+  const projectCandidates = useMemo(
+    () => collectProjectCandidates(draft, snapshot.settings, snapshot.tasks, projectPath),
+    [draft, snapshot.settings, snapshot.tasks, projectPath],
+  );
+  const handleSelectProject = useCallback((nextPath) => {
+    setSelectedProjectPath(nextPath);
+    void store.loadCatalog(nextPath || null);
+  }, [store]);
   const preview = draft === null ? null : previewEffective(draft, projectPath);
   const served = snapshot.catalog?.effective ?? null;
   if (draft === null) return <p className="dshdg-faint">正在读取设置…</p>;
@@ -1319,8 +1699,8 @@ function ExecutionPanel({ store, snapshot }) {
           max={LIMITS.maxParallelismMax}
           hint={`${LIMITS.maxParallelismMin}–${LIMITS.maxParallelismMax}，超出会被拒绝而不是自动调整。限制的是本插件同时接纳的派工数：按到达顺序争取名额，超出会被拒绝而不是排队；准备中、运行中和等待问题答复的任务都算占用，执行器确认结束后才让位。每个独立工作包各占一个名额；${
             worker.isolation === 'shared'
-              ? '原地直改模式下同一仓库一次只跑一个任务（串行互斥），不同仓库可在名额内并行'
-              : '隔离模式下同仓并行上限取 min(最大并发, 单仓最大槽位数)（单槽位内互斥），不同仓库可在名额内并行'
+              ? '原地直改模式下同一项目一次只跑一个任务（串行互斥），不同项目可在名额内并行'
+              : '隔离模式下单个项目并行上限取 min(最大并发, 单个项目最多并行任务数)，不同项目可在名额内并行'
           }；智能体协作的子智能体只在会话内部，不计入名额。`}
           onChange={(value) => {
             store.editDraft((current) => { current.worker.maxParallelism = value; });
@@ -1331,7 +1711,7 @@ function ExecutionPanel({ store, snapshot }) {
           htmlFor="dshdg-worker-isolation"
           hint={worker.isolation === 'shared'
             ? '原地直改：任务直接在授权的 Git 仓库根目录执行（需已初始化且至少有 1 次 commit），同一工作区串行互斥。'
-            : '隔离工作区（默认）：在独立槽位执行并封存不可变候选，审查通过后再三方合并写回源仓；需启用 DSH 自动审查（审查通过后使用本机完整权限）。'}
+            : '隔离工作区（默认）：在独立执行环境中运行并保存审查快照，审查通过后再三方合并写回源仓；需启用 DSH 自动审查（审查通过后使用本机完整权限）。'}
         >
           <select
             id="dshdg-worker-isolation"
@@ -1354,8 +1734,8 @@ function ExecutionPanel({ store, snapshot }) {
           label="对话"
           htmlFor="dshdg-conversation-policy"
           hint={worker.isolation === 'shared'
-            ? '固定的按任务策略：每个新提交在授权源仓目录对应的 Workspace 里新开一条会话；只有显式带 continueFromTaskId 的跟进任务才续接那一条会话。'
-            : '固定的按任务策略：每个新提交在独立槽位对应的隔离区 Workspace 里新开一条会话；只有显式带 continueFromTaskId 的跟进任务才续接那一条会话。'}
+            ? '固定的按任务策略：每个新提交在授权源仓目录对应的工作区里新开一条会话；只有显式带 continueFromTaskId 的跟进任务才续接那一条会话。'
+            : '固定的按任务策略：每个新提交在隔离工作区里新开一条会话；只有显式带 continueFromTaskId 的跟进任务才续接那一条会话。'}
         >
           <p id="dshdg-conversation-policy" className="dshdg-hint">
             {CONVERSATION_POLICY_LABEL}
@@ -1432,24 +1812,19 @@ function ExecutionPanel({ store, snapshot }) {
           </>
         )}
       </div>
-      {projectPaths.size > 0 && (
-        <Field label="查看项目生效设置" htmlFor="dshdg-effective-project">
-          <select
-            id="dshdg-effective-project"
-            value={projectPath ?? ''}
-            onChange={(event) => { void store.loadCatalog(event.target.value || null); }}
-          >
-            <option value="">全局设置</option>
-            {[...projectPaths].map((path) => <option value={path} key={path}>{path}</option>)}
-          </select>
-        </Field>
-      )}
+      <ProjectSettingsCard
+        store={store}
+        snapshot={snapshot}
+        selectedProjectPath={projectPath}
+        onSelectProject={handleSelectProject}
+        candidates={projectCandidates}
+      />
       {preview === null ? null : (
         <EffectiveSummary
-          label="保存后生效（当前草稿预览）"
+          label={projectPath ? `保存后生效（项目：${projectDisplayName(projectPath)}）` : '保存后生效（全局设置预览）'}
           effective={preview}
           note={preview.applied.length === 0
-            ? '未命中项目覆盖。'
+            ? (projectPath ? '当前项目沿用全局设置。' : '未命中项目覆盖。')
             : `已应用：${preview.applied.join('；')}`}
         />
       )}
@@ -1461,12 +1836,11 @@ function ExecutionPanel({ store, snapshot }) {
         <p className="dshdg-faint">宿主尚未回报实际生效值（模型目录不可用或尚未加载）。</p>
       ) : (
         <EffectiveSummary
-          label="宿主当前实际生效"
+          label={projectPath ? `宿主当前实际生效（项目：${projectDisplayName(projectPath)}）` : '宿主当前实际生效'}
           effective={served}
           note="这是任务真正会用的配置快照；模型目录无法解析时会在这里显示拒绝原因。"
         />
       )}
-      <ProjectSettingsCard store={store} snapshot={snapshot} />
     </div>
   );
 }
@@ -1708,9 +2082,7 @@ function TaskPlacementDetail({ task }) {
       {promo?.applied === true && (task.reviewPersistence?.state !== 'saved' || task.reviewPersistence?.durable !== true)
         && <p className="dshdg-warn" role="status">已写回，签收记录尚未确认。请先核对原任务并补记原决定，避免重复派工。</p>}
       <dl className="dshdg-kv">
-        <dt>槽位</dt>
-        <dd className="dshdg-mono">{placement?.slotId ?? '—'}</dd>
-        <dt>环境状态</dt>
+        <dt>执行环境状态</dt>
         <dd>{placement?.envSetupNote ?? (placement?.envSetupStatus === 'ready' ? '已就绪' : '—')}</dd>
         <dt>写回状态</dt>
         <dd>
@@ -1751,7 +2123,7 @@ function TaskPlacementDetail({ task }) {
         </div>
       ) : null}
       {carriedTouched.length > 0 ? (
-        <p className="dshdg-hint">{`携带文件在槽位被改动（未写回源仓）：${carriedTouched.join('、')}`}</p>
+        <p className="dshdg-hint">{`携带文件在执行环境中被改动（未写回源仓）：${carriedTouched.join('、')}`}</p>
       ) : null}
       {violations.length > 0 ? (
         <div data-dshdg-placement-boundary="">
@@ -1829,26 +2201,16 @@ function TaskDetail({ store, task }) {
       </div>
 
       <dl className="dshdg-kv">
+        <dt>项目</dt>
+        <dd>{projectDisplayName(task.sourcePath ?? task.workspacePath) || '—'}</dd>
         <dt>生效提供方</dt>
         <dd className="dshdg-mono">{worker.providerId ?? '—'}</dd>
         <dt>生效模型</dt>
         <dd className="dshdg-mono">{worker.model ?? '—'}</dd>
         <dt>推理强度</dt>
         <dd className="dshdg-mono">{worker.reasoningEffort ?? '（不指定）'}</dd>
-        <dt>工作区</dt>
-        <dd className="dshdg-mono">{task.workspacePath ?? '—'}</dd>
-        <dt>隔离</dt>
+        <dt>工作区模式</dt>
         <dd>{ISOLATION_LABELS[task.isolation ?? worker.isolation] ?? task.isolation ?? worker.isolation ?? '—'}</dd>
-        <dt>对话</dt>
-        <dd>
-          {execution?.conversation === null || execution?.conversation === undefined
-            ? (task.continueFromTaskId === null || task.continueFromTaskId === undefined
-              ? '（未放置对话）'
-              : `（未放置对话；本任务声明续接 ${task.continueFromTaskId}）`)
-            : (execution.conversation.reused === true
-              ? `续接 ${execution.conversation.continuedFromTaskId ?? '上一任务'} · 工作区 ${execution.conversation.workspaceId ?? '—'}`
-              : `新开 · 工作区 ${execution.conversation.workspaceId ?? '—'}`)}
-        </dd>
         <dt>阶段</dt>
         <dd>
           {/* A finished/reviewed run never says "waiting for host review" here: that is the
@@ -1897,6 +2259,34 @@ function TaskDetail({ store, task }) {
         <dt>完整审查意见</dt>
         <dd><ReviewNoteDetail key={task.taskId} task={task} store={store} /></dd>
       </dl>
+
+      <details className="dshdg-card" data-dshdg-task-technical-details="">
+        <summary>技术详情（路径与编号）</summary>
+        <dl className="dshdg-kv">
+          <dt>任务编号</dt>
+          <dd className="dshdg-mono">{task.taskId}</dd>
+          <dt>源仓库路径</dt>
+          <dd className="dshdg-mono">{task.sourcePath ?? task.workspacePath ?? '—'}</dd>
+          <dt>执行目录</dt>
+          <dd className="dshdg-mono">{task.executionWorkspacePath ?? task.workspacePath ?? '—'}</dd>
+          {task.placement?.slotId ? (
+            <>
+              <dt>执行环境编号</dt>
+              <dd className="dshdg-mono">{task.placement.slotId}</dd>
+            </>
+          ) : null}
+          <dt>对话与工作区标识</dt>
+          <dd className="dshdg-mono">
+            {execution?.conversation === null || execution?.conversation === undefined
+              ? (task.continueFromTaskId === null || task.continueFromTaskId === undefined
+                ? '（未放置对话）'
+                : `（未放置对话；本任务声明续接 ${task.continueFromTaskId}）`)
+              : (execution.conversation.reused === true
+                ? `续接 ${execution.conversation.continuedFromTaskId ?? '上一任务'} · 工作区 ${execution.conversation.workspaceId ?? '—'}`
+                : `新开 · 工作区 ${execution.conversation.workspaceId ?? '—'}`)}
+          </dd>
+        </dl>
+      </details>
 
       <h4>改动文件</h4>
       {files === null
@@ -1994,17 +2384,17 @@ function IsolationCleanupCard({ store, snapshot }) {
   return (
     <section className="dshdg-card" aria-labelledby="dshdg-iso-cleanup-title" data-dshdg-isolation-cleanup="">
       <div className="dshdg-row">
-        <h3 id="dshdg-iso-cleanup-title">清理：隔离区（Store 与槽位）</h3>
+        <h3 id="dshdg-iso-cleanup-title">清理：隔离工作区（执行环境与审查存储）</h3>
         <span className="dshdg-spacer" />
         <button type="button" disabled={refreshing || busy} onClick={() => { void store.loadIsolationSlots(); }}>
-          {refreshing ? '扫描中…' : '刷新隔离区'}
+          {refreshing ? '扫描中…' : '刷新隔离工作区'}
         </button>
       </div>
       <p className="dshdg-hint">
-        删除槽位仅释放工作树与依赖目录，Store 中的候选与历史写回记录不受影响；删除 Store 会一并清除尚未写回的候选与冲突记录。
+        「删除执行环境」仅释放隔离工作树与依赖目录，不影响审查存储中的候选与历史写回记录；「删除审查存储」会永久清除尚未写回的候选与冲突记录（不可逆），与「移除空工作区登记」相互独立。
       </p>
       {snapshot.isolationStorageError ? <p className="dshdg-warn">{snapshot.isolationStorageError}</p> : null}
-      {repos.length === 0 ? <p className="dshdg-faint">当前没有已创建的隔离区目录。</p> : (
+      {repos.length === 0 ? <p className="dshdg-faint">当前没有已创建的隔离工作区目录。</p> : (
         <div className="dshdg-list">
           {repos.map((repo) => {
             const hasLeased = repo.slots.some((slot) => slot.state === 'leased');
@@ -2014,11 +2404,11 @@ function IsolationCleanupCard({ store, snapshot }) {
                 <div className="dshdg-item-head">
                   <strong className="dshdg-mono">{repo.sourcePath ?? repo.repoKey}</strong>
                   {repo.sourceMissing && <span>源仓路径已不存在，请确认后再清理</span>}
-                  <Badge tone={hasLeased ? 'on' : 'off'}>{`Store ${formatBytes(repo.storeBytes)}`}</Badge>
+                  <Badge tone={hasLeased ? 'on' : 'off'}>{`审查存储 ${formatBytes(repo.storeBytes)}`}</Badge>
                   <span className="dshdg-spacer" />
                   {confirming ? (
                     <>
-                      <span className="dshdg-warn">未写回候选将一并丢失，确认删除 Store？</span>
+                      <span className="dshdg-warn">{`不可逆操作：未写回候选与冲突记录将一并永久删除，确认删除审查存储（${repo.sourcePath ?? repo.repoKey}）？`}</span>
                       <button
                         type="button"
                         className="dshdg-danger"
@@ -2029,7 +2419,7 @@ function IsolationCleanupCard({ store, snapshot }) {
                           setConfirmStoreDir(null);
                         }}
                       >
-                        确认删除 Store
+                        确认删除审查存储
                       </button>
                       <button type="button" onClick={() => setConfirmStoreDir(null)}>取消</button>
                     </>
@@ -2039,14 +2429,14 @@ function IsolationCleanupCard({ store, snapshot }) {
                       className="dshdg-danger"
                       data-dshdg-isolation-store-delete={repo.repoKey}
                       disabled={busy || hasLeased || repo.applyingTx}
-                      title={hasLeased || repo.applyingTx ? '仍有活跃槽位或未结束的写回事务' : undefined}
+                      title={hasLeased || repo.applyingTx ? '仍有运行中的执行环境或未结束的写回事务' : undefined}
                       onClick={() => setConfirmStoreDir(repo.repoDir)}
                     >
-                      删除 Store
+                      删除审查存储
                     </button>
                   )}
                 </div>
-                {repo.slots.length === 0 ? <p className="dshdg-faint">无槽位目录。</p> : (
+                {repo.slots.length === 0 ? <p className="dshdg-faint">无执行环境目录。</p> : (
                   <ul className="dshdg-list">
                     {repo.slots.map((slot) => (
                       <li className="dshdg-item-head" key={slot.slotId} data-dshdg-isolation-slot={`${repo.repoKey}:${slot.slotId}`}>
@@ -2063,7 +2453,7 @@ function IsolationCleanupCard({ store, snapshot }) {
                           disabled={busy || slot.state === 'leased'}
                           onClick={() => { void store.deleteIsolationSlot(repo.repoDir, slot.slotId); }}
                         >
-                          删除槽位
+                          删除执行环境
                         </button>
                       </li>
                     ))}
@@ -2660,7 +3050,6 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
   }
   return (
     <section className="dshdg-card" aria-labelledby="dshdg-tree-title" data-dshdg-task-tree="">
-      <WorkspaceRoots store={store} />
       <div className="dshdg-row">
         <h3 id="dshdg-tree-title">任务中心</h3>
         <span className="dshdg-spacer" />
@@ -2678,10 +3067,10 @@ function TaskTreePanel({ store, snapshot, onOpen }) {
             data-dshdg-empty-ws-toggle=""
             aria-pressed={emptyWsOpen}
             disabled={emptyWsPreviewBusy || emptyWsCleanupBusy || cleanupBusy}
-            title="预览已核实为空的隔离工作区登记（绝不删除磁盘文件、源仓、槽位缓存、任务记录或任何对话）"
+            title="预览已核实为空的隔离工作区登记（仅移除 DSH 侧栏登记，绝不删除磁盘文件、源仓、执行环境缓存、任务记录或任何对话）"
             onClick={() => { void toggleEmptyWsPreview(); }}
           >
-            {emptyWsPreviewBusy ? '正在扫描空工作区…' : (emptyWsOpen ? '收起空工作区整理' : '整理空工作区登记')}
+            {emptyWsPreviewBusy ? '正在扫描空工作区…' : (emptyWsOpen ? '收起空工作区登记' : '移除空工作区登记')}
           </button>
         ) : null}
         {canSweepOrphans ? (
@@ -3527,7 +3916,7 @@ export function DelegateConfigPage(props) {
         </button>
       </div>
       <p className="dshdg-faint">
-        修改会自动保存：开关与下拉立即保存，文本输入停顿后合并保存。保存会整体替换设置文档；正在运行的任务保留它自己的快照。密钥从不随设置保存或导出。
+        修改会自动保存：开关与下拉立即保存，文本输入停顿后合并保存。保存会整体替换设置文档；正在运行的任务保留它自己的快照。密钥从不随设置保存。
       </p>
     </div>
   );
@@ -3544,7 +3933,6 @@ export {
   describeCodexOutcome,
   describeError,
   documentFromDraft,
-  exportDocument,
   planCreateRequest,
 };
 

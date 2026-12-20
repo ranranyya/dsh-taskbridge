@@ -6,7 +6,9 @@ import { pathDigest, isPathDigest } from './continuation-identity.js';
 import {
   extractSlotIdFromPath,
   isManagedWorkspaceTitle,
+  isTaskBridgeDisplayTitle,
   normalizeWorkspaceCredential,
+  readLegacyParentReceipt,
 } from '../runtime/session-placement.js';
 import {
   normalizeHostWorkspaceSnapshot,
@@ -32,6 +34,7 @@ const EMPTY_WORKSPACE_REASON_LABELS = Object.freeze({
   'retained-task-refs': '仍有任务记录或可续接引用指向该工作区，保留原位',
   'pending-cleanup': '关联任务正在清理中，保留原位',
   'legacy-missing-credential': '旧版本缺少显式创建凭据，无法核实归属，保留原位',
+  'legacy-parent-registration': '旧版父目录登记由 DSH 原生管理，不会自动清理或认领',
   'shared-workspace': '非隔离槽位工作区（共享目录或普通工作区），不自动清理',
   'user-renamed': '工作区标题已被修改，保留原位',
   'path-mismatch': '工作区路径与创建凭据不一致，保留原位',
@@ -482,25 +485,62 @@ export async function cleanupEmptyDispatchedWorkspaces(deps, {
     }
   }
 
+  const credentialsById = new Map();
+  if (typeof deps?.sessionStore?.listWorkspaceCredentials === 'function') {
+    try {
+      for (const rawCred of await deps.sessionStore.listWorkspaceCredentials()) {
+        const normalized = normalizeWorkspaceCredential(rawCred);
+        if (normalized !== null) credentialsById.set(normalized.workspaceId, normalized);
+      }
+    } catch {
+      // Fail closed when credentials cannot be read.
+      return { removedWorkspaceIds: [], snapshotRead: false, ownedWorkspaceIds: [], ownedWorkspaceExpectedTitles: {} };
+    }
+  }
+
+  const isEligibleForEmptyCleanup = async (workspaceId, entry) => {
+    if (!ownedSet.has(workspaceId) || !entry || !Array.isArray(entry.sessionIds)) return false;
+    try {
+      if ((await readLegacyParentReceipt(deps?.dataDir, workspaceId)) !== null) return false;
+    } catch {
+      return false;
+    }
+    const cred = credentialsById.get(workspaceId) ?? null;
+    if (cred !== null) {
+      if (typeof entry.path === 'string' && entry.path.trim() !== '') {
+        const entryDigest = pathDigest(entry.path.trim());
+        if (!isPathDigest(entryDigest) || entryDigest !== cred.executionPathDigest) return false;
+      }
+      if (cred.expectedTitle !== null) {
+        return entry.title === cred.expectedTitle;
+      }
+      // Isolated workspace with unconfirmed title (`expectedTitle === null`) pauses cleanup;
+      // legacy shared records without a recorded title keep the legacy title-prefix rule.
+      if (cred.isolation === 'isolated') return false;
+      return isManagedWorkspaceTitle(entry.title);
+    }
+    // Legacy owned workspace without credential: strictly legacy titles only (never `[TB] `).
+    return isManagedWorkspaceTitle(entry.title);
+  };
+
   const removedWorkspaceIds = [];
   for (const workspaceId of orderedCandidates) {
     if (activeWorkspaceIds.has(workspaceId) || blockedWorkspaceIds.has(workspaceId)) continue;
     const item = byId.get(workspaceId);
     if (item === undefined) continue;
-    // Gate 1: Trusted plugin ownership AND managed title.
-    if (!ownedSet.has(workspaceId) || !isManagedWorkspaceTitle(item.title)) continue;
+    // Gate 1: Trusted plugin ownership, non-legacy-parent, and verified title/credential.
+    if (!(await isEligibleForEmptyCleanup(workspaceId, item))) continue;
     // Gate 2: Live session membership must be known and contain zero unarchived sessions.
-    if (!Array.isArray(item.sessionIds)) continue;
     const hasActiveSession = item.sessionIds.some((sid) => !archivedSessions.has(sid));
     if (hasActiveSession) continue;
 
     // Gate 3: Re-check live engine refs & fresh host snapshot immediately before deletion
-    // so a concurrently added session prevents unregistering the Workspace group.
+    // so a concurrently added session or rename prevents unregistering the Workspace group.
     if (collectLiveEngineWorkspaceIds(deps).has(workspaceId)) continue;
     const freshSnapshot = await readHostWorkspaceSnapshot(deps);
     if (freshSnapshot === null) continue;
     const freshItem = freshSnapshot.items.find((entry) => entry.workspaceId === workspaceId);
-    if (freshItem === undefined || !isManagedWorkspaceTitle(freshItem.title) || !Array.isArray(freshItem.sessionIds)) {
+    if (freshItem === undefined || !(await isEligibleForEmptyCleanup(workspaceId, freshItem))) {
       continue;
     }
     const freshArchived = new Set([...freshSnapshot.archivedSessionIds, ...newlyArchivedSet]);
@@ -509,13 +549,24 @@ export async function cleanupEmptyDispatchedWorkspaces(deps, {
     if (await tryDeleteHostWorkspace(deps, workspaceId)) {
       removedWorkspaceIds.push(workspaceId);
       ownedSet.delete(workspaceId);
+      credentialsById.delete(workspaceId);
     }
   }
 
   if (removedWorkspaceIds.length > 0 && typeof deps?.sessionStore?.forgetOwnedWorkspaces === 'function') {
     await deps.sessionStore.forgetOwnedWorkspaces(removedWorkspaceIds).catch(() => []);
   }
-  return { removedWorkspaceIds, snapshotRead: true, ownedWorkspaceIds: [...ownedSet] };
+  const ownedWorkspaceExpectedTitles = {};
+  for (const wid of ownedSet) {
+    const cred = credentialsById.get(wid);
+    if (cred !== undefined) ownedWorkspaceExpectedTitles[wid] = cred.expectedTitle;
+  }
+  return {
+    removedWorkspaceIds,
+    snapshotRead: true,
+    ownedWorkspaceIds: [...ownedSet],
+    ownedWorkspaceExpectedTitles,
+  };
 }
 
 /**
@@ -671,6 +722,7 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
   let removedWorkspaceIds = [];
   let wsSnapshotRead = false;
   let remainingOwnedWorkspaceIds = [];
+  let remainingOwnedExpectedTitles = {};
   if (options.archiveSessions) {
     const preSnapshot = await readHostWorkspaceSnapshot(deps);
     for (const facts of deletedFacts) {
@@ -717,6 +769,7 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
       removedWorkspaceIds = wsCleanup.removedWorkspaceIds;
       wsSnapshotRead = wsCleanup.snapshotRead;
       remainingOwnedWorkspaceIds = wsCleanup.ownedWorkspaceIds;
+      remainingOwnedExpectedTitles = wsCleanup.ownedWorkspaceExpectedTitles ?? {};
     }
 
     // Preserve session mappings for failed/pending sessions so cleanup-orphans can retry them.
@@ -874,6 +927,9 @@ async function performLinkedCleanup(deps, { options, deletedTaskIds, deletedRows
     ...(options.cleanSlots ? { removedSlots, skippedSlots } : {}),
     snapshotRead: wsSnapshotRead,
     ...(remainingOwnedWorkspaceIds.length > 0 ? { ownedWorkspaceIds: remainingOwnedWorkspaceIds } : {}),
+    ...(Object.keys(remainingOwnedExpectedTitles).length > 0
+      ? { ownedWorkspaceExpectedTitles: remainingOwnedExpectedTitles }
+      : {}),
     ...(candidateWorkspaceIds.length > 0 ? { candidateWorkspaceIds } : {}),
   };
 }
@@ -1001,6 +1057,7 @@ export async function runOrphanCleanup(deps, body) {
   let removedWorkspaceIds = [];
   let wsSnapshotRead = false;
   let remainingOwnedWorkspaceIds = [];
+  let remainingOwnedExpectedTitles = {};
   if (options.archiveSessions) {
     const wsCleanup = await cleanupEmptyDispatchedWorkspaces(deps, {
       candidateWorkspaceIds,
@@ -1012,6 +1069,7 @@ export async function runOrphanCleanup(deps, body) {
     removedWorkspaceIds = wsCleanup.removedWorkspaceIds;
     wsSnapshotRead = wsCleanup.snapshotRead;
     remainingOwnedWorkspaceIds = wsCleanup.ownedWorkspaceIds;
+    remainingOwnedExpectedTitles = wsCleanup.ownedWorkspaceExpectedTitles ?? {};
   }
 
   const forgettableOrphanIds = [];
@@ -1047,6 +1105,9 @@ export async function runOrphanCleanup(deps, body) {
         sweepOwnedEmpty: true,
         activeWorkspaceIds: [...activeWorkspaceIds],
         ...(remainingOwnedWorkspaceIds.length > 0 ? { ownedWorkspaceIds: remainingOwnedWorkspaceIds } : {}),
+        ...(Object.keys(remainingOwnedExpectedTitles).length > 0
+          ? { ownedWorkspaceExpectedTitles: remainingOwnedExpectedTitles }
+          : {}),
       } : {}),
       ...(candidateWorkspaceIds.length > 0 ? { candidateWorkspaceIds } : {}),
     },
@@ -1242,7 +1303,7 @@ export async function previewEmptyWorkspaces(deps, options = {}) {
     const isTaskBridgeRelated = cred !== null
       || ownedIds.has(wid)
       || sessionRowWorkspaceIds.has(wid)
-      || isManagedWorkspaceTitle(item.title);
+      || isTaskBridgeDisplayTitle(item.title);
     if (!isTaskBridgeRelated) continue;
 
     const sessionList = Array.isArray(item.sessionIds) ? item.sessionIds : null;
@@ -1274,6 +1335,16 @@ export async function previewEmptyWorkspaces(deps, options = {}) {
 
     if (!historyReadable) {
       retain('history-unreadable');
+      continue;
+    }
+    let isLegacyParent = false;
+    try {
+      isLegacyParent = (await readLegacyParentReceipt(deps?.dataDir, wid)) !== null;
+    } catch {
+      isLegacyParent = true;
+    }
+    if (isLegacyParent) {
+      retain('legacy-parent-registration');
       continue;
     }
     if (cred === null) {

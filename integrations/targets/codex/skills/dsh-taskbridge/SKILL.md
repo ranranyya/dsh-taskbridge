@@ -97,8 +97,8 @@ text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
      commit. Any `isolation: "block"` (`PREFLIGHT_NOT_A_REPOSITORY`,
      `PREFLIGHT_NOT_A_REPOSITORY_ROOT`, `PREFLIGHT_NO_COMMITS`): stop and report the reason code
      (and any reported repository root), and never take over coding locally.
-2. **SUBMIT**. Set a short `title` (optional `goalDescription`), exact authorized `workspacePath`,
-   and the P0 brief in `prompt`.
+2. **SUBMIT**. Set a short `title` in user language (verb+object, ~8–18 CJK chars, no project prefix),
+   optional `goalDescription`, exact authorized `workspacePath`, and the P0 brief in `prompt`.
    - Omit `verificationPlan` by default on ordinary single packets; supply it (`argv`, relative
      `cwd`, `minPassed`/`maxSkipped`) only when a post-delivery machine gate
      requires it (ordinary plan trees stay independent).

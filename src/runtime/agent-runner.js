@@ -581,6 +581,8 @@ async function resolvePlacement(deps, request) {
     // them because it is the only component that knows which task and connection
     // this run belongs to.
     taskId: request?.taskId,
+    title: request?.title,
+    prompt: request?.prompt,
     connectionId: request?.connectionId,
     sourcePath: request?.sourcePath,
     isolation: request?.isolation,
@@ -1666,6 +1668,12 @@ export async function driveAgent(deps, request) {
         workspaceId: placement.workspaceId ?? null,
         workspacePath: placement.workspacePath ?? null,
         workspaceTitle: placement.workspaceTitle ?? null,
+        ...(typeof placement.workspaceTitleConfirmed === 'boolean'
+          ? { workspaceTitleConfirmed: placement.workspaceTitleConfirmed }
+          : {}),
+        ...(typeof placement.namingError === 'string' && placement.namingError !== ''
+          ? { namingError: placement.namingError }
+          : {}),
         ...(typeof placement.workspaceCreated === 'boolean' ? { workspaceCreated: placement.workspaceCreated } : {}),
         ...(typeof placement.sessionCreated === 'boolean' ? { sessionCreated: placement.sessionCreated } : {}),
         sessionId: target.sessionId ?? placement.sessionId ?? null,

@@ -10,9 +10,9 @@ import {
   validateWorkerSettings,
   ConfigError,
 } from '../src/config/validate.js';
+import * as settingsModule from '../src/config/settings.js';
 import {
   CONVERSATION_POLICY,
-  exportSettings,
   projectKey,
   publicSettings,
   resolveEffectiveConfig,
@@ -21,7 +21,7 @@ import {
 } from '../src/config/settings.js';
 import { isSensitivePath, isSecretKey, maskSecret, redactDeep, redactText } from '../src/config/redact.js';
 import { JsonDocument, StoreError, writeFileAtomic } from '../src/config/store.js';
-import { documentFromDraft, draftFromSettings, exportDocument, previewEffective } from '../src/client/api.js';
+import { documentFromDraft, draftFromSettings, previewEffective } from '../src/client/api.js';
 import { cleanup, makeTempDir, validSettings } from './helpers/fakes.js';
 
 const PROVIDERS = [{
@@ -152,7 +152,8 @@ test('legacy Windows verification opt-in is ignored in settings and project over
   assert.throws(() => resolveEffectiveConfig(settings, { overrides: { [flag]: true } }), { code: 'OVERRIDE_INVALID' });
   const local = publicSettings(settings);
   const draft = draftFromSettings(local);
-  for (const document of [local, documentFromDraft(draft), JSON.parse(exportDocument(draft)), exportSettings(settings)]) {
+  assert.equal('exportSettings' in settingsModule, false);
+  for (const document of [local, documentFromDraft(draft)]) {
     assert.equal(document.projectOverrides[project]?.[flag], undefined);
   }
 });
@@ -573,7 +574,7 @@ test('legacy model review and grant settings migrate without affecting execution
     assert.equal(workerOverride.worker.reasoningEffort, 'high');
     assert.equal(Object.hasOwn(workerOverride, 'review'), false);
     assert.deepEqual(stored.presets.map(({ id }) => id), ['thorough']);
-    for (const projection of [stored, publicSettings(stored), exportSettings(stored)]) {
+    for (const projection of [stored, publicSettings(stored)]) {
       assert.equal(Object.hasOwn(projection, 'review'), false);
       assert.equal(Object.hasOwn(projection, 'authorization'), false);
       assert.equal(Object.hasOwn(projection.presets[0], 'review'), false);
@@ -657,13 +658,12 @@ test('an unsupported conversation mode is refused rather than defaulted', () => 
   );
 });
 
-test('the public projection and export still carry the stored value verbatim', () => {
+test('the public projection still carries the stored conversation value verbatim', () => {
   // Compatibility, not a capability: a client that renders the block sees what the
   // document says, and a round-trip never rewrites it.
   for (const mode of ['new', 'reuse']) {
     const validated = validateSettings(validSettings({ conversation: { mode } }));
     assert.deepEqual(publicSettings(validated).conversation, { mode });
-    assert.deepEqual(exportSettings(validated).conversation, { mode });
   }
 });
 
@@ -892,14 +892,13 @@ test('monitoring refuses an unknown key instead of ignoring it', () => {
   );
 });
 
-test('public settings, export and effective snapshots all carry monitoring', () => {
+test('public settings and effective snapshots all carry monitoring', () => {
   const settings = validateSettings({
     ...validSettings(),
     monitoring: { selfCheckSeconds: 120, attentionSeconds: 2400, repeatFailureThreshold: 4 },
   });
   const block = { selfCheckSeconds: 120, attentionSeconds: 2400, repeatFailureThreshold: 4 };
   assert.deepEqual(publicSettings(settings).monitoring, block);
-  assert.deepEqual(exportSettings(settings).monitoring, block);
   const effective = resolveEffectiveConfig(settings, { projectPath: null });
   assert.deepEqual(effective.monitoring, block);
   // Frozen like every other part of the snapshot.
@@ -932,16 +931,16 @@ test('monitoring is global-only: no project override or per-job override can ret
   );
 });
 
-test('an export/import round trip preserves monitoring', async () => {
+test('settings read/write round trip preserves monitoring', async () => {
   const dir = await makeTempDir();
   try {
     const service = new SettingsService(dir);
     await service.replace(validSettings());
     await service.setMonitoring({ selfCheckSeconds: 90, attentionSeconds: 300 });
-    const exported = exportSettings(await service.read());
-    // The count was not named, so the documented default is what is persisted and
-    // exported; an older document must not gain a value nobody chose.
-    assert.deepEqual(exported.monitoring, {
+    const projected = publicSettings(await service.read());
+    // The count was not named, so the documented default is what is persisted;
+    // an older document must not gain a value nobody chose.
+    assert.deepEqual(projected.monitoring, {
       selfCheckSeconds: 90,
       attentionSeconds: 300,
       repeatFailureThreshold: 3,
@@ -949,7 +948,7 @@ test('an export/import round trip preserves monitoring', async () => {
 
     const other = new SettingsService(await makeTempDir());
     try {
-      await other.replaceValidated(exported);
+      await other.replaceValidated(documentFromDraft(draftFromSettings(projected)));
       assert.deepEqual((await other.read()).monitoring, {
         selfCheckSeconds: 90,
         attentionSeconds: 300,
@@ -1067,11 +1066,11 @@ test('a non-boolean or unknown execution value is refused rather than coerced', 
   }
 });
 
-test('the public projection and export carry both execution choices', () => {
+test('the public projection and draft round trip carry both execution choices', () => {
   const execution = { agentTeamsDefault: true, sandboxMode: 'workspace-write' };
   const settings = validateSettings({ ...validSettings(), execution });
   assert.deepEqual(publicSettings(settings).execution, execution);
-  assert.deepEqual(exportSettings(settings).execution, execution);
+  assert.deepEqual(documentFromDraft(draftFromSettings(publicSettings(settings))).execution, execution);
 });
 
 test('setExecution validates before writing, persists, and does not lose a concurrent edit', async () => {

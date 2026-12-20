@@ -167,8 +167,6 @@ async function makeStore(options = {}) {
   const apiModule = await import('../src/client/api.js');
   const calls = { createPlans: [], getTask: [], listTasks: 0 };
   const api = {
-    previewWorkspaceRoots: options.previewWorkspaceRoots,
-    changeWorkspaceRoot: options.changeWorkspaceRoot,
     async getStatus() { return { ok: true }; },
     async getSettings() { return { ok: true, settings: hostSettings() }; },
     async getNativeProviders() { return { ok: true, providers: [] }; },
@@ -297,13 +295,9 @@ test('DOM G09: a three-level plan renders three levels, and a three-round chain 
   const listed = body.tasks.find((row) => row.taskId === 'task-ui-1');
   listed.sessionId = 'session-ui-in-workspace';
   const opened = [];
-  const changes = [];
-  const { store } = await makeStore({ listTasks: async () => body,
-    previewWorkspaceRoots: async () => ({ roots: [
-      { path: 'demo', children: [], key: 'preview', action: 'register', stores: 1 },
-    ] }),
-    changeWorkspaceRoot: async (...params) => { changes.push(params); return { message: '操作完成' }; },
-  });
+  const { store } = await makeStore({ listTasks: async () => body });
+  assert.equal(store.previewWorkspaceRoots, undefined);
+  assert.equal(store.changeWorkspaceRoot, undefined);
   try {
     const page = await renderPage(store, {
       uiWorkspace: () => ({ openSession: (id) => opened.push(id) }),
@@ -347,13 +341,7 @@ test('DOM G09: a three-level plan renders three levels, and a three-round chain 
     assert.match(table.querySelector('[data-dshdg-round="task-ui-2"]').textContent, /没有可定位的会话/u);
     await page.click(page.root.querySelector('[data-dshdg-record-view="tree"]'));
 
-    const panel = page.root.querySelector('[data-dshdg-workspace-roots]');
-    await page.click(panel.querySelector('button'));
-    assert.match(panel.textContent, /整个槽位根/u);
-    assert.equal(changes.length, 0);
-    await page.click(panel.querySelector(':scope section button'));
-    assert.deepEqual(changes, [['preview', 'register']]);
-    assert.match(panel.textContent, /操作完成/u);
+    assert.equal(page.root.querySelector('[data-dshdg-workspace-roots]'), null, 'retired workspace-roots panel is gone');
     const project = page.root.querySelector('section[data-dshdg-project]');
     await page.click(project.querySelector('h4 button'));
     assert.equal(project.querySelector('ul').hidden, true);

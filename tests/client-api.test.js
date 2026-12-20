@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiError, CODEX_ACTIONS, ROUTES, createStore, defaultDraft, documentFromDraft, draftFromSettings, exportDocument, formatDuration, hasLiveTasks, isLiveTask, minutesToSeconds, monitoringDraftOf, monitoringOf, monitoringText, precheckDraft, precheckMonitoring, previewEffective, secondsToMinutes, taskActivity, taskProgress } from '../src/client/api.js';
+import * as clientApi from '../src/client/api.js';
+import { ApiError, CODEX_ACTIONS, ROUTES, createStore, defaultDraft, documentFromDraft, draftFromSettings, formatDuration, hasLiveTasks, isLiveTask, minutesToSeconds, monitoringDraftOf, monitoringOf, monitoringText, precheckDraft, precheckMonitoring, previewEffective, secondsToMinutes, taskActivity, taskProgress } from '../src/client/api.js';
 import {
   CONVERSATION_LABELS,
   CONVERSATION_MODES,
@@ -192,9 +193,9 @@ test('monitoring survives draft, document and preview round trips as whole secon
     attentionSeconds: 240,
     repeatFailureThreshold: 3,
   });
-  // The export text is the same non-secret document, so it carries the block too.
-  assert.match(exportDocument(draft), /"selfCheckSeconds": 90/u);
-  assert.match(exportDocument(draft), /"repeatFailureThreshold": 3/u);
+  // Manual config export and workspace-roots routes are retired in 2.0.0-test16.
+  assert.equal('exportDocument' in clientApi, false);
+  assert.equal('workspaceRoots' in ROUTES, false);
 });
 
 test('each reminder can be switched off with 0, and 0 stays 0 rather than becoming a default', () => {

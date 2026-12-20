@@ -309,7 +309,7 @@ export const TOOLS = Object.freeze([
         },
         verificationPlan: { type: 'array', minItems: 1, maxItems: 5, items: { type: 'object', additionalProperties: true },
           description: 'Register checks as {argv,cwd?,timeoutSeconds?,minPassed?,maxSkipped?}.' },
-        title: { type: 'string', maxLength: 120, description: 'Short title for new Workspace.' },
+        title: { type: 'string', maxLength: 120, description: 'Short task title in user language (e.g. 8-18 CJK chars, verb+object; omit project prefix).' },
         overrides: {
           type: 'object',
           description: 'Optional timeoutSeconds only.',

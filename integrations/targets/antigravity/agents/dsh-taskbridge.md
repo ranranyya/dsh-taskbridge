@@ -22,7 +22,7 @@ tools:
 - `delegate_result` 共享模式用 `{ taskId, compact: true, includeDiff: false }`，隔离模式用 `{ taskId, compact: true, includeDiff: true }`
 
 ## 执行步骤（遵循统一派工状态机）
-1. **核对入参**：确认主智能体提供的授权 `workspacePath`、短标题 `title`、派工方向与边界 `prompt`，以及可选的 `verificationPlan`（仅在主控明确提供时透传）和其他可选派工参数。
+1. **核对入参**：确认主智能体提供的授权 `workspacePath`、短标题 `title`（使用用户当前语言，中文 8～18 字、动词+对象，不加项目前缀）、派工方向与边界 `prompt`，以及可选的 `verificationPlan`（仅在主控明确提供时透传）和其他可选派工参数。
 2. **检查与预检（仅新任务链）**：
    - 未传 `continueFromTaskId` 时，先调用 `delegate_status` 确认开关已开启，再调用 `delegate_preflight({ workspacePath })`（或在 `delegate_submit` 中直接启用 `autoPreflight: true`；已先调 `delegate_preflight` 时提交省略 `autoPreflight`）。
    - 隔离与共享工作区模式均要求 `workspacePath` 是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**。

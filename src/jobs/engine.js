@@ -61,8 +61,6 @@ import { inspectWorkspaceNativeActivity } from '../runtime/native-resume-guard.j
 const PERMISSION_CHANNEL_RETIRED = 'PERMISSION_CHANNEL_RETIRED';
 import { QuestionBridge, QuestionError, QUESTION_CODES } from '../runtime/questions.js';
 import {
-  extractSlotIdFromPath,
-  isManagedWorkspaceTitle,
   rememberSession,
   SESSION_CODES,
 } from '../runtime/session-placement.js';
@@ -4204,7 +4202,7 @@ export class JobEngine {
         signal: task.controller.signal,
         confirmNativeStop: task.runId !== null,
         onBeforePrompt: async (placement) => {
-          await this.rememberConversation(task, placement);
+          await this.rememberConversation(task, placement, { allowCredentialUpdate: true });
           if (task.requestKey) {
             if (task.conversationSaved === false) {
               throw new JobError('JOB_SUBMISSION_IDENTITY_UNCONFIRMED', 'the native session identity could not be persisted');
@@ -4324,7 +4322,7 @@ export class JobEngine {
       // exactly this execution path. Only identity and provenance are stored; the
       // transcript stays in the native session log. A failure here is recorded and
       // never changes the run's outcome.
-      await this.rememberConversation(task);
+      await this.rememberConversation(task, task.execution?.conversation ?? null, { allowCredentialUpdate: false });
 
       // Evidence is captured even for a failed or cancelled run: a partial
       // change still needs to be visible to the host.
@@ -6602,7 +6600,7 @@ export class JobEngine {
    * @param {object} task - task record with a completed `task.execution`.
    * @returns {Promise<void>} resolves after the attempt, never rejects.
    */
-  async rememberConversation(task, placement = task.execution?.conversation ?? null) {
+  async rememberConversation(task, placement = task.execution?.conversation ?? null, options = {}) {
     const store = this.deps?.sessionStore ?? null;
     if (store === null || store === undefined || placement === null) return;
     const isolation = task.effective?.worker?.isolation ?? null;
@@ -6611,40 +6609,16 @@ export class JobEngine {
     const trimmedTitle = typeof placement.workspaceTitle === 'string' && placement.workspaceTitle.trim() !== ''
       ? placement.workspaceTitle.trim()
       : null;
-    // When reusing a pre-existing isolated slot Workspace (e.g. created before explicit
-    // workspaceCredentials were introduced), verify on disk that the execution directory is
-    // genuinely a TaskBridge-managed isolated slot for this exact source repo and still has
-    // a managed isolated title before issuing a binding credential.
-    let verifiedManagedIsolatedWorkspace = false;
-    if (
-      placement.workspaceCreated !== true
-      && isolation === 'isolated'
-      && trimmedTitle !== null
-      && isManagedWorkspaceTitle(trimmedTitle)
-      && typeof task.executionPath === 'string'
-      && task.executionPath.trim() !== ''
-      && identity !== null
-      && isPathDigest(identity.sourcePathDigest)
-    ) {
-      const slotId = extractSlotIdFromPath(task.executionPath);
-      if (slotId !== null) {
-        const meta = await managedStoreMetadata(dirname(task.executionPath)).catch(() => null);
-        const slotEntry = meta?.slots?.[slotId] ?? null;
-        if (
-          meta !== null
-          && meta.sourcePathDigest === identity.sourcePathDigest
-          && typeof slotEntry?.slotPath === 'string'
-          && pathDigest(slotEntry.slotPath) === pathDigest(task.executionPath)
-        ) {
-          verifiedManagedIsolatedWorkspace = true;
-        }
-      }
-    }
+    const allowCredentialUpdate = options.allowCredentialUpdate === true;
     try {
       const saved = await rememberSession(store, {
         workspaceId: placement.workspaceId,
-        workspaceCreated: placement.workspaceCreated === true,
-        ...(verifiedManagedIsolatedWorkspace ? { verifiedManagedIsolatedWorkspace: true } : {}),
+        workspaceCreated: allowCredentialUpdate && placement.workspaceCreated === true,
+        workspaceTitleConfirmed: allowCredentialUpdate && placement.workspaceTitleConfirmed === true,
+        workspaceRenamedOnReuse: allowCredentialUpdate && placement.workspaceRenamedOnReuse === true,
+        ...(allowCredentialUpdate && typeof placement.previousExpectedTitle === 'string'
+          ? { previousExpectedTitle: placement.previousExpectedTitle }
+          : {}),
         ...(trimmedTitle !== null ? { workspaceTitle: trimmedTitle } : {}),
         sessionId: placement.sessionId,
       }, {

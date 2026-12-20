@@ -14,7 +14,8 @@ import {
   resetWindowsAclCache,
 } from '../src/workspace/windows-acl.js';
 import { buildWorkerPrompt } from '../src/runtime/worker-prompt.js';
-import { ensureWorkspace, prefixedWorkspaceTitle } from '../src/runtime/session-placement.js';
+import { ensureWorkspace, isolatedWorkspaceTitle, placeSession } from '../src/runtime/session-placement.js';
+import { fakeSessionController, fakeWorkspaceController } from './helpers/fakes.js';
 import { JobEngine } from '../src/jobs/engine.js';
 import { normalizeObservedFailures } from '../src/jobs/delivery-report.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
@@ -183,6 +184,18 @@ test('buildWorkerPrompt puts [TaskBridge] title on line 1 for new tasks while ke
   });
   assert.equal(withoutTitle.split('\n')[0], 'You are a delegated worker.');
 
+  const isolatedWithTitle = buildWorkerPrompt({
+    taskId: 'task-iso-1',
+    title: '修复 Croner 跨周范围\n并补充单测',
+    prompt: 'Fix range logic',
+    workspacePath: 'C:\\.dsh-taskbridge\\slots\\croner\\slot-1',
+    sourcePath: 'E:\\repo',
+    isolation: 'isolated',
+  });
+  const isoLines = isolatedWithTitle.split('\n');
+  assert.equal(isoLines[0], '修复 Croner 跨周范围 并补充单测');
+  assert.equal(isoLines[1], 'You are a delegated worker.');
+
   const cont = buildWorkerPrompt({
     taskId: 'task-3',
     title: '修复测试断言',
@@ -196,52 +209,54 @@ test('buildWorkerPrompt puts [TaskBridge] title on line 1 for new tasks while ke
   assert.match(cont, /^Task: 修复测试断言$/mu);
 });
 
-test('ensureWorkspace prefixes newly created Workspaces with TaskBridge · <repo> and leaves existing ones untouched', async () => {
-  assert.equal(prefixedWorkspaceTitle('E:\\TaskBridge-Bench\\fixture\\croner-s1'), 'TaskBridge · croner-s1');
-  assert.equal(prefixedWorkspaceTitle('/tmp/my-repo/'), 'TaskBridge · my-repo');
-  assert.equal(prefixedWorkspaceTitle('E:\\'), null);
+test('shared workspaces keep native DSH names untouched while isolated workspaces use [TB] task · project with conflict disambiguation', async () => {
+  assert.equal(isolatedWorkspaceTitle('E:\\TaskBridge-Bench\\fixture\\croner-s1', '修复跨周日期计算'), '[TB] 修复跨周日期计算 · croner-s1');
+  assert.equal(isolatedWorkspaceTitle('/tmp/MyWebsite/', '[TB] 优化支付流程 · MyWebsite'), '[TB] 优化支付流程 · MyWebsite');
+  assert.equal(isolatedWorkspaceTitle('/tmp/MyWebsite/', ''), '[TB] 委派任务 · MyWebsite');
+  assert.equal(isolatedWorkspaceTitle('E:\\', '修复测试'), null);
 
-  const renames = [];
-  const controller = {
+  // Shared mode NEVER calls workspaces.rename (on create or reuse).
+  const sharedRenames = [];
+  const sharedController = {
     create: async ({ path }) => ({
-      workspace: { workspaceId: 'ws-1', path, title: 'croner-s1' },
+      workspace: { workspaceId: 'ws-shared-1', path, title: 'croner-s1' },
       created: true,
     }),
     rename: async (req) => {
-      renames.push(req);
-      if (req.title === 'TaskBridge · croner-s1') {
-        const err = new Error('conflict');
-        err.code = 'workspace/name-conflict';
-        throw err;
-      }
+      sharedRenames.push(req);
       return { workspace: { workspaceId: req.workspaceId, title: req.title } };
     },
   };
-
-  const created = await ensureWorkspace(controller, 'E:\\TaskBridge-Bench\\fixture\\croner-s1', {
-    renameOnCreate: true,
-    taskId: 'task-abcdef123456',
+  const sharedCreated = await ensureWorkspace(sharedController, 'E:\\TaskBridge-Bench\\fixture\\croner-s1', {
+    isolation: 'shared',
   });
-  assert.equal(created.workspaceTitle, 'TaskBridge · croner-s1 · 123456');
-  assert.equal(renames.length, 2);
+  assert.equal(sharedCreated.workspaceTitle, 'croner-s1');
+  assert.equal(sharedRenames.length, 0);
 
-  const existingRenames = [];
-  const existingController = {
-    create: async ({ path }) => ({
-      workspace: { workspaceId: 'ws-2', path, title: 'My Custom Name' },
-      created: false,
-    }),
-    rename: async (req) => {
-      existingRenames.push(req);
-      return { workspace: { workspaceId: req.workspaceId, title: req.title } };
+  // Isolated mode names newly created workspace after session binding & cwd verification,
+  // using `（重名 2）` on explicit workspace/name-conflict (never slot/task/hash suffix).
+  const workspaces = fakeWorkspaceController();
+  workspaces.workspaces.set('ws-other', {
+    workspaceId: 'ws-other',
+    path: 'C:\\.dsh-taskbridge\\slots\\other\\slot-1',
+    title: '[TB] 修复登录验证 · MyWebsite',
+    sessionIds: [],
+  });
+  workspaces.getSnapshot = () => ({ items: [...workspaces.workspaces.values()], archivedSessionIds: [] });
+  const sessions = fakeSessionController({ workspaces });
+  const placed = await placeSession(
+    { workspaces, sessionController: sessions },
+    {
+      path: 'C:\\.dsh-taskbridge\\slots\\myweb\\slot-1',
+      sourcePath: 'E:\\projects\\MyWebsite',
+      isolation: 'isolated',
+      slotId: 'slot-1',
+      title: '修复登录验证',
     },
-  };
-  const existing = await ensureWorkspace(existingController, 'E:\\projects\\croner-s1', {
-    renameOnCreate: true,
-    taskId: 'task-999',
-  });
-  assert.equal(existing.workspaceTitle, 'My Custom Name');
-  assert.equal(existingRenames.length, 0);
+  );
+  assert.equal(placed.workspaceTitle, '[TB] 修复登录验证 · MyWebsite（重名 2）');
+  assert.equal(placed.workspaceTitleConfirmed, true);
+  assert.equal(workspaces.renames.length, 2);
 });
 
 test('JobEngine.writeReview never auto-archives sessions on accepted or changes-requested', async () => {

@@ -22,9 +22,31 @@ conversation is ever continued.
 ## Workspace display names
 
 `delegate_submit.title` is an optional, short description of the actual work in
-the operator's language. The engine derives a title from the prompt's goal when
-a caller omits it. The title identifies the task in its record. The source
-Workspace retains its native display name.
+the operator's language (recommended ~8–18 Chinese characters, verb + object,
+without project prefixes). The engine derives a title from the prompt's goal when
+a caller omits it (`src/jobs/title.js`).
+
+- **Isolated mode (`isolated`)**: After execution identity, slot path, non-legacy-parent
+  checks, Session creation, and Agent `cwd` verification all succeed (and before the
+  first prompt is sent), TaskBridge names the Workspace `[TB] <short-summary> · <repoName>`,
+  where `<repoName>` is the authorized source repository basename with original casing
+  (never `slot-N`). Duplicate prefixes, repeated project names, paths, secrets, and
+  technical IDs are stripped; fallback is `[TB] 委派任务 · <repoName>`. Only when DSH
+  explicitly returns `workspace/name-conflict` does TaskBridge try readable suffixes
+  `（重名 2）`..`（重名 5）` — never slot numbers, task IDs, or hashes.
+- **Safe reuse & protection**: Reusing an isolated slot for a new independent task updates
+  the Workspace title only when `SessionStore` holds a matching creation credential
+  (`workspaceCredentials`), disk metadata confirms the managed slot, the live snapshot
+  title still equals `expectedTitle`, and every session in the Workspace belongs to
+  TaskBridge. Manual renames (even keeping `[TB]`), mixed ordinary sessions, missing
+  credentials, or unconfirmed initial renames pause automatic renaming and credential-gated
+  cleanup. Continuations (`continueFromTaskId`) keep the original Workspace title and
+  session. Late callbacks and terminal saves never overwrite a newer `expectedTitle`.
+- **Shared mode (`shared`)**: Keeps the native DSH Workspace name untouched on both
+  creation and reuse; never calls `workspaceController.rename`.
+- **Retired parent directory registration**: Legacy `workspace-parents/` receipts are
+  checked read-only and refused as execution workspaces or cleanup targets; TaskBridge
+  never writes `workspace-parents/` or registers ancestor directories.
 
 ## The two questions, and the two services that answer them
 

@@ -50,7 +50,7 @@ DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽�
      - `isolation: "shared"`：`PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`）；仅在预检确认 `isolation: "shared"` 且脏仓（`PREFLIGHT_DIRTY_REPOSITORY`）或返回 `facts.gitFile` 时再读 [rules-reference.md](./rules-reference.md)。
      - `block`（`PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS` 等）：停止并向用户报告原因码，严禁本地接管编码。
 2. **提交与核对回执**：
-   - 调用 `delegate_submit({ workspacePath, title, prompt, ... })`（**切勿传 `wait: true`**，避免撞 180 秒 MCP 超时丢 `taskId`）；不覆盖插件模型/思考强度，不随意传 `overrides.timeoutSeconds`。
+   - 调用 `delegate_submit({ workspacePath, title, prompt, ... })`（`title` 使用用户当前语言的动词+对象简述，中文 8～18 字，不加项目前缀；**切勿传 `wait: true`**，避免撞 180 秒 MCP 超时丢 `taskId`）；不覆盖插件模型/思考强度，不随意传 `overrides.timeoutSeconds`。
    - 普通单包默认省略 `verificationPlan` 与 `agentTeams`（仅在明确需要机器门禁、显式指定团队开关 时按 [rules-reference.md](./rules-reference.md) 配置）。
    - 独立包与承接上游的下游子包不传 `continueFromTaskId`；同一任务的返工修正必须传最新 `continueFromTaskId` 与原授权 `workspacePath`。
    - 从 `delegate_submit` 与首个可操作回执核对来源仓、`executionWorkspacePath`、`isolation`、DSH 工作区/会话归属与 `agentTeams`/`agentTeamsOrigin`/`team.applied`/`team.enabled`；归属不符立即暂停并回报。

@@ -47,7 +47,6 @@ import {
   runEmptyWorkspaceCleanup,
   runOrphanCleanup,
 } from '../jobs/record-cleanup.js';
-import { previewWorkspaceRoots, changeWorkspaceRoot } from '../jobs/workspace-roots.js';
 import {
   SlotPool,
   deleteIsolatedRepoStore,
@@ -348,18 +347,6 @@ export function userPlaneRoutes(deps) {
           );
         }
         return jsonResponse(200, { ok: true, sessions: projectSessionMap(rows) });
-      },
-    },
-    {
-      path: `${USER_PLANE_PREFIX}/workspaces/roots`,
-      methods: ['GET', 'POST'],
-      requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const discover = () => candidateIsolationSlotRoots(deps);
-        const result = request.method === 'GET'
-          ? await previewWorkspaceRoots(deps, discover)
-          : await changeWorkspaceRoot(deps, discover, await readJsonRequest(request));
-        return jsonResponse(200, { ok: true, ...result });
       },
     },
     // Strictly read-only preview of verified-empty isolated DSH Workspaces eligible

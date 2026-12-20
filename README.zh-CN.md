@@ -535,7 +535,7 @@ node bin/dsh-delegate-codex-agent.js remove    # 只删除插件托管项
 ## 7. 凭据隔离
 
 - provider、地址和密钥由 DSH 自己管理；插件通过 DSH 原生 provider 调用现有配置。
-- 插件配置和任务结果不复制或返回 DSH 的密钥。导出配置只含非敏感选择与执行设置。
+- 插件配置和任务结果不复制或返回 DSH 的密钥。设置文档只保存非敏感选择与执行设置（2.0-test16 起已移除设置页手工 JSON 导入导出入口，如需备份请直接保留 `<DSH_HOME>/data/dsh-delegate/settings.json`）。
 
 ## 7.1 Worker 会话权限（0.1.12 起适配 DSH 0.2.2）
 
@@ -693,7 +693,7 @@ Codex 托管规则（1.1.0–1.8.x 为子智能体文件，1.9.0 起升级为原
   现场行为（自动测试用的是本机 mock 执行面与真实 stdio 夹具，不依赖真实模型）。
 - 上述为早期 `1.2.0` 的历史记录；后续各正式版本的完整发布与验收说明见 [`CHANGELOG.md`](./CHANGELOG.md) 与 `docs/releases/`。
 
-## 8. 升级 / 导出 / 卸载 / 回滚
+## 8. 升级 / 备份 / 卸载 / 回滚
 
 ```bash
 # Desktop：在 Plugins manager 里对已安装的 dsh-taskbridge 执行更新 / 卸载
@@ -703,9 +703,9 @@ Codex 托管规则（1.1.0–1.8.x 为子智能体文件，1.9.0 起升级为原
 # CLI web profile 的升级：换成本地新包或（将来）新版本
 dsh plugin --profile web add ./dsh-taskbridge-1.9.8.tgz
 
-# 导出：界面里"导出非敏感配置"按钮，或用只读 API
+# 配置读取与备份（2.0-test16 起已移除界面手工导入导出，需要备份时直接保存 settings.json）
 #   GET /api/dsh-delegate/settings
-# 导出物只含 provider/worker 等非敏感字段，可保存为复用预设。
+# 返回内容不含密钥；旧配置升级自动保留，项目例外可在「执行设置 → 项目设置（高级）」查看与调整。
 
 # CLI web profile 的卸载
 dsh plugin --profile web remove dsh-taskbridge

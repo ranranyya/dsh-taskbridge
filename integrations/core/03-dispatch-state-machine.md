@@ -34,8 +34,8 @@
      commit. Any `isolation: "block"` (`PREFLIGHT_NOT_A_REPOSITORY`,
      `PREFLIGHT_NOT_A_REPOSITORY_ROOT`, `PREFLIGHT_NO_COMMITS`): stop and report the reason code
      (and any reported repository root), and never take over coding locally.
-2. **SUBMIT**. Set a short `title` (optional `goalDescription`), exact authorized `workspacePath`,
-   and the P0 brief in `prompt`.
+2. **SUBMIT**. Set a short `title` in user language (verb+object, ~8–18 CJK chars, no project prefix),
+   optional `goalDescription`, exact authorized `workspacePath`, and the P0 brief in `prompt`.
    - Omit `verificationPlan` by default on ordinary single packets; supply it (`argv`, relative
      `cwd`, `minPassed`/`maxSkipped`) only when a post-delivery machine gate
      requires it (ordinary plan trees stay independent).
@@ -176,7 +176,7 @@ diagnosis).
      - `isolation: "shared"`：`PREFLIGHT_CLEAN_REPOSITORY` 直接提交（省略 `overrides`）；仅在预检确认 `isolation: "shared"` 且脏仓（`PREFLIGHT_DIRTY_REPOSITORY`）或返回 `facts.gitFile` 时再读 [rules-reference.md](./rules-reference.md)。
      - `block`（`PREFLIGHT_NOT_A_REPOSITORY`、`PREFLIGHT_NOT_A_REPOSITORY_ROOT`、`PREFLIGHT_NO_COMMITS` 等）：停止并向用户报告原因码，严禁本地接管编码。
 2. **提交与核对回执**：
-   - 调用 `delegate_submit({ workspacePath, title, prompt, ... })`（**切勿传 `wait: true`**，避免撞 180 秒 MCP 超时丢 `taskId`）；不覆盖插件模型/思考强度，不随意传 `overrides.timeoutSeconds`。
+   - 调用 `delegate_submit({ workspacePath, title, prompt, ... })`（`title` 使用用户当前语言的动词+对象简述，中文 8～18 字，不加项目前缀；**切勿传 `wait: true`**，避免撞 180 秒 MCP 超时丢 `taskId`）；不覆盖插件模型/思考强度，不随意传 `overrides.timeoutSeconds`。
    - 普通单包默认省略 `verificationPlan` 与 `agentTeams`（仅在明确需要机器门禁、显式指定团队开关 时按 [rules-reference.md](./rules-reference.md) 配置）。
    - 独立包与承接上游的下游子包不传 `continueFromTaskId`；同一任务的返工修正必须传最新 `continueFromTaskId` 与原授权 `workspacePath`。
    - 从 `delegate_submit` 与首个可操作回执核对来源仓、`executionWorkspacePath`、`isolation`、DSH 工作区/会话归属与 `agentTeams`/`agentTeamsOrigin`/`team.applied`/`team.enabled`；归属不符立即暂停并回报。
@@ -203,7 +203,7 @@ diagnosis).
 
 <!-- @block: antigravity-subagent -->
 ## 执行步骤（遵循统一派工状态机）
-1. **核对入参**：确认主智能体提供的授权 `workspacePath`、短标题 `title`、派工方向与边界 `prompt`，以及可选的 `verificationPlan`（仅在主控明确提供时透传）和其他可选派工参数。
+1. **核对入参**：确认主智能体提供的授权 `workspacePath`、短标题 `title`（使用用户当前语言，中文 8～18 字、动词+对象，不加项目前缀）、派工方向与边界 `prompt`，以及可选的 `verificationPlan`（仅在主控明确提供时透传）和其他可选派工参数。
 2. **检查与预检（仅新任务链）**：
    - 未传 `continueFromTaskId` 时，先调用 `delegate_status` 确认开关已开启，再调用 `delegate_preflight({ workspacePath })`（或在 `delegate_submit` 中直接启用 `autoPreflight: true`；已先调 `delegate_preflight` 时提交省略 `autoPreflight`）。
    - 隔离与共享工作区模式均要求 `workspacePath` 是**已初始化且至少有 1 次 commit 的 Git 仓库根目录**。

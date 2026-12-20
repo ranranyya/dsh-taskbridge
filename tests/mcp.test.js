@@ -1475,11 +1475,9 @@ test('delegate_result retrieves the intended task through the real execution pla
       assert.equal(body.task.connectionId, 'local-mcp');
       assert.equal(body.task.execution.text, 'implemented the change');
       assert.equal(body.task.title, '修复授权界面');
-      // A newly created shared-mode Workspace receives the `TaskBridge · <repo>` prefix so
-      // delegated Workspaces are easy to recognize without overwriting with a single task title.
-      assert.equal(body.task.execution.conversation.workspaceTitle, 'TaskBridge · workspace');
-      assert.equal(plane.workspaces.renames.length, 1);
-      assert.equal(plane.workspaces.renames[0].title, 'TaskBridge · workspace');
+      // Shared-mode Workspaces keep their DSH native display name untouched (never renamed).
+      assert.equal(body.task.execution.conversation.workspaceTitle, 'workspace');
+      assert.equal(plane.workspaces.renames.length, 0);
 
       // The wire, not just the answer: the plane's own routes received the calls.
       assert.deepEqual(wire, [
