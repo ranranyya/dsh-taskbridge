@@ -775,3 +775,37 @@ test('DOM: three tabs, one native picker, atomic switch and independent host dia
     store.dispose();
   } finally { dom.restore(); }
 });
+
+test('DOM: explicit selection of a native provider with a legacy id preserves old preset declarations', async () => {
+  const dom = installDom();
+  try {
+    const { validateSettings } = await import('../src/config/validate.js');
+    const worker = { ...hostSettings().worker, isolation: 'shared' };
+    const settings = validateSettings(hostSettings({
+      worker,
+      providers: [{ ...hostSettings().providers[0], source: 'custom', baseUrl: 'https://example.org/v1' }],
+      presets: [{ id: 'older', worker }],
+    }));
+    const { store, puts } = await makeStore({ settings, providers: [
+      { id: 'relay', name: 'Relay', models: [{ id: 'new', efforts: ['low'] }] },
+    ] });
+    const page = await renderPage(store);
+    const picker = page.root.querySelector('#dshdg-worker-model');
+    assert.equal(picker.value, '');
+    assert.equal(puts.length, 0);
+    await page.act(async () => {
+      picker.value = JSON.stringify(['relay', 'new']);
+      picker.dispatchEvent(new globalThis.Event('change', { bubbles: true }));
+      await page.settle();
+    });
+    await page.settle();
+    await page.unmount();
+    store.dispose();
+    assert.equal(puts.length, 1);
+    const saved = validateSettings(puts[0]);
+    assert.equal(saved.worker.model, 'new');
+    assert.equal(saved.providers[0].source, 'native');
+    assert.equal(saved.providers[0].baseUrl, null);
+    assert.equal(saved.presets[0].worker.model, 'm');
+  } finally { dom.restore(); }
+});

@@ -258,25 +258,22 @@ function ModelPicker({ snapshot, store }) {
     const declaration = selected?.models.find(m => m.id === next.model);
     if (!declaration) return;
     store.editDraft(draft => {
-      {
-        let record = draft.providers.find(p => p.id === selected.id);
-        if (record?.source === 'custom') {
-          draft.providers = draft.providers.filter(p => p !== record);
-          record = null;
-        }
-        if (!record) {
-          record = { id: selected.id, source: 'native', protocol: null, baseUrl: null, credentialRef: null, models: [] };
-          draft.providers.push(record);
-        }
-        record.name = selected.name || selected.id;
-        const prior = record.models.find(m => m.id === declaration.id);
-        if (prior) {
-          // Historical presets may still require an old effort. Only live
-          // capabilities are offered here and verified at dispatch.
-          prior.efforts = [...new Set([...prior.efforts, ...declaration.efforts])];
-          prior.contextWindow = declaration.contextWindow;
-        } else record.models.push({ ...declaration, efforts: [...declaration.efforts] });
+      let record = draft.providers.find(p => p.id === selected.id);
+      if (!record) {
+        record = { id: selected.id, models: [] };
+        draft.providers.push(record);
       }
+      // Explicit selection retires legacy connection details. Keep model
+      // declarations for existing presets, never as a source of live choices.
+      Object.assign(record, { source: 'native', protocol: null, baseUrl: null, credentialRef: null });
+      record.name = selected.name || selected.id;
+      const prior = record.models.find(m => m.id === declaration.id);
+      if (prior) {
+        // Historical presets may still require an old effort. Only live
+        // capabilities are offered here and verified at dispatch.
+        prior.efforts = [...new Set([...prior.efforts, ...declaration.efforts])];
+        prior.contextWindow = declaration.contextWindow;
+      } else record.models.push({ ...declaration, efforts: [...declaration.efforts] });
       Object.assign(draft.worker, { providerId: next.providerId, model: next.model, reasoningEffort: next.reasoningEffort });
     }, { immediate: true });
   };
