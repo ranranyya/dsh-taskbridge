@@ -8,8 +8,35 @@ import { createRealEngineHarness } from './helpers/placement-engine.js';
 import { writeRepoFile } from './helpers/placement-git.js';
 import { ensureStore, readStoreRef, runGitRaw } from '../src/workspace/placement/store.js';
 import { collectExpiredCandidates, inspectIsolatedStorage, managedStoreMetadata,
-  deleteIsolatedRepoStore } from '../src/workspace/placement/carry-and-env.js';
-import { cleanupOverview, runCleanup } from '../src/jobs/record-cleanup.js';
+  deleteIsolatedRepoStore, deleteIsolatedSlot } from '../src/workspace/placement/carry-and-env.js';
+import { assertIsolatedStorageDeletable, cleanupOverview, runCleanup } from '../src/jobs/record-cleanup.js';
+
+import { createGitRunner } from '../src/workspace/audit.js';
+
+test('Store delete requires evidence for the actual sealed ref even without history', async t => {
+  const { a, dir, store } = await delivered(t);
+  assert.equal(await readStoreRef(store.storePath, 'refs/taskbridge/cand/' + a.taskId), a.placement.candidateCommit);
+  await assert.rejects(assertIsolatedStorageDeletable({}, { repoDir: dir }), { code: 'ISOLATION_STORE_IN_USE' });
+});
+
+test('audit and placement use the same checkout despite inherited Git targeting', async t => {
+  const { h, a } = await delivered(t);
+  const env = { ...process.env };
+  t.after(() => {
+    for (const key of ['GIT_DIR', 'GIT_WORK_TREE']) {
+      if (env[key] === undefined) delete process.env[key];
+      else process.env[key] = env[key];
+    }
+  });
+  process.env.GIT_DIR = join(h.repoPath, '.git');
+  process.env.GIT_WORK_TREE = h.repoPath;
+  const args = ['rev-parse', '--show-toplevel'];
+  const cwd = a.placement.slotPath;
+  const actual = await createGitRunner()(cwd, args);
+  const expected = await runGitRaw(args, { cwd });
+  assert.equal(actual.code, 0);
+  assert.equal(actual.stdout, expected.stdout);
+});
 
 const free = async () => ({ matchedPids: [], terminatedPids: [] });
 const blocked = async () => ({ matchedPids: [123], terminatedPids: [] });
@@ -29,6 +56,9 @@ test('NEW-01: live owner and residual processes block recovery, clean orphan is 
   const { pool, store, dir } = await delivered(t);
   await pool.leaseSlot(store, 'old');
   await pool.markStopUnconfirmed(dir, 'slot-1', 'old');
+  await assert.rejects(pool.leaseSlot(store, 'next', { maxSlots: 1 }));
+  await assert.rejects(pool.leaseSlot(store, 'next', { preferredSlotId: 'slot-1' }));
+  await assert.rejects(deleteIsolatedSlot(pool, dir, 'slot-1'), { code: 'ISOLATION_SLOT_IN_USE' });
   assert.deepEqual((await pool.reconcileRepoSlots(dir, { processReaper: free })).retained, ['slot-1']);
   const child = spawn(process.execPath, ['-e', ''], { windowsHide: true });
   await once(child, 'exit');
@@ -115,6 +145,12 @@ test('NEW-05: moved source is visible and removable, invalid ownership stays pro
 
 test('NEW-07: recheck on-disk promotion inside record deletion even after eligible preview', async t => {
   const { h, dir, a } = await delivered(t);
+  await h.engine.recordHostReview({
+    connectionId: 'local-mcp',
+    taskId: a.taskId,
+    decision: 'changes-requested',
+    note: 'reviewed before cleanup',
+  });
   const deps = { ...h.deps, engine: h.engine, history: h.history };
   const { chains: [chain] } = await cleanupOverview(deps);
   assert.equal(chain.eligible, true);

@@ -1340,7 +1340,7 @@ test('delegate_result keeps its own schema and behaviour beside the new tool', a
   const listed = await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const names = listed.result.tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [
-    'delegate_cancel', 'delegate_decision', 'delegate_plan',
+    'delegate_cancel', 'delegate_decision',
     'delegate_preflight', 'delegate_question_answer', 'delegate_result', 'delegate_review',
     'delegate_status', 'delegate_submit', 'delegate_wait',
   ]);
@@ -1349,7 +1349,7 @@ test('delegate_result keeps its own schema and behaviour beside the new tool', a
   // paged readers of the review note, completion summary and sealed patch, so a plain
   // `{ taskId }` call is unchanged.
   assert.deepEqual(Object.keys(result.inputSchema.properties), [
-    'taskId', 'reviewNoteOffset', 'reviewNoteLimit', 'completionSummaryOffset', 'completionSummaryLimit', 'patchPage', 'patchDigest', 'patchPaths', 'includeDiff', 'compact',
+    'taskId', 'reviewNoteOffset', 'reviewNoteLimit', 'completionSummaryOffset', 'completionSummaryLimit', 'patchPage', 'patchDigest', 'patchPaths', 'includeDiff', 'compact', 'view',
   ]);
   assert.deepEqual(result.inputSchema.required, ['taskId']);
   assert.equal(result.inputSchema.additionalProperties, false);
@@ -1456,5 +1456,183 @@ test('interactive pauses omit bulky monitoring fields from wait.task while progr
   assert.match(initText, /question/u);
   assert.match(initText, /NO default total execution timeout/u);
   assert.match(initText, /completionSummary/u);
+});
+
+test('R06: compactTask preserves stop/recovery fields on terminal receipts, recoveryGuidanceOf handles all 7 states, and observe->wait->result->history agree (incl. L1 busy/native-active replay)', async () => {
+  // 1. Minimal repro from R06: compactTask(task, { terminal: true }) MUST preserve nativeStopped, stopUnconfirmed, recovery, cleanupError.
+  const compacted = compactTask({
+    taskId: 'example',
+    state: 'failed',
+    nativeStopped: false,
+    stopUnconfirmed: true,
+    cleanupSettled: false,
+    cleanupError: { code: 'JOB_NATIVE_NOT_STOPPED', message: 'executor still active' },
+    recovery: { recoveryAction: 'wait-or-stop-original-task', resumable: false, reason: 'native-stop-unconfirmed' },
+  }, { terminal: true });
+  assert.equal(compacted.nativeStopped, false, 'R06: terminal compactTask must preserve nativeStopped: false');
+  assert.equal(compacted.stopUnconfirmed, true, 'R06: terminal compactTask must preserve stopUnconfirmed: true');
+  assert.equal(compacted.cleanupSettled, false);
+  assert.equal(compacted.cleanupError?.code, 'JOB_NATIVE_NOT_STOPPED');
+  assert.equal(compacted.recovery?.recoveryAction, 'wait-or-stop-original-task');
+
+  // Unknown nativeStopped stays absent (never inferred as true).
+  const unknownStop = compactTask({ taskId: 'legacy-1', state: 'failed' }, { terminal: true });
+  assert.equal('nativeStopped' in unknownStop, false, 'R06: missing nativeStopped must stay absent');
+
+  // 2. Real engine -> observe -> MCP wait -> delegate_result -> restarted history consistency!
+  const { createRealEngineHarness } = await import('./helpers/placement-engine.js');
+  const { HistoryStore } = await import('../src/jobs/history.js');
+  const { JobEngine } = await import('../src/jobs/engine.js');
+  const { createExecutionHandler, EXECUTION_PREFIX } = await import('../src/http/execution-plane.js');
+  const { createExecutionClient } = await import('../bin/dsh-delegate-mcp.js');
+
+  let workerRuns = 0;
+  const h = await createRealEngineHarness({
+    onFollowup: async () => {
+      workerRuns += 1;
+      return `r06-delivery-${workerRuns}`;
+    },
+  });
+  try {
+    // 2a. Verify all 7 states in recoveryGuidanceOf directly.
+    const g = (rec) => h.engine.recoveryGuidanceOf(rec);
+    assert.equal(g({ state: 'failed', nativeStopped: false, stopUnconfirmed: true }).recoveryAction, 'wait-or-stop-original-task');
+    assert.equal(g({ state: 'awaiting-host-review', finishing: true }).recoveryAction, 'wait-or-stop-original-task');
+    assert.equal(g({ state: 'running' }).recoveryAction, 'wait-current-task');
+    assert.equal(g({ state: 'awaiting-host-review', nativeStopped: true, cleanupSettled: true }).recoveryAction, 'review-delivery');
+    assert.equal(g({
+      state: 'awaiting-host-review',
+      nativeStopped: true,
+      cleanupSettled: true,
+      hostAcceptance: { accepted: false, state: 'changes-requested' },
+      execution: { sessionId: 's1' },
+    }).recoveryAction, 'continue-with-changes');
+    assert.equal(g({
+      state: 'awaiting-host-review',
+      nativeStopped: true,
+      cleanupSettled: true,
+      hostAcceptance: { accepted: true, state: 'accepted' },
+      reviewPersistence: { state: 'saved', durable: true, accepted: true },
+      placement: { mode: 'isolated', promotion: { state: 'applied', intent: 'accepted', applied: true } },
+    }).recoveryAction, 'completed', 'R06: accepted+durable isolated task must NOT suggest review-delivery');
+    assert.equal(g({
+      state: 'awaiting-host-review',
+      nativeStopped: true,
+      cleanupSettled: true,
+      hostAcceptance: null,
+      reviewPersistence: { state: 'none', durable: false, accepted: false },
+      placement: { mode: 'isolated', promotion: { state: 'applied', intent: 'accepted', applied: true } },
+    }).recoveryAction, 'recover-promotion-transaction', 'R06: applied tx without confirmed review must request transaction recovery');
+    const failedGuide = g({ state: 'failed', nativeStopped: true, cleanupSettled: true, execution: { sessionId: 's2' } });
+    assert.notEqual(failedGuide.recoveryAction, 'review-delivery');
+    assert.notEqual(failedGuide.recoveryAction, 'changes-requested');
+
+    // 2b. Live task -> observe -> wait -> result -> accept -> observe/result/restarted-history all agree (`completed`, never `review-delivery`)!
+    const started = await h.engine.start({ workspacePath: h.repoPath, prompt: 'r06 e2e task' });
+    await h.waitForSettled(started.taskId);
+
+    const handler = createExecutionHandler({ engine: h.engine, runGit: h.engine.deps.runGit, settings: h.settings });
+    const dispatchHttp = async (url, init = {}) => {
+      const u = new URL(String(url));
+      const bodyBuf = init.body ? Buffer.from(typeof init.body === 'string' ? init.body : JSON.stringify(init.body)) : Buffer.alloc(0);
+      const req = {
+        method: init.method ?? 'GET',
+        url: u.pathname + u.search,
+        headers: { host: u.host, 'content-type': 'application/json', ...(init.headers ?? {}) },
+        socket: { remoteAddress: '127.0.0.1' },
+        async *[Symbol.asyncIterator]() { if (bodyBuf.length) yield bodyBuf; },
+      };
+      let status = 200;
+      let payload = '';
+      const res = {
+        writeHead(s) { status = s; },
+        end(buf) { payload = String(buf ?? ''); },
+        on() {},
+        off() {},
+        removeListener() {},
+      };
+      await handler(req, res, { connection: { connectionId: 'local-mcp' } });
+      return new Response(payload, { status, headers: { 'content-type': 'application/json' } });
+    };
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = dispatchHttp;
+    try {
+      const mcp = createMcpServer({
+        callExecution: createExecutionClient({ baseUrl: 'http://127.0.0.1:41567', timeoutMs: 5_000 }),
+      });
+      await mcp.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+
+      // Before accept: wait + result both report review-delivery & nativeStopped: true
+      const waitPre = await mcp.handle({
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: { name: 'delegate_wait', arguments: { taskId: started.taskId, waitSeconds: 10 } },
+      });
+      const waitPreBody = JSON.parse(waitPre.result.content[0].text);
+      assert.equal(waitPreBody.task.nativeStopped, true);
+      assert.equal(waitPreBody.task.recovery?.recoveryAction, 'review-delivery');
+
+      // Accept task -> live view, wait, result, and restarted history ALL report `completed` (NEVER `review-delivery`)!
+      await h.engine.recordHostReview({
+        taskId: started.taskId,
+        connectionId: 'local-mcp',
+        decision: 'accepted',
+        note: 'R06 verified accept',
+      });
+      assert.equal(h.engine.get(started.taskId).recovery.recoveryAction, 'completed');
+
+      const waitPost = await mcp.handle({
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: 'delegate_wait', arguments: { taskId: started.taskId, waitSeconds: 10 } },
+      });
+      const waitPostBody = JSON.parse(waitPost.result.content[0].text);
+      assert.equal(waitPostBody.task.recovery?.recoveryAction, 'completed');
+
+      const resPost = await mcp.handle({
+        jsonrpc: '2.0', id: 4, method: 'tools/call',
+        params: { name: 'delegate_result', arguments: { taskId: started.taskId } },
+      });
+      const resPostBody = JSON.parse(resPost.result.content[0].text);
+      assert.equal(resPostBody.task.recovery?.recoveryAction, 'completed');
+
+      // Restarted engine reading from disk history + historyObservation:
+      const restarted = new JobEngine({ ...h.engine.deps, history: new HistoryStore(h.dataDir), delegationEnabled: true });
+      try {
+        const storedRow = await restarted.storedTaskRow(started.taskId, 'local-mcp');
+        const histView = restarted.historyViewOf(storedRow);
+        assert.equal(histView.recovery.recoveryAction, 'completed', 'R06: restarted history must report completed, not review-delivery');
+
+        // 2c. L1 replay: 1 busy + 4 native-active refusals produce 0 duplicate starts!
+        const runsBefore = workerRuns;
+        const origInspect = restarted.assertNoConflictingWorkspaceSession.bind(restarted);
+        let attempt = 0;
+        restarted.assertNoConflictingWorkspaceSession = async () => {
+          attempt += 1;
+          if (attempt === 1) {
+            const e = new Error('workspace busy');
+            e.code = 'JOB_BUSY';
+            throw e;
+          }
+          const e = new Error('native session active');
+          e.code = 'JOB_NATIVE_SESSION_ACTIVE';
+          throw e;
+        };
+        for (let i = 0; i < 5; i += 1) {
+          await assert.rejects(
+            () => restarted.start({ workspacePath: h.repoPath, prompt: `l1-replay-${i}` }),
+            (err) => err.code === 'JOB_BUSY' || err.code === 'JOB_NATIVE_SESSION_ACTIVE',
+          );
+        }
+        restarted.assertNoConflictingWorkspaceSession = origInspect;
+        assert.equal(workerRuns, runsBefore, 'R06 L1 replay: 1 busy + 4 native-active signals must start 0 duplicate workers');
+      } finally {
+        await restarted.dispose();
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  } finally {
+    await h.close();
+  }
 });
 

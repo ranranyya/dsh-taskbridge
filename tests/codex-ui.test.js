@@ -231,7 +231,8 @@ test('the page states the reload requirement, the limits, and that it never enab
   assert.match(PAGE_SOURCE, /首次安装只会由你点击触发/u);
   assert.match(PAGE_SOURCE, /不会自动创建技能文件或 MCP 条目/u);
   assert.match(PAGE_SOURCE, /安全移除旧文件/u);
-  assert.match(PAGE_SOURCE, /全套 10 个 delegate_\* 工具/u);
+  assert.match(PAGE_SOURCE, /全套 9 个 delegate_\* 工具/u);
+  assert.doesNotMatch(PAGE_SOURCE, /delegate_plan/u);
   assert.match(PAGE_SOURCE, /不触碰非托管条目/u);
   assert.doesNotMatch(PAGE_SOURCE, /只有你点击才会写文件/u, 'the unconditional claim must be gone');
   assert.doesNotMatch(PAGE_SOURCE, /打开本页或安装插件都不会改动 Codex/u, 'the contradicting claim must be gone');

@@ -1,4 +1,4 @@
-import { renameWithRetry } from './rename.js';
+import { writeFileAtomic } from '../config/store.js';
 // Bounded durable job history.
 //
 // What may be stored is decided by explicit projection, not by whatever the
@@ -29,9 +29,8 @@ import { renameWithRetry } from './rename.js';
 // `error.code = JOB_INTERRUPTED_RESTART`. They are never resubmitted, and the
 // authorization that once covered them is not restored.
 
-import { randomBytes } from 'node:crypto';
 import * as nodeFs from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import { diagnostic, redactDeep, redactText } from '../config/redact.js';
 import { normalizeVerificationPlan } from '../runtime/verification.js';
@@ -110,9 +109,6 @@ export const HISTORY_CODES = Object.freeze({
  * per request, so the composition cannot grow with a caller's list.
  */
 export const HISTORY_DELETE_MAX_TASKS = 500;
-
-/** Windows rename races are transient: retry them briefly before refusing. */
-
 
 /** Raised for every history refusal. `details` is bounded and secret-free. */
 export class HistoryError extends Error {
@@ -655,13 +651,9 @@ export class HistoryStore {
    */
   async writeDocument(jobs, now) {
     const content = `${JSON.stringify({ schemaVersion: SCHEMA_VERSION, updatedAt: now, jobs })}\n`;
-    const temp = `${this.path}.${randomBytes(6).toString('hex')}.tmp`;
     try {
-      await this.fs.mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-      await this.fs.writeFile(temp, content, { mode: 0o600, flag: 'wx' });
-      await renameWithRetry(this.fs, temp, this.path);
+      await writeFileAtomic(this.path, content, { fs: this.fs });
     } catch (error) {
-      await this.fs.rm(temp, { force: true }).catch(() => undefined);
       throw new HistoryError(HISTORY_CODES.writeFailed, 'the job history document could not be written', {
         cause: typeof error?.code === 'string' ? error.code : 'unknown',
       });
@@ -788,6 +780,13 @@ function projectView(view, maxEntryBytes, options = {}) {
     ...(goalDescription === null ? {} : { goalDescription }),
     phase: label(view.phase),
     ...(typeof view.nativeStopped === 'boolean' ? { nativeStopped: view.nativeStopped } : {}),
+    ...(typeof view.cleanupSettled === 'boolean' ? { cleanupSettled: view.cleanupSettled } : {}),
+    ...(view.stopUnconfirmed === true ? { stopUnconfirmed: true } : {}),
+    ...(time(view.stopConfirmedAt) !== null ? { stopConfirmedAt: time(view.stopConfirmedAt) } : {}),
+    ...(errorView(view.cleanupError, ctx) !== null ? { cleanupError: errorView(view.cleanupError, ctx) } : {}),
+    ...(knownValue(view.reviewPolicy, ['restricted', 'auto', 'full']) !== null ? { reviewPolicy: view.reviewPolicy } : {}),
+    ...(Number.isSafeInteger(view.trustedAuthRevision) && view.trustedAuthRevision >= 0
+      ? { trustedAuthRevision: view.trustedAuthRevision } : {}),
     createdAt: time(view.createdAt),
     startedAt: time(view.startedAt),
     endedAt: time(view.endedAt),
@@ -972,6 +971,10 @@ function effectiveView(value) {
         : null,
       maxParallelism: count(worker.maxParallelism),
       isolation: knownValue(worker.isolation, ['worktree', 'isolated', 'shared']),
+      ...(knownValue(worker.reviewPolicy, ['restricted', 'auto', 'full']) !== null
+        ? { reviewPolicy: worker.reviewPolicy } : {}),
+      ...(Number.isSafeInteger(worker.trustedAuthRevision) && worker.trustedAuthRevision >= 0
+        ? { trustedAuthRevision: worker.trustedAuthRevision } : {}),
     },
     ...(review === null ? {} : {
       review: {
@@ -1287,8 +1290,11 @@ function verificationView(value) {
     status,
     editsObserved: count(value.editsObserved) ?? 0,
     testRuns: count(value.testRuns) ?? 0,
-    lastTestExitCode: Number.isSafeInteger(value.lastTestExitCode) ? value.lastTestExitCode : null,
+    lastTestExitCode: Number.isSafeInteger(value.lastTestExitCode)
+      ? value.lastTestExitCode
+      : (Number.isSafeInteger(value.lastExitCode) ? value.lastExitCode : null),
     gateRetries: count(value.gateRetries) ?? 0,
+    ...(value.optionalOnlyFailure === true ? { optionalOnlyFailure: true } : {}),
     ...(hexDigest(value.snapshot) ? { snapshot: hexDigest(value.snapshot) } : {}),
     ...(hexDigest(value.reverifyPlan) ? { reverifyPlan: hexDigest(value.reverifyPlan) } : {}),
     ...(hexDigest(value.registeredPlanDigest) ? { registeredPlanDigest: hexDigest(value.registeredPlanDigest) } : {}),
@@ -1311,6 +1317,9 @@ function hostVerificationView(value) {
 
 function verificationChecksView(checks) {
   return checks.slice(0, 5).map((check) => ({
+    ...(typeof check?.checkId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u.test(check.checkId)
+      ? { checkId: check.checkId } : {}),
+    ...(check?.optional === true ? { optional: true } : {}),
     command: diagnostic(check?.command ?? '', 300), cwd: path(check?.cwd),
     ...(['host', 'native'].includes(check?.source) ? { source: check.source } : {}),
     status: knownValue(check?.status, ['passed', 'failed', 'blocked', 'timed-out']),
@@ -1388,9 +1397,11 @@ function executionView(value, ctx) {
         ptcBlockedCount: count(value.nativeReview.ptcBlockedCount) ?? 0,
         drifted: value.nativeReview.drifted === true,
         ...(value.nativeReview.driftReason ? { driftReason: label(value.nativeReview.driftReason) } : {}),
+        ...(count(value.nativeReview.durationMs) !== null ? { durationMs: count(value.nativeReview.durationMs) } : {}),
         reusable: value.nativeReview.reusable !== false,
       },
     } : {}),
+    ...(typeof value.policyErrorCode === 'string' ? { policyErrorCode: label(value.policyErrorCode) } : {}),
     cancelCause: label(value.cancelCause),
     error: typeof value.error === 'string'
       ? text(value.error, ctx, 'execution.error', MAX_MESSAGE_CHARS)
@@ -1853,11 +1864,66 @@ function errorView(value, ctx) {
  * @throws {HistoryError} `HISTORY_VIEW_INVALID` when the note or the summary exceeds the
  *   bound and `rejectOversize` is set.
  */
+function verificationExceptionItemView(item, ctx, fieldPrefix) {
+  if (!isPlainObject(item)) return null;
+  const checkId = label(item.checkId);
+  const decidedBy = label(item.decidedBy);
+  const decidedAt = time(item.decidedAt);
+  const reason = text(item.reason, ctx, `${fieldPrefix}.reason`, 2_000);
+  if (checkId === null || decidedBy === null || decidedAt === null || reason === null || reason === '') return null;
+  const decisionId = label(item.decisionId);
+  const candidateDigest = label(item.candidateDigest);
+  const residualRisk = text(item.residualRisk, ctx, `${fieldPrefix}.residualRisk`, 1_000);
+  return {
+    checkId,
+    ...(Number.isSafeInteger(item.lastExitCode) ? { lastExitCode: item.lastExitCode } : {}),
+    ...(decisionId !== null ? { decisionId } : {}),
+    ...(candidateDigest !== null ? { candidateDigest } : {}),
+    decidedBy,
+    decidedAt,
+    reason,
+    ...(residualRisk !== null && residualRisk !== '' ? { residualRisk } : {}),
+  };
+}
+
+function verificationExceptionView(value, ctx) {
+  if (!isPlainObject(value)) return null;
+  if (value.optionalCheck !== true || value.rawStatus !== 'failed') return null;
+  const rawItems = Array.isArray(value.exceptions) && value.exceptions.length > 0
+    ? value.exceptions.slice(0, 5)
+    : [value];
+  const exceptions = [];
+  for (let i = 0; i < rawItems.length; i += 1) {
+    const projected = verificationExceptionItemView(rawItems[i], ctx, `hostAcceptance.verificationException.exceptions[${i}]`);
+    if (projected === null) return null;
+    exceptions.push(projected);
+  }
+  if (exceptions.length === 0) return null;
+  const first = exceptions[0];
+  const checkIds = exceptions.map((item) => item.checkId);
+  return {
+    rawStatus: 'failed',
+    ...(Number.isSafeInteger(first.lastExitCode) ? { lastExitCode: first.lastExitCode }
+      : (Number.isSafeInteger(value.lastExitCode) ? { lastExitCode: value.lastExitCode } : {})),
+    optionalCheck: true,
+    checkId: first.checkId,
+    ...(checkIds.length > 1 ? { checkIds } : {}),
+    ...(first.decisionId ? { decisionId: first.decisionId } : {}),
+    ...(first.candidateDigest ? { candidateDigest: first.candidateDigest } : {}),
+    decidedBy: first.decidedBy,
+    decidedAt: first.decidedAt,
+    reason: first.reason,
+    ...(first.residualRisk ? { residualRisk: first.residualRisk } : {}),
+    ...(Array.isArray(value.exceptions) && value.exceptions.length > 0 ? { exceptions } : {}),
+  };
+}
+
 function acceptanceView(value, ctx, options = {}) {
   if (!isPlainObject(value)) return null;
   const reject = options.rejectOversize === true;
   const note = reject ? requireNote(value.note) : noteText(value.note, ctx);
   const summary = descriptionText(value.completionSummary, ctx, SUMMARY_PATH, { rejectOversize: reject });
+  const verificationException = verificationExceptionView(value.verificationException, ctx);
   return {
     accepted: value.accepted === true,
     state: label(value.state),
@@ -1867,6 +1933,7 @@ function acceptanceView(value, ctx, options = {}) {
     noteChars: typeof value.note === 'string' ? Array.from(value.note).length : null,
     ...(summary === null ? {} : { completionSummary: summary }),
     ...(value.boundaryViolationAcknowledged === true ? { boundaryViolationAcknowledged: true } : {}),
+    ...(verificationException !== null ? { verificationException } : {}),
   };
 }
 

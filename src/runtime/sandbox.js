@@ -32,12 +32,20 @@ import { sameSessionPath } from './session-placement.js';
 import { FULL_WORKER_SANDBOX_MODE, WORKER_SANDBOX_MODES, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 
 export const AUTO_PRESET = 'auto';
+export const FULL_ACCESS_PRESET = 'danger-full-access';
 export const DELEGATE_SANDBOX_MODE = WORKSPACE_WRITE_SANDBOX_MODE;
 export const DELEGATE_APPROVAL_POLICY = 'never';
+
+export const REVIEW_POLICIES = Object.freeze({
+  restricted: 'restricted',
+  auto: 'auto',
+  full: 'full',
+});
 
 export const SANDBOX_CODES = Object.freeze({
   unavailable: 'RUN_SANDBOX_POLICY_UNAVAILABLE',
   autoReviewUnavailable: 'RUN_AUTO_REVIEW_UNAVAILABLE',
+  fullAccessUnverifiable: 'RUN_FULL_ACCESS_UNVERIFIABLE',
   autoReviewDrift: 'AUTO_REVIEW_DRIFT',
   autoReviewFailed: 'AUTO_REVIEW_FAILED',
   ptcUnsupported: 'RUN_PTC_UNSUPPORTED',
@@ -49,13 +57,14 @@ const REASONS = Object.freeze({
   noApprovalService: 'approval service unavailable',
   noPermissionPresets: 'permission presets service unavailable',
   autoPresetUnavailable: 'DSH Auto Review preset is not available in permission presets catalog',
+  fullPresetUnavailable: 'DSH full-access preset ("danger-full-access") is not available in permission presets catalog',
   writeRejected: 'policy event rejected',
   sandboxUnreadable: 'sandbox policy could not be read back',
   approvalUnreadable: 'approval policy could not be read back',
   presetUnreadable: 'permission preset could not be read back',
   sandboxMismatch: 'sandbox policy read back disagrees',
   approvalMismatch: 'approval policy read back disagrees',
-  presetMismatch: 'permission preset did not resolve as auto',
+  presetMismatch: 'permission preset did not resolve as expected',
 });
 
 export class SandboxPolicyError extends Error {
@@ -98,14 +107,173 @@ function sessionOf(agentOrSession) {
   return typeof candidate.append === 'function' ? candidate : null;
 }
 
-function catalogHasAuto(permissionPresets) {
+function catalogHasPreset(permissionPresets, presetId) {
   if (!permissionPresets || typeof permissionPresets.catalog !== 'function') return false;
   try {
     const cat = permissionPresets.catalog();
-    return Array.isArray(cat?.options) && cat.options.some((opt) => opt?.value === AUTO_PRESET);
+    return Array.isArray(cat?.options) && cat.options.some((opt) => opt?.value === presetId);
   } catch {
     return false;
   }
+}
+
+function catalogHasAuto(permissionPresets) {
+  return catalogHasPreset(permissionPresets, AUTO_PRESET);
+}
+
+/**
+ * Read the effective reviewPolicy from a frozen worker config, falling back
+ * deterministically from `sandboxMode` only for legacy records lacking `reviewPolicy`.
+ * @param {object | null | undefined} worker - worker config or prompt input.
+ * @returns {'restricted' | 'auto' | 'full'}
+ */
+export function effectiveReviewPolicyOf(worker) {
+  if (worker?.reviewPolicy === REVIEW_POLICIES.restricted
+    || worker?.reviewPolicy === REVIEW_POLICIES.auto
+    || worker?.reviewPolicy === REVIEW_POLICIES.full) {
+    return worker.reviewPolicy;
+  }
+  return worker?.sandboxMode === FULL_WORKER_SANDBOX_MODE
+    ? REVIEW_POLICIES.auto
+    : REVIEW_POLICIES.restricted;
+}
+
+/**
+ * Safety gate for full-access policy: open by default so isolated workspace tasks run
+ * with DSH native `danger-full-access` + `never` and shared mode can unlock per-project
+ * trusted full-access via local `runtime-policy.json`. Can be explicitly closed via
+ * `DSH_TASKBRIDGE_ALLOW_TRUSTED_FULL_ACCESS=0` (or `deps.trustedFullAccessEnabled = false`).
+ */
+export function isTrustedFullAccessGateOpen(deps = null) {
+  if (typeof deps?.trustedFullAccessEnabled === 'boolean') {
+    return deps.trustedFullAccessEnabled;
+  }
+  return process.env.DSH_TASKBRIDGE_ALLOW_TRUSTED_FULL_ACCESS !== '0';
+}
+
+/**
+ * Single authoritative task review-policy resolver (§5.1).
+ * - `workspace-write`: refused in isolated mode; `restricted` in shared mode.
+ * - `isolated` + `danger-full-access`: defaults directly to `full` when gate is open
+ *   (no per-project `runtime-policy.json` grant required); falls back to `auto` if gate closed.
+ * - `shared` + `danger-full-access`: defaults to `auto` (DSH native Auto Review);
+ *   unlocks `full` only when gate is open AND this project holds an active local trusted grant
+ *   (bound to `authRevision`; continuations never escalate and fail closed on revoke/corruption).
+ * Never writable by MCP/model callers.
+ * @param {object} input
+ * @returns {{ ok: true, reviewPolicy: 'restricted'|'auto'|'full', authRevision: number|null } | { ok: false, code: string, message: string, details: object }}
+ */
+export function resolveTaskReviewPolicy(input = {}) {
+  const isolation = input.isolation === 'isolated' ? 'isolated' : 'shared';
+  const sandboxMode = input.sandboxMode ?? WORKSPACE_WRITE_SANDBOX_MODE;
+  const projectGrant = input.projectGrant ?? null;
+  const continuationReviewPolicy = input.continuationReviewPolicy ?? null;
+  const continuationAuthRevision = input.continuationAuthRevision ?? null;
+  const gateOpen = input.trustedFullAccessAllowed === true;
+
+  if (isolation === 'isolated' && sandboxMode !== FULL_WORKER_SANDBOX_MODE) {
+    return {
+      ok: false,
+      code: 'JOB_ISOLATION_REQUIRES_FULL_ACCESS',
+      message: 'isolated workspace mode requires danger-full-access; update sandbox settings or use shared mode for this repository',
+      details: { isolation, sandboxMode },
+    };
+  }
+
+  if (sandboxMode === WORKSPACE_WRITE_SANDBOX_MODE) {
+    return { ok: true, reviewPolicy: REVIEW_POLICIES.restricted, authRevision: null };
+  }
+
+  const isContinuation = Boolean(input.isContinuation)
+    || continuationReviewPolicy !== null
+    || continuationAuthRevision !== null;
+
+  if (isContinuation && input.continuationPolicyConflict === true) {
+    return {
+      ok: false,
+      code: 'JOB_CONTINUATION_POLICY_CONFLICT',
+      message: 'parent task policy evidence conflicts across stored records; start a new task under the current policy',
+      details: {
+        recoveryAction: 'start-new-task-under-current-policy',
+      },
+    };
+  }
+
+  if (continuationReviewPolicy === REVIEW_POLICIES.restricted) {
+    return { ok: true, reviewPolicy: REVIEW_POLICIES.restricted, authRevision: null };
+  }
+  if (continuationReviewPolicy === REVIEW_POLICIES.auto) {
+    return { ok: true, reviewPolicy: REVIEW_POLICIES.auto, authRevision: null };
+  }
+
+  // Isolated mode under danger-full-access: defaults directly to `full` when gate is open,
+  // independent of per-project shared-mode runtime-policy grants.
+  if (isolation === 'isolated') {
+    if (continuationReviewPolicy === REVIEW_POLICIES.full) {
+      if (!gateOpen) {
+        return {
+          ok: false,
+          code: 'JOB_TRUSTED_FULL_ACCESS_REVOKED',
+          message: 'full-access gate is closed for this task; start a new task under the current policy',
+          details: { grantStatus: 'gate-closed', gateOpen, recoveryAction: 'start-new-task-under-current-policy' },
+        };
+      }
+      return { ok: true, reviewPolicy: REVIEW_POLICIES.full, authRevision: null };
+    }
+    if (isContinuation) {
+      // Legacy continuation lacking `reviewPolicy`: never escalate.
+      return { ok: true, reviewPolicy: REVIEW_POLICIES.auto, authRevision: null };
+    }
+    return { ok: true, reviewPolicy: gateOpen ? REVIEW_POLICIES.full : REVIEW_POLICIES.auto, authRevision: null };
+  }
+
+  // Shared mode under danger-full-access: defaults to DSH Auto Review (`auto`);
+  // unlocks `full` only with an active, uncorrupted per-project local grant bound to `authRevision`.
+  if (continuationReviewPolicy === REVIEW_POLICIES.full) {
+    if (projectGrant?.status === 'corrupted') {
+      return {
+        ok: false,
+        code: 'JOB_RUNTIME_POLICY_CORRUPTED',
+        message: 'local trusted-project authorization storage is corrupted; repair or re-confirm project settings before continuing full-access tasks',
+        details: { grantStatus: 'corrupted', recoveryAction: 'repair-runtime-policy' },
+      };
+    }
+    if (!gateOpen || projectGrant?.trusted !== true
+      || continuationAuthRevision === null
+      || projectGrant.authRevision !== continuationAuthRevision) {
+      return {
+        ok: false,
+        code: 'JOB_TRUSTED_FULL_ACCESS_REVOKED',
+        message: 'the trusted full-access authorization for this task is no longer valid; start a new task under the current policy',
+        details: {
+          grantStatus: projectGrant?.status ?? 'none',
+          gateOpen,
+          recoveryAction: 'start-new-task-under-current-policy',
+        },
+      };
+    }
+    return { ok: true, reviewPolicy: REVIEW_POLICIES.full, authRevision: projectGrant.authRevision ?? null };
+  }
+
+  if (isContinuation) {
+    // Legacy shared continuation lacking `reviewPolicy`: never escalate from current project trust.
+    return { ok: true, reviewPolicy: REVIEW_POLICIES.auto, authRevision: null };
+  }
+
+  if (projectGrant?.status === 'corrupted') {
+    return {
+      ok: false,
+      code: 'JOB_RUNTIME_POLICY_CORRUPTED',
+      message: 'local trusted-project authorization storage is corrupted; repair or re-confirm project settings before running full-access tasks',
+      details: { grantStatus: 'corrupted', recoveryAction: 'repair-runtime-policy' },
+    };
+  }
+
+  if (gateOpen && projectGrant?.trusted === true) {
+    return { ok: true, reviewPolicy: REVIEW_POLICIES.full, authRevision: projectGrant.authRevision ?? null };
+  }
+
+  return { ok: true, reviewPolicy: REVIEW_POLICIES.auto, authRevision: null };
 }
 
 /**
@@ -114,7 +282,7 @@ function catalogHasAuto(permissionPresets) {
  * Before a session is initialized, Auto can only be reported as "configurable",
  * never "active".
  */
-export function inspectNativeApprovalCapabilities(ctx) {
+export function inspectNativeApprovalCapabilities(ctx, options = {}) {
   const services = policyServicesOf(ctx);
   const sandboxPolicyAvailable = typeof services.sandboxPolicy?.resolve === 'function';
   const approvalAvailable = services.approval !== null
@@ -124,13 +292,19 @@ export function inspectNativeApprovalCapabilities(ctx) {
     && typeof services.permissionPresets.set === 'function'
     && typeof services.permissionPresets.current === 'function';
   const autoPresetAvailable = permissionPresetsAvailable && catalogHasAuto(services.permissionPresets);
+  const fullPresetAvailable = permissionPresetsAvailable && catalogHasPreset(services.permissionPresets, FULL_ACCESS_PRESET);
+  const trustedFullAccessGateOpen = isTrustedFullAccessGateOpen(options);
   const userQuestionsAvailable = typeof services.userQuestions?.ask === 'function';
-  const agentTeamsAvailable = services.agentTeams !== null;
+  const agentTeamsAvailable = services.agentTeams !== null
+    && typeof services.agentTeams.setEnabled === 'function';
   return {
     sandboxPolicyAvailable,
     approvalAvailable,
     permissionPresetsAvailable,
     autoPresetAvailable,
+    fullPresetAvailable,
+    trustedFullAccessGateOpen,
+    trustedFullAccessAvailable: sandboxPolicyAvailable && approvalAvailable && fullPresetAvailable && trustedFullAccessGateOpen,
     userQuestionsAvailable,
     agentTeamsAvailable,
     autoStatus: (sandboxPolicyAvailable && approvalAvailable && autoPresetAvailable)
@@ -175,6 +349,8 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   }
 
   const stance = DELEGATE_APPROVAL_POLICY;
+  const requestedReviewPolicy = options.reviewPolicy
+    ?? (mode === FULL_WORKER_SANDBOX_MODE ? REVIEW_POLICIES.auto : REVIEW_POLICIES.restricted);
   let preset = null;
 
   if (mode === FULL_WORKER_SANDBOX_MODE) {
@@ -183,37 +359,41 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
       || typeof permissionPresets.set !== 'function'
       || typeof permissionPresets.current !== 'function') {
       throw new SandboxPolicyError(
-        SANDBOX_CODES.autoReviewUnavailable,
-        'DSH permissionPresets service is unavailable; Auto Review cannot be verified, so the worker was not started',
+        requestedReviewPolicy === REVIEW_POLICIES.full ? SANDBOX_CODES.fullAccessUnverifiable : SANDBOX_CODES.autoReviewUnavailable,
+        'DSH permissionPresets service is unavailable; permission preset cannot be verified, so the worker was not started',
         { reason: REASONS.noPermissionPresets },
       );
     }
-    if (!catalogHasAuto(permissionPresets)) {
+
+    const targetPreset = requestedReviewPolicy === REVIEW_POLICIES.full ? FULL_ACCESS_PRESET : AUTO_PRESET;
+    if (!catalogHasPreset(permissionPresets, targetPreset)) {
       throw new SandboxPolicyError(
-        SANDBOX_CODES.autoReviewUnavailable,
-        'DSH Auto Review ("auto") is not available in the permission presets catalog; check the Auto Review component or DSH version',
-        { reason: REASONS.autoPresetUnavailable },
+        requestedReviewPolicy === REVIEW_POLICIES.full ? SANDBOX_CODES.fullAccessUnverifiable : SANDBOX_CODES.autoReviewUnavailable,
+        requestedReviewPolicy === REVIEW_POLICIES.full
+          ? 'DSH full-access preset ("danger-full-access") is not available in the permission presets catalog; refusing unverified full access'
+          : 'DSH Auto Review ("auto") is not available in the permission presets catalog; check the Auto Review component or DSH version',
+        { reason: requestedReviewPolicy === REVIEW_POLICIES.full ? REASONS.fullPresetUnavailable : REASONS.autoPresetUnavailable },
       );
     }
 
     try {
-      permissionPresets.set(session, AUTO_PRESET);
+      permissionPresets.set(session, targetPreset);
       writeApprovalPolicy(session, approval, stance);
     } catch (error) {
       if (error instanceof SandboxPolicyError) throw error;
       throw new SandboxPolicyError(
-        SANDBOX_CODES.autoReviewUnavailable,
-        'the delegated DSH session rejected Auto Review / never approval configuration, so the worker was not started',
+        requestedReviewPolicy === REVIEW_POLICIES.full ? SANDBOX_CODES.fullAccessUnverifiable : SANDBOX_CODES.autoReviewUnavailable,
+        `the delegated DSH session rejected "${targetPreset}" / never approval configuration, so the worker was not started`,
         { reason: REASONS.writeRejected, cause: typeof error?.code === 'string' ? error.code : null },
       );
     }
 
     preset = readCurrentPreset(permissionPresets, session);
-    if (preset !== AUTO_PRESET) {
+    if (preset !== targetPreset) {
       throw new SandboxPolicyError(
-        SANDBOX_CODES.autoReviewUnavailable,
-        `the delegated session did not resolve to preset "auto" (observed "${String(preset)}"); bare full access without Auto Review is refused`,
-        { reason: REASONS.presetMismatch, expected: AUTO_PRESET, observed: preset },
+        requestedReviewPolicy === REVIEW_POLICIES.full ? SANDBOX_CODES.fullAccessUnverifiable : SANDBOX_CODES.autoReviewUnavailable,
+        `the delegated session did not resolve to preset "${targetPreset}" (observed "${String(preset)}"); unverified full access is refused`,
+        { reason: REASONS.presetMismatch, expected: targetPreset, observed: preset },
       );
     }
   } else {
@@ -276,6 +456,7 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   return {
     mode: resolved.mode,
     preset,
+    reviewPolicy: requestedReviewPolicy,
     approvalPolicy: observed,
     workspaceRoot: resolved.workspaceRoot,
     autoReview: preset === AUTO_PRESET,
@@ -300,6 +481,8 @@ export function armDelegatedPolicyGuard(params) {
     services = {},
     configured = {},
     ctx = services?.ctx ?? agent?.ctx ?? null,
+    agents = services?.agents ?? null,
+    isAuthStillValid = null,
     onDrift = null,
     onReviewFailure = null,
   } = params ?? {};
@@ -307,7 +490,10 @@ export function armDelegatedPolicyGuard(params) {
   const permissionPresets = services?.permissionPresets ?? null;
   const sandboxPolicy = services?.sandboxPolicy ?? null;
   const approval = services?.approval ?? null;
-  const expectAuto = configured?.autoReview === true;
+  const reviewPolicy = configured?.reviewPolicy
+    ?? (configured?.autoReview === true ? REVIEW_POLICIES.auto : REVIEW_POLICIES.restricted);
+  const expectAuto = reviewPolicy === REVIEW_POLICIES.auto;
+  const expectFull = reviewPolicy === REVIEW_POLICIES.full;
   const expectedMode = configured?.mode ?? WORKSPACE_WRITE_SANDBOX_MODE;
 
   const trackedAgents = new Set();
@@ -316,20 +502,31 @@ export function armDelegatedPolicyGuard(params) {
   if (typeof session?.id === 'string') trackedSessionIds.add(session.id);
 
   let frozen = false;
+  let draining = false;
   let disposed = false;
   let autoCatalogLive = !expectAuto || catalogHasAuto(permissionPresets);
   let reusable = true;
   const stats = {
     mode: expectedMode,
-    preset: expectAuto ? AUTO_PRESET : null,
+    reviewPolicy,
+    preset: expectAuto ? AUTO_PRESET : (expectFull ? FULL_ACCESS_PRESET : null),
     approvalPolicy: DELEGATE_APPROVAL_POLICY,
     autoReview: expectAuto,
     autoReviewDenied: 0,
     autoReviewFailed: 0,
     ptcBlockedCount: 0,
+    lateToolBlockedCount: 0,
     drifted: false,
     driftReason: null,
     reusable: true,
+  };
+  let observedReviewDurationMs = 0;
+  let hasObservedReviewDuration = false;
+  const recordObservedReviewDuration = (ms) => {
+    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
+      observedReviewDurationMs += Math.round(ms);
+      hasObservedReviewDuration = true;
+    }
   };
 
   const triggerDrift = (reason) => {
@@ -361,6 +558,19 @@ export function armDelegatedPolicyGuard(params) {
       }
       if (currentPreset !== AUTO_PRESET) {
         return { ok: false, reason: `preset-drifted:${String(currentPreset)}` };
+      }
+    } else if (expectFull) {
+      if (typeof isAuthStillValid === 'function' && isAuthStillValid() !== true) {
+        return { ok: false, reason: 'trusted-full-access-revoked' };
+      }
+      let currentPreset = null;
+      try {
+        currentPreset = permissionPresets?.current?.(targetSession) ?? null;
+      } catch {
+        return { ok: false, reason: 'preset-unreadable' };
+      }
+      if (currentPreset !== FULL_ACCESS_PRESET) {
+        return { ok: false, reason: `full-preset-drifted:${String(currentPreset)}` };
       }
     }
     try {
@@ -413,26 +623,67 @@ export function armDelegatedPolicyGuard(params) {
   }
 
   // 2. Track child agents spawned from this delegated worker (Agent Teams / subagents)
-  //    so drift or hot-unload freezes the entire delegated tree.
+  //    so drift, hot-unload, or stop-drain freezes the entire delegated tree.
+  const isTrackedLineage = (candidate, payload = null) => {
+    if (!candidate || typeof candidate !== 'object') return false;
+    if (trackedAgents.has(candidate)) return true;
+    const cid = candidate?.session?.id ?? candidate?.id ?? null;
+    if (typeof cid === 'string' && trackedSessionIds.has(cid)) return true;
+    const parentAgent = payload?.parent ?? candidate?.parent ?? null;
+    if (parentAgent && trackedAgents.has(parentAgent)) return true;
+    const parentIds = [
+      payload?.parentSessionId,
+      candidate?.session?.header?.parentSession,
+      candidate?.session?.header?.parentSessionId,
+      candidate?.parentSessionId,
+      parentAgent?.session?.id,
+      parentAgent?.id,
+    ];
+    for (const pid of parentIds) {
+      if (typeof pid === 'string' && trackedSessionIds.has(pid)) return true;
+    }
+    if (typeof agents?.isOwnedBy === 'function' && typeof cid === 'string' && cid !== '') {
+      for (const owner of trackedAgents) {
+        try {
+          if (agents.isOwnedBy(cid, owner) === true) return true;
+        } catch {
+          // Best-effort runtime ownership check.
+        }
+      }
+    }
+    return false;
+  };
+  const trackAgentIfOwned = (candidate, payload = null) => {
+    if (!candidate || typeof candidate !== 'object') return false;
+    if (trackedAgents.has(candidate)) return true;
+    if (!isTrackedLineage(candidate, payload)) return false;
+    trackedAgents.add(candidate);
+    const cid = candidate?.session?.id ?? candidate?.id ?? null;
+    if (typeof cid === 'string' && cid !== '') trackedSessionIds.add(cid);
+    return true;
+  };
   register(ctx, 'agent/created', (payload) => {
     if (disposed) return;
     const child = payload?.agent ?? payload;
-    if (!child || trackedAgents.has(child)) return;
-    const parentAgent = payload?.parent ?? child?.parent ?? null;
-    const parentSessionId = payload?.parentSessionId ?? child?.session?.header?.parentSessionId ?? null;
-    if ((parentAgent && trackedAgents.has(parentAgent))
-      || (typeof parentSessionId === 'string' && trackedSessionIds.has(parentSessionId))) {
-      trackedAgents.add(child);
-      if (typeof child?.session?.id === 'string') trackedSessionIds.add(child.session.id);
-    }
+    trackAgentIfOwned(child, payload);
   });
 
   // 3. Prepend O(1) tools/pre-execute guard ahead of auto-review and tool execution.
   const preExecuteTarget = (ctx && typeof ctx.on === 'function') ? ctx : (agent?.ctx ?? null);
   const preExecuteRegistered = register(preExecuteTarget, 'tools/pre-execute', async (exec, next) => {
     const execAgent = exec?.agent ?? null;
-    if (!execAgent || !trackedAgents.has(execAgent)) {
+    if (!execAgent || (!trackedAgents.has(execAgent) && !trackAgentIfOwned(execAgent))) {
       return await next();
+    }
+    // P0-01: Once the run enters stop/drain, block every tool call from the root
+    // session and any descendant subagent so late messages cannot write to disk.
+    if (draining) {
+      stats.lateToolBlockedCount += 1;
+      return {
+        kind: 'deny',
+        reason: 'TaskBridge execution is stopping; late tool execution is blocked',
+        info: { name: 'TaskStoppingError', code: 'TASK_STOPPING' },
+      };
     }
     // Block outer PTC `run_code` (unreviewed direct Node side-effects).
     if (exec?.name === 'run_code') {
@@ -450,6 +701,20 @@ export function armDelegatedPolicyGuard(params) {
       return { kind: 'cancel' };
     }
     const decision = await next();
+    if (expectAuto && decision && typeof decision === 'object') {
+      const explicitDuration = decision.reviewDurationMs
+        ?? decision.info?.reviewDurationMs
+        ?? decision.meta?.reviewDurationMs;
+      recordObservedReviewDuration(explicitDuration);
+    }
+    if (draining) {
+      stats.lateToolBlockedCount += 1;
+      return {
+        kind: 'deny',
+        reason: 'TaskBridge execution is stopping; late tool execution is blocked',
+        info: { name: 'TaskStoppingError', code: 'TASK_STOPPING' },
+      };
+    }
     if (frozen || disposed) {
       return { kind: 'cancel' };
     }
@@ -468,8 +733,24 @@ export function armDelegatedPolicyGuard(params) {
         frozen = true;
         reusable = false;
         stats.reusable = false;
+        const nativeReason = typeof decision?.reason === 'string' && decision.reason.trim() !== ''
+          ? decision.reason.trim().slice(0, 240)
+          : (typeof decision?.info?.message === 'string' && decision.info.message.trim() !== ''
+            ? decision.info.message.trim().slice(0, 240)
+            : null);
+        const nativeCategory = typeof decision?.info?.category === 'string' && decision.info.category.trim() !== ''
+          ? decision.info.category.trim().slice(0, 80)
+          : (typeof decision?.info?.name === 'string' && decision.info.name.trim() !== ''
+            ? decision.info.name.trim().slice(0, 80)
+            : 'auto-review-failed');
         try {
-          onReviewFailure?.({ code: SANDBOX_CODES.autoReviewFailed, toolName: exec?.name ?? null });
+          onReviewFailure?.({
+            code: SANDBOX_CODES.autoReviewFailed,
+            toolName: exec?.name ?? null,
+            category: nativeCategory,
+            reason: nativeReason,
+            toolExecuted: false,
+          });
         } catch {
           // Containment.
         }
@@ -490,10 +771,16 @@ export function armDelegatedPolicyGuard(params) {
 
   return {
     get frozen() { return frozen; },
+    get draining() { return draining; },
     get preExecuteRegistered() { return preExecuteRegistered; },
+    freezeForStop() {
+      draining = true;
+      frozen = true;
+    },
     trackChildAgent(child) {
       if (child) trackedAgents.add(child);
-      if (typeof child?.session?.id === 'string') trackedSessionIds.add(child.session.id);
+      const cid = child?.session?.id ?? child?.id ?? null;
+      if (typeof cid === 'string' && cid !== '') trackedSessionIds.add(cid);
     },
     verifyNow() {
       const check = verifySessionConstantTime(session);
@@ -501,10 +788,20 @@ export function armDelegatedPolicyGuard(params) {
       return check;
     },
     snapshot() {
-      return { ...stats, reusable };
+      return {
+        ...stats,
+        ...(hasObservedReviewDuration ? { durationMs: observedReviewDurationMs } : {}),
+        reusable,
+      };
     },
     dispose() {
-      if (disposed) return { ...stats, reusable };
+      if (disposed) {
+        return {
+          ...stats,
+          ...(hasObservedReviewDuration ? { durationMs: observedReviewDurationMs } : {}),
+          reusable,
+        };
+      }
       disposed = true;
       for (const fn of disposers.splice(0)) {
         try { fn(); } catch { /* best effort */ }
@@ -526,7 +823,11 @@ export function armDelegatedPolicyGuard(params) {
         }
       }
       stats.reusable = reusable;
-      return { ...stats, reusable };
+      return {
+        ...stats,
+        ...(hasObservedReviewDuration ? { durationMs: observedReviewDurationMs } : {}),
+        reusable,
+      };
     },
   };
 }

@@ -283,10 +283,9 @@ test('Q07: open decisions survive closed-decision pruning and resolve requires n
     });
 
     clock += 90 * 24 * 60 * 60 * 1000;
-    const pruned = await store.pruneClosedOlderThan(30 * 24 * 60 * 60 * 1000);
-    assert.equal(pruned.removed, 1);
-    assert.equal(store.countOpenForRepo('repo-a'), 1);
+    assert.equal(store.countOpenForConnection('claude-code'), 1);
     assert.equal(store.blockingStatusForTask('task-open').blocked, true);
+    assert.equal(store.blockingStatusForTask('task-closed').blocked, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

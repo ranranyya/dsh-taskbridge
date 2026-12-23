@@ -30,6 +30,7 @@ import {
 import { RUN_CODES, RunError, runAgent } from '../src/runtime/agent-runner.js';
 import { JobEngine } from '../src/jobs/engine.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgentPresets,
   fakeAgents,
@@ -357,17 +358,17 @@ test('a delegated unplaced run writes the policy and verifies it before promptin
   const agents = fakeAgents({ respond: { text: 'done' } });
   const deps = depsFor(agents, services);
 
-  const result = await delegatedRun(deps, { allowUnplaced: true });
+  const result = await delegatedRun(deps);
 
   assert.equal(result.outcome, 'completed');
-  assert.equal(agents.created.length, 1, 'the unplaced delegated path creates its own agent');
-  const agent = agents.created[0].agent;
+  assert.equal(agents.created.length, 0);
+  const agent = deps.sessionController.agents.get(result.sessionId);
 
   // The policy is in the Session log and reads back through the native services.
   assert.deepEqual(policyEventsOf(agent.session).map((event) => event.type), ['sandbox/mode', 'approval/policy', 'sandbox/mode', 'approval/policy']);
   assert.equal(services.sandboxPolicy.resolve({ session: agent.session }).mode, 'workspace-write');
   assert.equal(services.approval.effectivePolicy(agent.session), 'never');
-  assert.equal(agents.created[0].followups.length, 1, 'exactly one prompt was delivered');
+  assert.equal(agent.followups.length, 1, 'exactly one prompt was delivered');
 
   // The two policy events precede the delivery in the SAME log the prompt is
   // recorded in: setup writes them before the handle exists, and `followup` is
@@ -405,8 +406,9 @@ test('a delegated run whose policy cannot be verified delivers no prompt', async
 
   for (const testCase of cases) {
     const agents = fakeAgents({ respond: { text: 'must not be delivered' } });
+    const deps = depsFor(agents, testCase.services);
     await assert.rejects(
-      async () => delegatedRun(depsFor(agents, testCase.services), { allowUnplaced: true }),
+      async () => delegatedRun(deps),
       (error) => {
         assert.ok(error instanceof RunError, `${testCase.name}: expected a run refusal`);
         assert.equal(error.code, RUN_CODES.sandboxPolicyUnavailable, testCase.name);
@@ -420,8 +422,8 @@ test('a delegated run whose policy cannot be verified delivers no prompt', async
     // observable here for the FIRST case only because the policy services are
     // checked before `agents.create` even reaches `setup` — a run refused there
     // never publishes a handle at all, which is a stronger fail-closed result.
-    if (agents.created.length > 0) {
-      assert.equal(agents.created[0].followups.length, 0, `${testCase.name}: no prompt may be delivered`);
+    for (const agent of deps.sessionController.agents.values()) {
+      assert.equal(agent.followups.length, 0, testCase.name);
     }
   }
 });
@@ -435,14 +437,14 @@ test('a request with no policy accessor is refused instead of trusted', async ()
   delete deps.policyServices;
 
   await assert.rejects(
-    async () => delegatedRun(deps, { allowUnplaced: true }),
+    async () => delegatedRun(deps),
     (error) => {
       assert.equal(error.code, RUN_CODES.sandboxPolicyUnavailable);
       assert.equal(error.message, MESSAGES.noPolicyService);
       return true;
     },
   );
-  assert.equal(agents.created[0].followups.length, 0, 'no prompt may be delivered');
+  assert.equal([...deps.sessionController.agents.values()][0].followups.length, 0);
 });
 
 test('a non-delegated run is not given a sandbox policy at all', async () => {
@@ -458,11 +460,10 @@ test('a non-delegated run is not given a sandbox policy at all', async () => {
     cwd: CWD,
     selection: SELECTION,
     timeoutMs: 5000,
-    allowUnplaced: true,
   });
 
   assert.equal(result.outcome, 'completed');
-  const session = agents.created[0].agent.session;
+  const session = deps.sessionController.agents.get(result.sessionId).session;
   assert.equal(policyEventsOf(session).length, 0, 'an ordinary session carries no delegate policy');
 
   // Its stance is whatever the deployment configures, not the delegate stance:
@@ -591,11 +592,7 @@ test('the real engine re-applies the policy on a continuation, before each promp
         if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
         return { stdout: '', code: 0 };
       },
-      providerRegistry: {
-        async ensure(providers) {
-          return { routes: new Map(providers.map((provider) => [provider.id, `${provider.id}-native`])) };
-        },
-      },
+      ensureRoutes: fakeRoutes,
       delegationEnabled: true,
       logger: { info() {}, warn() {} },
     });
@@ -660,22 +657,4 @@ test('a fake session refuses a non-JSON payload exactly where the native log doe
   assert.throws(() => session.append('approval/policy', 'never'), /non-JSON-serializable data/);
   assert.throws(() => session.append('approval/policy', null), /non-JSON-serializable data/);
   assert.throws(() => session.append('approval/policy'), /non-JSON-serializable data/);
-});
-
-test('the fakes hand the setup callback the agent, so a policy can be written', async () => {
-  // `AgentSetup` is `(agentCtx, agent)`. A fake that passed only the context made
-  // the delegated policy THROW on this path, which is what the previous round
-  // reported as `RUN_SANDBOX_POLICY_UNAVAILABLE` on every placed run.
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  const handle = await agents.create({
-    sessionId: 'session-setup-1',
-    meta: { cwd: CWD },
-    setup: async (agentCtx, agent) => {
-      assert.equal(typeof agentCtx.on, 'function');
-      assert.equal(agent.id, 'session-setup-1');
-      agent.session.append('sandbox/mode', { mode: 'workspace-write' });
-    },
-  });
-  assert.equal(handle.agent.session.eventAt(0).type, 'sandbox/mode');
-  assert.equal(handle.agent.session.header.cwd, CWD);
 });

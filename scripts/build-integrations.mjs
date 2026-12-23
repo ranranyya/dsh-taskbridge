@@ -23,12 +23,23 @@ import { fileURLToPath } from 'node:url';
 
 const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const CODEX_SKILL_DIR = 'integrations/targets/codex/skills/dsh-taskbridge';
-const GENERATED_REFERENCE = /^rules-reference-([0-9a-f]{64})\.md$/u;
+const GENERATED_CODEX_COMPANION = /^(rules-reference|shared|isolated)-([0-9a-f]{64})\.md$/u;
 
 export const INTEGRATION_TARGETS = Object.freeze([
   Object.freeze({
     id: 'codex-reference',
     adapter: 'integrations/adapters/codex-reference.adapter.md',
+    codexHashedPrefix: 'rules-reference',
+  }),
+  Object.freeze({
+    id: 'codex-shared',
+    adapter: 'integrations/adapters/codex-shared.adapter.md',
+    codexHashedPrefix: 'shared',
+  }),
+  Object.freeze({
+    id: 'codex-isolated',
+    adapter: 'integrations/adapters/codex-isolated.adapter.md',
+    codexHashedPrefix: 'isolated',
   }),
   Object.freeze({
     id: 'codex-skill',
@@ -36,19 +47,39 @@ export const INTEGRATION_TARGETS = Object.freeze([
     output: `${CODEX_SKILL_DIR}/SKILL.md`,
   }),
   Object.freeze({
+    id: 'claude-code-shared',
+    adapter: 'integrations/adapters/claude-code-shared.adapter.md',
+    output: 'integrations/targets/claude-code/skills/dsh-taskbridge/shared.md',
+  }),
+  Object.freeze({
+    id: 'claude-code-isolated',
+    adapter: 'integrations/adapters/claude-code-isolated.adapter.md',
+    output: 'integrations/targets/claude-code/skills/dsh-taskbridge/isolated.md',
+  }),
+  Object.freeze({
     id: 'claude-code-skill',
     adapter: 'integrations/adapters/claude-code-skill.adapter.md',
     output: 'integrations/targets/claude-code/skills/dsh-taskbridge/SKILL.md',
   }),
   Object.freeze({
-    id: 'antigravity-skill',
-    adapter: 'integrations/adapters/antigravity-skill.adapter.md',
-    output: 'integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md',
+    id: 'antigravity-shared',
+    adapter: 'integrations/adapters/antigravity-shared.adapter.md',
+    output: 'integrations/targets/antigravity/skills/dsh-taskbridge/shared.md',
+  }),
+  Object.freeze({
+    id: 'antigravity-isolated',
+    adapter: 'integrations/adapters/antigravity-isolated.adapter.md',
+    output: 'integrations/targets/antigravity/skills/dsh-taskbridge/isolated.md',
   }),
   Object.freeze({
     id: 'antigravity-reference',
     adapter: 'integrations/adapters/antigravity-reference.adapter.md',
     output: 'integrations/targets/antigravity/skills/dsh-taskbridge/rules-reference.md',
+  }),
+  Object.freeze({
+    id: 'antigravity-skill',
+    adapter: 'integrations/adapters/antigravity-skill.adapter.md',
+    output: 'integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md',
   }),
   Object.freeze({
     id: 'antigravity-subagent',
@@ -90,9 +121,6 @@ export function extractNamedBlocks(fileText, sourceLabel) {
 // Project the existing list items into the Codex entry and reference. The selectors name
 // whole items in L2; the wording and decisions stay in the shared source.
 const CODEX_RULE_SPLITS = {
-  '02-planning-philosophy:codex': {
-    reference: ['3. For a multi-stage goal,'],
-  },
   '03-dispatch-state-machine:codex-dispatch': {
     reference: [
       '   - Dirty repository (`PREFLIGHT_DIRTY_REPOSITORY`):',
@@ -108,14 +136,7 @@ const CODEX_RULE_SPLITS = {
 
 function normalizeSplitSection(blockName, part, joined) {
   let out = joined;
-  if (blockName === '02-planning-philosophy:codex') {
-    if (part === 'entry') {
-      let n = 0;
-      out = out.replace(/^(\d+)\. /gmu, () => `${++n}. `);
-    } else {
-      out = out.replace(/^3\. /u, '- ').replace(/\n {3}/gu, '\n  ');
-    }
-  } else if (blockName === '03-dispatch-state-machine:codex-dispatch' && part === 'reference') {
+  if (blockName === '03-dispatch-state-machine:codex-dispatch' && part === 'reference') {
     out = out.replace(/^ {3}- /gmu, '- ').replace(/^ {5}/gmu, '  ');
   } else if (blockName === '03-dispatch-state-machine:codex-wait-reasons') {
     if (part === 'entry') {
@@ -177,12 +198,14 @@ export function renderAllIntegrations(root = DEFAULT_ROOT) {
   }
 
   const results = [];
-  let codexReferenceFile;
+  const codexCompanionFiles = {};
   for (const target of INTEGRATION_TARGETS) {
     const adapterRaw = normalizeLf(readFileSync(join(root, target.adapter), 'utf8'));
     const rendered = adapterRaw
       .replace(/\{\{PACKAGE_VERSION\}\}/gu, version)
-      .replace(/\{\{CODEX_REFERENCE_FILE\}\}/gu, () => codexReferenceFile ?? '{{CODEX_REFERENCE_FILE}}')
+      .replace(/\{\{CODEX_REFERENCE_FILE\}\}/gu, () => codexCompanionFiles['rules-reference'] ?? '{{CODEX_REFERENCE_FILE}}')
+      .replace(/\{\{CODEX_SHARED_FILE\}\}/gu, () => codexCompanionFiles.shared ?? '{{CODEX_SHARED_FILE}}')
+      .replace(/\{\{CODEX_ISOLATED_FILE\}\}/gu, () => codexCompanionFiles.isolated ?? '{{CODEX_ISOLATED_FILE}}')
       .replace(/\{\{CORE:([a-zA-Z0-9_-]+):([a-zA-Z0-9_-]+)(?::(entry|reference))?\}\}/gu, (_, stem, block, part) => {
         const body = loadCoreBlock(stem, block);
         return part ? partitionCodexRules(`${stem}:${block}`, body)[part] : body;
@@ -195,10 +218,11 @@ export function renderAllIntegrations(root = DEFAULT_ROOT) {
 
     const finalContent = rendered.endsWith('\n') ? rendered : `${rendered}\n`;
     let output = target.output;
-    if (target.id === 'codex-reference') {
+    if (target.codexHashedPrefix) {
       const digest = createHash('sha256').update(finalContent, 'utf8').digest('hex');
-      codexReferenceFile = `rules-reference-${digest}.md`;
-      output = `${CODEX_SKILL_DIR}/${codexReferenceFile}`;
+      const filename = `${target.codexHashedPrefix}-${digest}.md`;
+      codexCompanionFiles[target.codexHashedPrefix] = filename;
+      output = `${CODEX_SKILL_DIR}/${filename}`;
     }
     const bytes = Buffer.byteLength(finalContent);
     if (target.id === 'codex-skill' && bytes > 16000) {
@@ -213,12 +237,31 @@ export function renderAllIntegrations(root = DEFAULT_ROOT) {
     if (target.id === 'antigravity-reference' && bytes > 24000) {
       throw new Error(`${output} is ${bytes} bytes, over the 24,000-byte Antigravity reference read budget`);
     }
+    if ((target.id.endsWith('-shared') || target.id.endsWith('-isolated')) && bytes > 8000) {
+      throw new Error(`${output} is ${bytes} bytes, over the 8,000-byte mode companion read budget`);
+    }
     results.push({
       id: target.id,
       adapter: target.adapter,
       output,
       content: finalContent,
     });
+  }
+
+  // Verify every relative `.md` markdown link in generated SKILL.md files resolves to a generated target.
+  const outputSet = new Set(results.map((r) => r.output.replace(/\\/gu, '/')));
+  for (const item of results) {
+    if (!item.output.endsWith('/SKILL.md')) continue;
+    const baseDir = dirname(item.output).replace(/\\/gu, '/');
+    const linkRe = /\]\((\.?\/?[^)\s#]+\.md)\)/gu;
+    let m;
+    while ((m = linkRe.exec(item.content)) !== null) {
+      const relTarget = m[1].replace(/^\.\//u, '');
+      const resolvedRel = `${baseDir}/${relTarget}`;
+      if (!outputSet.has(resolvedRel)) {
+        throw new Error(`Broken companion link "${m[1]}" in ${item.output} (expected ${resolvedRel})`);
+      }
+    }
   }
   return results;
 }
@@ -252,20 +295,24 @@ function main(argv = process.argv.slice(2)) {
     }
   }
 
-  // The package includes the generated appendix by pattern. Retire only older artifacts whose
+  // The package includes the generated companions by pattern. Retire only older artifacts whose
   // content still matches their filename. A hand-edited file is preserved and reported as drift.
-  const reference = rendered.find((item) => item.id === 'codex-reference');
+  const currentCodexNames = new Set(
+    rendered
+      .filter((item) => item.output.startsWith(`${CODEX_SKILL_DIR}/`))
+      .map((item) => basename(item.output)),
+  );
   const skillDir = join(DEFAULT_ROOT, CODEX_SKILL_DIR);
   const entries = existsSync(skillDir) ? readdirSync(skillDir, { withFileTypes: true }) : [];
   for (const entry of entries) {
-    const named = entry.name.match(GENERATED_REFERENCE);
-    if (named === null || entry.name === basename(reference.output)) continue;
+    const named = entry.name.match(GENERATED_CODEX_COMPANION);
+    if (named === null || currentCodexNames.has(entry.name)) continue;
     const relative = `${CODEX_SKILL_DIR}/${entry.name}`;
     const path = join(DEFAULT_ROOT, relative);
     const digest = entry.isFile()
       ? createHash('sha256').update(normalizeLf(readFileSync(path, 'utf8')), 'utf8').digest('hex')
       : null;
-    if (checkOnly || digest !== named[1]) {
+    if (checkOnly || digest !== named[2]) {
       drifted.push(relative);
     } else {
       unlinkSync(path);

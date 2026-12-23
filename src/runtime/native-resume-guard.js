@@ -110,16 +110,160 @@ export async function readAutoResumeSnapshot(autoResume, timeoutMs = 400) {
 }
 
 /**
+ * Count queued turn/step messages in an agent's inbox.
+ * @param {object | null | undefined} agent - live Agent instance.
+ * @returns {number} pending inbox message count.
+ */
+export function countAgentPendingInbox(agent) {
+  if (!agent || typeof agent !== 'object') return 0;
+  const nextTurn = Array.isArray(agent.inbox?.nextTurn) ? agent.inbox.nextTurn.length : 0;
+  const nextStep = Array.isArray(agent.inbox?.nextStep) ? agent.inbox.nextStep.length : 0;
+  return nextTurn + nextStep;
+}
+
+/**
  * Check whether a live in-memory Agent object currently has active or queued work.
  * @param {object | null | undefined} agent - live Agent instance.
  * @returns {boolean} true when running or holding queued turn/step messages.
  */
 export function isLiveAgentBusy(agent) {
   if (!agent || typeof agent !== 'object') return false;
-  if (agent.status === 'running' || agent.idle === false) return true;
-  if (Array.isArray(agent.inbox?.nextTurn) && agent.inbox.nextTurn.length > 0) return true;
-  if (Array.isArray(agent.inbox?.nextStep) && agent.inbox.nextStep.length > 0) return true;
+  if (agent.status === 'running' || agent.idle === false || agent.active === true) return true;
+  if (countAgentPendingInbox(agent) > 0) return true;
   return false;
+}
+
+/**
+ * Capture an identity snapshot (object references + canonical IDs) of descendant agents
+ * so same-count member replacements are detected across async boundaries (W3/F1).
+ * @param {object[]} descendants - descendant agent instances.
+ * @returns {{ count: number, refs: Set<object>, ids: Set<string> }}
+ */
+export function descendantIdentitySnapshot(descendants) {
+  const refs = new Set();
+  const ids = new Set();
+  if (Array.isArray(descendants)) {
+    for (const child of descendants) {
+      if (!child || typeof child !== 'object') continue;
+      refs.add(child);
+      const cid = child?.session?.id ?? child?.id ?? null;
+      if (typeof cid === 'string' && cid.trim() !== '') ids.add(cid.trim());
+    }
+  }
+  return { count: refs.size, refs, ids };
+}
+
+/**
+ * Compare two descendant identity snapshots for exact membership equality.
+ * @param {{ count: number, refs: Set<object>, ids: Set<string> } | null | undefined} before
+ * @param {{ count: number, refs: Set<object>, ids: Set<string> } | null | undefined} after
+ * @returns {boolean} true only when both snapshots contain the exact same members.
+ */
+export function sameDescendantIdentity(before, after) {
+  if (!before || !after) return false;
+  if (before.count !== after.count || before.ids.size !== after.ids.size) return false;
+  for (const ref of before.refs) {
+    if (!after.refs.has(ref)) return false;
+  }
+  for (const id of before.ids) {
+    if (!after.ids.has(id)) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolve all live descendant agents (subagents / teammates and grandchildren)
+ * owned by any of the supplied root session ids or root Agent instances.
+ * @param {object | null | undefined} agents - native AgentRegistry (`list`, optional `isOwnedBy`).
+ * @param {{ rootSessionIds?: Iterable<string>, rootAgents?: Iterable<object> }} [roots] - root identities.
+ * @returns {object[]} live descendant Agent instances (excluding the roots themselves).
+ */
+export function collectDescendantAgents(agents, { rootSessionIds = [], rootAgents = [] } = {}) {
+  if (!agents || typeof agents.list !== 'function') return [];
+  let liveList;
+  try {
+    liveList = agents.list();
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(liveList) || liveList.length === 0) return [];
+
+  const ancestorIds = new Set();
+  const ancestorAgents = new Set();
+  const rootAgentSet = new Set();
+  const rootIdSet = new Set();
+
+  for (const id of rootSessionIds) {
+    if (typeof id === 'string' && id.trim() !== '') {
+      ancestorIds.add(id.trim());
+      rootIdSet.add(id.trim());
+    }
+  }
+  for (const agent of rootAgents) {
+    if (!agent || typeof agent !== 'object') continue;
+    ancestorAgents.add(agent);
+    rootAgentSet.add(agent);
+    const sid = agent?.session?.id ?? agent?.id ?? null;
+    if (typeof sid === 'string' && sid.trim() !== '') {
+      ancestorIds.add(sid.trim());
+      rootIdSet.add(sid.trim());
+    }
+  }
+  if (ancestorIds.size === 0 && ancestorAgents.size === 0) return [];
+
+  const descendants = [];
+  const seen = new Set();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const candidate of liveList) {
+      if (!candidate || typeof candidate !== 'object') continue;
+      if (rootAgentSet.has(candidate) || seen.has(candidate)) continue;
+      const cid = candidate?.session?.id ?? candidate?.id ?? null;
+      if (typeof cid === 'string' && rootIdSet.has(cid)) continue;
+
+      let matched = false;
+      if (typeof agents.isOwnedBy === 'function' && typeof cid === 'string' && cid !== '') {
+        for (const owner of ancestorAgents) {
+          try {
+            if (agents.isOwnedBy(cid, owner) === true) {
+              matched = true;
+              break;
+            }
+          } catch {
+            // Fall through to header/parent checks.
+          }
+        }
+      }
+      if (!matched) {
+        const parentAgent = candidate?.parent ?? null;
+        if (parentAgent && ancestorAgents.has(parentAgent)) matched = true;
+      }
+      if (!matched) {
+        const parentIds = [
+          candidate?.session?.header?.parentSession,
+          candidate?.session?.header?.parentSessionId,
+          candidate?.parentSessionId,
+          candidate?.parent?.session?.id,
+          candidate?.parent?.id,
+        ];
+        for (const pid of parentIds) {
+          if (typeof pid === 'string' && ancestorIds.has(pid)) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (matched) {
+        seen.add(candidate);
+        descendants.push(candidate);
+        ancestorAgents.add(candidate);
+        if (typeof cid === 'string' && cid.trim() !== '') ancestorIds.add(cid.trim());
+        changed = true;
+      }
+    }
+  }
+  return descendants;
 }
 
 /**
@@ -204,6 +348,168 @@ export async function probePassiveSessionActivity({
   return { state: 'unknown', reason: 'passive-session-probe-unavailable', source: 'none' };
 }
 
+/**
+ * Single unified stop-proof & passive quiescence evaluator (W3 / §4.4).
+ * Shared by both `agent-runner` live stop confirmation/recheck and `JobEngine`
+ * shared-mode final check & post-restart reconciliation.
+ *
+ * Always samples live root, descendant identity set (catching same-count member
+ * replacement), pending inbox queues, and optional activity sequence BOTH BEFORE
+ * AND AFTER every async probe so late activity during controller/auto-resume awaits
+ * invalidates the proof instead of confirming quiescent.
+ * @param {object} options
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   invalidated: boolean,
+ *   reason: string,
+ *   activeRoot: boolean,
+ *   activeSubagentIds: string[],
+ *   pendingInboxCount: number,
+ *   finalDescendants: object[],
+ *   descendantSnapshot: { count: number, refs: Set<object>, ids: Set<string> },
+ *   passiveBlockReason: string | null,
+ *   seqAfter: number | null,
+ * }>}
+ */
+export async function evaluateNativeQuiescenceProof({
+  rootSessionId = null,
+  rootAgent = null,
+  agents = null,
+  sessionController = null,
+  sessionAutoResume = null,
+  discoverDescendants = null,
+  getActivitySeq = null,
+  passiveTimeoutMs = 500,
+} = {}) {
+  const controller = resolveAccessor(sessionController);
+  const autoResume = resolveAccessor(sessionAutoResume);
+  const normalizedRootId = typeof rootSessionId === 'string' && rootSessionId.trim() !== ''
+    ? rootSessionId.trim()
+    : null;
+
+  const resolveRoot = () => {
+    if (rootAgent && typeof rootAgent === 'object') return rootAgent;
+    if (!normalizedRootId) return null;
+    if (typeof agents?.get === 'function') return agents.get(normalizedRootId) ?? null;
+    if (controller?.agents instanceof Map) return controller.agents.get(normalizedRootId) ?? null;
+    return null;
+  };
+
+  const sampleLive = () => {
+    const root = resolveRoot();
+    const descendants = typeof discoverDescendants === 'function'
+      ? discoverDescendants(root)
+      : collectDescendantAgents(agents, {
+        rootSessionIds: normalizedRootId ? [normalizedRootId] : [],
+        rootAgents: root ? [root] : [],
+      });
+    const activeRoot = isLiveAgentBusy(root);
+    const activeSubagentIds = descendants
+      .filter((c) => isLiveAgentBusy(c))
+      .map((c) => c?.session?.id ?? c?.id ?? 'unknown-subagent');
+    const pendingInboxCount = countAgentPendingInbox(root)
+      + descendants.reduce((sum, c) => sum + countAgentPendingInbox(c), 0);
+    const seq = typeof getActivitySeq === 'function' ? getActivitySeq() : null;
+    return {
+      root,
+      descendants,
+      descendantSnapshot: descendantIdentitySnapshot(descendants),
+      activeRoot,
+      activeSubagentIds,
+      pendingInboxCount,
+      seq,
+    };
+  };
+
+  const before = sampleLive();
+  let passiveBlockReason = null;
+
+  if (!before.activeRoot && before.activeSubagentIds.length === 0 && before.pendingInboxCount === 0
+    && (controller !== null || autoResume !== null)) {
+    try {
+      const autoResumeView = await readAutoResumeSnapshot(autoResume);
+      if (autoResume !== null && autoResumeView.available === true && autoResumeView.ok === false) {
+        passiveBlockReason = `passive-probe-unknown:${autoResumeView.reason ?? 'auto-resume-unreadable'}`;
+      }
+      if (passiveBlockReason === null) {
+        const idsToProbe = [
+          normalizedRootId,
+          before.root?.session?.id ?? null,
+          before.root?.id ?? null,
+          ...before.descendants.map((c) => c?.session?.id ?? c?.id).filter(Boolean),
+        ];
+        for (const sid of new Set(idsToProbe.filter((id) => typeof id === 'string' && id !== ''))) {
+          const probe = await probePassiveSessionActivity({
+            sessionId: sid,
+            agents,
+            sessionController: controller,
+            autoResumeView,
+            timeoutMs: passiveTimeoutMs,
+          });
+          if (probe.state === 'active') {
+            passiveBlockReason = `passive-probe-active:${probe.source}:${probe.nativeStatus ?? 'active'}`;
+            break;
+          }
+          if (probe.state === 'unknown' && probe.reason !== 'passive-session-probe-unavailable') {
+            passiveBlockReason = `passive-probe-unknown:${probe.source}:${probe.reason ?? 'unknown'}`;
+            break;
+          }
+        }
+      }
+    } catch (error) {
+      const msg = typeof error?.message === 'string' ? error.message.slice(0, 120) : 'error';
+      passiveBlockReason = `passive-probe-error:${msg}`;
+    }
+  }
+
+  // Re-sample live root, descendants (exact identity set), inbox queues, and activitySeq
+  // AFTER all async probes so any event/message/spawn/replacement invalidates the proof.
+  const after = sampleLive();
+  const seqChanged = before.seq !== null && after.seq !== before.seq;
+  const descendantsChanged = !sameDescendantIdentity(before.descendantSnapshot, after.descendantSnapshot);
+  const rootChanged = before.root !== after.root;
+  const finalActiveRoot = before.activeRoot || after.activeRoot;
+  const finalActiveSubagentIds = [...new Set([...before.activeSubagentIds, ...after.activeSubagentIds])];
+  const finalPendingInboxCount = Math.max(before.pendingInboxCount, after.pendingInboxCount);
+  const liveChanged = (!before.activeRoot && after.activeRoot)
+    || (before.activeSubagentIds.length === 0 && after.activeSubagentIds.length > 0)
+    || (before.pendingInboxCount === 0 && after.pendingInboxCount > 0);
+  const invalidated = seqChanged || descendantsChanged || rootChanged || liveChanged;
+
+  const ok = !finalActiveRoot
+    && finalActiveSubagentIds.length === 0
+    && finalPendingInboxCount === 0
+    && passiveBlockReason === null
+    && !invalidated;
+
+  const reason = ok
+    ? 'quiescent'
+    : (finalActiveRoot
+      ? 'root-agent-still-active'
+      : finalActiveSubagentIds.length > 0
+        ? 'subagents-still-active'
+        : finalPendingInboxCount > 0
+          ? 'inbox-not-empty'
+          : passiveBlockReason !== null
+            ? passiveBlockReason
+            : invalidated
+              ? 'stop-proof-invalidated-by-late-activity'
+              : 'stop-unconfirmed');
+
+  return {
+    ok,
+    invalidated,
+    reason,
+    activeRoot: finalActiveRoot,
+    activeSubagentIds: finalActiveSubagentIds,
+    pendingInboxCount: finalPendingInboxCount,
+    finalDescendants: after.descendants,
+    descendantSnapshot: after.descendantSnapshot,
+    passiveBlockReason,
+    seqAfter: after.seq,
+  };
+}
+
 async function hasOperatorRetirement(executionControl, taskId) {
   if (!executionControl || typeof executionControl.read !== 'function' || typeof taskId !== 'string') {
     return false;
@@ -281,7 +587,10 @@ export async function inspectWorkspaceNativeActivity(deps, options = {}) {
           : { path: row.sourcePath, digest: row.sourcePathDigest };
         if (!recordedDirectoryIs(target, sourcePath)) continue;
 
-        const isInterrupted = row.state === 'interrupted';
+        const isInterrupted = row.state === 'interrupted'
+          || row.stopUnconfirmed === true
+          || row.nativeStopped === false
+          || row.cleanupError?.code === 'JOB_NATIVE_NOT_STOPPED';
         if (isInterrupted && await hasOperatorRetirement(deps?.executionControl, row.taskId)) {
           continue;
         }
@@ -321,6 +630,28 @@ export async function inspectWorkspaceNativeActivity(deps, options = {}) {
           if (typeof sid === 'string' && sid !== '' && typeof cwd === 'string' && sameSessionPath(cwd, sourcePath)) {
             addCandidate(sid, null, false);
           }
+        }
+        // Include live descendant subagents/teammates of any candidate session even when
+        // their own header cwd is missing or points to a subdirectory (P0-01).
+        const rootIds = [...candidates.keys()];
+        const rootAgents = [];
+        if (typeof agents.get === 'function') {
+          for (const id of rootIds) {
+            const found = agents.get(id);
+            if (found) rootAgents.push(found);
+          }
+        }
+        const descendants = collectDescendantAgents(agents, { rootSessionIds: rootIds, rootAgents });
+        for (const child of descendants) {
+          const cid = child?.session?.id ?? child?.id ?? null;
+          if (typeof cid !== 'string' || cid === '') continue;
+          const parentId = child?.session?.header?.parentSession
+            ?? child?.session?.header?.parentSessionId
+            ?? child?.parent?.session?.id
+            ?? child?.parent?.id
+            ?? null;
+          const parentCandidate = typeof parentId === 'string' ? candidates.get(parentId) : null;
+          addCandidate(cid, parentCandidate?.taskIds?.[0] ?? null, parentCandidate?.interrupted ?? false);
         }
       }
     } catch {

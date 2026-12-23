@@ -7,43 +7,16 @@
 
 import { createHash } from 'node:crypto';
 import { isSensitivePath, redactText } from '../../config/redact.js';
+import { MAX_PATCH_PATHS, normalizePatchPaths as normalizePatchPathsPure } from '../../config/protocol-rules.js';
 import { AUDIT_LIMITS, parseNumstatZ } from '../audit.js';
 import { PLACEMENT_CODES, PlacementError, runGitRaw } from './store.js';
 
 export const MAX_PATCH_PAGE_JSON_CHARS = 8_000;
 export const MAX_PATCH_PAGE_UTF8_BYTES = 8_000;
-export const MAX_PATCH_PATHS = 20;
+export { MAX_PATCH_PATHS };
 
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
-
-/**
- * Validate and normalize repo-relative file paths for targeted sealed diff reads.
- * @param {unknown} rawPaths - caller-provided path list.
- * @returns {string[]} deduplicated, lexicographically sorted repo-relative paths.
- */
 export function normalizePatchPaths(rawPaths) {
-  if (!Array.isArray(rawPaths) || rawPaths.length === 0 || rawPaths.length > MAX_PATCH_PATHS) {
-    throw new PlacementError(
-      'PATCH_PATHS_INVALID',
-      `patchPaths must be a non-empty array of at most ${MAX_PATCH_PATHS} repo-relative file paths`,
-    );
-  }
-  const normalized = new Set();
-  for (const item of rawPaths) {
-    if (typeof item !== 'string' || item.trim() === '' || item.length > 512 || CONTROL_CHAR_RE.test(item)) {
-      throw new PlacementError('PATCH_PATHS_INVALID', 'patchPaths entries must be non-empty repo-relative strings');
-    }
-    const slashed = item.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/u, '').replace(/\/+$/u, '');
-    if (slashed === '' || slashed.startsWith('/') || /^[A-Za-z]:/u.test(slashed)) {
-      throw new PlacementError('PATCH_PATHS_INVALID', 'patchPaths entries must be relative to the repository root');
-    }
-    const segments = slashed.split('/');
-    if (segments.some((seg) => seg === '' || seg === '.' || seg === '..')) {
-      throw new PlacementError('PATCH_PATHS_INVALID', 'patchPaths entries must not contain empty, ".", or ".." segments');
-    }
-    normalized.add(slashed);
-  }
-  return [...normalized].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return normalizePatchPathsPure(rawPaths, (code, msg) => new PlacementError(code, msg));
 }
 
 function jsonEscapedCharLength(ch, cp) {

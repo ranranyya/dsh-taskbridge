@@ -22,6 +22,7 @@ import { mockRequest, mockResponse } from './helpers/node-http-mocks.js';
 import { createMcpServer, MAX_REVIEW_NOTE_CHARS, MAX_TASK_DESCRIPTION_CHARS } from '../src/mcp/server.js';
 import { taskOutcome, taskProgress, hostReviewBadge, hostReviewLine } from '../src/client/api.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgents,
   fakeLlm,
@@ -41,13 +42,17 @@ const HEAD = 'a'.repeat(40);
 
 /** Git fake answering in the NUL-delimited shape the audit layer parses. */
 function reviewGit() {
+  const baselineProbed = new Set();
   return async (cwd, args) => {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
+    if (key === 'rev-parse --show-toplevel') { baselineProbed.add(cwd); return { stdout: `${cwd}\n`, code: 0 }; }
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
-    if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
+    if (args[0] === 'status') {
+      if (baselineProbed.delete(cwd)) return { stdout: '', code: 0 };
+      return { stdout: ' M src/a.js\u0000', code: 0 };
+    }
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
     if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+implementation\n', code: 0 };
     return { stdout: '', code: 0 };
@@ -100,11 +105,7 @@ async function harness(options = {}) {
     settings,
     locks: new WorkspaceLocks(),
     runGit: reviewGit(),
-    providerRegistry: {
-      async ensure(providers) {
-        return { routes: new Map(providers.map((provider) => [provider.id, `${provider.id}-native`])) };
-      },
-    },
+    ensureRoutes: fakeRoutes,
     history,
     delegationEnabled: true,
     logger: { info() {}, warn() {} },

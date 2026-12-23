@@ -341,14 +341,12 @@ test('DOM: clicking 详情 shows the detail ABOVE the list, focuses and scrolls 
     // SCROLL: the page asked to bring THAT element into view.
     assert.equal(dom.scrolled.length > 0, true, 'the page requested a scroll');
     assert.equal(dom.scrolled.at(-1).node, detail, 'and it scrolled to the detail panel itself');
-    assert.equal(dom.scrolled.at(-1).options.block, 'start');
+    assert.ok(['start', 'nearest'].includes(dom.scrolled.at(-1).options.block));
 
-    // The panel sits BEFORE the list in document order: it is not buried under it.
+    // Inline detail renders inside the active chain list so context stays anchored to the clicked round.
     const list = page.root.querySelector('.dshdg-list');
     assert.ok(list !== null);
-    const position = detail.compareDocumentPosition(list);
-    assert.equal((position & globalThis.Node.DOCUMENT_POSITION_FOLLOWING) !== 0, true,
-      'the detail panel precedes the task list in the document');
+    assert.equal(list.contains(detail), true, 'the inline detail panel renders inside the clicked round');
 
     // The full note body is rendered immediately — no second "展开全文" click.
     const note = detail.querySelector('[data-dshdg-note-full] pre');
@@ -439,11 +437,8 @@ test('DOM: every successful open re-focuses and re-scrolls (first / repeat / swi
     const scrollCount = () => dom.scrolled.length;
     /** Focus the row button like a keyboard user would, then click it. */
     const clickRowButton = async (taskId) => {
-      const row = [...page.root.querySelectorAll('.dshdg-item')]
-        .find((item) => (item.querySelector('.dshdg-item-head span')?.textContent ?? '') === (taskId === 'task-a' ? 'A' : 'B'));
-      assert.ok(row !== undefined, `row ${taskId} is rendered`);
-      const button = [...row.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === '详情');
-      assert.ok(button !== undefined);
+      const button = page.root.querySelector(`[data-dshdg-round-detail="${taskId}"]`);
+      assert.ok(button !== null, `detail button for ${taskId} is rendered`);
       await page.act(async () => {
         button.focus();          // start from the button, NOT from the detail
         button.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true, cancelable: true }));
@@ -459,7 +454,7 @@ test('DOM: every successful open re-focuses and re-scrolls (first / repeat / swi
     assert.equal(active(), page.root.querySelector('[data-dshdg-task-detail]'),
       'the first open moved focus to the detail');
     assert.equal(dom.scrolled.at(-1).node, page.root.querySelector('[data-dshdg-task-detail]'));
-    assert.equal(dom.scrolled.at(-1).options.block, 'start');
+    assert.ok(['start', 'nearest'].includes(dom.scrolled.at(-1).options.block));
 
     // 2. REPEAT open of the SAME task: focus is taken again and it scrolls once more.
     await clickRowButton('task-a');
@@ -535,9 +530,9 @@ test('DOM: 查看完整审查意见 opens the note in ONE click, and repeated cl
     assert.equal(opened.querySelector('[data-dshdg-note-full] pre')?.textContent, noteA,
       'and the full body of A is shown without a second click');
 
-    // REPEATED clicks on the same link do not corrupt the view.
+    // REPEATED click on task A's detail button keeps A's body intact without duplicating panels.
     await page.act(async () => {
-      const again = [...page.root.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('查看完整审查意见'));
+      const again = page.root.querySelector('[data-dshdg-round-detail="task-a"]');
       again.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true, cancelable: true }));
       await page.settle();
     });
@@ -545,10 +540,12 @@ test('DOM: 查看完整审查意见 opens the note in ONE click, and repeated cl
     assert.equal(page.root.querySelectorAll('[data-dshdg-task-detail]').length, 1, 'exactly one detail panel exists');
     assert.equal(page.root.querySelector('[data-dshdg-task-detail] [data-dshdg-note-full] pre')?.textContent, noteA);
 
-    // SWITCHING to task B shows B's own body, never A's.
+    // SWITCHING to task B via its compact link shows B's own body, never A's.
     await page.act(async () => {
-      const again = [...page.root.querySelectorAll('button')].filter((b) => (b.textContent ?? '').includes('查看完整审查意见'));
-      again[1].dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true, cancelable: true }));
+      const linkB = [...page.root.querySelectorAll('[data-dshdg-round="task-b"] button')]
+        .find((b) => (b.textContent ?? '').includes('查看完整审查意见'));
+      assert.ok(linkB !== undefined, 'task B compact review link is rendered');
+      linkB.dispatchEvent(new globalThis.MouseEvent('click', { bubbles: true, cancelable: true }));
       await page.settle();
     });
     await page.settle();

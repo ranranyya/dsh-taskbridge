@@ -24,7 +24,7 @@ import { continuationIdentityOf } from '../src/jobs/continuation-identity.js';
 import { runAgent } from '../src/runtime/agent-runner.js';
 import { SettingsService } from '../src/config/settings.js';
 import { SessionStore, rememberSession } from '../src/runtime/session-placement.js';
-import { cleanup, makeTempDir } from './helpers/fakes.js';
+import { cleanup, fakeWorkspaceController, makeTempDir } from './helpers/fakes.js';
 
 /**
  * A recording Agent Teams service shaped like the real one.
@@ -59,15 +59,12 @@ function runnerDeps(service) {
     followup() {},
     async cancel() {},
   };
-  const handle = { agent, dispose() {} };
   return {
     agent,
     deps: {
-      agents: {
-        async create() { return handle; },
-        async get() { return handle; },
-      },
-      agentPresets: { async mount() { return { id: 'preset' }; } },
+      agents: { get: () => agent },
+      workspaces: fakeWorkspaceController(),
+      sessionController: { create: async () => ({ sessionId: agent.session.id }), resolveAgent: async () => ({ agent }) },
       sessions: { async flush() {} },
       policyServices: () => ({ sandboxPolicy: null, approval: null, agentTeams: service }),
       logger: { warn() {} },
@@ -82,7 +79,7 @@ test('runAgent applies an explicit team choice to its own Session and reports th
     prompt: 'do the work',
     cwd: 'C:\\work',
     selection: {},
-    allowUnplaced: true,
+
     agentTeams: true,
   });
   assert.equal(service.calls.length, 1, 'exactly one native selection write');
@@ -101,7 +98,7 @@ test('runAgent applies an explicit team choice to its own Session and reports th
 test('runAgent makes NO team choice when none was given (the Session keeps its own mode)', async () => {
   const service = teamService({ initiallyEnabled: true });
   const { deps } = runnerDeps(service);
-  const result = await runAgent(deps, { prompt: 'do the work', cwd: 'C:\\work', selection: {}, allowUnplaced: true });
+  const result = await runAgent(deps, { prompt: 'do the work', cwd: 'C:\\work', selection: {} });
   assert.equal(service.calls.length, 0, 'no write at all');
   assert.equal(result.team.requested, null);
   assert.equal(result.team.applied, false);
@@ -113,7 +110,7 @@ test('a requested team mode that CANNOT be applied stops the run before the prom
   let prompted = 0;
   agent.followup = () => { prompted += 1; };
   const result = await runAgent(deps, {
-    prompt: 'do the work', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: true,
+    prompt: 'do the work', cwd: 'C:\\work', selection: {}, agentTeams: true,
   });
   assert.equal(prompted, 0, 'the worker never received the prompt');
   assert.equal(result.outcome, 'failed', 'the run failed instead of proceeding under the old mode');
@@ -131,7 +128,7 @@ test('a write failure or a read-back mismatch also stops the run before the prom
     let prompted = 0;
     agent.followup = () => { prompted += 1; };
     const result = await runAgent(deps, {
-      prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: true,
+      prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: true,
     });
     assert.equal(prompted, 0, `${label}: no prompt delivered`);
     assert.equal(result.outcome, 'failed', `${label}: the run failed`);
@@ -148,7 +145,7 @@ test('a run cancelled before the team selection is written never prompts', async
   const controller = new AbortController();
   controller.abort();
   const result = await runAgent(deps, {
-    prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: true, signal: controller.signal,
+    prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: true, signal: controller.signal,
   });
   assert.equal(prompted, 0, 'no prompt after a cancellation');
   assert.equal(service.calls.length, 0, 'and no team write was attempted');
@@ -159,7 +156,7 @@ test('an explicit `false` is applied even when the Session currently reports tru
   const service = teamService({ initiallyEnabled: true });
   const { deps } = runnerDeps(service);
   const result = await runAgent(deps, {
-    prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: false,
+    prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: false,
   });
   assert.equal(service.calls[0].value, false, 'the switch was turned off for this run');
   assert.equal(result.team.applied, true);
@@ -177,7 +174,7 @@ test('the team selection receives a real AbortSignal from the run', async () => 
     isEnabled() { return true; },
   };
   const { deps } = runnerDeps(service);
-  await runAgent(deps, { prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: true });
+  await runAgent(deps, { prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: true });
   assert.ok(seenSignal instanceof AbortSignal, 'the native service was given an AbortSignal');
   assert.equal(seenSignal.aborted, false, 'and it was not already aborted');
 });
@@ -324,7 +321,7 @@ test('a cancellation DURING the team write ends the run as cancelled and never p
   agent.followup = () => { prompted += 1; };
   const controller = new AbortController();
   const pending = runAgent(deps, {
-    prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: true, signal: controller.signal,
+    prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: true, signal: controller.signal,
   });
   // Let the run reach the team write, then cancel it mid-flight.
   await new Promise((resolvePromise) => { setTimeout(resolvePromise, 10); });
@@ -349,7 +346,7 @@ test('a team write that NEVER settles is bounded by the run\u2019s own deadline 
   let prompted = 0;
   agent.followup = () => { prompted += 1; };
   const result = await runAgent(deps, {
-    prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: true, timeoutMs: 150,
+    prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: true, timeoutMs: 150,
   });
   assert.equal(service.calls, 1, 'the write was attempted once');
   assert.equal(prompted, 0, 'the run never prompted');
@@ -373,7 +370,7 @@ test('a LATE resolve after the deadline is ignored: no prompt, no unhandled reje
     let prompted = 0;
     agent.followup = () => { prompted += 1; };
     const result = await runAgent(deps, {
-      prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: true, timeoutMs: 120,
+      prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: true, timeoutMs: 120,
     });
     assert.equal(result.outcome, 'timed_out');
     assert.equal(prompted, 0);
@@ -397,7 +394,7 @@ test('a late RESOLVE after the deadline does not turn a timed-out run into a com
   let prompted = 0;
   agent.followup = () => { prompted += 1; };
   const result = await runAgent(deps, {
-    prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: true, timeoutMs: 120,
+    prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: true, timeoutMs: 120,
   });
   release?.();
   await new Promise((resolvePromise) => { setTimeout(resolvePromise, 40); });
@@ -516,10 +513,6 @@ async function freezeFixture(agentTeamsDefault, parent = null) {
     logger: { info() {}, warn() {} },
   });
   engine.posture = () => ({ authorized: true, reason: null, mode: 'switch' });
-  engine.ensureRoutes = async () => ({
-    routes: [{ id: 'relay', providerRoute: 'relay', model: 'deepseek-chat', reasoningEffort: 'high', models: [] }],
-    catalog: null,
-  });
   return {
     engine,
     workspace,
@@ -713,7 +706,7 @@ test('the operator default reaches the runner through the frozen task, and is ne
   };
   const { deps } = runnerDeps(service);
   const result = await runAgent(deps, {
-    prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: false,
+    prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: false,
   });
   assert.deepEqual(written, [{ agent: 'session-team', value: false }], 'only this run\u2019s own Session was written');
   assert.deepEqual(result.team, {
@@ -727,7 +720,7 @@ test('an older DSH with no agent-teams service still runs an ordinary dispatch t
   const { deps, agent } = runnerDeps(null);
   let prompted = 0;
   agent.followup = () => { prompted += 1; };
-  const result = await runAgent(deps, { prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true });
+  const result = await runAgent(deps, { prompt: 'x', cwd: 'C:\\work', selection: {} });
   assert.equal(prompted, 1, 'the ordinary run was prompted normally');
   assert.equal(result.team.requested, null);
   assert.notEqual(result.error?.code, 'RUN_AGENT_TEAMS_UNAVAILABLE', 'and it was not refused for a choice nobody made');
@@ -763,7 +756,7 @@ async function noServiceRun(agentTeams, extra = {}) {
   let prompted = 0;
   agent.followup = () => { prompted += 1; };
   const result = await runAgent(deps, {
-    prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true,
+    prompt: 'x', cwd: 'C:\\work', selection: {},
     ...(agentTeams === undefined ? {} : { agentTeams }),
     ...extra,
   });
@@ -774,12 +767,7 @@ async function noServiceRun(agentTeams, extra = {}) {
  * A run whose fake agent actually ANSWERS, so the outcome reflects the team decision
  * rather than the fixture's empty turn.
  *
- * `deriveOutcome` treats a turn with no text and no reasoning as a failure — correctly.
- * The shared `runnerDeps` fixture never calls the `setup` hook a real `agents.create`
- * invokes, so the runner never registers its `session/event` listener and no turn can
- * produce text. This variant honours that contract, keeps the registered handler, and
- * emits one `assistant/message` in the native `(session, event)` shape when the prompt is
- * delivered — which is exactly what a productive run looks like from the runner's side.
+ * Emits an assistant message through the session event listener.
  * @param {unknown} agentTeams - the value to send.
  * @param {boolean} implicit - whether it is the operator's default.
  * @returns {Promise<{ result: object, prompted: number }>} outcome.
@@ -800,7 +788,6 @@ async function noServiceAnsweringRun(agentTeams, implicit) {
     },
     get() { return null; },
   };
-  const handle = { agent, dispose() {} };
   let prompted = 0;
   agent.followup = () => {
     prompted += 1;
@@ -812,23 +799,15 @@ async function noServiceAnsweringRun(agentTeams, implicit) {
     }
   };
   const deps = {
-    agents: {
-      // The real factory runs `setup` — that is where the runner mounts the preset,
-      // installs the policy and registers its event listener. Skipping it here would
-      // test a code path no real run takes.
-      async create(options) {
-        await options?.setup?.(agent.ctx, agent);
-        return handle;
-      },
-      async get() { return handle; },
-    },
-    agentPresets: { async mount() { return { id: 'preset' }; } },
+    agents: { get: () => agent },
+    workspaces: fakeWorkspaceController(),
+    sessionController: { create: async () => ({ sessionId: agent.session.id }), resolveAgent: async () => ({ agent }) },
     sessions: { async flush() {} },
     policyServices: () => ({ sandboxPolicy: null, approval: null, agentTeams: null }),
     logger: { warn() {} },
   };
   const result = await runAgent(deps, {
-    prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams, agentTeamsImplicit: implicit,
+    prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams, agentTeamsImplicit: implicit,
   });
   return { result, prompted };
 }
@@ -896,7 +875,7 @@ test('the read-back is STRICT: a non-boolean is unconfirmed, never read as "off"
     let prompted = 0;
     agent.followup = () => { prompted += 1; };
     const result = await runAgent(deps, {
-      prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: false,
+      prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: false,
     });
     assert.equal(prompted, 0, `${label}: not confirmed, so no prompt`);
     assert.equal(result.team.applied, false, `${label}: not applied`);
@@ -911,7 +890,7 @@ test('with the service present, ON, OFF and inheritance all still work', async (
     const { deps, agent } = runnerDeps(service);
     agent.followup = () => {};
     const result = await runAgent(deps, {
-      prompt: 'x', cwd: 'C:\\work', selection: {}, allowUnplaced: true, agentTeams: value,
+      prompt: 'x', cwd: 'C:\\work', selection: {}, agentTeams: value,
     });
     assert.equal(service.calls[0].value, value, `${value}: written`);
     assert.equal(result.team.applied, true, `${value}: confirmed`);

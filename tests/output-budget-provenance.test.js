@@ -63,33 +63,12 @@ function makeResolvedRunDeps({ onFollowup, persistedHeader = undefined }) {
   };
 }
 
-test('P2-04 (T17): distinguishes requested vs effective budget across all 5 paths without inferring from usage or mutating headers', async () => {
+test('P2-04 (T17): distinguishes requested vs effective budget across Desktop paths without inferring from usage or mutating headers', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'tb-p204-'));
   try {
     const cwd = join(dir, 'repo');
     await mkdir(cwd, { recursive: true });
     const selection = { providerId: 'relay', providerRoute: 'relay-native', model: 'm1' };
-
-    // Path 1: Direct agents.create (own agent) confirms agent-options budget
-    const ownResult = await runAgent(
-      {
-        agents: fakeAgents({ respond: { text: 'ok' } }),
-        agentPresets: fakeAgentPresets(),
-      },
-      {
-        prompt: 'direct agent run',
-        cwd,
-        allowUnplaced: true,
-        selection,
-      },
-    );
-    assert.equal(ownResult.outcome, RUN_OUTCOMES.completed);
-    assert.equal(ownResult.maxTokens, DEFAULT_MAX_TOKENS);
-    assert.equal(ownResult.outputBudget.requestedMaxTokens, DEFAULT_MAX_TOKENS);
-    assert.equal(ownResult.outputBudget.effectiveMaxTokens, DEFAULT_MAX_TOKENS);
-    assert.equal(ownResult.outputBudget.confirmed, true);
-    assert.equal(ownResult.outputBudget.source, OUTPUT_BUDGET_SOURCES.agentOptions);
-    assert.equal(ownResult.outputBudget.matchesRequested, true);
 
     // Path 2: Resolved Desktop session without request/header reports UNKNOWN (never fabricates 32768 or infers from usage!)
     const hUnknown = makeResolvedRunDeps({

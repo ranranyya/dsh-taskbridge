@@ -12,7 +12,7 @@
 // `~/.dsh` or installed profile is read or written.
 
 import test from 'node:test';
-import { readCodexRuleFiles } from './helpers/codex-rule-files.js';
+import { readCodexAllRuleFiles, readCodexRuleFiles } from './helpers/codex-rule-files.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
@@ -59,6 +59,7 @@ function productRelease({ root, label, body = null, version = '1.6.1', template 
     'src/codex/toml.js',
     'src/codex/agent-ownership.js',
     'src/config/store.js',
+    'src/config/host-paths.js',
     'src/runtime/endpoint-discovery.js',
     'bin/dsh-delegate-mcp.js',
     'package.json',
@@ -69,10 +70,16 @@ function productRelease({ root, label, body = null, version = '1.6.1', template 
   }
   const installDir = join(dir, 'integrations', 'targets', 'codex', 'skills', SKILL_DIR_NAME);
   mkdirSync(installDir, { recursive: true });
+  const sourceSkillDir = join(ROOT, 'integrations', 'targets', 'codex', 'skills', SKILL_DIR_NAME);
+  for (const name of readdirSync(sourceSkillDir)) {
+    if (/^(?:shared|isolated)-[a-f0-9]{64}\.md$/u.test(name)) {
+      copyFileSync(join(sourceSkillDir, name), join(installDir, name));
+    }
+  }
   const { reference, referencePath } = readCodexRuleFiles();
   const referenceText = reference + referenceSuffix;
   const referenceName = `rules-reference-${digestLf(referenceText)}.md`;
-  const entry = template.replace(basename(referencePath), referenceName);
+  const entry = template.replaceAll(basename(referencePath), referenceName);
   writeFileSync(join(installDir, SKILL_FILENAME), body === null ? entry : `${entry}\n${body}`, 'utf8');
   writeFileSync(join(installDir, referenceName), referenceText, 'utf8');
   // The release's own version, so `renderAgentFile` stamps the same line a real build would.
@@ -209,8 +216,10 @@ test('a status read records NOTHING, even when the file is the current release t
     // The file is written directly (no install), so there is nothing to prove yet.
     mkdirSync(dirname(home.agentPath), { recursive: true });
     writeFileSync(home.agentPath, renderAgentFile(TEMPLATE, '1.6.1-test.5'), 'utf8');
-    const { referencePath } = readCodexRuleFiles();
-    copyFileSync(referencePath, join(dirname(home.agentPath), basename(referencePath)));
+    const { referencePath, sharedPath, isolatedPath } = readCodexAllRuleFiles();
+    for (const companionPath of [referencePath, sharedPath, isolatedPath].filter(Boolean)) {
+      copyFileSync(companionPath, join(dirname(home.agentPath), basename(companionPath)));
+    }
     const status = await a.runCodexAction('status', { codexHome: home.home, env: home.env });
     assert.equal(status.status.agent.state, 'installed', 'the live template reads back installed');
     assert.equal(storedDigest(home.home, home.env), null, 'a read never creates the record');

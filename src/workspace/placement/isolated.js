@@ -12,6 +12,7 @@ import { LOCK_CODES, WorkspaceError } from '../locks.js';
 import {
   PLACEMENT_CODES,
   PlacementError,
+  CANDIDATE_REF_PREFIX,
   deleteStoreRef,
   ensureStore,
   formatAlternatesLine,
@@ -130,69 +131,30 @@ export class IsolatedPlacement {
       throw error;
     }
   }
-
-  /**
-   * Prepare carried files and evaluate/run D3 environment setup on a leased slot.
-   * @param {object} storeInfo
-   * @param {string} slotId
-   * @param {string} slotPath
-   * @param {object} cfg
-   * @param {object} [options]
-   */
-  async prepareCarryAndEnvironment(storeInfo, slotId, slotPath, cfg, options = {}) {
-    const carryList = normalizeCarryPathsStrict(options.carryPaths ?? cfg.carryPaths ?? []);
-    const carried = await this.copySlotFiles(storeInfo.sourcePath, slotPath, carryList, storeInfo.repoDir, slotId);
-
-    const slotEntry = await this.slotPool.getSlot(storeInfo.repoDir, slotId);
-    const currentLockDigests = await computeSlotLockDigests(slotPath);
-    const lockDiff = diffLockDigests(slotEntry?.lockDigests ?? null, currentLockDigests);
-    const firstUse = slotEntry?.envReady !== true;
-    const envSetupNeeded = firstUse || lockDiff.changed;
-    const envSetupReason = firstUse ? 'first-use' : (lockDiff.changed ? 'lockfiles-changed' : null);
-
-    let envSetupRequired = false;
-    let envSetupStatus = 'ready';
-    let envSetupNote = null;
-    let pendingLockDigests = null;
-
-    if (envSetupNeeded) {
-      if (cfg.setupCommand) {
-        envSetupStatus = 'running-setup-command';
-        envSetupNote = '正在隔离区建立环境（仅首次）';
-        await options.onEnvSetupStart?.({
-          slotId,
-          slotPath,
-          reason: envSetupReason,
-          changedLockFiles: lockDiff.changedFiles,
-          mode: 'setup-command',
-          note: envSetupNote,
-        });
-        const runner = typeof cfg.setupCommandRunner === 'function' ? cfg.setupCommandRunner : runSlotSetupCommand;
-        await runner(slotPath, cfg.setupCommand, { signal: options.signal });
-        await this.slotPool.updateSlotEnvironment(storeInfo.repoDir, slotId, {
-          envReady: true,
-          lockDigests: currentLockDigests,
-        });
-        envSetupStatus = 'ready';
-        envSetupRequired = false;
-      } else {
-        envSetupRequired = true;
-        envSetupStatus = 'worker-managed';
-        envSetupNote = firstUse ? '正在隔离区建立环境（仅首次）' : '依赖锁文件已变化，正在隔离区更新环境';
-        pendingLockDigests = currentLockDigests;
-      }
+  // A continuation in the same slot must keep its edits to carried files.
+  async prepareSlot(storeInfo, { slotId, slotPath }, cfg, options, carryPaths, retainedDigests) {
+    const carriedDigests = retainedDigests ?? (await this.copySlotFiles(
+      storeInfo.sourcePath, slotPath, carryPaths, storeInfo.repoDir, slotId,
+    )).carriedDigests;
+    const slot = await this.slotPool.getSlot(storeInfo.repoDir, slotId);
+    const lockDigests = await computeSlotLockDigests(slotPath);
+    const { changed, changedFiles } = diffLockDigests(slot?.lockDigests ?? null, lockDigests);
+    const firstUse = slot?.envReady !== true;
+    const reason = firstUse ? 'first-use' : changed ? 'lockfiles-changed' : null;
+    const note = firstUse ? '正在隔离区建立环境（仅首次）' : changed ? '依赖锁文件已变化，正在隔离区更新环境' : null;
+    if (reason && cfg.setupCommand) {
+      await options.onEnvSetupStart?.({
+        slotId, slotPath, reason, changedLockFiles: changedFiles, mode: 'setup-command', note,
+      });
+      const runner = cfg.setupCommandRunner ?? runSlotSetupCommand;
+      await runner(slotPath, cfg.setupCommand, { signal: options.signal });
+      await this.slotPool.updateSlotEnvironment(storeInfo.repoDir, slotId, { envReady: true, lockDigests });
     }
-
+    const envSetupRequired = !!reason && !cfg.setupCommand;
     return {
-      carryPaths: carryList,
-      carriedDigests: carried.carriedDigests,
-      carriedMissing: carried.missingPaths,
-      envSetupRequired,
-      envSetupReason,
-      envSetupStatus,
-      envSetupNote,
-      changedLockFiles: lockDiff.changedFiles,
-      pendingLockDigests,
+      carryPaths, carriedDigests, envSetupRequired, envSetupReason: reason,
+      envSetupStatus: envSetupRequired ? 'worker-managed' : 'ready',
+      envSetupNote: note, changedLockFiles: changedFiles,
     };
   }
 
@@ -263,13 +225,7 @@ export class IsolatedPlacement {
         processReaper: options.processReaper ?? cfg.processReaper,
         signal,
       });
-      const envAndCarry = await this.prepareCarryAndEnvironment(
-        storeInfo,
-        leased.slotId,
-        leased.slotPath,
-        cfg,
-        { ...options, carryPaths: carryList },
-      );
+      const envAndCarry = await this.prepareSlot(storeInfo, leased, cfg, options, carryList);
       const facts = {
         mode: 'isolated',
         repoKey: storeInfo.repoKey,
@@ -285,15 +241,8 @@ export class IsolatedPlacement {
         unsupportedPaths: [],
         snapshotSkipped: baseSnap.snapshotSkipped,
         carriedTouched: [],
-        carryPaths: envAndCarry.carryPaths,
+        ...envAndCarry,
         reverifyOnSourceDrift: cfg.reverifyOnSourceDrift,
-        carriedDigests: envAndCarry.carriedDigests,
-        envSetupRequired: envAndCarry.envSetupRequired,
-        envSetupReason: envAndCarry.envSetupReason,
-        envSetupStatus: envAndCarry.envSetupStatus,
-        envSetupNote: envAndCarry.envSetupNote,
-        changedLockFiles: envAndCarry.changedLockFiles,
-        pendingLockDigests: envAndCarry.pendingLockDigests,
         boundaryViolations: [],
         boundaryWarnings: [],
         promotion: null,
@@ -529,51 +478,9 @@ export class IsolatedPlacement {
       }
 
       const carryList = normalizeCarryPathsStrict(options.carryPaths ?? cfg.carryPaths ?? parentFacts?.carryPaths ?? []);
-      let carriedDigests = parentFacts?.carriedDigests ? { ...parentFacts.carriedDigests } : {};
-      let envAndCarry = {
-        carryPaths: carryList,
-        carriedDigests,
-        envSetupRequired: false,
-        envSetupReason: null,
-        envSetupStatus: 'ready',
-        envSetupNote: null,
-        changedLockFiles: [],
-        pendingLockDigests: null,
-      };
-      if (conflictBase !== null || needsResetForResume) {
-        envAndCarry = await this.prepareCarryAndEnvironment(
-          storeInfo,
-          leased.slotId,
-          leased.slotPath,
-          cfg,
-          { ...options, carryPaths: carryList },
-        );
-        carriedDigests = envAndCarry.carriedDigests;
-      } else {
-        // Slot kept in-place: still verify whether envReady became false (e.g. after rebuild) or lockfiles drifted.
-        const slotEntry = await this.slotPool.getSlot(storeInfo.repoDir, leased.slotId);
-        const currentLockDigests = await computeSlotLockDigests(leased.slotPath);
-        const lockDiff = diffLockDigests(slotEntry?.lockDigests ?? null, currentLockDigests);
-        if (slotEntry?.envReady !== true || lockDiff.changed) {
-          if (cfg.setupCommand) {
-            const runner = typeof cfg.setupCommandRunner === 'function' ? cfg.setupCommandRunner : runSlotSetupCommand;
-            await runner(leased.slotPath, cfg.setupCommand, { signal });
-            await this.slotPool.updateSlotEnvironment(storeInfo.repoDir, leased.slotId, {
-              envReady: true,
-              lockDigests: currentLockDigests,
-            });
-          } else {
-            envAndCarry.envSetupRequired = true;
-            envAndCarry.envSetupReason = slotEntry?.envReady !== true ? 'first-use' : 'lockfiles-changed';
-            envAndCarry.envSetupStatus = 'worker-managed';
-            envAndCarry.envSetupNote = slotEntry?.envReady !== true
-              ? '正在隔离区建立环境（仅首次）'
-              : '依赖锁文件已变化，正在隔离区更新环境';
-            envAndCarry.changedLockFiles = lockDiff.changedFiles;
-            envAndCarry.pendingLockDigests = currentLockDigests;
-          }
-        }
-      }
+      const retainedDigests = conflictBase !== null || needsResetForResume
+        ? null : { ...parentFacts?.carriedDigests };
+      const envAndCarry = await this.prepareSlot(storeInfo, leased, cfg, options, carryList, retainedDigests);
 
       const facts = {
         mode: 'isolated',
@@ -590,15 +497,8 @@ export class IsolatedPlacement {
         unsupportedPaths: [],
         snapshotSkipped: [],
         carriedTouched: [],
-        carryPaths: envAndCarry.carryPaths,
+        ...envAndCarry,
         reverifyOnSourceDrift: cfg.reverifyOnSourceDrift,
-        carriedDigests,
-        envSetupRequired: envAndCarry.envSetupRequired,
-        envSetupReason: envAndCarry.envSetupReason,
-        envSetupStatus: envAndCarry.envSetupStatus,
-        envSetupNote: envAndCarry.envSetupNote,
-        changedLockFiles: envAndCarry.changedLockFiles,
-        pendingLockDigests: envAndCarry.pendingLockDigests,
         boundaryViolations: parentFacts?.boundaryViolations ?? [],
         boundaryWarnings: [],
         ...(conflictContext ? { conflictContext } : {}),
@@ -698,7 +598,7 @@ export class IsolatedPlacement {
       signal,
     });
 
-    await writeStoreRef(placement.storePath, `refs/taskbridge/cand/${task.taskId}`, snap.commit, { signal });
+    await writeStoreRef(placement.storePath, CANDIDATE_REF_PREFIX + task.taskId, snap.commit, { signal });
 
     // Record `lastSealedTaskId` in slots.json for in-place verification check (Spec §7.3).
     const repoDir = await locateRepoDir({
@@ -967,7 +867,7 @@ export class IsolatedPlacement {
    * @param {object} [context] - `{ sourcePath }`.
    */
   async release(placement, leaseOwner, context = {}) {
-    if (!placement || placement.mode !== 'isolated' || !placement.slotId) return;
+    if (!placement || placement.mode !== 'isolated' || !placement.slotId) return true;
     const cfg = await this.resolveOptions();
     const repoDir = await locateRepoDir({
       storePath: placement.storePath,
@@ -977,8 +877,8 @@ export class IsolatedPlacement {
       dataDir: cfg.dataDir,
       configuredSlotRoot: cfg.configuredSlotRoot,
     });
-    if (!repoDir) return;
-    await this.slotPool.releaseSlot(repoDir, placement.slotId, leaseOwner);
+    if (!repoDir) return false;
+    return await this.slotPool.releaseSlot(repoDir, placement.slotId, leaseOwner);
   }
 
   /**
@@ -1021,7 +921,7 @@ export class IsolatedPlacement {
   async verifyImmutableCandidateRef(storePath, record) {
     const expected = record?.placement?.candidateCommit;
     if (typeof expected !== 'string' || !/^[0-9a-f]{40}$/u.test(expected)) return false;
-    const refSha = await readStoreRef(storePath, `refs/taskbridge/cand/${record.taskId}`);
+    const refSha = await readStoreRef(storePath, CANDIDATE_REF_PREFIX + record.taskId);
     return refSha === expected;
   }
 

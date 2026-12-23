@@ -22,6 +22,7 @@ import {
   LIMITS,
   MONITORING_DEFAULTS,
   SCHEMA_VERSION,
+  PROVIDER_ID_PATTERN,
   SUPPORTED_PROTOCOLS,
   defaultIsolationSettings,
   defaultSettings,
@@ -44,7 +45,6 @@ export class ConfigError extends Error {
 }
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/;
-const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,159}$/;
 const CREDENTIAL_REF_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 /**

@@ -382,238 +382,18 @@ export function fakeSession(request) {
   return session;
 }
 
-/**
- * Fake native agent registry.
- *
- * The handle exposes `agent.followup`, `agent.cancel`, `agent.whenIdle` and
- * `dispose`, matching `AgentHandle`. Each created agent records the options it
- * was given, so a test can assert the exact provider/model/effort triple that
- * reached the harness instead of trusting the plugin's own report.
- *
- * Identity is modelled the way the native factory does it, because that is the
- * failure this fake has to be able to reproduce: `CreateAgentOptions.sessionId`
- * is REQUIRED and the session is created under exactly that string, and
- * `AgentRegistry.enter()` publishes the agent only when its id equals its
- * session's id. A create call that omits the identity therefore fails here with
- * the native message instead of quietly minting one, so a runner that forgot to
- * generate an identity cannot look healthy in tests.
- *
- * The Session is a real event log ({@link fakeSession}) and the setup callback
- * receives `(agentCtx, agent)` — the two arguments `AgentSetup` is called with —
- * so the delegated sandbox policy can be written and read back on this path
- * exactly as it is in production. A create call whose setup forgets the agent
- * therefore fails here, instead of looking healthy.
- *
- * `respond` models one turn the way the agent loop does it: the turn's events are
- * emitted *when the prompt is delivered*, and only then does the agent become
- * idle. Settling on creation instead would race the runner's own idle wait and
- * hide an ordering bug. `respond.deltas` streams `text-delta` events first and
- * then emits the completed `assistant/message`, which is the native duplication
- * hazard; `respond.text` alone models a final message with no stream.
- * @param {object} [options] - `respond` plan, `script(agent, record)` hook, shared `order` log.
- * @returns {object} fake registry with `created`, `disposed` and `order` history.
- */
-export function fakeAgents(options = {}) {
+// Sessions are resolved through fakeSessionController. Record any unexpected direct creation.
+export function fakeAgents({ respond } = {}) {
   const created = [];
-  const disposed = [];
-  const listeners = [];
-  // A shared, externally supplied log lets a test order events that cross the
-  // agent registry boundary — specifically that the preset mount happened
-  // before the prompt was delivered.
-  const order = options.order ?? [];
-
-  const registry = {
+  return {
     created,
-    disposed,
-    listeners,
-    order,
-    /**
-     * The turn plan this fake was scripted with, so a test helper can give the
-     * same plan to the session controller that supplies a PLACED run's Agent. A
-     * placed run never calls `create` here, so without this mirror the reply a
-     * test scripted would never be produced by the conversation it asserts on.
-     */
-    respondPlan: options.respond,
-    /**
-     * Whether an identity is live in this registry, as `AgentRegistry.get` is
-     * used by the runner's pre-create admission check.
-     * @param {string} id - session/agent identity.
-     * @returns {object|undefined} the live agent, or undefined.
-     */
-    get(id) {
-      return created.find((record) => record.agent?.id === id)?.agent;
-    },
-    async create(request) {
-      // The native contract: the caller supplies the identity, and the factory
-      // creates the session AND the agent under it. Nothing is minted here.
-      if (typeof request?.sessionId !== 'string') {
-        throw new Error(`agent id "undefined" does not match session id "${String(request?.sessionId)}"`);
-      }
-      if (request.sessionId.trim() === '') {
-        throw new Error('agents.create: sessionId must not be blank');
-      }
-      if (typeof request?.meta?.cwd !== 'string') {
-        throw new Error('agents.create: meta.cwd is required');
-      }
-      const session = fakeSession({
-        id: request.sessionId,
-        ...(typeof request.meta.cwd === 'string' ? { cwd: request.meta.cwd } : {}),
-      });
-      const record = {
-        options: request.agentOptions ?? {},
-        meta: request.meta,
-        sessionId: request.sessionId,
-        index: created.length,
-        followups: [],
-        cancels: [],
-        idleWaiters: [],
-        idle: true,
-        disposed: false,
-      };
-      const settle = () => {
-        record.idle = true;
-        for (const waiter of record.idleWaiters.splice(0)) waiter();
-      };
-      const agent = {
-        // Entered by identity, exactly as `AgentRegistry.enter()` validates it.
-        id: request.sessionId,
-        session,
-        followup(message) {
-          record.followups.push(message);
-          order.push('followup');
-          record.idle = false;
-        },
-        cancel(cause, cancelOptions) {
-          record.cancels.push({ cause, options: cancelOptions });
-          settle();
-        },
-        async whenIdle() {
-          if (record.idle) return;
-          await new Promise((resolvePromise) => { record.idleWaiters.push(resolvePromise); });
-        },
-      };
-      record.agent = agent;
-      const handle = {
-        agent,
-        async dispose() {
-          record.disposed = true;
-          disposed.push(record);
-        },
-      };
-      created.push(record);
-      if (typeof request.setup === 'function') {
-        const agentCtx = {
-          on(event, listener) {
-            listeners.push({ event, listener, record });
-          },
-          tools: {
-            restrictFilters: [],
-            guards: [],
-            restrict(filter) {
-              agentCtx.tools.restrictFilters.push(filter);
-              return () => {};
-            },
-            guard(fn) {
-              agentCtx.tools.guards.push(fn);
-              return () => {};
-            },
-          },
-        };
-        record.agentCtx = agentCtx;
-        // The native `AgentSetup` signature: `(agentCtx, agent)`. Both are passed
-        // because a policy that must write to the Session needs the agent, and a
-        // composition that must register scope services needs the context.
-        await request.setup(agentCtx, agent);
-      }
-      record.handle = handle;
-
-      if (options.respond !== undefined) {
-        const plan = options.respond;
-        agent.followup = (message) => {
-          record.followups.push(message);
-          order.push('followup');
-          record.idle = false;
-          if (plan.reasoning !== undefined) {
-            emitSessionEvent(listeners, record, { type: 'reasoning-delta', index: 0, text: plan.reasoning });
-          }
-          if (plan.error !== undefined) {
-            emitAgentError(listeners, record, plan.error);
-          }
-          // Stream the answer the way the loop does: `text-delta` events, then the
-          // completed `assistant/message` carrying the same text.
-          if (plan.deltas !== undefined) {
-            for (const [index, text] of plan.deltas.entries()) {
-              emitSessionEvent(listeners, record, { type: 'text-delta', index, text });
-            }
-          }
-          if (plan.text !== undefined) {
-            emitSessionEvent(listeners, record, {
-              type: 'assistant/message',
-              data: {
-                message: { content: [{ type: 'text', text: plan.text }] },
-                ...(plan.usage === undefined ? {} : { usage: plan.usage }),
-              },
-            });
-          }
-          // A message carrying only a reasoning block: the reasoning-only response
-          // that must count as activity rather than as an empty turn.
-          if (plan.reasoningBlock !== undefined) {
-            emitSessionEvent(listeners, record, {
-              type: 'assistant/message',
-              data: {
-                message: { content: [{ type: 'reasoning', text: plan.reasoningBlock }] },
-                ...(plan.usage === undefined ? {} : { usage: plan.usage }),
-              },
-            });
-          }
-          if (plan.extraDeltas !== undefined) {
-            for (const [index, text] of plan.extraDeltas.entries()) {
-              emitSessionEvent(listeners, record, { type: 'text-delta', index, text });
-            }
-          }
-          emitSessionEvent(listeners, record, {
-            type: 'turn/end',
-            data: { reason: { kind: plan.reason ?? (plan.error === undefined ? 'completed' : 'error') } },
-          });
-          settle();
-        };
-      }
-
-      if (typeof options.script === 'function') await options.script({ agent, record, listeners });
-      return handle;
+    respondPlan: respond,
+    get() { return undefined; },
+    create(request) {
+      created.push(request);
+      throw new Error('a placed session must not create a second agent');
     },
   };
-  return registry;
-}
-
-/**
- * Emit a `session/event` to the listeners registered on one agent's scope.
- * @param {object[]} listeners - listener records produced by {@link fakeAgents}.
- * @param {object} record - agent record whose listeners should fire.
- * @param {object} event - event payload.
- * @returns {void}
- */
-export function emitSessionEvent(listeners, record, event) {
-  for (const entry of listeners) {
-    if (entry.record !== record) continue;
-    if (entry.event !== 'session/event') continue;
-    entry.listener({ id: record.agent?.session?.id }, event);
-  }
-}
-
-/**
- * Emit an `agent/error` to the listeners registered on one agent's scope.
- * @param {object[]} listeners - listener records.
- * @param {object} record - agent record.
- * @param {unknown} error - error payload.
- * @returns {void}
- */
-export function emitAgentError(listeners, record, error) {
-  for (const entry of listeners) {
-    if (entry.record !== record) continue;
-    if (entry.event !== 'agent/error') continue;
-    entry.listener({ error });
-  }
 }
 
 /**
@@ -948,10 +728,15 @@ export function fakeSessionController(options = {}) {
 export function resolvedAgentFor(record, options = {}) {
   const listeners = [];
   const session = fakeSession({ id: record.sessionId, ...(record.cwd === undefined ? {} : { cwd: record.cwd }) });
+  let selectedModel = null;
   const agent = {
     id: record.sessionId,
     session,
     listeners,
+    model: {
+      select(sel) { selectedModel = sel ? { ...sel } : null; },
+      current() { return selectedModel ? { ...selectedModel } : null; },
+    },
     ctx: {
       on(event, listener) {
         listeners.push({ event, listener });
@@ -1112,4 +897,9 @@ export function llmTable() {
       'deepseek-reasoner': ['medium', 'high'],
     },
   };
+}
+
+// Mirror the entry point's settings -> Map contract, with distinct ids to exercise mapping.
+export function fakeRoutes({ providers }) {
+  return new Map(providers.map(({ id }) => [id, id + '-native']));
 }

@@ -34,7 +34,7 @@ import {
   RunError,
   SELECTION_MODES,
   SELECTION_REASONS,
-  runAgent,
+  driveAgent,
   selectionModeOf,
 } from '../src/runtime/agent-runner.js';
 import { fakeAgentPresets } from './helpers/fakes.js';
@@ -155,38 +155,8 @@ function notUsed(name) {
   return async () => { throw new Error(`${name} must not be called on this path`); };
 }
 
-/**
- * Dependency set with no controllers: every run below travels on an explicit
- * `placement` (the resolved/continued path) or on `allowUnplaced` (the created
- * path), so a placement resolution would be a wiring mistake.
- * @param {object} [agents] - the registry, when the path creates its agent.
- * @returns {object} deps.
- */
-function baseDeps(agents = { create: notUsed('agents.create') }) {
-  return { agents, agentPresets: fakeAgentPresets() };
-}
-
-/**
- * Run a CREATED agent (the path the review composition uses).
- * @param {object} [agentOptions] - forwarded to the fake Agent, so a create can be
- *   scripted with a half-installed or absent model surface.
- * @returns {object} deps whose registry records every create.
- */
-function createdDeps(agentOptions = {}) {
-  const created = [];
-  return {
-    created,
-    deps: baseDeps({
-      async create(request) {
-        const agent = await fakeAgent(agentOptions);
-        agent.id = request.sessionId;
-        agent.session.id = request.sessionId;
-        created.push({ request, agent, options: request.agentOptions });
-        await request.setup(agent.ctx, agent);
-        return { agent, dispose: async () => {} };
-      },
-    }),
-  };
+function baseDeps() {
+  return { agents: { create: notUsed('agents.create') } };
 }
 
 /**
@@ -199,7 +169,7 @@ function createdDeps(agentOptions = {}) {
  */
 async function runPlaced(agent, extra = {}, kind = 'new') {
   const continuation = kind === 'continuation';
-  return await runAgent(baseDeps(), {
+  return await driveAgent(baseDeps(), {
     prompt: 'do the thing',
     cwd: CWD,
     selection: ROUTE_A,
@@ -222,22 +192,17 @@ async function runPlaced(agent, extra = {}, kind = 'new') {
 
 test('the selection capability is decided per agent, by API presence', async () => {
   const modern = await fakeAgent();
-  const legacy = await fakeAgent({ model: false });
+  const absent = await fakeAgent({ model: false });
   assert.equal(selectionModeOf(modern), SELECTION_MODES.modern);
-  // ONLY an absent model surface is the old release.
-  assert.equal(selectionModeOf(legacy), SELECTION_MODES.legacy);
-  assert.equal(selectionModeOf({ model: null }), SELECTION_MODES.legacy);
-  assert.equal(selectionModeOf({ model: undefined }), SELECTION_MODES.legacy);
-  // A half-present or malformed surface is neither shape: it cannot be read back,
-  // so treating it as legacy would let the legacy installer claim a selection the
-  // modern helper never applies.
+  assert.equal(selectionModeOf(absent), SELECTION_MODES.unavailable);
+  assert.equal(selectionModeOf({ model: null }), SELECTION_MODES.unavailable);
+  assert.equal(selectionModeOf({ model: undefined }), SELECTION_MODES.unavailable);
   assert.equal(selectionModeOf({ model: { select() {} } }), SELECTION_MODES.unavailable);
   assert.equal(selectionModeOf({ model: { current() {} } }), SELECTION_MODES.unavailable);
   assert.equal(selectionModeOf({ model: {} }), SELECTION_MODES.unavailable);
   assert.equal(selectionModeOf({ model: 'relay' }), SELECTION_MODES.unavailable);
   assert.equal(selectionModeOf({ model: { select: 'nope', current() {} } }), SELECTION_MODES.unavailable);
-  // No agent at all means no model surface was ever offered.
-  assert.equal(selectionModeOf(undefined), SELECTION_MODES.legacy);
+  assert.equal(selectionModeOf(undefined), SELECTION_MODES.unavailable);
 });
 
 // --- Modern path: the route is really selected -------------------------------
@@ -266,31 +231,6 @@ test('a resolved run selects the desired provider/model/effort through the agent
     applied: true,
   });
   assert.equal(agent.followups.length, 1, 'the prompt is delivered after the selection');
-});
-
-test('a created run selects the same way, through its own setup', async () => {
-  const harness = createdDeps();
-
-  const result = await runAgent(harness.deps, {
-    prompt: 'review it',
-    cwd: CWD,
-    selection: ROUTE_A,
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-
-  assert.equal(harness.created.length, 1);
-  const { agent } = harness.created[0];
-  assert.deepEqual(agent.model.current(), {
-    provider: 'relay',
-    model: 'deepseek-chat',
-    reasoningEffort: 'medium',
-  });
-  assert.equal(result.selection.applied, true);
-  assert.equal(result.selection.model, 'deepseek-chat');
-  // `maxTokens` still travels on the create options unchanged: the selection
-  // adapter must not disturb the explicit request budget.
-  assert.equal(harness.created[0].options.maxTokens, result.maxTokens);
 });
 
 test('an omitted effort is selected as absent and never defaulted by the runner', async () => {
@@ -448,27 +388,23 @@ test('a run that names no route on a modern API is refused, never defaulted', as
   assert.equal(agent.session.selections().length, 0);
 });
 
-// --- Legacy path: unchanged behaviour where no modern API exists -------------
+// --- Absent model surface: fail closed when a route is requested -------------
 
-test('a legacy harness with no agent model API is still driven on the selected route', async () => {
+test('an agent with no model API refuses a requested route rather than running unverified', async () => {
   const agent = await fakeAgent({ model: false });
 
-  const result = await runPlaced(agent);
-
-  assert.equal(result.outcome, RUN_OUTCOMES.completed);
-  assert.deepEqual(result.selection, {
-    provider: 'relay',
-    model: 'deepseek-chat',
-    reasoningEffort: 'medium',
-    applied: true,
-  });
-  assert.equal(agent.followups.length, 1);
-  // The legacy coupling is listener-based; the conversation records no durable
-  // selection, which is exactly why the modern path cannot be faked on top of it.
-  assert.equal(agent.session.selections().length, 0);
+  await assert.rejects(
+    () => runPlaced(agent),
+    (error) => {
+      assert.equal(error.code, RUN_CODES.selectionUnavailable);
+      assert.equal(error.details.reason, SELECTION_REASONS.noCapability);
+      return true;
+    },
+  );
+  assert.equal(agent.followups.length, 0);
 });
 
-test('a legacy harness with no API and no requested route stays drivable (the review composition)', async () => {
+test('an agent with no API and no requested route stays drivable', async () => {
   const agent = await fakeAgent({ model: false });
 
   const result = await runPlaced(agent, { selection: {} });
@@ -525,7 +461,7 @@ function halfSurfaces() {
  */
 async function assertIncompleteRefused(deps, request, agent) {
   await assert.rejects(
-    () => runAgent(deps, request),
+    () => driveAgent(deps, request),
     (error) => {
       assert.ok(error instanceof RunError, `expected a RunError, got ${error?.name}`);
       // The explicit code an operator sees in job history.
@@ -568,33 +504,13 @@ test('an incomplete model surface is refused on the resolved path, never treated
   }
 });
 
-test('an incomplete model surface is refused on the created path, before the prompt', async () => {
-  for (const { name, surface } of halfSurfaces()) {
-    const harness = createdDeps({ modelSurface: surface });
-    const run = runAgent(harness.deps, {
-      prompt: 'review it',
-      cwd: CWD,
-      selection: ROUTE_A,
-      timeoutMs: 5000,
-      allowUnplaced: true,
-    });
-    // The refusal is what `agents.create`'s setup throws, so no handle is ever
-    // published and the run reports a refusal rather than `applied: true`.
-    await assert.rejects(
-      () => run,
-      (error) => {
-        assert.equal(error.code, 'RUN_MODEL_SELECTION_UNAVAILABLE', name);
-        assert.equal(error.details?.reason, SELECTION_REASONS.modelSurfaceIncomplete);
-        return true;
-      },
-    );
-    assert.equal(harness.created.length, 1);
-    const { agent } = harness.created[0];
-    assert.equal(agent.followups.length, 0, `${name}: no prompt is delivered`);
-    const installed = agent.listeners.map((entry) => entry.event);
-    for (const legacyEvent of ['agent/pre-step', 'system-prompt/assemble', 'agent/request']) {
-      assert.equal(installed.includes(legacyEvent), false, `${name}: no legacy ${legacyEvent} coupling`);
-    }
+test('an incomplete model surface is also refused on a new conversation', async () => {
+  for (const { surface } of halfSurfaces()) {
+    const agent = await fakeAgent({ modelSurface: surface });
+    await assertIncompleteRefused(baseDeps(), {
+      prompt: 'review', cwd: CWD, selection: ROUTE_A,
+      placement: { kind: 'new', sessionId: agent.session.id, agent },
+    }, agent);
   }
 });
 
@@ -614,17 +530,14 @@ test('an incomplete model surface refuses a run that named no route too, without
   assert.equal(agent.followups.length, 0);
 });
 
-test('an absent model surface keeps the legacy path; a present empty one does not', async () => {
-  // `model: false` is an old release: the legacy coupling still applies and is
-  // reported, as before.
-  const legacy = await fakeAgent({ model: false });
-  const legacyResult = await runPlaced(legacy);
-  assert.equal(legacyResult.selection.applied, true);
-  assert.equal(legacy.followups.length, 1);
-  assert.equal(legacy.listeners.some((entry) => entry.event === 'agent/request'), true,
-    'the real legacy coupling is what applies the route there');
+test('an absent model surface refuses requested routes as noCapability; a present empty one refuses as incomplete', async () => {
+  const absent = await fakeAgent({ model: false });
+  await assert.rejects(
+    () => runPlaced(absent),
+    (error) => error.code === RUN_CODES.selectionUnavailable && error.details.reason === SELECTION_REASONS.noCapability,
+  );
+  assert.equal(absent.followups.length, 0);
 
-  // `model: {}` is NOT: present but unable to select or report anything.
   const empty = await fakeAgent({ modelSurface: {} });
   await assertIncompleteRefused(baseDeps(), {
     prompt: 'do the thing',
@@ -636,68 +549,63 @@ test('an absent model surface keeps the legacy path; a present empty one does no
 });
 
 // An installed scheduler can override the native readback later in the turn.
-// Drive the normal runner through both hook shapes, then reuse the same Agent
+// Drive the normal runner through `agent/pre-step`, then reuse the same Agent
 // without a concrete effort to catch a guard leaking into the next task.
-for (const strict of [true, false]) {
-  const hook = strict ? 'agent/pre-step' : 'agent/request';
-  test(`a continued worker keeps its explicit effort through ${hook} and releases it after the run`, async () => {
-    const options = { model: strict };
-    const agent = await fakeAgent(options);
-    const originalFollowup = agent.followup;
-    const hookTable = new Map();
-    const sent = [];
-    agent.ctx.on = (name, listener, { prepend = false } = {}) => {
-      if (name === 'session/event' || name === 'agent/error') {
-        const entry = { event: name, listener };
-        agent.listeners.push(entry);
-        return () => { agent.listeners = agent.listeners.filter((row) => row !== entry); };
+test('a continued worker keeps its explicit effort through agent/pre-step and releases it after the run', async () => {
+  const agent = await fakeAgent({ model: true });
+  const originalFollowup = agent.followup;
+  const hookTable = new Map();
+  const sent = [];
+  agent.ctx.on = (name, listener, { prepend = false } = {}) => {
+    if (name === 'session/event' || name === 'agent/error') {
+      const entry = { event: name, listener };
+      agent.listeners.push(entry);
+      return () => { agent.listeners = agent.listeners.filter((row) => row !== entry); };
+    }
+    const entries = hookTable.get(name) ?? [];
+    hookTable.set(name, entries);
+    if (prepend) entries.unshift(listener);
+    else entries.push(listener);
+    return () => { entries.splice(entries.indexOf(listener), 1); };
+  };
+  const step = async (name, selection, owner = agent) => {
+    const payload = { agent: owner, modelSelection: selection,
+      signal: new AbortController().signal, step: 1, messages: [] };
+    let next = async () => ({ kind: 'enter', messages: [] });
+    for (const listener of [...(hookTable.get(name) ?? [])].reverse()) {
+      const inner = next;
+      next = () => listener(payload, inner);
+    }
+    return await next();
+  };
+  agent.ctx.on('agent/pre-step', async (payload, next) => {
+    const result = await next();
+    payload.modelSelection.reasoningEffort = 'low';
+    return result;
+  }, { prepend: true });
+  let turn;
+  agent.followup = (prompt) => {
+    turn = (async () => {
+      for (const owner of [agent, agent, {}]) {
+        const selection = { ...agent.model.current() };
+        await step('agent/pre-step', selection, owner);
+        sent.push(selection.reasoningEffort);
       }
-      const entries = hookTable.get(name) ?? [];
-      hookTable.set(name, entries);
-      if (prepend) entries.unshift(listener);
-      else entries.push(listener);
-      return () => { entries.splice(entries.indexOf(listener), 1); };
-    };
-    const step = async (name, selection, owner = agent) => {
-      const payload = { agent: owner, modelSelection: strict ? selection : undefined,
-        signal: new AbortController().signal, step: 1, messages: [] };
-      let next = async () => (name === 'agent/pre-step' ? { kind: 'enter', messages: [] } : selection);
-      for (const listener of [...(hookTable.get(name) ?? [])].reverse()) {
-        const inner = next;
-        next = () => listener(payload, inner);
-      }
-      return await next();
-    };
-    agent.ctx.on(hook, async (payload, next) => {
-      const result = await next();
-      if (!strict) return { ...result, reasoningEffort: 'low' };
-      payload.modelSelection.reasoningEffort = 'low';
-      return result;
-    }, { prepend: true });
-    let turn;
-    agent.followup = (prompt) => {
-      turn = (async () => {
-        for (const owner of [agent, agent, {}]) {
-          const selection = agent.model?.current() ?? { provider: 'relay', model: 'deepseek-reasoner' };
-          await step('agent/pre-step', selection, owner);
-          sent.push((await step('agent/request', selection, owner)).reasoningEffort);
-        }
-        originalFollowup(prompt);
-      })();
-    };
-    agent.whenIdle = async () => { await turn; };
-    const runWorker = (reasoningEffort) => runPlaced(agent, {
-      delegated: true,
-      configureDelegatedSession: () => ({ approvalPolicy: 'never' }),
-      selection: { ...ROUTE_B, reasoningEffort },
-    }, 'continuation');
+      originalFollowup(prompt);
+    })();
+  };
+  agent.whenIdle = async () => { await turn; };
+  const runWorker = (reasoningEffort) => runPlaced(agent, {
+    delegated: true,
+    configureDelegatedSession: () => ({ approvalPolicy: 'never' }),
+    selection: { ...ROUTE_B, reasoningEffort },
+  }, 'continuation');
 
-    assert.equal((await runWorker('max')).outcome, RUN_OUTCOMES.completed);
-    assert.deepEqual(sent.splice(0), ['max', 'max', 'low']);
-    assert.equal((await runWorker(null)).outcome, RUN_OUTCOMES.completed);
-    assert.deepEqual(sent, ['low', 'low', 'low']);
-  });
-}
+  assert.equal((await runWorker('max')).outcome, RUN_OUTCOMES.completed);
+  assert.deepEqual(sent.splice(0), ['max', 'max', 'low']);
+  assert.equal((await runWorker(null)).outcome, RUN_OUTCOMES.completed);
+  assert.deepEqual(sent, ['low', 'low', 'low']);
+});
 
 // --- Cancellation and budget are untouched ----------------------------------
 

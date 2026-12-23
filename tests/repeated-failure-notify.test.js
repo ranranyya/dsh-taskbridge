@@ -41,6 +41,7 @@ import { Readable, Writable } from 'node:stream';
 
 import { listenLoopback } from './helpers/http.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgents,
   fakeLlm,
@@ -64,13 +65,17 @@ const HEAD = 'a'.repeat(40);
 const FAILING_ARGS = '{"command":"npm test"}';
 
 function gitRunner() {
+  const baselineProbed = new Set();
   return async (_cwd, args) => {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-    if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
+    if (key === 'rev-parse --show-toplevel') { baselineProbed.add(_cwd); return { stdout: `${_cwd}\n`, code: 0 }; }
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
-    if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
+    if (args[0] === 'status') {
+      if (baselineProbed.delete(_cwd)) return { stdout: '', code: 0 };
+      return { stdout: ' M src/a.js\u0000', code: 0 };
+    }
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
     if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+implementation\n', code: 0 };
     if (args[0] === 'ls-files') return { stdout: '', code: 0 };
@@ -124,7 +129,7 @@ async function loopbackFixture(options = {}) {
     settings,
     locks,
     runGit: gitRunner(),
-    providerRegistry: { async ensure(providers) { const routes = new Map(); for (const p of providers) routes.set(p.id, `${p.id}-native`); return { routes }; } },
+    ensureRoutes: fakeRoutes,
     logger: { info() {}, warn() {} },
     delegationEnabled: true,
   };

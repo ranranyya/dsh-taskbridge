@@ -10,7 +10,6 @@ import {
   readdir,
   readFile,
   realpath,
-  rename,
   rm,
   stat,
   writeFile,
@@ -19,6 +18,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { pathDigest, recordedPathIsMasked } from '../../jobs/continuation-identity.js';
+import { writeFileAtomic } from '../../config/store.js';
 import { isInside } from '../locks.js';
 
 /** Stable machine refusal codes for isolated placement (Spec §10.2). */
@@ -49,6 +49,8 @@ export class PlacementError extends Error {
     this.details = details;
   }
 }
+
+export const CANDIDATE_REF_PREFIX = 'refs/taskbridge/cand/';
 
 /** Git env vars that redirect repo targeting and must never leak into controlled plumbing. */
 const STRIPPED_GIT_ENV = Object.freeze([
@@ -90,7 +92,7 @@ export function buildControlledGitEnv(overrides = {}) {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue;
-    if (STRIPPED_GIT_ENV.includes(key)) continue;
+    if (STRIPPED_GIT_ENV.includes(key.toUpperCase())) continue;
     env[key] = value;
   }
   // Never acquire optional index locks on any repository read.
@@ -151,7 +153,7 @@ export function runGitRaw(args, options = {}) {
     let outBytes = 0;
     let errBytes = 0;
     let settled = false;
-    let overflowed = false;
+    const stderrLimit = options.maxStderrBytes ?? 2 * 1024 * 1024;
 
     const finish = (err, value) => {
       if (settled) return;
@@ -190,7 +192,6 @@ export function runGitRaw(args, options = {}) {
     child.stdout.on('data', (chunk) => {
       outBytes += chunk.length;
       if (outBytes > maxBytes) {
-        overflowed = true;
         killChild();
         finish(new PlacementError(PLACEMENT_CODES.promotionFailed, 'git stdout exceeded maximum buffer limit', {
           maxBytes,
@@ -202,7 +203,10 @@ export function runGitRaw(args, options = {}) {
 
     child.stderr.on('data', (chunk) => {
       errBytes += chunk.length;
-      if (errBytes <= 2 * 1024 * 1024) {
+      if (errBytes > stderrLimit && options.maxStderrBytes !== undefined) {
+        killChild();
+        finish(new PlacementError(PLACEMENT_CODES.promotionFailed, 'git stderr exceeded maximum buffer limit', { stderrLimit }));
+      } else if (errBytes <= stderrLimit) {
         errChunks.push(chunk);
       }
     });
@@ -212,7 +216,7 @@ export function runGitRaw(args, options = {}) {
     });
 
     child.on('close', (code) => {
-      if (overflowed) return;
+      if (settled) return;
       const outBuf = Buffer.concat(outChunks);
       const stderr = Buffer.concat(errChunks).toString('utf8');
       finish(null, {
@@ -677,35 +681,7 @@ export function formatAlternatesLine(dirPath) {
   return `${resolve(dirPath).replace(/\\/g, '/')}\n`;
 }
 
-/**
- * Atomically write a UTF-8 file (no BOM) with retry on Windows transient rename errors.
- * @param {string} targetPath - destination file path.
- * @param {string | Buffer} content - payload.
- * @returns {Promise<void>}
- */
-export async function writeFileAtomic(targetPath, content) {
-  await mkdir(dirname(targetPath), { recursive: true });
-  const tempPath = `${targetPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-  try {
-    await writeFile(tempPath, content);
-    let delay = 20;
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        await rename(tempPath, targetPath);
-        return;
-      } catch (error) {
-        const transient = process.platform === 'win32'
-          && (error?.code === 'EACCES' || error?.code === 'EBUSY' || error?.code === 'EPERM');
-        if (!transient || attempt >= 8) throw error;
-      }
-      await new Promise((resolveDelay) => { setTimeout(resolveDelay, delay); });
-      delay = Math.min(delay * 2, 200);
-    }
-  } catch (error) {
-    await rm(tempPath, { force: true }).catch(() => {});
-    throw error;
-  }
-}
+export { writeFileAtomic };
 
 /**
  * Ensure the repository-level bare Store exists, has verified separation from `S`,

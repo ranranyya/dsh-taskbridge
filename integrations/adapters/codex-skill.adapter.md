@@ -13,10 +13,10 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Open [the reference]({{CODEX_REFERENCE_FILE}}) BEFORE acting on
-multi-stage planning, a dirty source, an explicit teams choice, task continuation,
-scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`,
-client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
+Load companion docs ONLY when triggered:
+- [Shared mode rules]({{CODEX_SHARED_FILE}}): when `preflight.isolation === "shared"` with uncommitted changes, or on first review of a `shared` task.
+- [Isolated mode rules]({{CODEX_ISOLATED_FILE}}): when planning same-repo parallel isolated packets, or on first review of an `isolated` task.
+- [Event & recovery reference]({{CODEX_REFERENCE_FILE}}): BEFORE acting on multi-stage planning, explicit teams choice, task continuation, scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`, client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
 
 {{CORE:01-activation-and-redlines:codex}}
 
@@ -33,7 +33,7 @@ text(await tools.mcp__dsh_delegate__delegate_status({}));
 text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
 ```
 
-{{CORE:02-planning-philosophy:codex:entry}}
+{{CORE:02-planning-philosophy:codex}}
 
 {{CORE:03-dispatch-state-machine:codex-dispatch:entry}}
 
@@ -77,17 +77,13 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
 
 ## LOCAL VERIFICATION
 Read the reference before moving leftover task-created scratch files and running `reverify`.
-After `ready`, match the authorized source, task ID and isolation. Verify `!res.isError` and `data.ok === true`.
-For `shared`, call `tools.mcp__dsh_delegate__delegate_result({ taskId, compact: true, includeDiff: false })`
-once, inspect the checkout and run missing checks once in the confirmed `executionWorkspacePath`.
-For `isolated`, call `delegate_result({ taskId, compact: true, includeDiff: true })` for Store `base..T` / `B₀..T_N` evidence. Never inspect or test a reusable slot. Match checks to `diff.candidate.digest`. On `patchDeferred`/`patchTruncated`, prefer `patchPaths: [...]` for core source files when tests passed, or `patchPage: 0` then `nextPage` with `patchDigest`. Withhold if incomplete.
+After `ready`, match the authorized source, task ID, and frozen `isolation`. Never inspect or test a reusable slot for `isolated`; read the matching mode companion (`shared` or `isolated`) on first review.
+Call `tools.mcp__dsh_delegate__delegate_result({ taskId, view: "auto" })` once (older MCP fallback: `compact: true, includeDiff: true` for isolated, `compact: true, includeDiff: false` for shared). On `patchDeferred`/`patchTruncated`, omit `view` and sample core source/test paths via `patchPaths` or paginate with `patchPage` + `patchDigest`.
+Check `verificationConclusion` and record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`, `receiptOnly: true`, plus `candidate: diff.candidate.digest` after reverify). Confirm `reviewPersistence.state === "saved"` (`reviewPersistence.durable === true`). Shared edits are in place without committing. For isolated delivery also require `promotion.applied === true` before reporting success or proceeding. Only resume a conflict with `resumable: true`. Preserve user files on `needs-attention`. Never send `changes-requested` to a `failed` task; follow `recovery.recoveryAction`.
 
-Then record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`,
-`receiptOnly: true`), passing `candidate: diff.candidate.digest` when accepting a reverified
-delivery. Confirm `reviewPersistence.state === "saved"` (`reviewPersistence.durable === true`;
-report honestly if `saving`/`timed-out`, retry if `failed`). Shared edits are in place without committing.
-For isolated delivery also require `promotion.applied === true` before reporting success or proceeding.
-Only resume a conflict with `resumable: true`. Preserve user files on `needs-attention`.
+```js
+text(await tools.mcp__dsh_delegate__delegate_result({ taskId, view: 'auto' }));
+```
 
 ```js
 text(await tools.mcp__dsh_delegate__delegate_review({ taskId, decision, note, receiptOnly: true }));

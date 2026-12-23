@@ -20,6 +20,7 @@ import {
 import { SettingsService, resolveEffectiveConfig, resolveWorkerIsolation } from '../src/config/settings.js';
 import { preflightWorkspace } from '../src/workspace/preflight.js';
 import { IsolatedPlacement } from '../src/workspace/placement/isolated.js';
+import { deleteIsolatedSlot } from '../src/workspace/placement/carry-and-env.js';
 import { SlotPool } from '../src/workspace/placement/slots.js';
 import { ensureStore } from '../src/workspace/placement/store.js';
 import { validateSettings } from '../src/config/validate.js';
@@ -178,7 +179,11 @@ test('T-CARRY: carryPaths validates sensitive opt-in, excludes B/O/T, detects ed
     assert.equal(await readFile(join(h.repoPath, 'src.txt'), 'utf8'), 'v1\nworker-change-3\n');
 
     // Run 4: Clear carryPaths & reuse slot -> resetSlotToCommit MUST delete previous ignored-carry.bin!
-    await h.settings.setIsolation({ slotRoot: h.slotRoot, carryPaths: [] });
+    const currentSettings = await h.settings.read();
+    await h.settings.replaceConfiguration({
+      ...currentSettings,
+      isolation: { ...currentSettings.isolation, slotRoot: h.slotRoot, carryPaths: [] },
+    });
     const t4 = await h.engine.start({
       workspacePath: h.repoPath,
       title: 'reuse cleanup check',
@@ -331,7 +336,7 @@ test('D3 env setup: auto-injects prompt on first run, lockfile change, and slot 
 
     // Run 4: Slot rebuilt -> envReady resets to false -> D3 env setup instruction injected again!
     const repoDir = join(r3.placement.storePath, '..');
-    await h.engine.slotPool.rebuildSlot({ repoDir, storePath: r3.placement.storePath }, r3.placement.slotId);
+    await deleteIsolatedSlot(h.engine.slotPool, repoDir, r3.placement.slotId);
     const t4 = await h.engine.start({
       workspacePath: h.repoPath,
       title: 'post-rebuild run',
@@ -532,9 +537,16 @@ test('T-MIGRATE-WORKER: legacy project Worker defaults never override the isolat
     await assertMode(await new SettingsService(data).read(), 'shared');
     const freshWorker = { ...worker };
     delete freshWorker.isolation;
-    await assertMode(await service.setProjectOverride(projectPath, { worker: freshWorker }), 'shared');
-    await assertMode(await service.setProjectOverride(projectPath, { worker, isolation: 'isolated' }), 'isolated');
-    await assertMode(await service.setProjectOverride(projectPath, { worker, isolation: 'shared' }), 'shared');
+    const setOverride = async (override) => {
+      const current = await service.read();
+      return await service.replaceConfiguration({
+        ...current,
+        projectOverrides: { ...current.projectOverrides, [projectPath]: override },
+      });
+    };
+    await assertMode(await setOverride({ worker: freshWorker }), 'shared');
+    await assertMode(await setOverride({ worker, isolation: 'isolated' }), 'isolated');
+    await assertMode(await setOverride({ worker, isolation: 'shared' }), 'shared');
   } finally {
     await h.close();
     await cleanupDirs(data);
@@ -696,7 +708,21 @@ test('User-plane isolation cleanup routes & M3 client projections work end-to-en
     }));
     assert.equal(noConfirmResp.status, 400);
 
-    // Deleting Store with `confirm: true` removes the whole repo directory.
+    // S3 guardrail: deleting Store while an unreviewed sealed candidate exists is refused (409).
+    const blockedStoreResp = await delStoreRoute.fetch(new Request('http://localhost/api/dsh-delegate/isolation/store/delete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ repoDir: repoEntry.repoDir, confirm: true }),
+    }));
+    assert.equal(blockedStoreResp.status, 409);
+
+    // After the delivery is reviewed/settled, deleting Store with `confirm: true` removes the whole repo directory.
+    await h.engine.recordHostReview({
+      connectionId: 'local-mcp',
+      taskId: t.taskId,
+      decision: 'changes-requested',
+      note: 'dismissed before store cleanup',
+    });
     const delStoreResp = await delStoreRoute.fetch(new Request('http://localhost/api/dsh-delegate/isolation/store/delete', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

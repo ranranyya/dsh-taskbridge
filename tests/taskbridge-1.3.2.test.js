@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { taskTitle } from '../src/jobs/title.js';
 import { placeSession } from '../src/runtime/session-placement.js';
-import { isExplicitlyMigratableScript } from '../src/codex/installer.js';
+import * as codexInstaller from '../src/codex/installer.js';
+import { isOwnedEntryScript } from '../src/config/host-paths.js';
 import { fakeWorkspaceController, fakeSessionController } from './helpers/fakes.js';
 
 test('titles use the task goal rather than an executor role and preserve Chinese content', () => {
@@ -35,16 +36,16 @@ test('task titles leave the workspace named for its repository', async () => {
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test('explicit MCP migration accepts an uninstalled legacy sibling and rejects other locations', async () => {
+test('S2: heuristic uninstalled-sibling migration is retired; ownership stays strictly scoped to installed package entry', async () => {
+  assert.equal(typeof codexInstaller.isExplicitlyMigratableScript, 'undefined');
   const root = await mkdtemp(join(tmpdir(), 'taskbridge-removed-'));
   const modules = join(root, 'node_modules');
   const installed = join(modules, 'dsh-taskbridge', 'bin', 'dsh-delegate-mcp.js');
   try {
     await mkdir(join(modules, 'dsh-taskbridge', 'bin'), { recursive: true });
-    assert.equal(await isExplicitlyMigratableScript(join(modules, 'dsh-delegate', 'bin', 'dsh-delegate-mcp.js'), installed), true);
-    assert.equal(await isExplicitlyMigratableScript(join(root, 'elsewhere', 'dsh-delegate', 'bin', 'dsh-delegate-mcp.js'), installed), false);
-    assert.equal(await isExplicitlyMigratableScript(join(modules, 'custom-wrapper', 'bin', 'dsh-delegate-mcp.js'), installed), false);
-    await mkdir(join(modules, 'dsh-delegate'));
-    assert.equal(await isExplicitlyMigratableScript(join(modules, 'dsh-delegate', 'bin', 'dsh-delegate-mcp.js'), installed), false);
+    assert.equal(await isOwnedEntryScript(installed, installed), true);
+    assert.equal(await isOwnedEntryScript(join(modules, 'dsh-delegate', 'bin', 'dsh-delegate-mcp.js'), installed), false);
+    assert.equal(await isOwnedEntryScript(join(root, 'elsewhere', 'dsh-delegate', 'bin', 'dsh-delegate-mcp.js'), installed), false);
+    assert.equal(await isOwnedEntryScript(join(modules, 'custom-wrapper', 'bin', 'dsh-delegate-mcp.js'), installed), false);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

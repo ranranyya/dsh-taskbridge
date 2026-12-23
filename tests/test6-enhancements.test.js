@@ -19,9 +19,9 @@ import { HistoryStore } from '../src/jobs/history.js';
 import { ExecutionControl } from '../src/jobs/execution-control.js';
 import { userPlaneRoutes } from '../src/http/user-plane.js';
 import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-plane.js';
-import { PlanStore } from '../src/jobs/plan-store.js';
-import { runOrphanCleanup } from '../src/jobs/record-cleanup.js';
+import * as recordCleanup from '../src/jobs/record-cleanup.js';
 import { createGitRunner } from '../src/workspace/audit.js';
+import { preflightWorkspace } from '../src/workspace/preflight.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import { SettingsService } from '../src/config/settings.js';
 import { SessionStore } from '../src/runtime/session-placement.js';
@@ -65,6 +65,19 @@ async function initGitRepo(dir, files = {}) {
   return git;
 }
 
+async function setTestOverride(settings, projectPath, override) {
+  const current = await settings.read();
+  const nextOverrides = { ...(current.projectOverrides ?? {}) };
+  if (override === null) {
+    for (const key of Object.keys(nextOverrides)) {
+      if (key.toLowerCase() === projectPath.toLowerCase()) delete nextOverrides[key];
+    }
+  } else {
+    nextOverrides[projectPath] = override;
+  }
+  return await settings.replaceConfiguration({ ...current, projectOverrides: nextOverrides });
+}
+
 async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox, parentDir, managedRun, questionBridge }) {
   const root = parentDir ? await mkdtemp(join(await realpath(parentDir), 'taskbridge-host-verification-')) : await makeTempDir();
   const dataDir = join(root, 'data');
@@ -77,7 +90,6 @@ async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox,
   await settings.replace(validSettings({ worker: { isolation: 'shared', maxParallelism: 2 } }));
   const engineSettings = typeof wrapSettings === 'function' ? wrapSettings(settings) : settings;
   const history = new HistoryStore(dataDir);
-  const plans = new PlanStore(dataDir);
   const decisions = new DecisionStore(dataDir);
   await decisions.loadOnStartup();
   const sessionStore = new SessionStore(dataDir);
@@ -130,10 +142,9 @@ async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox,
   const presets = fakeAgentPresets();
   const tools = fakeToolRegistry({ global: ['read'] });
   const deps = {
-    allowLegacyProviderRoutes: true,
+    ensureRoutes: ({ providers }) => new Map(providers.map(({ id }) => [id, id])),
     settings: engineSettings,
     history,
-    plans,
     locks: new WorkspaceLocks(),
     sessionStore,
     runGit,
@@ -158,7 +169,7 @@ async function createSharedEngineFixture({ onTurn, wrapSettings, files, sandbox,
     if (record?.settled !== undefined) await record.settled;
     return engine.get(taskId, { connectionId }) ?? obs.task;
   }
-  return { root, sourcePath, runGit, settings, history, plans, sessionStore, workspaces, sessionController, engine, waitReady,
+  return { root, sourcePath, runGit, settings, history, sessionStore, workspaces, sessionController, engine, waitReady,
     coordinator: deps.runCoordinator };
 }
 
@@ -189,7 +200,7 @@ test('workspace opt-in applies to the worker and its registered check without up
 
   const earlier = await run();
   assert.equal(earlier.permission.standingSandboxMode, 'workspace-write');
-  await fx.settings.setProjectOverride(fx.sourcePath, { sandboxMode: 'danger-full-access' });
+  await setTestOverride(fx.settings, fx.sourcePath, { sandboxMode: 'danger-full-access' });
   const continued = await run({ continueFromTaskId: earlier.taskId });
   assert.equal(continued.permission.standingSandboxMode, 'workspace-write');
   const full = await run({ verificationPlan: [
@@ -204,7 +215,7 @@ test('workspace opt-in applies to the worker and its registered check without up
   assert.deepEqual(modes, ['workspace-write', 'workspace-write', 'danger-full-access']);
   const { agent } = await fx.sessionController.resolveAgent(full.conversation.sessionId);
   assert.equal(fx.engine.deps.policyServices().sandboxPolicy.resolve({ session: agent.session }).mode, 'workspace-write');
-  await fx.settings.setProjectOverride(fx.sourcePath, null);
+  await setTestOverride(fx.settings, fx.sourcePath, null);
   const revoked = await run({ continueFromTaskId: full.taskId });
   assert.equal(revoked.permission.standingSandboxMode, 'workspace-write');
   assert.equal(modes.at(-1), 'workspace-write');
@@ -781,23 +792,8 @@ test('orphan cleanup protects upstream session claimed by a pending continueFrom
     await fx.history.deleteMany([done1.taskId]);
     fx.engine.tasks.delete(done1.taskId);
 
-    const archivedCalls = [];
-    const deletedWorkspaces = [];
-    const orphanRes = await runOrphanCleanup({
-      engine: fx.engine,
-      history: fx.history,
-      plans: fx.plans,
-      sessionStore: fx.sessionStore,
-      workspaces: {
-        async archiveSession(id) { archivedCalls.push(id); },
-        async delete(id) { deletedWorkspaces.push(id); },
-      },
-    }, { confirm: true, archiveSessions: true });
-
-    assert.equal(orphanRes.orphanSessionsForgotten, 0);
-    assert.deepEqual(orphanRes.cleaned.archivedSessionIds, []);
-    assert.deepEqual(archivedCalls, []);
-    assert.deepEqual(deletedWorkspaces, []);
+    // S3: orphan cleanup is retired; sessionStore entry and workspace remain intact while continuation resumes.
+    assert.equal(typeof recordCleanup.runOrphanCleanup, 'undefined');
     assert.ok((await fx.sessionStore.get(done1.taskId)) !== null);
     await access(done1.executionWorkspacePath);
 
@@ -984,8 +980,30 @@ test('MCP delegate_submit supports autoPreflight + wait, preserves submitReceipt
         return { ok: true, isolation: preflightIso, reason: preflightIso === 'block' ? 'PREFLIGHT_NO_COMMITS' : 'PREFLIGHT_CLEAN_REPOSITORY' };
       }
       if (route === 'submit') {
+        if (payload.autoPreflight === true) {
+          if (dirty) {
+            return {
+              ok: true,
+              submitted: false,
+              preflight: {
+                ok: true,
+                isolation: 'shared',
+                reason: 'PREFLIGHT_DIRTY_REPOSITORY',
+                facts: { clean: false, changedFiles: 1, changedPaths: ['draft.txt'] },
+              },
+            };
+          }
+          if (preflightIso === 'block') {
+            return {
+              ok: true,
+              submitted: false,
+              preflight: { ok: true, isolation: 'block', reason: 'PREFLIGHT_NO_COMMITS' },
+            };
+          }
+        }
         return {
           ok: true,
+          submitted: true,
           task: {
             taskId: 'task-mcp-1',
             state: 'pending',
@@ -1046,7 +1064,7 @@ test('MCP delegate_submit supports autoPreflight + wait, preserves submitReceipt
   assert.equal(blockedBody.ok, true);
   assert.equal(blockedBody.submitted, false);
   assert.equal(blockedBody.preflight.isolation, 'block');
-  assert.deepEqual(calls.map((c) => c.route), ['preflight']);
+  assert.deepEqual(calls.map((c) => c.route), ['submit']);
 
   calls.length = 0;
   dirty = true;
@@ -1058,9 +1076,9 @@ test('MCP delegate_submit supports autoPreflight + wait, preserves submitReceipt
   assert.equal(dirtyBody.submitted, false);
   assert.equal(dirtyBody.preflight.reason, 'PREFLIGHT_DIRTY_REPOSITORY');
   assert.deepEqual(dirtyBody.preflight.facts.changedPaths, ['draft.txt']);
-  assert.deepEqual(calls.map((c) => c.route), ['preflight']);
+  assert.deepEqual(calls.map((c) => c.route), ['submit']);
 
-  // 2. autoPreflight + wait submits and waits in ONE MCP call.
+  // 2. autoPreflight + wait submits (single execution-plane preflight) and waits in ONE MCP call.
   calls.length = 0;
   dirty = false;
   preflightIso = 'shared';
@@ -1080,9 +1098,9 @@ test('MCP delegate_submit supports autoPreflight + wait, preserves submitReceipt
   assert.equal(combinedBody.reason, 'ready');
   assert.equal(combinedBody.submitReceipt.taskId, 'task-mcp-1');
   assert.equal(combinedBody.submitReceipt.executionWorkspacePath, '/repo');
-  assert.deepEqual(calls.map((c) => c.route), ['preflight', 'submit', 'observe']);
-  assert.equal(calls[1].payload.autoPreflight, true, 'admission must also enforce automatic preflight');
-  assert.equal('wait' in calls[1].payload, false, 'MCP-only flag must be stripped before plane');
+  assert.deepEqual(calls.map((c) => c.route), ['submit', 'observe']);
+  assert.equal(calls[0].payload.autoPreflight, true, 'admission enforces automatic preflight in one round-trip');
+  assert.equal('wait' in calls[0].payload, false, 'MCP-only flag must be stripped before plane');
 
   // 3. wait: true preserves submitReceipt + taskId if follow-up wait fails after submit succeeded.
   calls.length = 0;
@@ -1141,33 +1159,30 @@ test('MCP delegate_submit supports autoPreflight + wait, preserves submitReceipt
   assert.equal(JSON.parse(bad2.result.content[0].text).error.code, 'MCP_ARGUMENT_UNKNOWN');
 });
 
-test('MCP delegate_submit cancels without calling submit when aborted before or during autoPreflight', async () => {
+test('MCP delegate_submit cancels without calling observe when aborted before or during autoPreflight submit', async () => {
   const routes = [];
-  let preflightSignal = null;
-  let preflightStartedResolve;
-  let releasePreflight;
-  const preflightStarted = new Promise((resolve) => { preflightStartedResolve = resolve; });
-  const preflightGate = new Promise((resolve) => { releasePreflight = resolve; });
+  let submitSignal = null;
+  let submitStartedResolve;
+  let releaseSubmit;
+  const submitStarted = new Promise((resolve) => { submitStartedResolve = resolve; });
+  const submitGate = new Promise((resolve) => { releaseSubmit = resolve; });
 
   const server = createMcpServer({
     callExecution: async (route, payload, ctx) => {
       routes.push(route);
-      if (route === 'preflight') {
-        preflightSignal = ctx?.signal ?? null;
-        preflightStartedResolve();
-        await preflightGate;
-        // Even if the underlying preflight transport ignores signal and resolves, submit must not run.
-        return { ok: true, isolation: 'shared', reason: 'PREFLIGHT_CLEAN_REPOSITORY' };
-      }
       if (route === 'submit') {
-        return { ok: true, task: { taskId: 'task-should-not-submit', state: 'pending', sourcePath: payload.workspacePath } };
+        submitSignal = ctx?.signal ?? null;
+        submitStartedResolve();
+        await submitGate;
+        if (ctx?.signal?.aborted) throw ctx.signal.reason;
+        return { ok: true, submitted: false, preflight: { ok: true, isolation: 'block', reason: 'PREFLIGHT_NO_COMMITS' } };
       }
       throw new Error(`unexpected route ${route}`);
     },
   });
   await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
 
-  // 1. Cancel while preflight is still in flight.
+  // 1. Cancel while autoPreflight submit is still in flight.
   const c1 = new AbortController();
   const req1 = server.handle({
     jsonrpc: '2.0',
@@ -1175,20 +1190,20 @@ test('MCP delegate_submit cancels without calling submit when aborted before or 
     method: 'tools/call',
     params: { name: 'delegate_submit', arguments: { workspacePath: '/repo', prompt: 'fix', autoPreflight: true, wait: true } },
   }, { signal: c1.signal });
-  await preflightStarted;
-  assert.equal(preflightSignal, c1.signal, 'preflight must receive the request AbortSignal');
+  await submitStarted;
+  assert.equal(submitSignal, c1.signal, 'submit must receive the request AbortSignal');
   const cancelErr = Object.assign(new Error('the request was cancelled by the host'), {
     name: 'AbortError',
     code: 'MCP_REQUEST_CANCELLED',
   });
   c1.abort(cancelErr);
-  releasePreflight();
+  releaseSubmit();
   const res1 = await req1;
   assert.equal(res1.result.isError, true);
   assert.equal(JSON.parse(res1.result.content[0].text).error.code, 'MCP_REQUEST_CANCELLED');
-  assert.deepEqual(routes, ['preflight'], 'submit must never be called after cancellation during preflight');
+  assert.deepEqual(routes, ['submit'], 'observe must never be called after cancellation during submit');
 
-  // 2. Already-aborted request does not invoke preflight or submit at all.
+  // 2. Already-aborted request does not invoke submit at all.
   routes.length = 0;
   const c2 = new AbortController();
   c2.abort(cancelErr);
@@ -1441,7 +1456,7 @@ test('reverifyDelivery uses host execution only when standing full-access, curre
     },
   });
   t.after(() => cleanup(fx.root));
-  await fx.settings.setProjectOverride(fx.sourcePath, { sandboxMode: 'danger-full-access' });
+  await setTestOverride(fx.settings, fx.sourcePath, { sandboxMode: 'danger-full-access' });
 
   const planA = [{ argv: ['node', '--test', 'value.test.cjs'], minPassed: 1, maxSkipped: 0 }];
   const planB = [{ argv: ['node', '--test', 'extra.test.cjs'], minPassed: 1, maxSkipped: 0 }];
@@ -1486,7 +1501,7 @@ test('reverifyDelivery uses host execution only when standing full-access, curre
   await unlink(join(fx.sourcePath, 'scratch-probe-2.txt'));
 
   // Revoking project override drops host execution even for the registered plan!
-  await fx.settings.setProjectOverride(fx.sourcePath, null);
+  await setTestOverride(fx.settings, fx.sourcePath, null);
   const afterRevoke = await fx.engine.reverifyDelivery({
     taskId: fullTask.taskId,
     connectionId: 'local-mcp',
@@ -1508,11 +1523,16 @@ test('reverifyDelivery uses host execution only when standing full-access, curre
   assert.equal(accepted.reviewPersistence.durable, true);
 
   // 2) Ordinary dispatch (no registered verificationPlan) under danger-full-access must NEVER silently run reverify on host.
-  await fx.settings.setProjectOverride(fx.sourcePath, { sandboxMode: 'danger-full-access' });
+  await setTestOverride(fx.settings, fx.sourcePath, { sandboxMode: 'danger-full-access' });
+  const pre2 = await preflightWorkspace({ runGit: fx.engine.deps.runGit, settings: fx.settings }, {
+    workspacePath: fx.sourcePath,
+    connectionId: 'local-mcp',
+  });
   const ordinaryTask = await fx.waitReady((await fx.engine.start({
     connectionId: 'local-mcp',
     workspacePath: fx.sourcePath,
     prompt: 'ordinary work',
+    ...(pre2.facts?.sharedChangeConfirmation ? { sharedChangeConfirmation: pre2.facts.sharedChangeConfirmation } : {}),
   })).taskId);
   assert.equal(ordinaryTask.state, 'awaiting-host-review');
   assert.equal(ordinaryTask.permission.standingSandboxMode, 'danger-full-access');

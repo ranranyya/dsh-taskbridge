@@ -873,8 +873,9 @@ export async function promoteCandidate(input) {
   const refM = `refs/taskbridge/promote/${taskId}/m`;
   const refConflict = `refs/taskbridge/conflict/${taskId}`;
 
+  const sourceRealDigest = createHash('sha256').update(sourceReal).digest('hex');
   const persistTx = async (tx) => {
-    tx.sourceDigest = createHash('sha256').update(sourceReal).digest('hex');
+    tx.sourceDigest = sourceRealDigest;
     await writeFileAtomic(txPath, `${JSON.stringify(tx, null, 2)}\n`);
     await onTransactionState?.(structuredClone(tx));
   };
@@ -891,7 +892,7 @@ export async function promoteCandidate(input) {
   if (['applied', 'applying', 'needs-attention'].includes(existingTx?.state)
     && (existingTx.taskId !== taskId || existingTx.intent !== 'accepted' || existingTx.base !== placement.base
       || existingTx.T !== placement.candidateCommit
-      || (!legacySource && existingTx.sourceDigest !== createHash('sha256').update(sourceReal).digest('hex')))) {
+      || (!legacySource && existingTx.sourceDigest !== sourceRealDigest))) {
     throw new PlacementError(PLACEMENT_CODES.promotionFailed, 'promotion transaction identity mismatch, inspect backup', {});
   }
   if (existingTx?.state === 'applied') {

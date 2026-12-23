@@ -37,12 +37,14 @@
 
 import {
   ACTIONABLE_REASONS,
+  CHECKPOINTS,
   OBSERVE_WAIT_MS,
   WAIT_LIMIT_REASON,
+  compactHostAcceptance,
   isQuestionAnswerable,
-} from './server.js';
+  pickEssentialDeliveryFacts,
+} from '../config/protocol-rules.js';
 import { REPEATED_FAILURE_KIND } from '../jobs/diagnostics.js';
-import { CHECKPOINTS } from '../jobs/activity.js';
 
 /** Re-exported so a caller can assert the discriminator without importing the engine. */
 export { REPEATED_FAILURE_KIND };
@@ -234,29 +236,20 @@ export function compactTask(task, options = {}) {
   }
   if (task.stopRequested === true) {
     out.stopRequested = true;
-    out.nativeStopped = task.nativeStopped === true;
+    if (typeof task.nativeStopped === 'boolean') out.nativeStopped = task.nativeStopped;
   }
-  // A wait NEVER carries the review note body: the conclusion's state, time and length are
-  // what a host needs to act, and the body is read on demand through `delegate_result`.
-  // The object is kept (with `noteOmitted`) so an old client cannot read "no note" as
-  // "not reviewed", and `reviewPersistence` states whether the conclusion is durable yet.
-  // A recorded summary is reported the same way, only when one exists, so an old shape holds.
+  const hasStopRisk = task.stopUnconfirmed === true
+    || task.nativeStopped === false
+    || task.cleanupSettled === false
+    || task.cleanupPersistenceFailed === true
+    || task.cleanupError?.code === 'JOB_NATIVE_NOT_STOPPED';
+  if (terminal || hasStopRisk) {
+    Object.assign(out, pickEssentialDeliveryFacts(task, { includeDelivery: false }));
+    if (out.cleanupSettled === true && !hasStopRisk) delete out.cleanupSettled;
+  }
   const acceptance = out.hostAcceptance;
   if (acceptance !== null && typeof acceptance === 'object' && !Array.isArray(acceptance)) {
-    const summaryChars = acceptance.completionSummaryChars
-      ?? (typeof acceptance.completionSummary === 'string' ? Array.from(acceptance.completionSummary).length : 0);
-    out.hostAcceptance = {
-      accepted: acceptance.accepted === true,
-      state: acceptance.state ?? null,
-      acceptedAt: acceptance.acceptedAt ?? null,
-      by: acceptance.by ?? null,
-      // Counted from the body when it is here, so the real length is stated.
-      noteChars: acceptance.noteChars ?? (typeof acceptance.note === 'string' ? Array.from(acceptance.note).length : 0),
-      noteOmitted: true,
-      ...(summaryChars > 0
-        ? { completionSummaryChars: summaryChars, completionSummaryOmitted: true }
-        : {}),
-    };
+    out.hostAcceptance = compactHostAcceptance(acceptance);
   }
   if (!interactivePause) {
     if (task.reviewPersistence !== undefined) {

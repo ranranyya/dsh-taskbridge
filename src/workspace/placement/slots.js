@@ -24,6 +24,40 @@ import {
   writeFileAtomic,
 } from './store.js';
 
+const FREE_STATES = new Set(['idle', 'absent', 'broken']);
+
+export function resetSlotGeneration(slot) {
+  slot.slotGeneration = (slot.slotGeneration ?? 0) + 1;
+  slot.envReady = false;
+  slot.lockDigests = null;
+  slot.lastSealedTaskId = null;
+  slot.lastCarriedPaths = [];
+}
+
+export function classifySlotRecord(slot, expectedOwner) {
+  const state = slot?.state;
+  const owner = slot?.leasedBy;
+  const busy = state === 'leased' || state === 'provisioning';
+  const pending = slot?.stopUnconfirmed === true || slot?.nativePending === true;
+  const validOwner = busy ? typeof owner === 'string' && owner.trim() !== '' : owner == null;
+  if (!validOwner || (!busy && !FREE_STATES.has(state))) {
+    return { kind: 'corrupted', reason: 'invalid-slot-state-or-owner' };
+  }
+  if (!busy && !pending) return { kind: 'free', reason: null };
+  const own = !busy || owner === expectedOwner;
+  return {
+    kind: own ? 'leased-by-owner' : 'leased-by-other',
+    reason: pending ? 'slot-stop-unconfirmed' : own ? 'slot-still-leased-by-owner' : 'slot-leased-by-other-owner',
+  };
+}
+
+function availableFor(slot, ownerId) {
+  if (slot === undefined) return true;
+  const { kind } = classifySlotRecord(slot, ownerId);
+  return kind === 'free' || (kind === 'leased-by-owner' && slot.state === 'leased'
+    && !slot.stopUnconfirmed && !slot.nativePending);
+}
+
 const SLOTS_SCHEMA_VERSION = 1;
 const SLOTS_FILE = 'slots.json';
 
@@ -189,6 +223,7 @@ export class SlotPool {
       // The first admission may crash before writing history. Only reclaim
       // a preparation lease if its originating process has actually exited.
       for (const entry of Object.values(doc.slots)) {
+        if (classifySlotRecord(entry).kind === 'corrupted') continue;
         if (entry.stopUnconfirmed) {
           if (await this.recoverUnconfirmed(storeInfo.repoDir, entry, options)) {
             await this.writeDocument(storeInfo.repoDir, doc);
@@ -215,10 +250,10 @@ export class SlotPool {
       let blocked = null;
       if (preferredSlotId !== null) {
         const existing = doc.slots[preferredSlotId];
-        if (existing && (existing.stopUnconfirmed || (existing.state === 'leased' && existing.leasedBy !== ownerId))) {
+        if (!availableFor(existing, ownerId)) {
           throw new WorkspaceError(LOCK_CODES.busy, 'the requested isolated slot is currently in use by another task', {
             slotId: preferredSlotId,
-            leasedBy: existing.leasedBy,
+            leasedBy: existing?.leasedBy,
           });
         }
         chosenId = preferredSlotId;
@@ -227,29 +262,22 @@ export class SlotPool {
         for (let i = 1; i <= maxSlots; i += 1) {
           const id = `slot-${i}`;
           const entry = doc.slots[id];
-          if (entry?.stopUnconfirmed) continue;
-          if (!entry || entry.state === 'idle' || entry.state === 'absent' || entry.state === 'broken') {
-            // Screen reusable candidates before taking the lease. Reset still
-            // performs its own sweep immediately before touching carried files.
-            if (maxSlots > 1 && entry && (entry.state !== 'absent' || entry.lastCarriedPaths?.length)) {
-              const path = join(storeInfo.repoDir, id);
-              try {
-                await this.withPaths([path], () => confirmSlotCleanup(path, options));
-              } catch (error) {
-                options.signal?.throwIfAborted();
-                if (error.details?.reason !== 'process-cleanup-incomplete' && error.code !== LOCK_CODES.busy
-                  && !['JOB_NATIVE_SESSION_ACTIVE', 'JOB_INTERRUPTED_STATE_UNKNOWN'].includes(error.code)) throw error;
-                blocked ??= error;
-                continue;
-              }
+          if (!availableFor(entry, ownerId)) continue;
+          // Screen candidates before leasing. Reset checks again before copying files.
+          if (maxSlots > 1 && entry && (entry.state !== 'absent' || entry.lastCarriedPaths?.length)) {
+            const path = join(storeInfo.repoDir, id);
+            try {
+              await this.withPaths([path], () => confirmSlotCleanup(path, options));
+            } catch (error) {
+              options.signal?.throwIfAborted();
+              if (error.details?.reason !== 'process-cleanup-incomplete' && error.code !== LOCK_CODES.busy
+                && !['JOB_NATIVE_SESSION_ACTIVE', 'JOB_INTERRUPTED_STATE_UNKNOWN'].includes(error.code)) throw error;
+              blocked ??= error;
+              continue;
             }
-            chosenId = id;
-            break;
           }
-          if (entry.state === 'leased' && !entry.stopUnconfirmed && entry.leasedBy === ownerId) {
-            chosenId = id;
-            break;
-          }
+          chosenId = id;
+          break;
         }
       }
 
@@ -269,18 +297,7 @@ export class SlotPool {
       }
       const slotPath = join(storeInfo.repoDir, chosenId);
       return this.withPaths([slotPath], async () => {
-        const prev = doc.slots[chosenId] ?? {
-          slotId: chosenId,
-          slotPath,
-          state: 'absent',
-          leasedBy: null,
-          slotGeneration: 0,
-          lastSealedTaskId: null,
-          lastCarriedPaths: [],
-          envReady: false,
-          lockDigests: null,
-          updatedAt: Date.now(),
-        };
+        const prev = doc.slots[chosenId] ?? { slotId: chosenId, slotPath, state: 'absent', slotGeneration: 0 };
 
         const needsProvision = prev.state === 'absent' || prev.state === 'broken' || !(await slotDirValid(slotPath));
         if (needsProvision) {
@@ -299,15 +316,11 @@ export class SlotPool {
             prev.state = 'broken';
             prev.leasedBy = null;
             prev.updatedAt = Date.now();
-            doc.slots[chosenId] = prev;
+            delete prev.preparingPid;
             await this.writeDocument(storeInfo.repoDir, doc);
             throw error;
           }
-          prev.slotGeneration = (Number.isSafeInteger(prev.slotGeneration) ? prev.slotGeneration : 0) + 1;
-          prev.envReady = false;
-          prev.lockDigests = null;
-          prev.lastSealedTaskId = null;
-          prev.lastCarriedPaths = [];
+          resetSlotGeneration(prev);
         }
 
         prev.slotPath = slotPath;
@@ -371,9 +384,8 @@ export class SlotPool {
         }
       }
 
-      // Layer 4 final fallback: mark broken, reap residual processes, delete slot directory,
-      // re-clone --shared, increment generation (Store untouched).
-      entry.state = 'broken';
+      // The lease remains with this task while its checkout is rebuilt.
+      entry.state = 'provisioning';
       entry.updatedAt = Date.now();
       await this.writeDocument(storeInfo.repoDir, doc);
 
@@ -397,76 +409,12 @@ export class SlotPool {
         );
       }
 
-      entry.slotGeneration = (Number.isSafeInteger(entry.slotGeneration) ? entry.slotGeneration : 0) + 1;
-      entry.envReady = false;
-      entry.lockDigests = null;
-      entry.lastSealedTaskId = null;
-      entry.lastCarriedPaths = [];
+      resetSlotGeneration(entry);
       entry.state = 'leased';
       entry.updatedAt = Date.now();
       await this.writeDocument(storeInfo.repoDir, doc);
 
       return { slotGeneration: entry.slotGeneration, rebuilt: true };
-    }));
-  }
-
-  /**
-   * Explicitly destroy and rebuild a slot from Store (Spec §5.4, §5.7, `T-REBUILD`).
-   * Store objects (`B`, `T`, refs) are never affected.
-   * @param {object} storeInfo - Store metadata.
-   * @param {string} slotId - slot identifier.
-   * @param {object} [options] - `{ signal }`.
-   * @returns {Promise<object>} updated slot record.
-   */
-  async rebuildSlot(storeInfo, slotId = 'slot-1', options = {}) {
-    if (!/^slot-\d+$/u.test(slotId)) throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'invalid slot id');
-    return this.serialize(storeInfo.repoDir, () => this.withPaths([join(storeInfo.repoDir, slotId)], async () => {
-      const doc = await this.readDocument(storeInfo.repoDir, storeInfo);
-      const slotPath = join(storeInfo.repoDir, slotId);
-      const prev = doc.slots[slotId] ?? {
-        slotId,
-        slotPath,
-        state: 'absent',
-        leasedBy: null,
-        slotGeneration: 0,
-      };
-      if (prev.state === 'leased' && prev.leasedBy !== null) {
-        throw new WorkspaceError(LOCK_CODES.busy, `slot ${slotId} is currently leased and cannot be rebuilt`, {
-          slotId,
-          leasedBy: prev.leasedBy,
-        });
-      }
-      prev.state = 'provisioning';
-      prev.updatedAt = Date.now();
-      doc.slots[slotId] = prev;
-      await this.writeDocument(storeInfo.repoDir, doc);
-
-      try {
-        if (prev.state !== 'absent' || prev.lastCarriedPaths?.length) await confirmSlotCleanup(slotPath, options);
-        await provisionSlotDirectory(storeInfo.storePath, slotPath, { signal: options.signal });
-      } catch (error) {
-        prev.state = 'broken';
-        prev.updatedAt = Date.now();
-        doc.slots[slotId] = prev;
-        await this.writeDocument(storeInfo.repoDir, doc);
-        throw error;
-      }
-
-      const next = {
-        slotId,
-        slotPath,
-        state: 'idle',
-        leasedBy: null,
-        slotGeneration: (Number.isSafeInteger(prev.slotGeneration) ? prev.slotGeneration : 0) + 1,
-        lastSealedTaskId: null,
-        lastCarriedPaths: [],
-        envReady: false,
-        lockDigests: null,
-        updatedAt: Date.now(),
-      };
-      doc.slots[slotId] = next;
-      await this.writeDocument(storeInfo.repoDir, doc);
-      return structuredClone(next);
     }));
   }
 
@@ -612,7 +560,7 @@ export class SlotPool {
       const doc = await this.readDocument(repoDir);
       const entry = doc.slots[slotId];
       if (!entry || entry.leasedBy !== ownerId) return false;
-      try { await this.assertNativeIdle?.(entry.slotPath); }
+      try { await this.assertNativeIdle?.(entry.slotPath, ownerId); }
       catch {
         // Keep the owner until the next admission confirms quiescence.
         entry.nativePending = true;
@@ -704,7 +652,7 @@ export class SlotPool {
       const broken = [];
 
       for (const [slotId, entry] of Object.entries(doc.slots ?? {})) {
-        if (!entry || typeof entry !== 'object') continue;
+        if (classifySlotRecord(entry).kind === 'corrupted') { retained.push(slotId); continue; }
         const slotPath = entry.slotPath ?? join(repoDir, slotId);
         try { await this.assertNativeIdle?.(slotPath); }
         catch { retained.push(slotId); continue; }

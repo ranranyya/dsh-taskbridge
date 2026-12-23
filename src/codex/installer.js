@@ -80,15 +80,50 @@
 // file's instructions describe the exact dispatch conditions, and the status notes
 // say what the file can and cannot guarantee.
 
-import { lstatSync } from 'node:fs';
-import { link, lstat, mkdir, open, readFile, readlink, realpath, rmdir, stat, unlink } from 'node:fs/promises';
-import { execFile } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { link, lstat, mkdir, open, readFile, realpath, rmdir, unlink } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  DISCOVERY_ENV_VAR,
+  MCP_ENTRY_RELATIVE,
+  MCP_NODE_ENV_VARS,
+  PACKAGE_NAME,
+  digest,
+  hostRuntimeKind,
+  inspectDirectories,
+  inspectDirectory,
+  isNodeExecutableName,
+  isOwnedEntryScript,
+  packageEntryRoot,
+  packagedNodePath,
+  parseDirectoryVerdict,
+  resolveMcpScript,
+  resolveNodeExecutable as resolveSharedNodeExecutable,
+  samePlatformPath,
+  useDirectoryClassifier,
+} from '../config/host-paths.js';
 import { writeFileAtomic } from '../config/store.js';
+
+export {
+  DISCOVERY_ENV_VAR,
+  MCP_ENTRY_RELATIVE,
+  MCP_NODE_ENV_VARS,
+  digest,
+  hostRuntimeKind,
+  inspectDirectories,
+  inspectDirectory,
+  isNodeExecutableName,
+  isOwnedEntryScript,
+  packageEntryRoot,
+  packagedNodePath,
+  parseDirectoryVerdict,
+  resolveMcpScript,
+  samePlatformPath,
+  useDirectoryClassifier,
+};
 import {
   chainPathsOf,
   recallSkillTemplateDigest,
@@ -196,41 +231,14 @@ export const MCP_STATES = Object.freeze({
   unreadable: 'unreadable',
 });
 
-/** How this package is executed (mirrors `bin` in package.json). */
-export const MCP_ENTRY_RELATIVE = join('bin', 'dsh-delegate-mcp.js');
-
-/**
- * The `package.json` `bin` key that must map to {@link MCP_ENTRY_RELATIVE}.
- *
- * A manifest that merely declares this package's `name` is not enough: the package
- * could still point its bin entry somewhere else. The moved-install proof therefore
- * requires the manifest to map THIS key to the very entry file being adopted.
- */
-const MCP_BIN_NAME = 'dsh-delegate-mcp';
-
-/**
- * The one environment variable this plugin may write on its own MCP entry.
- *
- * It pins the discovery file when DSH runs with a non-default `DSH_HOME`, and it is
- * owned exactly like `tool_timeout_sec`: a managed entry carrying a different value is
- * stale, never foreign.
- */
-export const DISCOVERY_ENV_VAR = 'DSH_DELEGATE_DISCOVERY_FILE';
-
 /**
  * States in which an MCP definition may be written: absent, already ours, or a stale
  * copy of ours. Anything else — including an unmarked same-name entry — is refused.
  */
 const MANAGEABLE_MCP_STATES = new Set([MCP_STATES.missing, MCP_STATES.configured, MCP_STATES.outdated]);
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-
-/**
- * This package's own name, the identity an older installation's `package.json` must
- * declare before its entry point can be adopted by an automatic migration.
- */
-const PACKAGE_NAME = 'dsh-taskbridge';
 const TEMPLATE_PATH = join(PACKAGE_ROOT, 'integrations', 'targets', 'codex', 'skills', SKILL_DIR_NAME, SKILL_FILENAME);
-const SKILL_REFERENCE_LINK = /\]\((rules-reference-([0-9a-f]{64})\.md)\)/u;
+const SKILL_COMPANION_LINKS = /\]\(((?:rules-reference|shared|isolated)-([0-9a-f]{64})\.md)\)/gu;
 const PACKAGE_MANIFEST_PATH = join(PACKAGE_ROOT, 'package.json');
 
 /** Bound on a Codex config document this module is willing to edit. */
@@ -448,212 +456,13 @@ export async function packageVersion() {
   return await readPackageVersion();
 }
 
-/** Environment overrides that may name the Node.js used for the MCP server. */
-export const MCP_NODE_ENV_VARS = Object.freeze(['DSH_NODE_PATH', 'DSH_NODE_EXECUTABLE', 'CODEX_MCP_NODE_PATH']);
-
-/**
- * The Node.js runtime bundled inside a DSH Desktop installation, per platform.
- *
- * DSH Desktop ships its own Node below `<resources>/runtime/primary-runtime/
- * dependencies/node`; the executable is that directory's `bin/node` (`bin/node.exe`
- * on Windows). This is the one runtime a Codex-spawned MCP server may rely on, so
- * it is named in exactly one place.
- * @param {string} resourcesRoot - the Electron `resources` directory.
- * @returns {string} absolute path of the bundled `node`/`node.exe` (existence unchecked).
- */
-export function packagedNodePath(resourcesRoot) {
-  return join(
-    resolve(resourcesRoot),
-    'runtime',
-    'primary-runtime',
-    'dependencies',
-    'node',
-    'bin',
-    process.platform === 'win32' ? 'node.exe' : 'node',
-  );
-}
-
-/**
- * Is this the Node.js binary itself, rather than the application that embeds it?
- *
- * A packaged Electron application sets `process.execPath` to *its own* executable
- * (`DeepSeek Harness.exe` on Windows, `DeepSeek Harness` on macOS), not to a Node
- * binary. Writing that path into Codex's `config.toml` produces an MCP server that
- * starts the GUI instead of the server, which is the defect this check exists to
- * prevent: the basename test is the last line of defence for hosts that expose no
- * usable Electron signal.
- * @param {string} value - executable path.
- * @returns {boolean} true for `node`, `node.exe` and versioned Node binaries.
- */
-export function isNodeExecutableName(value) {
-  // `path.basename` follows the host platform. Config files can contain Windows
-  // paths even when the installer is tested or inspected on another platform, so
-  // strip both separator spellings before checking the executable name.
-  const name = String(value ?? '').replace(/^.*[\\/]/u, '').toLowerCase();
-  return name === 'node' || name === 'node.exe' || /^node(?:-[0-9][^/\\]*)?\.exe$/u.test(name);
-}
-
-/**
- * How this plugin is hosted: a plain Node.js process, or an application that embeds
- * Electron and therefore has a different executable than its Node runtime.
- *
- * `process.versions.electron` is the authoritative Electron signal. The other two
- * are equivalent, weaker host signals that a desktop wrapper may expose instead:
- * `process.resourcesPath` is installed by Electron's main process, and `electron`
- * in `process.versions` is never present in a plain Node.js process.
- * @param {object} [host] - `versions` and `resourcesPath` of the running host.
- * @returns {'electron' | 'node'} host kind.
- */
-export function hostRuntimeKind({ versions = process.versions, resourcesPath = process.resourcesPath } = {}) {
-  const electron = typeof versions?.electron === 'string' ? versions.electron.trim() : '';
-  if (electron !== '') return 'electron';
-  // A plain Node.js process never sets `resourcesPath`; a packaged Electron app
-  // always does. Treating it as a host signal is what makes the resolution work in a
-  // desktop build whose `process.versions` was trimmed.
-  if (typeof resourcesPath === 'string' && resourcesPath.trim() !== '') return 'electron';
-  return 'node';
-}
-
-/**
- * The executable used to run the MCP server — never the GUI, never a bare `node`.
- *
- * The value is pinned (an absolute path) because Codex is often launched from a GUI
- * whose `PATH` is much narrower than the shell that started DSH, where a bare `node`
- * fails at spawn time. What is pinned depends on the host:
- *
- *   * **A plain Node.js process** keeps `process.execPath`: that *is* the Node that
- *     loaded this package, and it is the exact runtime this plugin runs on.
- *   * **An Electron/desktop host** (`process.versions.electron`, or an equivalent
- *     signal such as `process.resourcesPath`) must *not* use `process.execPath`:
- *     there it is the application (`DeepSeek Harness.exe`), and Codex would start a
- *     second GUI instead of an MCP server. The DSH packaged runtime
- *     `<resources>/runtime/primary-runtime/dependencies/node/bin/node[.exe]` is
- *     selected instead — from `process.resourcesPath` when the host exposes it, and
- *     otherwise derived from the application executable's directory.
- *
- * A `DSH_NODE_PATH`, `DSH_NODE_EXECUTABLE` or `CODEX_MCP_NODE_PATH` override is
- * accepted only as an **absolute** path to an existing **regular file**; a relative
- * value, a directory, a link or a missing file is ignored (the packaged runtime keeps
- * precedence, and the ordered list below chooses). When nothing qualifies the
- * function fails closed with `MCP_EXECUTABLE_UNRESOLVED`: an entry that names
- * something unlaunchable must never be written, and no diagnosis may substitute a
- * path that merely looks plausible.
- * @param {object} [options] - `env`, `execPath`, `resourcesPath`, `versions`, `platform`.
- * @returns {string} absolute path of a Node.js executable that exists.
- * @throws {CodexInstallError} `MCP_EXECUTABLE_UNRESOLVED` when none can be proved.
- */
-export function resolveNodeExecutable({
-  env = process.env,
-  execPath = process.execPath,
-  resourcesPath = process.resourcesPath,
-  versions = process.versions,
-  platform = process.platform,
-} = {}) {
-  const isWindows = platform === 'win32';
-  const executablePath = typeof execPath === 'string' && execPath.trim() !== '' && isAbsolute(execPath)
-    ? resolve(execPath)
-    : '';
-
-  /**
-   * Inspect a candidate without following a link.
-   *
-   * `lstat` is used deliberately: a link is reported as a link (and therefore
-   * rejected) rather than as the file it points at, so the written command names a
-   * file this process can prove still is one.
-   * @param {string} value - candidate path.
-   * @returns {{ path: string } | { reason: string }} usable file, or why not.
-   */
-  const inspect = (value) => {
-    if (typeof value !== 'string' || value.trim() === '') return { reason: 'unset' };
-    if (!isAbsolute(value)) return { reason: 'not-absolute' };
-    const candidate = resolve(value);
-    if (isNodeExecutableName(candidate) === false) return { reason: 'not-a-node-binary' };
-    try {
-      const info = lstatSync(candidate);
-      if (info.isSymbolicLink()) return { reason: 'link' };
-      if (!info.isFile()) return { reason: 'not-a-regular-file' };
-    } catch {
-      return { reason: 'missing' };
-    }
-    return { path: candidate };
-  };
-
-  const kind = hostRuntimeKind({ versions, resourcesPath });
-
-  // A plain Node.js host: the runtime that loaded this package is the answer.
-  if (kind === 'node' && executablePath !== '' && isNodeExecutableName(executablePath)) {
-    const direct = inspect(executablePath);
-    if ('path' in direct) return direct.path;
-  }
-
-  // Everything below is the desktop/Electron path (or a plain-Node process whose
-  // `execPath` is not a Node binary — an embedded host that forgot to say so).
-  const resourceRoots = [];
-  const addRoot = (value) => {
-    if (typeof value !== 'string' || value.trim() === '' || !isAbsolute(value)) return;
-    const root = resolve(value);
-    if (!resourceRoots.includes(root)) resourceRoots.push(root);
-  };
-  addRoot(resourcesPath);
-  // The derived root handles a desktop host that exposes only its own executable:
-  // `<install>/resources` sits beside `<install>/DeepSeek Harness.exe`.
-  if (executablePath !== '') addRoot(join(dirname(executablePath), 'resources'));
-
-  /** Every rejected candidate, kept for a diagnosis that names real reasons. */
-  const rejected = [];
-  for (const root of resourceRoots) {
-    const candidate = packagedNodePath(root);
-    const verdict = inspect(candidate);
-    if ('path' in verdict) return verdict.path;
-    rejected.push({ source: 'packaged-runtime', path: candidate, reason: verdict.reason });
-  }
-
-  // Explicit operator/host overrides, in a fixed precedence so two set variables
-  // cannot make the answer depend on object key order.
-  for (const key of MCP_NODE_ENV_VARS) {
-    const candidate = env?.[key];
-    const verdict = inspect(candidate);
-    if ('path' in verdict) return verdict.path;
-    if (verdict.reason === 'unset') continue;
-    rejected.push({
-      source: key,
-      // The rejected value is echoed only as the configured (possibly secret-free)
-      // path string; it is a filesystem path, never a credential.
-      path: typeof candidate === 'string' && isAbsolute(candidate) ? resolve(candidate) : null,
-      reason: verdict.reason,
-    });
-  }
-
-  // Fail closed. The message states what is wrong and what would fix it; the details
-  // carry only path/reason pairs, so the settings page can explain the refusal
-  // without re-deriving it.
-  const tried = rejected.map((entry) => {
-    const value = entry.path === null ? '' : ` (${entry.path})`;
-    return `${entry.source}${value}: ${entry.reason}`;
+export function resolveNodeExecutable(options = {}) {
+  return resolveSharedNodeExecutable({
+    ...options,
+    createError: (code, message, details) => new CodexInstallError(code, message, details),
   });
-  throw new CodexInstallError(
-    'MCP_EXECUTABLE_UNRESOLVED',
-    `no Node.js executable could be proved for the Codex MCP command; the desktop application executable is never used. `
-      + `Set ${MCP_NODE_ENV_VARS[0]} to the absolute path of a node executable. `
-      + (tried.length === 0 ? 'No candidate was available to check.' : `Rejected: ${tried.join('; ')}.`),
-    {
-      host: kind,
-      execPath: executablePath === '' ? null : executablePath,
-      resourceRoots,
-      rejected,
-      envVars: [...MCP_NODE_ENV_VARS],
-    },
-  );
 }
 
-/**
- * Classify one file we may need to write.
- *
- * A symlink is a conflict rather than a target: following one would write outside
- * the Codex home this module was asked to manage.
- * @param {string} path - file path.
- * @returns {Promise<{ kind: 'missing' | 'file' | 'other', contents?: string }>} state.
- */
 async function inspectFile(path) {
   let info;
   try {
@@ -666,263 +475,6 @@ async function inspectFile(path) {
   if (!info.isFile()) return { kind: 'other' };
   if (info.size > MAX_CONFIG_BYTES) return { kind: 'other' };
   return { kind: 'file', contents: await readFile(path, 'utf8') };
-}
-
-/**
- * Inspect a directory without following it.
- *
- * `lstat` catches a POSIX symlink, but not a Windows junction: that reparse point is
- * reported as an ordinary directory, and `mkdir`/`open` below it would silently write
- * outside the Codex home. On Windows the file attributes are therefore asked for as
- * well (see {@link windowsDirectoryKinds}).
- * @param {string} path - directory path.
- * @returns {Promise<{ kind: 'missing' | 'directory' | 'link' | 'other' | 'unknown', target?: string }>} state.
- *   `target` is the link target when the platform reports one, for the diagnosis only;
- *   `unknown` means the platform could not say whether the directory is a link.
- */
-export async function inspectDirectory(path) {
-  const results = await inspectDirectories([path]);
-  return results.get(path) ?? { kind: 'unknown' };
-}
-
-/**
- * Inspect multiple directory paths in ONE batched platform attribute call on Windows.
- * @param {string[]} paths - directory paths to inspect.
- * @returns {Promise<Map<string, { kind: 'missing' | 'directory' | 'link' | 'other' | 'unknown', target?: string }>>}
- */
-export async function inspectDirectories(paths) {
-  const unique = [];
-  const seen = new Set();
-  for (const path of paths) {
-    if (typeof path === 'string' && path !== '' && !seen.has(path)) {
-      seen.add(path);
-      unique.push(path);
-    }
-  }
-  const results = new Map();
-  const toCheck = [];
-  for (const path of unique) {
-    let info;
-    try {
-      info = await lstat(path);
-    } catch (error) {
-      if (error?.code === 'ENOENT') {
-        results.set(path, { kind: 'missing' });
-        continue;
-      }
-      if (error?.code === 'ENOTDIR') {
-        results.set(path, { kind: 'other' });
-        continue;
-      }
-      throw error;
-    }
-    if (info.isSymbolicLink()) {
-      results.set(path, { kind: 'link', target: await readLinkTarget(path) });
-      continue;
-    }
-    if (!info.isDirectory()) {
-      results.set(path, { kind: 'other' });
-      continue;
-    }
-    toCheck.push(path);
-  }
-  if (toCheck.length > 0) {
-    const kinds = await windowsDirectoryKinds(toCheck);
-    for (const path of toCheck) {
-      const kind = kinds.get(path);
-      // A junction is reported by Node as a plain directory; only the attribute proves it.
-      // `unknown` (the platform could not answer) is reported as itself: callers must
-      // refuse, and must not describe it as a link they never saw.
-      if (kind === 'missing') results.set(path, { kind: 'missing' });
-      else if (kind === 'unknown') results.set(path, { kind: 'unknown' });
-      else if (kind !== 'directory') results.set(path, { kind: 'link', target: await readLinkTarget(path) });
-      else results.set(path, { kind: 'directory' });
-    }
-  }
-  return results;
-}
-
-/**
- * Ask Windows what a set of paths are, as seen through their own directory entries.
- *
- * `lstat` cannot answer for a junction, so the file attributes are read in one
- * `powershell.exe` child (`-NoProfile`, `-NonInteractive`, hidden, 15 s bound) and
- * reported back as one line of comma-separated verdicts, one per input path:
- *
- *   * `dir/true`  — a directory whose attributes include `ReparsePoint`: a junction,
- *     a directory symlink or a directory mount point;
- *   * `dir/false` — a real directory, the normal case;
- *   * `missing`   — nothing exists at that path;
- *   * `other/…`   — something that is not a directory.
- *
- * The boolean is PowerShell's `Boolean.ToString()` output, whose spelling is not
- * guaranteed (`True` on Windows PowerShell 5.1, `true` elsewhere); it is therefore
- * decoded case-insensitively by {@link parseDirectoryVerdict}. Treating `dir/False`
- * as "not the recognised real-directory answer" would report every ordinary Windows
- * directory as a link, which is the bug this decoding exists to prevent.
- *
- * Paths travel in an environment variable, never interpolated into the script text, so
- * a quote or a space in a Codex home cannot break the command. Off Windows the answer
- * is always `directory` (POSIX links are already caught by `lstat`), and a platform
- * where the helper cannot run answers `unknown`, which callers must treat as "not
- * safely inspectable" rather than as "fine".
- * @param {string[]} paths - absolute paths to inspect.
- * @returns {Promise<Map<string, 'directory' | 'link' | 'missing' | 'other' | 'unknown'>>} verdict per path.
- */
-async function windowsDirectoryKinds(paths) {
-  const kinds = new Map();
-  for (const path of paths) kinds.set(path, 'directory');
-  if (process.platform !== 'win32' || paths.length === 0) return kinds;
-  // The declared answer wins when the carrier states it: a host that already knows how
-  // to read a file attribute must not be forced to spawn a shell for it.
-  if (platformInference !== null) return await platformInference(paths);
-  const answers = await runPowershell(KINDS_SCRIPT, { DSH_DELEGATE_CODEX_PATHS: paths.join('\n') });
-  if (answers === null) {
-    for (const path of paths) kinds.set(path, 'unknown');
-    return kinds;
-  }
-  const verdicts = answers.trimEnd().split(',');
-  paths.forEach((path, index) => {
-    // Never `unknown` for a verdict that was actually produced: the caller treats
-    // `unknown` as "not safely inspectable" and refuses, so an unrecognised answer is
-    // reported as the conservative `other` it is (a path that is not a real
-    // directory this module may write under), not as a missing platform answer.
-    const verdict = parseDirectoryVerdict(verdicts[index]);
-    if (verdict !== null) kinds.set(path, verdict);
-    else kinds.set(path, 'other');
-  });
-  return kinds;
-}
-
-/**
- * Decode one `dir/<bool>` / `other/<bool>` / `missing` verdict from the helper script.
- *
- * The boolean is whatever PowerShell's `Boolean.ToString()` produced, and that
- * spelling is **not** stable: Windows PowerShell 5.1 prints `True`/`False` while a
- * .NET/PowerShell 7 spelling, or an output redirected through a different culture,
- * can be `true`/`false` or even `TRUE`. Comparing against a lowercase literal (the
- * original implementation) therefore misread an ordinary real directory as
- * `dir/False` → "not `dir/false`" → `other` → a reported **link**. The comparison is
- * case-insensitive for that reason. Only `dir/true` and `other/true` are a link, and
- * only `dir/false` is a directory; every other answer is `other` (never a directory
- * this module would write under), and `null` is reserved for input that is not a
- * verdict at all.
- * @param {string | undefined} raw - one comma-separated verdict, as printed.
- * @returns {'directory' | 'link' | 'missing' | 'other' | null} verdict, or null when unrecognised.
- */
-export function parseDirectoryVerdict(raw) {
-  if (typeof raw !== 'string') return null;
-  const text = raw.trim().toLowerCase();
-  if (text === 'missing') return 'missing';
-  if (text === 'dir/true' || text === 'other/true') return 'link';
-  if (text === 'dir/false') return 'directory';
-  // `other/false` is a regular non-directory; `other/…` is a link-shaped entry this
-  // module will not write under. Both are `other`, and so are the script's own
-  // `error` (a path whose attributes could not be read) and an empty verdict (the
-  // script fell silent): definite "not a directory I may write under" answers, not a
-  // failed platform answer — `unknown` is reserved for "the helper could not run".
-  if (text === 'error' || text === '' || text.startsWith('other/')) return 'other';
-  return null;
-}
-
-/**
- * An answer for {@link windowsDirectoryKinds} supplied by the embedding carrier.
- *
- * This is a *capability* declaration, not a knob an operator turns: it exists so a
- * host that can read a file's attributes natively (or a test that must run without a
- * child process) can state the platform answer, and it is `null` everywhere else — the
- * bundled script is then the only source. Nothing this module does may set it.
- * @type {((paths: string[]) => Promise<Map<string, string>>) | null}
- */
-let platformInference = null;
-
-/**
- * Use a caller-supplied directory classifier instead of the bundled script.
- *
- * Only a host integration may call this; the returned function restores the previous
- * value, so a test can install one for its own duration.
- * @param {((paths: string[]) => Promise<Map<string, string>>) | null} classify - classifier, or null to reset.
- * @returns {() => void} undo.
- */
-export function useDirectoryClassifier(classify) {
-  const previous = platformInference;
-  platformInference = typeof classify === 'function' ? classify : null;
-  return () => { platformInference = previous; };
-}
-
-/** One verdict per path in `$env:DSH_DELEGATE_CODEX_PATHS`, comma-separated. */
-const KINDS_SCRIPT = [
-  '$ErrorActionPreference = "Stop"',
-  'if ($env:DSH_DELEGATE_CODEX_PATHS -eq $null) { throw "no paths" }',
-  "$targets = $env:DSH_DELEGATE_CODEX_PATHS -split \"`n\"",
-  '$verdicts = foreach ($target in $targets) {',
-  '  if ($target -eq "") { "error" }',
-  '  elseif (-not (Test-Path -LiteralPath $target)) { "missing" }',
-  '  else {',
-  '    try {',
-  '      $attributes = [System.IO.File]::GetAttributes($target)',
-  '      $isDirectory = (($attributes -band [System.IO.FileAttributes]::Directory) -ne 0)',
-  '      $isLink = (($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)',
-  '      if (-not $isDirectory) { "other/" + $isLink.ToString().ToLowerInvariant() } else { "dir/" + $isLink.ToString().ToLowerInvariant() }',
-  '    } catch { "error" }',
-  '  }',
-  '}',
-  '$verdicts -join ","',
-].join("\n");
-
-/**
- * Run one PowerShell script and return its trimmed standard output.
- *
- * `stdio` is kept quiet (`windowsHide`); the exit status decides success, and any
- * failure — a missing executable, a non-zero exit, a timeout — resolves to `null`
- * rather than throwing, because a check that cannot run must not take an unrelated
- * action down with it. A platform that forbids spawning a child at all (`EPERM`,
- * thrown synchronously by `execFile`) is one such failure.
- * @param {string} script - script text.
- * @param {Record<string, string>} env - extra environment entries for the child only.
- * @returns {Promise<string | null>} output, or null when the script did not succeed.
- */
-async function runPowershell(script, env) {
-  return await new Promise((resolveAnswer) => {
-    try {
-      execFile(
-        'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command', script],
-        { windowsHide: true, timeout: 15000, env: { ...process.env, ...env }, maxBuffer: 64 * 1024 },
-        (error, stdout) => {
-          resolveAnswer(error === null ? String(stdout) : null);
-        },
-      );
-    } catch {
-      // No child process may be started here (a restricted carrier, a sandbox): the
-      // caller reports an unverifiable boundary instead of assuming it is clean.
-      resolveAnswer(null);
-    }
-  });
-}
-
-/**
- * Read a link's target for the diagnosis, never to follow it.
- *
- * A Windows junction cannot be read back as a path with `readlink`: Node reports it as a
- * plain directory and answers `EINVAL` for both the text and the raw-bytes form (its
- * substitute is a Win32 path behind a reparse header). The caller has already PROVED the
- * entry is a reparse point from its attributes, so the diagnosis still has to be produced;
- * `realpath` is the only portable way to name what it points at. It is used for the
- * DIAGNOSIS ONLY — nothing below an unproven link is read or written.
- * @param {string} path - link path.
- * @returns {Promise<string | undefined>} target when the platform reports one.
- */
-async function readLinkTarget(path) {
-  try {
-    return await readlink(path);
-  } catch {
-    try {
-      return await realpath(path);
-    } catch {
-      return undefined;
-    }
-  }
 }
 
 /**
@@ -960,8 +512,8 @@ async function readAgentState(path, template, recordedDigest = null) {
   const known = !current && isKnownPriorTemplate(contents);
   const recorded = !current && !known && recordedDigest !== null && digestLf(contents) === recordedDigest;
   if (current || known || recorded) {
-    const reference = skillReference(path, contents);
-    if (reference !== null) {
+    const references = skillReferences(path, contents);
+    for (const reference of references) {
       const installed = await inspectFile(reference.path);
       if (installed.kind === 'missing' && current) {
         return { state: AGENT_STATES.outdated, present: true, reason: 'reference-missing', contents };
@@ -1233,31 +785,7 @@ export async function createFileExclusive(path, contents) {
   }
 }
 
-/**
- * Locate the installed MCP entry point of *this* package.
- *
- * `import.meta.url` is the running file, so a package installed into a DSH profile
- * resolves to that profile's own copy — not to a repository checkout, and not to a
- * path that happened to exist when the tarball was built.
- * @returns {Promise<{ script: string, exists: boolean, fromRealPath: string }>} resolved path and whether it exists.
- */
-export async function resolveMcpScript() {
-  const script = resolve(PACKAGE_ROOT, MCP_ENTRY_RELATIVE);
-  let exists = false;
-  try {
-    const info = await stat(script);
-    exists = info.isFile();
-  } catch {
-    exists = false;
-  }
-  let realPath = script;
-  try {
-    realPath = await realpath(script);
-  } catch {
-    realPath = script;
-  }
-  return { script, exists, fromRealPath: realPath };
-}
+
 
 /**
  * Environment a Codex-spawned MCP server needs in order to find the same DSH.
@@ -1388,26 +916,12 @@ export function classifyMcpEntry(document, desired) {
   const previous = { command, args, envKeys, toolTimeoutSec: null, discoveryFile: null };
   if (marker === null) {
     // Values that happen to match are still not proof the plugin wrote them; the
-    // marker is the only authorship proof this format carries. The state is therefore
-    // always `conflict`: a status read, plugin startup and `remove` never adopt it.
-    //
-    // The reason distinguishes ONE case: values that are already exactly what this build
-    // writes (`unmanaged-entry-exact`) — the configuration the settings page shows, the
-    // screenshot case, entered by hand without the marker comment. Only the MCP-only
-    // repair may complete that one, by ADDING the marker and nothing else
-    // ({@link emplaceMcpMarker}); any other difference keeps the plain refusal.
-    //
-    // "Already exactly ours" also requires the definition to be ONE unambiguous table: the
-    // parser keeps every entry, so a duplicated key, an inline table plus a header, an extra
-    // sub-table or an unknown field would otherwise be merged into this object and the LAST
-    // value would silently win. Such a document is somebody else's and keeps the plain
-    // refusal, so a marker can never be attached to a shape this plugin did not write.
-    const exact = isUnambiguousOwnedDefinition(document, serverPath)
-      && markerlessEntryMatchesOwnedShape(values, desired);
+    // marker is the only authorship proof this format carries, so any unmarked entry
+    // is a conflict and left byte-identical.
     return {
       state: MCP_STATES.conflict,
       previous,
-      reason: exact ? UNMANAGED_EXACT_REASON : 'unmanaged-entry',
+      reason: 'unmanaged-entry',
       ownedValues: {},
       marked: false,
       drift: null,
@@ -1544,15 +1058,12 @@ export async function isOwnedStaleEntry(classification, desired, options = {}) {
   // The script proof is a FILESYSTEM proof and runs here, at gate time, so a label
   // computed earlier cannot stand in for it.
   if (isExactInstalledScript(args[0], desired.args[0])) {
-    // A proven managed entry is writable when it is `outdated` (a stale owned fact), or when
-    // it is the `unmanaged-entry-exact` definition {@link emplaceMcpMarker} has just
-    // re-proved — the MCP-only repair completing it with the marker line alone.
-    const writable = classification.state === MCP_STATES.outdated
-      || (classification.state === MCP_STATES.conflict && classification.reason === UNMANAGED_EXACT_REASON);
-    return writable ? { owned: true } : { owned: false, reason: `state-${classification.state}` };
+    return classification.state === MCP_STATES.outdated
+      ? { owned: true }
+      : { owned: false, reason: `state-${classification.state}` };
   }
   if (options.allowMovedInstall !== true) return { owned: false, reason: 'script-not-provably-ours' };
-  if (!(await isOtherInstallationOfThisPackage(args[0], PACKAGE_NAME))) {
+  if ((await isOwnedEntryScript(args[0], desired.args[0])) !== true) {
     return { owned: false, reason: 'script-not-provably-ours' };
   }
   return classification.state === MCP_STATES.outdated || classification.state === MCP_STATES.conflict
@@ -1560,341 +1071,11 @@ export async function isOwnedStaleEntry(classification, desired, options = {}) {
     : { owned: false, reason: `state-${classification.state}` };
 }
 
-/**
- * Stable `reason` value for an unmarked definition whose owned facts are ALREADY exactly
- * this build's (the entry shown on the settings page, entered without its marker).
- * @type {string}
- */
-export const UNMANAGED_EXACT_REASON = 'unmanaged-entry-exact';
-
-/**
- * Is an UNMARKED definition already EXACTLY the entry this build would write?
- *
- * Strict by construction, and the only question {@link classifyMcpEntry} asks about an
- * unmarked entry beyond "is it somebody else's", because it decides whether a marker could
- * be added WITHOUT changing any owned value:
- *
- *   * `command` equals the resolved Node executable;
- *   * `args` is exactly ONE element, this installation's entry script;
- *   * `tool_timeout_sec` is present and is the owned integer;
- *   * the `env` map is exactly the owned one — every expected key with its value and no
- *     additional key (an `env` key this plugin did not write is the operator's data).
- *
- * A missing field is a difference, not a default. Nothing here writes or inspects the
- * filesystem; the filesystem proof belongs to the write gate.
- * @param {Record<string, { type: string, text: string }>} values - assignments under the definition.
- * @param {object} desired - value from {@link desiredMcpCommand}.
- * @returns {boolean} true only when every owned fact already matches exactly.
- */
-function markerlessEntryMatchesOwnedShape(values, desired) {
-  if (typeof desired?.command !== 'string' || !Array.isArray(desired?.args)) return false;
-  if (readStringValue(values.command?.text) !== desired.command) return false;
-  const args = readArrayValue(values.args?.text);
-  if (args.length !== 1 || desired.args.length !== 1 || args[0] !== desired.args[0]) return false;
-  if (readIntegerValue(values.tool_timeout_sec?.text) !== desired.toolTimeoutSec) return false;
-  const expectedEnv = desired.env ?? {};
-  const expectedKeys = Object.keys(expectedEnv).sort();
-  const recordedKeys = Object.keys(values)
-    .filter((key) => key.startsWith('env.'))
-    .map((key) => key.slice(4))
-    .sort();
-  if (!sameStrings(recordedKeys, expectedKeys)) return false;
-  return expectedKeys.every((key) => readStringValue(values[`env.${key}`]?.text) === expectedEnv[key]);
-}
-
-/**
- * Does the document spell this server as ONE, unambiguous standard table?
- *
- * {@link classifyMcpEntry} builds its `values` object by merging what the parser reports, so
- * a document the parser accepts but TOML forbids (or that means two things at once) would
- * silently collapse into the LAST value. This check runs BEFORE that merge decision, so an
- * ambiguous definition can never be called "already exactly ours" and can never receive the
- * marker — the MCP-only repair must not take over an entry whose real value it cannot read.
- *
- * Accepted, and nothing else:
- *
- *   * a single `[mcp_servers.dsh-delegate]` standard header (not `[[…]]`), the shape this
- *     plugin writes itself. The inline `dsh-delegate = { … }` spelling is NOT accepted here:
- *     the page renders the block form, so a hand-entered inline definition is not something
- *     this path may complete;
- *   * assignments that sit BENEATH that header and belong to this server — one per key, so
- *     no duplicate `command`/`args`/`tool_timeout_sec`/`env.X`, and no second spelling of
- *     the same key through a dotted path.
- *
- * Refused: a duplicated key of any kind, an inline table next to (or instead of) a header, a
- * definition that appears before its own header, a second header for the same path, an extra
- * table under the server (`[mcp_servers.dsh-delegate.custom]`, including an empty one), an
- * array table, and a `key = { … }` value that TOML would treat as a nested table the shape
- * check cannot see. The plain `unmanaged-entry` refusal is the answer for all of them.
- * @param {TomlDocument} document - parsed config.
- * @param {string[]} serverPath - `['mcp_servers', MCP_SERVER_NAME]`.
- * @returns {boolean} true only for the single standard table with unique keys.
- */
-function isUnambiguousOwnedDefinition(document, serverPath) {
-  const { inline, headerIndex } = locateMcpDefinition(document);
-  if (inline !== undefined) return false;
-  if (headerIndex === -1) return false;
-  const header = document.entries[headerIndex];
-  if (header.kind !== 'table') return false;
-  // Exactly one header for this exact path, and no table at all below it.
-  const sameServer = document.entries.filter((entry) => entry.kind !== 'assignment'
-    && entry.path.length >= serverPath.length
-    && serverPath.every((segment, index) => entry.path[index] === segment));
-  if (sameServer.length !== 1) return false;
-  // Every entry that names this server from above is that one header.
-  if (document.entries.some((entry) => entry !== header && entry.path.length === serverPath.length
-    && samePath(entry.path, serverPath))) return false;
-  const seen = new Set();
-  for (const entry of document.assignmentsUnder(serverPath)) {
-    if (entry === inline) continue;
-    if (entry.path.length <= serverPath.length) return false;
-    if (entry.startLine < header.startLine) return false;
-    const key = entry.path.slice(serverPath.length).join('.');
-    if (seen.has(key)) return false;
-    seen.add(key);
-    // A nested inline table would hide keys from {@link describeEntryShape}.
-    if (tomlValueType(entry.raw) === 'table') return false;
-  }
-  return true;
-}
-
-/**
- * The native path rules, as a value, so {@link packageEntryRoot} can also be exercised
- * with an explicit POSIX/Win32 rule set in tests instead of only on the host platform.
- */
-const NATIVE_PATH = Object.freeze({ isAbsolute, basename, dirname, parse });
-
-/**
- * The `<root>` of an absolute `<root>/bin/dsh-delegate-mcp.js` path, or `null`.
- *
- * Derived with `dirname`/`basename` rather than by splitting on `/` and rejoining:
- * splitting drops the leading empty segment of a POSIX path, so `/opt/pkg/bin/x`
- * silently became the relative `opt/pkg/bin/x` and the real installation could never be
- * proved on Linux or macOS. The rules are explicit and platform-shaped:
- *
- *   * the input must be absolute and name exactly `bin/dsh-delegate-mcp.js`;
- *   * `<root>` must be a real directory NAME below the filesystem root — `/bin/x` and
- *     `C:\bin\x` have `<root>` at the root itself and are refused;
- *   * nothing here touches the filesystem; {@link isOtherInstallationOfThisPackage}
- *     proves the boundaries of the root it returns.
- * @param {string} script - candidate entry path.
- * @param {{ isAbsolute: Function, basename: Function, dirname: Function, parse: Function }} [pathApi]
- *   path rules; defaults to the host platform's.
- * @returns {string | null} the package root, or null when the shape is not ours.
- */
-export function packageEntryRoot(script, pathApi = NATIVE_PATH) {
-  if (typeof script !== 'string') return null;
-  const value = script.trim();
-  if (value === '' || !pathApi.isAbsolute(value)) return null;
-  if (pathApi.basename(value) !== 'dsh-delegate-mcp.js') return null;
-  const binDir = pathApi.dirname(value);
-  if (pathApi.basename(binDir) !== 'bin') return null;
-  const root = pathApi.dirname(binDir);
-  if (root === binDir || root === '' || root === pathApi.parse(root).root) return null;
-  return root;
-}
-
-/**
- * Is `candidate` provably this package's MCP entry point on THIS machine?
- *
- * There are exactly two accepted proofs, and both are asynchronous because both must
- * INSPECT the filesystem. A suffix comparison is not a proof: `/mine/bin/
- * dsh-delegate-mcp.js` has the same last two segments as this package's script and is
- * still somebody else's program, so accepting it would let a startup migration overwrite
- * an operator's wrapper.
- *
- *   1. **Exact equivalence of the absolute path** to this installation's own script, with
- *      the comparison following the PLATFORM's case rules (`==` on Windows and — by
- *      assumption, because its default volumes are case-insensitive — macOS; exact bytes
- *      on Linux). A relative path is never equivalent: it names no location.
- *   2. **A different, but real, installation of this package**: an absolute path to a
- *      regular, non-link file, whose directory is `<root>/bin`, where `<root>` is a real
- *      directory, `<root>/bin` is a real directory, `<root>/bin/dsh-delegate-mcp.js` is a
- *      regular non-link file that IS the candidate (compared by real path), and
- *      `<root>/package.json` is a regular non-link file that BOTH declares
- *      `"name": "dsh-delegate"` and maps `bin["dsh-delegate-mcp"]` to that very entry
- *      (a `./` prefix is allowed; an absolute, out-of-package, wrong or missing mapping
- *      is not).
- *
- * Anything else — a relative path, a missing file, a link, a directory that is not this
- * package, a same-layout script whose root's manifest maps its bin elsewhere — is NOT
- * claimed. The caller keeps the operator's entry and tells them to use the explicit
- * install/repair button, which is the correct outcome for a path this plugin cannot
- * account for.
- * @param {string} candidate - recorded `args[0]`.
- * @param {string} installed - this installation's script path (absolute).
- * @param {object} [options] - `rootPackageName` (defaults to `dsh-delegate`) for tests.
- * @returns {Promise<boolean>} true only when the candidate is provably this package's entry.
- */
-export async function isOwnedEntryScript(candidate, installed, options = {}) {
-  if (typeof candidate !== 'string' || typeof installed !== 'string') return false;
-  const recorded = candidate.trim();
-  if (recorded === '' || installed.trim() === '') return false;
-  // A relative path names no location at all, so it can never be proven.
-  if (!isAbsolute(recorded)) return false;
-  if (samePlatformPath(recorded, installed, process.platform)) return true;
-  return await isOtherInstallationOfThisPackage(recorded, options.rootPackageName ?? PACKAGE_NAME);
-}
-
-/** Explicit repair also accepts an uninstalled legacy sibling in the same node_modules. */
-export async function isExplicitlyMigratableScript(candidate, installed) {
-  if (await isOwnedEntryScript(candidate, installed)) return true;
-  const oldRoot = packageEntryRoot(candidate);
-  const newRoot = packageEntryRoot(installed);
-  if (oldRoot === null || newRoot === null) return false;
-  if (!['dsh-delegate', 'dsh-taskdispatch'].includes(basename(oldRoot))) return false;
-  if (basename(newRoot) !== 'dsh-taskbridge' || basename(dirname(newRoot)) !== 'node_modules') return false;
-  if (!samePlatformPath(dirname(oldRoot), dirname(newRoot))) return false;
-  try { await lstat(oldRoot); return false; }
-  catch (error) { return error?.code === 'ENOENT'; }
-}
-
-/**
- * The SYNCHRONOUS proof the classifier may use: the recorded script is this
- * installation's own file.
- *
- * Both paths must be absolute and must be the same location under the platform's case
- * rules, so a Linux `…/DSH-Delegate-Mcp.js` is not this installation while a Windows
- * `…\DSH-DELEGATE-MCP.JS` is. A relative path names nothing and is never equal.
- * @param {string} candidate - recorded `args[0]`.
- * @param {string} installed - this installation's script.
- * @returns {boolean} true when the two names are the same absolute location.
- */
 function isExactInstalledScript(candidate, installed) {
   if (typeof candidate !== 'string' || typeof installed !== 'string') return false;
   const recorded = candidate.trim();
   if (recorded === '' || !isAbsolute(recorded)) return false;
   return samePlatformPath(recorded, installed, process.platform);
-}
-
-/**
- * Compare two absolute paths with the PLATFORM's case rules.
- *
- * Windows path case is insignificant. Linux is always exact — two case variants are two
- * different programs there. macOS is treated like Windows because its default volumes
- * are case-insensitive; that is an ASSUMPTION about the volume, not a promise: a
- * case-sensitive macOS volume would make two case variants different files. The
- * adopted-install proof compares `realpath` results (which carry the on-disk spelling),
- * and the exact-path proof compares two strings derived from the same installation.
- * @param {string} left - first path.
- * @param {string} right - second path.
- * @param {string} [platform] - `process.platform` override for tests.
- * @returns {boolean} true when the paths name the same location on that platform.
- */
-export function samePlatformPath(left, right, platform = process.platform) {
-  if (typeof left !== 'string' || typeof right !== 'string') return false;
-  const normalize = (value) => {
-    const slashed = value.trim().replace(/\\/gu, '/').replace(/\/+$/u, '');
-    return platform === 'linux' ? slashed : slashed.toLowerCase();
-  };
-  return normalize(left) === normalize(right);
-}
-
-/**
- * Does this manifest map its `dsh-delegate-mcp` bin entry to OUR entry file?
- *
- * The mapping is the second half of the package identity proof: a `name` alone can be
- * copied onto a same-layout wrapper, while a manifest that maps the published bin key to
- * `<root>/bin/dsh-delegate-mcp.js` (with nothing outside the root) is describing the
- * package this plugin ships. Only a relative in-package path is accepted — `./` is fine,
- * an absolute path or any `..` segment is not, and neither is a trailing slash.
- * @param {object} manifest - parsed `package.json`.
- * @param {string} rootDir - the package root the entry belongs to.
- * @returns {boolean} true when the mapping names that exact entry.
- */
-function doesManifestMapEntry(manifest, rootDir) {
-  const bin = manifest.bin;
-  if (bin === null || typeof bin !== 'object' || Array.isArray(bin)) return false;
-  const declared = bin[MCP_BIN_NAME];
-  if (typeof declared !== 'string' || declared.trim() === '') return false;
-  const slashed = declared.trim().replace(/\\/gu, '/');
-  if (slashed.endsWith('/')) return false;
-  // A POSIX root, a Windows drive letter or a UNC path names a location that is not
-  // relative to the package root at all.
-  if (slashed.startsWith('/') || /^[A-Za-z]:/u.test(slashed)) return false;
-  const segments = slashed.split('/');
-  if (segments.some((segment) => segment === '..')) return false;
-  const relative = segments.filter((segment) => segment !== '' && segment !== '.');
-  if (relative.length === 0) return false;
-  const mapped = resolve(rootDir, ...relative);
-  return samePlatformPath(mapped, join(rootDir, MCP_ENTRY_RELATIVE), process.platform);
-}
-
-/**
- * Is `script` a real entry point of another installation of THIS package?
- *
- * The proof is the package's own identity, read from the candidate's root — never a file
- * name, a suffix or a guess:
- *
- *   * the path must be absolute and, after normalisation, name `<root>/bin/dsh-delegate-mcp.js`
- *     with a package root below the filesystem root ({@link packageEntryRoot});
- *   * `<root>`, `<root>/bin` and the entry must be real directories/regular files and not
- *     links ({@link lstat} on each, plus the entry compared to the candidate by `realpath`);
- *   * `<root>/package.json` must be a regular, non-link file that declares this package's
- *     name AND maps its `dsh-delegate-mcp` bin key to that entry
- *     ({@link doesManifestMapEntry}).
- *
- * A missing root, a root without that manifest, a manifest for another package or with a
- * wrong/missing/absolute/out-of-package bin mapping, an unreadable or linked path, or a
- * `bin/` that is a link is all "not provable" — and the caller refuses. Every filesystem
- * probe here is bounded and never throws.
- * @param {string} script - absolute candidate path.
- * @param {string} packageName - package name the root's manifest must declare.
- * @returns {Promise<boolean>} true only when the root is provably this package.
- */
-function isOwnPackageManifest(manifest, packageName) {
-  // A rename must not adopt the unrelated public npm package with our old name.
-  // All accepted identities need our repository provenance in addition to the existing
-  // real-file and exact bin-mapping proof. Custom test identities stay exact.
-  if (packageName !== PACKAGE_NAME) return manifest.name === packageName;
-  if (!['dsh-taskbridge', 'dsh-taskdispatch', 'dsh-delegate'].includes(manifest.name)) return false;
-  const repository = typeof manifest.repository === 'string'
-    ? manifest.repository : manifest.repository?.url;
-  if (typeof repository !== 'string') return false;
-  try {
-    const url = new URL(repository.replace(/^git\+/u, ''));
-    if (url.protocol !== 'https:' || url.hostname !== 'github.com' || url.port
-      || url.username || url.password || url.search || url.hash) return false;
-    const path = url.pathname.replace(/\/$/u, '').replace(/\.git$/u, '');
-    return ['/ranranyya/dsh-delegate', '/ranranyya/dsh-taskdispatch', '/ranranyya/dsh-taskbridge'].includes(path);
-  } catch { return false; }
-}
-
-async function isOtherInstallationOfThisPackage(script, packageName) {
-  if (typeof script !== 'string' || !isAbsolute(script)) return false;
-  // Normalise the spelling once: the proof is about the file the path names, and every
-  // probe below must use the same components (`..`, duplicate separators).
-  const normalized = resolve(script);
-  const rootDir = packageEntryRoot(normalized);
-  if (rootDir === null) return false;
-  const binDir = join(rootDir, 'bin');
-  const entry = join(binDir, 'dsh-delegate-mcp.js');
-  const manifestPath = join(rootDir, 'package.json');
-  try {
-    // `<root>` and `<root>/bin` must be REAL directories: on Windows `lstat` reports a
-    // junction as an ordinary directory, so the same attribute read the Codex boundary
-    // uses is what proves it (an `unknown` answer is "cannot be proved", never "fine").
-    const [rootKind, binKind] = await Promise.all([inspectDirectory(rootDir), inspectDirectory(binDir)]);
-    if (rootKind.kind !== 'directory' || binKind.kind !== 'directory') return false;
-    // The candidate must BE that file: a regular file, not a link, and the same file the
-    // package's own `bin` entry names. `realpath` collapses any alias before comparing.
-    const [candidateInfo, entryInfo, manifestInfo] = await Promise.all([
-      lstat(normalized), lstat(entry), lstat(manifestPath),
-    ]);
-    if (!candidateInfo.isFile() || candidateInfo.isSymbolicLink()) return false;
-    if (!entryInfo.isFile() || entryInfo.isSymbolicLink()) return false;
-    if (!manifestInfo.isFile() || manifestInfo.isSymbolicLink()) return false;
-    if (manifestInfo.size > MAX_CONFIG_BYTES) return false;
-    const [realCandidate, realEntry] = await Promise.all([realpath(normalized), realpath(entry)]);
-    if (!samePlatformPath(realCandidate, realEntry, process.platform)) return false;
-    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-    if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) return false;
-    if (!isOwnPackageManifest(manifest, packageName)) return false;
-    return doesManifestMapEntry(manifest, rootDir);
-  } catch {
-    // Anything unreadable, missing or malformed is "cannot be proved", never "assume ours".
-    return false;
-  }
 }
 
 
@@ -2110,141 +1291,6 @@ function renderMcpBlock(desired) {
     lines.push(`env.${renderKey([key])} = ${renderString(desired.env[key])}`);
   }
   return lines;
-}
-
-/**
- * The character offset a `{ line, column }` position names in the document's exact text.
- *
- * Offsets are counted in CHARACTERS (what `String#split`, `slice` and `indexOf` use), never in
- * bytes, so a UTF-8 BOM or a non-ASCII comment shifts nothing. A position past the end of its
- * line is clamped to that line's end rather than spilling into the next one.
- * @param {string} text - the document text.
- * @param {number} line - 0-based line index, as the parser reports it (lines split on `\n`).
- * @param {number} [column] - 0-based character column.
- * @returns {number} the offset, or -1 when the line does not exist.
- */
-function offsetAt(text, line, column = 0) {
-  if (!Number.isInteger(line) || line < 0) return -1;
-  let cursor = 0;
-  for (let index = 0; index < line; index += 1) {
-    const next = text.indexOf('\n', cursor);
-    if (next === -1) return -1;
-    cursor = next + 1;
-  }
-  const end = text.indexOf('\n', cursor);
-  const limit = end === -1 ? text.length : end;
-  const wanted = Number.isInteger(column) && column > 0 ? column : 0;
-  return Math.min(cursor + wanted, limit);
-}
-
-/**
- * The line ending to use for a line inserted at `offset`.
- *
- * A marker is one inserted LINE, so it takes the ending of the line it is placed before — the
- * bytes immediately preceding `offset` when they are a `\n` or `\r\n`, otherwise the next
- * `\n` in the document. This keeps a mixed or CRLF file exactly as it was instead of
- * normalizing it, and it never depends on an "average" ending.
- * @param {string} text - the document text.
- * @param {number} offset - where the line is inserted.
- * @returns {string} `'\r\n'` or `'\n'`.
- */
-function lineEndingAt(text, offset) {
-  if (text[offset - 1] === '\n') return text[offset - 2] === '\r' ? '\r\n' : '\n';
-  const next = text.indexOf('\n', offset);
-  return next > 0 && text[next - 1] === '\r' ? '\r\n' : '\n';
-}
-
-/**
- * Add ONLY the plugin marker line directly above the server's own definition header.
- *
- * Nothing is re-serialized: the marker and one line ending are spliced into the ORIGINAL
- * text at the header line's character offset, so every existing character — a BOM, mixed CRLF
- * and LF endings, a missing final newline, the header's own indentation, comments above it —
- * is copied through untouched. Deleting the inserted line therefore restores the original
- * bytes. The marker always goes above the server's own header, never above a shared
- * `[mcp_servers]` parent, because a marker there would claim the sibling entries too.
- * @param {TomlDocument} document - parsed config with a single standard server table.
- * @param {number} startLine - the header's 0-based line as the parser reports it.
- * @returns {{ text: string, offset: number } | { text: null, reason: string }} the edit.
- */
-function insertMcpMarker(document, startLine) {
-  const text = document.text;
-  const offset = offsetAt(text, startLine, 0);
-  if (offset === -1) return { text: null, reason: 'no-definition-line' };
-  // The header line must really start there, otherwise the offset is not trustworthy.
-  if (!/^\s*\[/u.test(text.slice(offset, offset + 128))) return { text: null, reason: 'header-not-at-offset' };
-  const marker = `${MCP_MARKER}${lineEndingAt(text, offset)}`;
-  return { text: `${text.slice(0, offset)}${marker}${text.slice(offset)}`, offset };
-}
-
-/**
- * Is `next` exactly `text` with one line inserted at `offset`, and nothing else?
- * @param {string} text - original text.
- * @param {string} next - edited text.
- * @param {number} offset - insertion offset.
- * @returns {boolean} true when removing that one line gives the original back byte for byte.
- */
-function isSingleInsertedLine(text, next, offset) {
-  if (typeof next !== 'string' || next.length <= text.length) return false;
-  const insertedLength = next.length - text.length;
-  if (next.slice(0, offset) !== text.slice(0, offset)) return false;
-  if (next.slice(offset + insertedLength) !== text.slice(offset)) return false;
-  const inserted = next.slice(offset, offset + insertedLength);
-  return inserted === `${MCP_MARKER}${lineEndingAt(text, offset)}`;
-}
-
-/**
- * May the marker be added to an unmarked definition, treating the entry as this plugin's?
- *
- * This is the write gate of the “仅修复 MCP 配置” button's marker step. It is deliberately
- * narrower than "the classifier said conflict":
- *
- *   * the definition is `unmanaged-entry-exact` — every owned fact already equals what this
- *     build writes, which is the only case where adding a marker changes no value;
- *   * it is ONE unambiguous standard table (re-checked HERE, because the caller may have read
- *     the document at a different moment): no duplicated key, no inline table beside a header,
- *     no extra or empty sub-table, no unknown field;
- *   * `args[0]` is this installation's exact script, proved on the filesystem here;
- *   * the marker can be spliced in above the server's own header as ONE inserted line — so the
- *     edit never re-serializes, normalizes a line ending or appends a missing final newline;
- *   * the edited document re-classifies as `configured` and its marker is adjacent to the
- *     server's own header, never to a shared `[mcp_servers]` parent.
- *
- * The uninstall boundary is the existing one: the marker is the same marker `install` writes,
- * `remove` deletes only a range it can prove, and the operator's own comments and sibling
- * entries are outside that range. Anything refused here leaves the file byte-identical.
- * @param {TomlDocument} document - parsed config.
- * @param {object} desired - value from {@link desiredMcpCommand}.
- * @returns {Promise<{ ok: true, text: string } | { ok: false, reason: string }>} verdict.
- */
-export async function emplaceMcpMarker(document, desired) {
-  if (desired === null || desired === undefined) return { ok: false, reason: 'no-owned-shape' };
-  const serverPath = ['mcp_servers', MCP_SERVER_NAME];
-  const classification = classifyMcpEntry(document, desired);
-  if (classification.state !== MCP_STATES.conflict || classification.reason !== UNMANAGED_EXACT_REASON) {
-    return { ok: false, reason: classification.reason ?? `state-${classification.state}` };
-  }
-  if (classification.marked === true) return { ok: false, reason: 'already-marked' };
-  if (!isUnambiguousOwnedDefinition(document, serverPath)) return { ok: false, reason: 'ambiguous-definition' };
-  const args = Array.isArray(classification.previous?.args) ? classification.previous.args : [];
-  if (args.length !== 1) return { ok: false, reason: 'args-shape-not-ours' };
-  if (!isExactInstalledScript(args[0], desired.args[0])) return { ok: false, reason: 'script-not-ours' };
-  // The same gate the managed refresh uses, argued from the values just proved identical to
-  // the owned entry (the marker is the line being ADDED, so it cannot be the premise).
-  const gate = await isOwnedStaleEntry({ ...classification, marked: true }, desired);
-  if (gate.owned !== true) return { ok: false, reason: gate.reason };
-  const { headerIndex } = locateMcpDefinition(document);
-  const edit = insertMcpMarker(document, document.entries[headerIndex].startLine);
-  if (edit.text === null) return { ok: false, reason: edit.reason };
-  if (!isSingleInsertedLine(document.text, edit.text, edit.offset)) {
-    return { ok: false, reason: 'edit-not-a-single-line' };
-  }
-  const after = new TomlDocument(edit.text);
-  if (locateMcpDefinition(after).marker !== MCP_MARKER) return { ok: false, reason: 'marker-not-adjacent' };
-  if (classifyMcpEntry(after, desired).state !== MCP_STATES.configured) {
-    return { ok: false, reason: 'result-not-configured' };
-  }
-  return { ok: true, text: edit.text };
 }
 
 /**
@@ -2726,11 +1772,9 @@ function buildNotes({ agent, mcp, script, configError, nodeError = null }) {
       code: 'MCP_ENTRY_CONFLICT',
       text: mcp.reason === 'unmanaged-entry'
         ? `config.toml 中已有同名的 mcp_servers.${MCP_SERVER_NAME} 条目，但没有本插件的托管标记注释，视为你自己写的：本插件不会更新或删除它；请自行删除或改名后再点安装。`
-        : (mcp.reason === UNMANAGED_EXACT_REASON
-          ? `config.toml 中已有同名的 mcp_servers.${MCP_SERVER_NAME} 条目，内容与当前插件应写入的条目完全一致（命令、入口脚本、参数、超时与环境项都相同），只缺托管标记注释。点「仅修复 MCP 配置」只会补上这一行标记，不改动其他内容；「安装 / 更新 TaskBridge 技能」不会替你接管它。`
-          : (mcp.reason === 'args-shape-not-ours'
-            ? `config.toml 中已有的 mcp_servers.${MCP_SERVER_NAME} 条目带托管标记，但入口脚本与当前安装不同。若那是本插件的另一处真实安装，点「安装 / 更新 TaskBridge 技能」或「仅修复 MCP 配置」会在证明后采纳；否则本插件不会替换它。`
-            : `config.toml 中已有同名的 mcp_servers.${MCP_SERVER_NAME} 条目，但内容不是本插件写入的形态（${mcp.reason ?? 'unknown'}）。本插件不会替换它；请自行删除或改名后再点安装。`)),
+        : (mcp.reason === 'args-shape-not-ours'
+          ? `config.toml 中已有的 mcp_servers.${MCP_SERVER_NAME} 条目带托管标记，但入口脚本与当前安装不同。若那是本插件的另一处真实安装，点「安装 / 更新 TaskBridge 技能」或「仅修复 MCP 配置」会在证明后采纳；否则本插件不会替换它。`
+          : `config.toml 中已有同名的 mcp_servers.${MCP_SERVER_NAME} 条目，但内容不是本插件写入的形态（${mcp.reason ?? 'unknown'}）。本插件不会替换它；请自行删除或改名后再点安装。`),
     });
   }
   if (mcp.state === MCP_STATES.outdated) {
@@ -2852,12 +1896,8 @@ export async function runCodexAction(action, {
     await removeManaged(before, { changed, refused });
   } else if (action === 'repair') {
     // MCP only: the agent file is not touched at all — not created, not refreshed,
-    // not deleted. The returned status still reports its real (possibly `not-installed`
-    // or `outdated`) state, so the page can tell the operator to run `install`.
-    //
-    // The marker step is this button's alone: it completes an entry that is ALREADY exactly
-    // this build's definition, and touches nothing else.
-    await installMcpEntry(before, { changed, refused }, { allowMarkerEmplacement: true });
+    // not deleted. The returned status still reports its real state.
+    await installMcpEntry(before, { changed, refused });
   } else {
     await installManaged(before, { changed, refused });
   }
@@ -2940,11 +1980,26 @@ export async function refreshKnownAgentTemplate(options = {}) {
   return { changed, refused, status };
 }
 
-function skillReference(entryPath, entry) {
-  const match = entry?.match(SKILL_REFERENCE_LINK);
-  if (!match) return null;
-  const [, name, sha256] = match;
-  return { name, sha256, path: join(dirname(entryPath), name) };
+function skillReferences(entryPath, entry) {
+  if (typeof entry !== 'string' || entry === '') return [];
+  const seen = new Set();
+  const list = [];
+  for (const match of entry.matchAll(SKILL_COMPANION_LINKS)) {
+    const [, name, sha256] = match;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    list.push({ name, sha256, path: join(dirname(entryPath), name) });
+  }
+  return list;
+}
+
+async function firstConflictingReference(entryPath, entry) {
+  for (const reference of skillReferences(entryPath, entry)) {
+    if (referenceConflicts(reference, await inspectFile(reference.path))) {
+      return reference;
+    }
+  }
+  return null;
 }
 
 function referenceConflicts(reference, inspected) {
@@ -2962,27 +2017,33 @@ function skillReferenceRefusal(path, reason) {
   };
 }
 
-// Publish a new reference alongside any older one. Replacing the entry switches versions;
-// Codex sessions which already loaded the old entry can still read their reference.
-async function installSkillReference(reference, outcome) {
-  if (reference === null) return 'unchanged';
-  const packaged = await inspectFile(join(dirname(TEMPLATE_PATH), reference.name));
-  if (packaged.kind !== 'file' || digestLf(packaged.contents) !== reference.sha256) {
-    outcome.refused.push(skillReferenceRefusal(reference.path,
-      packaged.kind === 'missing' ? 'reference-not-packaged' : 'reference-template-mismatch'));
+// Publish new companion files alongside any older ones. Replacing the entry switches versions;
+// Codex sessions which already loaded the old entry can still read their companions.
+async function installSkillReferences(references, outcome) {
+  let anyCreated = false;
+  for (const reference of references) {
+    const packaged = await inspectFile(join(dirname(TEMPLATE_PATH), reference.name));
+    if (packaged.kind !== 'file' || digestLf(packaged.contents) !== reference.sha256) {
+      outcome.refused.push(skillReferenceRefusal(reference.path,
+        packaged.kind === 'missing' ? 'reference-not-packaged' : 'reference-template-mismatch'));
+      return 'refused';
+    }
+    const current = await inspectFile(reference.path);
+    if (referenceConflicts(reference, current)) {
+      outcome.refused.push(skillReferenceRefusal(reference.path, 'reference-operator-owned'));
+      return 'refused';
+    }
+    if (current.kind === 'file') continue;
+    if (await createFileExclusive(reference.path, packaged.contents) === 'created') {
+      anyCreated = true;
+      continue;
+    }
+    const raced = await inspectFile(reference.path);
+    if (raced.kind === 'file' && !referenceConflicts(reference, raced)) continue;
+    outcome.refused.push(skillReferenceRefusal(reference.path, 'reference-created-concurrently'));
     return 'refused';
   }
-  const current = await inspectFile(reference.path);
-  if (referenceConflicts(reference, current)) {
-    outcome.refused.push(skillReferenceRefusal(reference.path, 'reference-operator-owned'));
-    return 'refused';
-  }
-  if (current.kind === 'file') return 'unchanged';
-  if (await createFileExclusive(reference.path, packaged.contents) === 'created') return 'created';
-  const raced = await inspectFile(reference.path);
-  if (raced.kind === 'file' && !referenceConflicts(reference, raced)) return 'unchanged';
-  outcome.refused.push(skillReferenceRefusal(reference.path, 'reference-created-concurrently'));
-  return 'refused';
+  return anyCreated ? 'created' : 'unchanged';
 }
 
 /**
@@ -2997,7 +2058,8 @@ async function installManagedAgent(before, outcome) {
   if (agent.state === AGENT_STATES.installed) return;
   if (agent.state === AGENT_STATES.modified || agent.state === AGENT_STATES.conflict) {
     if (agent.reason === 'reference-operator-owned') {
-      outcome.refused.push(skillReferenceRefusal(skillReference(agent.path, agent.expect).path, agent.reason));
+      const bad = await firstConflictingReference(agent.path, agent.expect);
+      outcome.refused.push(skillReferenceRefusal(bad?.path ?? agent.path, agent.reason));
       return;
     }
     outcome.refused.push({
@@ -3028,9 +2090,9 @@ async function installManagedAgent(before, outcome) {
   }
 
   const template = renderAgentFile(await readAgentTemplate(), before.packageVersion);
-  const previous = skillReference(agent.path, agent.expect);
-  const reference = await installSkillReference(skillReference(agent.path, template), outcome);
-  if (reference === 'refused') return;
+  const previousConflict = await firstConflictingReference(agent.path, agent.expect);
+  const references = await installSkillReferences(skillReferences(agent.path, template), outcome);
+  if (references === 'refused') return;
 
   if (agent.state === AGENT_STATES.missing) {
     const created = await createFileExclusive(agent.path, template);
@@ -3045,8 +2107,8 @@ async function installManagedAgent(before, outcome) {
       return;
     }
   } else {
-    if (previous !== null && referenceConflicts(previous, await inspectFile(previous.path))) {
-      outcome.refused.push(skillReferenceRefusal(previous.path, 'reference-operator-owned'));
+    if (previousConflict !== null) {
+      outcome.refused.push(skillReferenceRefusal(previousConflict.path, 'reference-operator-owned'));
       return;
     }
     const current = await inspectFile(agent.path);
@@ -3060,8 +2122,8 @@ async function installManagedAgent(before, outcome) {
       return;
     }
     if (sameAgentText(current.contents, template)) {
-      // Restored a missing reference for the current entry. Its ownership record still applies.
-      if (reference === 'created') outcome.changed.push('agent');
+      // Restored a missing companion for the current entry. Its ownership record still applies.
+      if (references === 'created') outcome.changed.push('agent');
       return;
     }
     await writeFileAtomic(agent.path, template);
@@ -3074,15 +2136,12 @@ async function installManagedAgent(before, outcome) {
  * Register the owned MCP entry, refusing anything this plugin cannot prove is its own.
  *
  * This is the whole of `repair`, and the second half of `install`. It reads and writes
- * `config.toml` only: the agent file is never inspected for writing here, so a
- * `repair` cannot create the `agents/` directory, refresh a stale agent or remove one.
+ * `config.toml` only: the agent file is never inspected for writing here.
  * @param {object} before - status read before the change.
  * @param {{ changed: string[], refused: object[] }} outcome - mutable outcome.
- * @param {object} [options] - `allowMarkerEmplacement`: let an unmarked entry that is already
- *   exactly this build's definition receive ONLY the marker line (the MCP-only repair).
  * @returns {Promise<void>} resolves after the target was attempted.
  */
-async function installMcpEntry(before, outcome, { allowMarkerEmplacement = false } = {}) {
+async function installMcpEntry(before, outcome) {
   const { mcp } = before;
   if (mcp.scriptExists !== true) {
     outcome.refused.push({
@@ -3117,29 +2176,19 @@ async function installMcpEntry(before, outcome, { allowMarkerEmplacement = false
     return;
   }
   if (mcp.state === MCP_STATES.conflict) {
-    // TWO conflicts an explicit action may resolve, both proved here, on the spot — the bare
-    // classification never grants either, and the unattended startup path attempts neither:
-    //
-    //   1. a MARKED entry whose script is a DIFFERENT path that is provably another
-    //      installation of this package (its root's `package.json` declares our name and its
-    //      `bin` is that very file): the moved-installation upgrade; and
-    //   2. for `repair` only, an UNMARKED entry that is ALREADY exactly this build's
-    //      definition: the marker line is added and no value is touched. Any other unmarked
-    //      entry stays refused, byte-identical.
-    const adopted = await adoptProvedMovedInstall(before);
-    if (adopted !== null) {
-      await adoptMovedInstall(adopted, outcome, before);
+    // Explicit install/repair may adopt a marked entry whose script points to another
+    // verified installation of this package (moved-install upgrade). Everything else
+    // stays refused and byte-identical.
+    if (mcp.marked === true && mcp.reason === 'args-shape-not-ours') {
+      await upgradeOutdatedMcpEntry(before, outcome, { allowMovedInstall: true, requireBackup: false });
       return;
     }
-    if (allowMarkerEmplacement === true && await emplaceMcpMarkerFor(before, outcome)) return;
     outcome.refused.push({
       target: 'mcp',
       code: 'MCP_ENTRY_CONFLICT',
       message: mcp.reason === 'unmanaged-entry'
         ? 'a same-name mcp_servers.dsh-delegate entry without the plugin marker already exists and was left untouched'
-        : mcp.reason === UNMANAGED_EXACT_REASON
-          ? "a same-name mcp_servers.dsh-delegate entry matches this plugin's entry exactly but has no marker; only 仅修复 MCP 配置 may add it, and the file was left untouched"
-          : 'a different mcp_servers.dsh-delegate entry already exists and was left untouched',
+        : 'a different mcp_servers.dsh-delegate entry already exists and was left untouched',
       path: mcp.path,
       reason: mcp.reason,
     });
@@ -3170,108 +2219,65 @@ async function installMcpEntry(before, outcome, { allowMarkerEmplacement = false
 }
 
 /**
- * Complete an unmarked definition that is ALREADY exactly this build's entry, with the
- * marker line and nothing else.
- *
- * This is the “仅修复 MCP 配置” button's marker step. The plan in `before` is only a hint:
- * every fact it relies on is re-proved against the CURRENT bytes immediately before the write:
- *
- *   1. the boundary (`$CODEX_HOME`, `agents/`) is inspected again — a link can have appeared;
- *   2. `config.toml` is re-read and its digest must equal the plan's `fingerprint`, so an
- *      operator edit between the read and the write is kept instead of overwritten;
- *   3. {@link emplaceMcpMarker} re-classifies the CURRENT document, proves `args[0]` on the
- *      filesystem, refuses a position the operator's own comment occupies, requires the result
- *      to classify as `configured`, and requires the edit to be exactly one inserted line.
- *
- * The write is one atomic replacement built from the bytes just re-read, and it carries the
- * same one-line change. A refused step leaves the file byte-identical.
+ * Re-verify boundary and config digest against the plan before rewriting `config.toml`.
  * @param {object} before - status read before the change.
  * @param {{ changed: string[], refused: object[] }} outcome - mutable outcome.
- * @returns {Promise<boolean>} true when this step handled the entry (a change or a refusal);
- *   false when it does not apply and the caller reports its own conflict.
+ * @param {object} [options] - error/message overrides.
+ * @returns {Promise<TomlDocument | null>} current document when unchanged, otherwise null.
  */
-async function emplaceMcpMarkerFor(before, outcome) {
+async function reverifyCodexConfig(before, outcome, {
+  changedMessage,
+  unreadableCode = 'CODEX_CONFIG_UNREADABLE',
+  unsupportedCode = 'CODEX_CONFIG_UNSUPPORTED',
+  readErrorMessage = 'the Codex config could not be read',
+  conflictCode = 'MCP_ENTRY_CONFLICT',
+} = {}) {
   const { mcp } = before;
-  if (mcp.state !== MCP_STATES.conflict || mcp.reason !== UNMANAGED_EXACT_REASON) return false;
-  const refuse = (reason, message) => {
-    outcome.refused.push({ target: 'mcp', code: 'MCP_ENTRY_CONFLICT', message, path: mcp.path, reason });
-  };
-  if (before.config?.readable !== true) {
-    refuse('config-unreadable', 'the Codex config could not be read, so no marker was added');
-    return true;
-  }
   const boundary = await inspectCodexBoundary(before.codexHome);
   if (boundary.blocked === true) {
     outcome.refused.push(linkedBoundaryRefusal({ ...before, boundary }));
-    return true;
+    return null;
   }
   let loaded;
   try {
     loaded = await loadConfig(mcp.path);
   } catch (error) {
-    refuse(
-      typeof error?.code === 'string' ? error.code : 'CODEX_CONFIG_UNREADABLE',
-      typeof error?.message === 'string' ? error.message : 'the Codex config could not be read',
-    );
-    return true;
+    outcome.refused.push({
+      target: 'mcp',
+      code: typeof error?.code === 'string' ? error.code : unreadableCode,
+      message: typeof error?.message === 'string' ? error.message : readErrorMessage,
+      path: mcp.path,
+    });
+    return null;
   }
   if (loaded.unreadable === true) {
-    refuse('CODEX_CONFIG_UNSUPPORTED', 'the Codex config is not readable as TOML and was left untouched');
-    return true;
+    outcome.refused.push({
+      target: 'mcp',
+      code: unsupportedCode,
+      message: 'the Codex config is not readable as TOML and was left untouched',
+      path: mcp.path,
+    });
+    return null;
   }
   if (typeof mcp.fingerprint !== 'string' || digest(loaded.document.text) !== mcp.fingerprint) {
-    refuse('config-changed', 'config.toml changed after the entry was checked, so nothing was written');
-    return true;
+    outcome.refused.push({
+      target: 'mcp',
+      code: conflictCode,
+      message: changedMessage,
+      path: mcp.path,
+      reason: 'config-changed',
+    });
+    return null;
   }
-  const emplaced = await emplaceMcpMarker(loaded.document, mcp.desired);
-  if (emplaced.ok !== true) {
-    refuse(emplaced.reason,
-      "the mcp_servers.dsh-delegate entry is not exactly this plugin's own definition, so no marker was added and the file was left untouched");
-    return true;
-  }
-  await mkdir(dirname(mcp.path), { recursive: true, mode: 0o700 });
-  await writeFileAtomic(mcp.path, emplaced.text);
-  outcome.changed.push('mcp');
-  return true;
+  return loaded.document;
 }
 
-/**
- * Upgrade ONE managed MCP entry that is already installed and merely stale.
- *
- * This is the plugin-upgrade paths' shared implementation: startup's
- * {@link refreshKnownAgentTemplate} (with `refreshMcp`) and the explicit `repair` both
- * end up here. It writes NOTHING except a definition this plugin can prove is its own,
- * and it proves that three times over:
- *
- *   1. **Ownership** — {@link isOwnedStaleEntry}: marker authorship, exactly this
- *      package's Node command, exactly one argument whose script is PROVED (this
- *      installation's own absolute path, or — for an explicit repair only — a real other
- *      installation of this package, verified through its `package.json`), and no foreign
- *      env key. A wrapper that reuses the file name is refused, not rewritten.
- *   2. **No concurrent change** — the plan records a SHA-256 of the whole `config.toml`
- *      it was derived from (`fingerprint`), and the write re-reads the file and requires
- *      that digest to match.
- *   3. **A protected backup first** — the current document is copied to a private,
- *      regular, non-link file before ANY write, and that copy is a PRECONDITION. A backup
- *      that cannot be taken (no destination, a destination that is a file or a link, a
- *      permission failure) refuses the upgrade and keeps the original file: an
- *      unattended migration must never rewrite a config it could not preserve.
- *
- * The boundary (`$CODEX_HOME`, `agents/`) is re-inspected and the ownership proof is
- * re-run against the current bytes before the backup is taken, and AGAIN after the backup
- * succeeds — the backup performs several asynchronous probes (and a Windows attribute
- * read), so a config edit or a boundary change in that window must not be overwritten.
- * The replacement is then written atomically, built from the bytes that were just
- * re-read. An entry that became `configured` or `missing` is left alone: nothing is
- * created and nothing is rewritten when nothing is stale.
- * @param {object} before - status read before the change.
- * @param {{ changed: string[], refused: object[] }} outcome - mutable outcome.
- * @param {object} [options] - `backupDir` (required, trusted), `allowMovedInstall`.
- * @returns {Promise<void>} resolves after the target was attempted.
- */
 async function upgradeOutdatedMcpEntry(before, outcome, options = {}) {
   const { mcp } = before;
-  if (mcp.state !== MCP_STATES.outdated) return;
+  const allowMovedInstall = options.allowMovedInstall === true;
+  const requireBackup = options.requireBackup !== false;
+  const isMovedInstall = allowMovedInstall && mcp.state === MCP_STATES.conflict && mcp.reason === 'args-shape-not-ours';
+  if (mcp.state !== MCP_STATES.outdated && !isMovedInstall) return;
   const refuse = (code, message, extra = {}) => {
     outcome.refused.push({ target: 'mcp', code, message, path: mcp.path, ...extra });
   };
@@ -3290,19 +2296,15 @@ async function upgradeOutdatedMcpEntry(before, outcome, options = {}) {
     });
     return;
   }
-  // A trusted backup destination is a precondition, checked before anything else can be
-  // decided: no destination means no unattended write.
-  if (typeof options.backupDir !== 'string' || options.backupDir.trim() === '') {
+  if (requireBackup && (typeof options.backupDir !== 'string' || options.backupDir.trim() === '')) {
     refuse('MCP_ENTRY_BACKUP_UNAVAILABLE',
       'no trusted backup location was supplied, so the stale entry was left untouched');
     return;
   }
-  // The write gate: "outdated" is not by itself permission to write, and the script proof
-  // is a filesystem proof re-run HERE (not a label computed earlier).
   const gate = await isOwnedStaleEntry(
     { state: mcp.state, marked: mcp.marked, previous: mcp.previous },
     mcp.desired,
-    { allowMovedInstall: options.allowMovedInstall === true },
+    { allowMovedInstall },
   );
   if (gate.owned !== true) {
     refuse('MCP_ENTRY_CONFLICT',
@@ -3310,201 +2312,44 @@ async function upgradeOutdatedMcpEntry(before, outcome, options = {}) {
       { reason: gate.reason });
     return;
   }
-  // The boundary is re-inspected right before the write: a link can have replaced the
-  // home or `agents/` since the plan was made, and writing through one would put the
-  // file outside the Codex home.
-  const boundary = await inspectCodexBoundary(before.codexHome);
-  if (boundary.blocked === true) {
-    outcome.refused.push(linkedBoundaryRefusal({ ...before, boundary }));
-    return;
-  }
-  let loaded;
-  try {
-    loaded = await loadConfig(mcp.path);
-  } catch (error) {
-    refuse(typeof error?.code === 'string' ? error.code : 'CODEX_CONFIG_UNREADABLE',
-      typeof error?.message === 'string' ? error.message : 'the Codex config could not be read');
-    return;
-  }
-  // Everything below acts on the CURRENT file, and every fact the plan asserted is
-  // re-proved against it: the digest first (the file is byte-identical to the one the
-  // plan was derived from), then ownership and staleness of that same text.
-  const currentContents = loaded.unreadable === true ? null : loaded.document.text;
-  if (currentContents === null || mcp.fingerprint === null || digest(currentContents) !== mcp.fingerprint) {
-    refuse('MCP_ENTRY_CONFLICT', 'config.toml changed after the upgrade was checked, so nothing was written',
-      { reason: 'config-changed' });
-    return;
-  }
-  const classification = classifyMcpEntry(loaded.document, mcp.desired);
-  const reGate = await isOwnedStaleEntry(classification, mcp.desired, {
-    allowMovedInstall: options.allowMovedInstall === true,
+  const doc = await reverifyCodexConfig(before, outcome, {
+    changedMessage: 'config.toml changed after the upgrade was checked, so nothing was written',
+    unsupportedCode: 'MCP_ENTRY_CONFLICT',
   });
+  if (doc === null) return;
+  const classification = classifyMcpEntry(doc, mcp.desired);
+  const reGate = await isOwnedStaleEntry(classification, mcp.desired, { allowMovedInstall });
   if (reGate.owned !== true) {
     refuse('MCP_ENTRY_CONFLICT',
       'the mcp_servers.dsh-delegate entry is no longer the stale, provably-owned definition that was checked, so nothing was written',
       { reason: reGate.reason });
     return;
   }
-  const planned = applyMcpEntry(loaded.document, mcp.desired, classification);
-  if (planned === null) return;
-  // THE BACKUP IS A PRECONDITION: it is taken, and verified, before the write. A failure
-  // here refuses the upgrade and leaves the file exactly as it was.
-  const backup = await backupConfigBeforeWrite(mcp.path, currentContents, options.backupDir);
-  if (backup.ok !== true) {
-    refuse('MCP_ENTRY_BACKUP_FAILED',
-      `the config could not be backed up before the upgrade (${backup.reason}), so nothing was written`);
-    return;
-  }
-  // THE BACKUP ITSELF TAKES TIME: several asynchronous probes, and on Windows a
-  // PowerShell child for the attribute read. The operator (or another tool) can change
-  // the config, or replace a boundary with a link, during that window. Everything the
-  // plan asserted is therefore re-proved against the filesystem as it is NOW — after the
-  // backup and immediately before the write — and a change is refused with the user's
-  // edit kept. This is not a claim about every OS-level race; it is the observable
-  // window between the plan and this write.
-  const boundaryAfterBackup = await inspectCodexBoundary(before.codexHome);
-  if (boundaryAfterBackup.blocked === true) {
-    outcome.refused.push(linkedBoundaryRefusal({ ...before, boundary: boundaryAfterBackup }));
-    return;
-  }
-  let afterBackup;
-  try {
-    afterBackup = await loadConfig(mcp.path);
-  } catch (error) {
-    refuse(typeof error?.code === 'string' ? error.code : 'CODEX_CONFIG_UNREADABLE',
-      typeof error?.message === 'string' ? error.message : 'the Codex config could not be read after the backup');
-    return;
-  }
-  const afterBackupContents = afterBackup.unreadable === true ? null : afterBackup.document.text;
-  if (afterBackupContents === null || mcp.fingerprint === null || digest(afterBackupContents) !== mcp.fingerprint) {
-    refuse('MCP_ENTRY_CONFLICT',
-      'config.toml changed while the upgrade was being backed up, so nothing was written',
-      { reason: 'config-changed' });
-    return;
-  }
-  const afterBackupClassification = classifyMcpEntry(afterBackup.document, mcp.desired);
-  const afterBackupGate = await isOwnedStaleEntry(afterBackupClassification, mcp.desired, {
-    allowMovedInstall: options.allowMovedInstall === true,
-  });
-  if (afterBackupGate.owned !== true) {
-    refuse('MCP_ENTRY_CONFLICT',
-      'the mcp_servers.dsh-delegate entry is no longer the stale, provably-owned definition that was checked, so nothing was written after the backup',
-      { reason: afterBackupGate.reason });
-    return;
-  }
-  const next = applyMcpEntry(afterBackup.document, mcp.desired, afterBackupClassification);
+  const originalText = doc.text;
+  const asStale = classification.state === MCP_STATES.conflict
+    ? { ...classification, state: MCP_STATES.outdated, reason: null }
+    : classification;
+  const next = applyMcpEntry(doc, mcp.desired, asStale);
   if (next === null) return;
+  if (requireBackup) {
+    const backup = await backupConfigBeforeWrite(mcp.path, originalText, options.backupDir);
+    if (backup.ok !== true) {
+      refuse('MCP_ENTRY_BACKUP_FAILED',
+        `the config could not be backed up before the upgrade (${backup.reason}), so nothing was written`);
+      return;
+    }
+  }
   await mkdir(dirname(mcp.path), { recursive: true, mode: 0o700 });
   await writeFileAtomic(mcp.path, next);
   outcome.changed.push('mcp');
 }
 
 /**
- * The absolute directory prefixes of `directory`, root excluded, in order.
- *
- * The components come from the host path rules (`parse`/`sep`), so a POSIX leading `/`
- * and a Windows drive or UNC root are both preserved rather than split away.
- * @param {string} directory - absolute directory path.
- * @returns {string[]} each ancestor from the root's child down to `directory` itself.
- */
-function directoryPrefixes(directory) {
-  const { root } = parse(directory);
-  const prefixes = [];
-  let current = root;
-  for (const part of directory.slice(root.length).split(sep).filter((part) => part !== '')) {
-    current = join(current, part);
-    prefixes.push(current);
-  }
-  return prefixes;
-}
-
-/**
- * Prove the whole ancestor chain of `directory`, creating missing levels safely.
- *
- * Checking only the leaf is not enough: `/safe/backup` can be a real directory while
- * `/safe` is a junction to somebody else's tree, and writing there would put the complete
- * `config.toml` outside the plugin's data directory. Every EXISTING component is therefore
- * inspected — `lstat` catches a POSIX symlink, and the Windows attribute read catches a
- * junction `lstat` reports as an ordinary directory. A link, a non-directory or an
- * unverifiable component refuses the whole chain.
- *
- * Missing levels are created ONE at a time and inspected immediately afterwards, never
- * with a recursive `mkdir`: a recursive create would follow a link that appeared in the
- * window at any depth. This is why the function returns a bounded reason instead of
- * throwing: the caller must refuse the unattended config write.
- * @param {string} directory - absolute directory path.
- * @returns {Promise<{ ok: true } | { ok: false, reason: string }>} verdict.
- */
-async function ensureTrustedDirectoryChain(directory) {
-  const prefixes = directoryPrefixes(directory);
-  let firstMissing = prefixes.length;
-  for (let index = 0; index < prefixes.length; index += 1) {
-    const prefix = prefixes[index];
-    let info;
-    try {
-      info = await lstat(prefix);
-    } catch (error) {
-      if (error?.code === 'ENOENT') {
-        firstMissing = index;
-        break;
-      }
-      return { ok: false, reason: 'backup-ancestor-unreadable' };
-    }
-    if (info.isSymbolicLink()) return { ok: false, reason: 'backup-ancestor-is-a-link' };
-    if (!info.isDirectory()) return { ok: false, reason: 'backup-ancestor-not-a-directory' };
-  }
-  // Ask the platform about the components that exist, in ONE child process on Windows: a
-  // junction is a plain directory to `lstat`, so the attribute read is the actual proof.
-  const existing = prefixes.slice(0, firstMissing);
-  if (existing.length > 0) {
-    const verdicts = await windowsDirectoryKinds(existing);
-    for (const prefix of existing) {
-      const verdict = verdicts.get(prefix);
-      if (verdict === 'directory') continue;
-      if (verdict === 'unknown') return { ok: false, reason: 'backup-ancestor-unverified' };
-      if (verdict === 'link') return { ok: false, reason: 'backup-ancestor-is-a-link' };
-      if (verdict === 'other') return { ok: false, reason: 'backup-ancestor-not-a-directory' };
-      if (verdict === 'missing') {
-        firstMissing = Math.min(firstMissing, prefixes.indexOf(prefix));
-        break;
-      }
-    }
-  }
-  for (let index = firstMissing; index < prefixes.length; index += 1) {
-    const prefix = prefixes[index];
-    try {
-      await mkdir(prefix, { mode: 0o700 });
-    } catch (error) {
-      if (error?.code !== 'EEXIST') return { ok: false, reason: 'backup-ancestor-unwritable' };
-    }
-    const kind = await inspectDirectory(prefix);
-    if (kind.kind === 'directory') continue;
-    if (kind.kind === 'link') return { ok: false, reason: 'backup-ancestor-is-a-link' };
-    if (kind.kind === 'unknown') return { ok: false, reason: 'backup-ancestor-unverified' };
-    return { ok: false, reason: 'backup-ancestor-not-a-directory' };
-  }
-  return { ok: true };
-}
-
-/**
  * Keep a protected copy of `config.toml` before an automatic migration rewrites it.
  *
- * This is a PRECONDITION, not a best-effort extra: the caller refuses to write when it
- * fails. The destination is validated before anything is written —
- *
- *   * the destination must be an ABSOLUTE path;
- *   * every ancestor of the destination is proved to be a real directory — a symlink, a
- *     Windows junction/reparse point, an unverifiable component or a non-directory refuses
- *     the whole chain ({@link ensureTrustedDirectoryChain}); missing levels are created one
- *     by one and re-inspected, and the chain is re-checked immediately before the write;
- *   * the file name is derived from the content digest, so repeated upgrades do not grow
- *     without bound;
- *   * an existing destination that is a link or not a regular file is refused, so a
- *     pre-planted link cannot redirect the config text;
- *
- * — and the copy itself is written atomically with owner-only permissions. A failure
- * returns a bounded REASON (never the config text, never a path a caller could mistake for
- * a credential) so the refusal can be reported.
+ * Precondition for unattended upgrades: requires an absolute destination directory,
+ * refuses a link or non-directory at the target path, uses a digest-derived filename
+ * for idempotency, and writes atomically with owner-only permissions.
  * @param {string} configPath - the file that is about to change (for the record only).
  * @param {string} contents - its current bytes.
  * @param {string} backupDir - trusted destination directory.
@@ -3515,12 +2360,21 @@ async function backupConfigBeforeWrite(configPath, contents, backupDir) {
   if (typeof backupDir !== 'string' || backupDir.trim() === '') {
     return { ok: false, reason: 'no-backup-directory' };
   }
-  // A relative destination would be resolved against the harness cwd, which is not a
-  // location this plugin may pick for itself.
   if (!isAbsolute(backupDir)) return { ok: false, reason: 'backup-directory-not-absolute' };
   const targetDir = resolve(backupDir);
-  const chain = await ensureTrustedDirectoryChain(targetDir);
-  if (chain.ok !== true) return { ok: false, reason: chain.reason };
+  const initial = await inspectDirectory(targetDir);
+  if (initial.kind === 'link') return { ok: false, reason: 'backup-directory-is-a-link' };
+  if (initial.kind === 'other') return { ok: false, reason: 'backup-directory-not-a-directory' };
+  if (initial.kind === 'unknown') return { ok: false, reason: 'backup-directory-unverified' };
+  if (initial.kind === 'missing') {
+    try {
+      await mkdir(targetDir, { recursive: true, mode: 0o700 });
+    } catch {
+      return { ok: false, reason: 'backup-directory-unwritable' };
+    }
+    const created = await inspectDirectory(targetDir);
+    if (created.kind !== 'directory') return { ok: false, reason: 'backup-directory-not-a-directory' };
+  }
   const target = join(targetDir, `codex-config-before-${digest(contents).slice(0, 16)}.toml`);
   let existing;
   try {
@@ -3530,9 +2384,6 @@ async function backupConfigBeforeWrite(configPath, contents, backupDir) {
     existing = null;
   }
   if (existing !== null) {
-    // Something already sits there. It is acceptable ONLY as the same regular file with
-    // the same bytes (an idempotent re-check); a link, a directory or different bytes is
-    // refused rather than overwritten.
     if (existing.isSymbolicLink() || !existing.isFile()) return { ok: false, reason: 'backup-target-not-a-regular-file' };
     try {
       const previous = await readFile(target, 'utf8');
@@ -3542,23 +2393,10 @@ async function backupConfigBeforeWrite(configPath, contents, backupDir) {
       return { ok: false, reason: 'backup-target-unreadable' };
     }
   }
-  // Re-prove the chain at the last moment: the pre-write probes above are asynchronous and
-  // a component can be replaced by a link between the first check and the write.
-  const recheck = await ensureTrustedDirectoryChain(targetDir);
-  if (recheck.ok !== true) return { ok: false, reason: recheck.reason };
   try {
-    // `writeFileAtomic` writes its temp file with mode `0600` and renames it into place,
-    // so the copy is owner-only and never partial.
     await writeFileAtomic(target, contents);
   } catch {
     return { ok: false, reason: 'backup-write-failed' };
-  }
-  // Re-read what was actually written: a backup nobody verified is not a backup.
-  try {
-    const written = await readFile(target, 'utf8');
-    if (written !== contents) return { ok: false, reason: 'backup-verification-failed' };
-  } catch {
-    return { ok: false, reason: 'backup-verification-failed' };
   }
   return { ok: true, path: target };
 }
@@ -3649,13 +2487,14 @@ export async function removeManagedAgentFile(agent) {
 async function removeManaged(before, outcome) {
   const { agent, mcp } = before;
   if (agent.state === AGENT_STATES.installed || agent.state === AGENT_STATES.outdated) {
-    const reference = skillReference(agent.path, agent.expect);
-    const verdict = reference !== null && referenceConflicts(reference, await inspectFile(reference.path))
-      ? skillReferenceRefusal(reference.path, 'reference-operator-owned')
+    const references = skillReferences(agent.path, agent.expect);
+    const conflictRef = await firstConflictingReference(agent.path, agent.expect);
+    const verdict = conflictRef !== null
+      ? skillReferenceRefusal(conflictRef.path, 'reference-operator-owned')
       : await removeManagedAgentFile(agent);
     if (verdict.code === null) {
       outcome.changed.push('agent');
-      if (reference !== null) {
+      for (const reference of references) {
         const current = await inspectFile(reference.path);
         if (referenceConflicts(reference, current)) {
           outcome.refused.push(skillReferenceRefusal(reference.path, 'reference-operator-owned'));
@@ -3667,7 +2506,8 @@ async function removeManaged(before, outcome) {
     } else outcome.refused.push(verdict);
   } else if (agent.state === AGENT_STATES.modified) {
     if (agent.reason === 'reference-operator-owned') {
-      outcome.refused.push(skillReferenceRefusal(skillReference(agent.path, agent.expect).path, agent.reason));
+      const bad = await firstConflictingReference(agent.path, agent.expect);
+      outcome.refused.push(skillReferenceRefusal(bad?.path ?? agent.path, agent.reason));
     } else {
       outcome.refused.push({
         target: 'agent',
@@ -3743,174 +2583,6 @@ export function publicCodexStatus(status) {
   return { ...status, skill, agent, mcp };
 }
 
-/**
- * Stable digest of the shipped template, so an installed file can be identified
- * without shipping the whole text in a response.
- * @param {string} text - file contents.
- * @returns {string} lowercase hex sha256.
- */
-export function digest(text) {
-  return createHash('sha256').update(text, 'utf8').digest('hex');
-}
-
 /** Re-exported for callers that need to render a path list consistently. */
 export { delimiter };
-
-
-/**
- * Detect the ONE conflict an explicit action may resolve: a proved moved installation.
- *
- * This is deliberately NOT part of `classifyMcpEntry`, which is synchronous and must never
- * label a differing script `outdated` without a proof. The proof is the async filesystem
- * one in {@link isOwnedEntryScript} — a real package root, a `package.json` naming this
- * package AND mapping its `bin["dsh-delegate-mcp"]` to the entry, and a
- * `bin/dsh-delegate-mcp.js` that IS the recorded file — so a wrapper that merely reuses
- * the file name stays refused.
- *
- * The proof is made against the config document this action read, and the plan's digest is
- * required to match it: a document that changed since the plan is not the one the operator
- * acted on, so no proof from a different state can authorize the write.
- *
- * Exported for the deterministic race regression (the async window between this proof and
- * {@link adoptMovedInstall}); `installMcpEntry` is its only production caller.
- * @internal
- * @param {object} before - status read.
- * @returns {Promise<{ document: object, classification: object, desired: object } | null>}
- *   the current document and its re-classification when the moved install is proved.
- */
-export async function adoptProvedMovedInstall(before) {
-  const { mcp } = before;
-  if (mcp.state !== MCP_STATES.conflict || mcp.reason !== 'args-shape-not-ours') return null;
-  if (mcp.marked !== true || mcp.previous === null || mcp.desired === null) return null;
-  const args = Array.isArray(mcp.previous.args) ? mcp.previous.args : [];
-  if (args.length !== 1) return null;
-  if (mcp.previous.command !== mcp.desired.command) return null;
-  if ((await isExplicitlyMigratableScript(args[0], mcp.desired.args[0])) !== true) return null;
-  let loaded;
-  try {
-    loaded = await loadConfig(mcp.path);
-  } catch {
-    return null;
-  }
-  if (loaded.unreadable === true) return null;
-  // The CURRENT bytes must still be the plan's bytes: a config edited after the plan can
-  // describe a different entry, and a proof made from it would authorize a write the
-  // operator never saw.
-  if (typeof mcp.fingerprint !== 'string' || digest(loaded.document.text) !== mcp.fingerprint) return null;
-  const classification = classifyMcpEntry(loaded.document, mcp.desired);
-  // The proof must still hold for the CURRENT text: same conflict, same recorded script.
-  if (classification.marked !== true || classification.reason !== 'args-shape-not-ours') return null;
-  const currentArgs = Array.isArray(classification.previous?.args) ? classification.previous.args : [];
-  if (currentArgs.length !== 1) return null;
-  if ((await isExplicitlyMigratableScript(currentArgs[0], mcp.desired.args[0])) !== true) return null;
-  return { document: loaded.document, classification, desired: mcp.desired };
-}
-
-/**
- * Write a proved moved installation into the owned entry, in one atomic write.
- *
- * The edit is the same minimal in-place rewrite `applyMcpEntry` performs; the only
- * difference is that the classification was established by the async proof above rather
- * than by the synchronous classifier, so it is re-stated as `outdated` for the apply step
- * (which refuses a `conflict` by design).
- *
- * Everything the proof relied on is re-proved here, immediately before the write, because
- * proving the old path involves several filesystem probes and the operator (or another
- * tool) can change the config in that window:
- *
- *   1. the `$CODEX_HOME`/`agents` boundary is inspected again;
- *   2. `config.toml` is read again and its digest must equal the plan's fingerprint;
- *   3. the entry is re-classified and its recorded script re-proved as a real installation
- *      of this package; anything else is refused, with the file kept.
- *
- * Exported for the deterministic race regression; `installMcpEntry` is its only
- * production caller.
- * @internal
- * @param {object} adopted - value from {@link adoptProvedMovedInstall}.
- * @param {{ changed: string[], refused: object[] }} outcome - mutable outcome.
- * @param {object} before - the status read the plan and proof came from.
- * @returns {Promise<void>} resolves after the attempt.
- */
-export async function adoptMovedInstall(adopted, outcome, before) {
-  const { mcp } = before;
-  const refuse = (code, message, reason) => {
-    outcome.refused.push({ target: 'mcp', code, message, path: mcp.path, ...(reason === undefined ? {} : { reason }) });
-  };
-  // The proof and this write must still describe the same plan. A mismatched pair would
-  // mean the caller re-entered the path with a proof made for another read.
-  if (typeof adopted?.document?.text !== 'string'
-    || typeof mcp.fingerprint !== 'string'
-    || digest(adopted.document.text) !== mcp.fingerprint) {
-    refuse('MCP_ENTRY_CONFLICT',
-      'the moved-install proof does not match the plan it is being written for, so nothing was written',
-      'proof-plan-mismatch');
-    return;
-  }
-  // 1. The boundary can have become a link since the plan; writing through one would put
-  // the entry outside the Codex home.
-  const boundary = await inspectCodexBoundary(before.codexHome);
-  if (boundary.blocked === true) {
-    outcome.refused.push(linkedBoundaryRefusal({ ...before, boundary }));
-    return;
-  }
-  // 2. The plan's digest is the race guard: the proof described those exact bytes.
-  let loaded;
-  try {
-    loaded = await loadConfig(mcp.path);
-  } catch (error) {
-    refuse(
-      typeof error?.code === 'string' ? error.code : 'CODEX_CONFIG_UNREADABLE',
-      typeof error?.message === 'string' ? error.message : 'the Codex config could not be read',
-    );
-    return;
-  }
-  if (loaded.unreadable === true) {
-    refuse('CODEX_CONFIG_UNSUPPORTED', 'the Codex config is not readable as TOML and was left untouched');
-    return;
-  }
-  if (typeof mcp.fingerprint !== 'string' || digest(loaded.document.text) !== mcp.fingerprint) {
-    refuse('MCP_ENTRY_CONFLICT',
-      'config.toml changed after the moved installation was proved, so nothing was written',
-      'config-changed');
-    return;
-  }
-  // 3. Re-prove the CURRENT entry: same conflict, same owned facts, same real package.
-  if (mcp.desired === null || mcp.desired === undefined) {
-    refuse('MCP_ENTRY_CONFLICT', 'no owned entry shape is available for the moved installation');
-    return;
-  }
-  const classification = classifyMcpEntry(loaded.document, mcp.desired);
-  if (classification.marked !== true || classification.state !== MCP_STATES.conflict
-    || classification.reason !== 'args-shape-not-ours') {
-    refuse('MCP_ENTRY_CONFLICT',
-      'the mcp_servers.dsh-delegate entry is no longer the moved installation that was proved, so nothing was written',
-      classification.reason ?? classification.state);
-    return;
-  }
-  if (classification.previous?.command !== mcp.desired.command) {
-    refuse('MCP_ENTRY_CONFLICT', 'the recorded command is not one this plugin wrote, so nothing was written', 'command-not-ours');
-    return;
-  }
-  const currentArgs = Array.isArray(classification.previous?.args) ? classification.previous.args : [];
-  if (currentArgs.length !== 1 || (await isExplicitlyMigratableScript(currentArgs[0], mcp.desired.args[0])) !== true) {
-    refuse('MCP_ENTRY_CONFLICT',
-      'the recorded entry script is no longer provably an installation of this package, so nothing was written',
-      'script-not-provably-ours');
-    return;
-  }
-  const asStale = { ...classification, state: MCP_STATES.outdated, reason: null };
-  let next;
-  try {
-    next = applyMcpEntry(loaded.document, mcp.desired, asStale);
-  } catch (error) {
-    refuse(
-      typeof error?.code === 'string' ? error.code : 'MCP_ENTRY_CONFLICT',
-      typeof error?.message === 'string' ? error.message : 'the moved installation could not be adopted',
-    );
-    return;
-  }
-  if (next === null) return;
-  await writeFileAtomic(mcp.path, next);
-  outcome.changed.push('mcp');
-}
 

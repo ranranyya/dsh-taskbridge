@@ -166,8 +166,7 @@ async function buildDeps(dir) {
     runGit: fakeGit(),
     worktrees: null,
     history,
-    providerRegistry: null,
-    allowLegacyProviderRoutes: true,
+    ensureRoutes: ({ providers }) => new Map(providers.map(({ id }) => [id, id])),
     delegationEnabled: false,
   });
   const cancel = engine.cancel.bind(engine);

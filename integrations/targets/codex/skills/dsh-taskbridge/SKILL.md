@@ -13,10 +13,10 @@ description: >-
 
 # DSH TaskBridge — Codex Native Skill
 
-Open [the reference](rules-reference-50f70c8cf714b388682d96b969e75b7f101fa263134a60eba90b38fc67d001c9.md) BEFORE acting on
-multi-stage planning, a dirty source, an explicit teams choice, task continuation,
-scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`,
-client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
+Load companion docs ONLY when triggered:
+- [Shared mode rules](shared-81e15c95c12c09102d14c4d8aa4579c7356139cf430c335d3acb557d14618943.md): when `preflight.isolation === "shared"` with uncommitted changes, or on first review of a `shared` task.
+- [Isolated mode rules](isolated-e3270d6c1e4dab584c4cdbf1a365620586bddbae13b5c6c9ff4bb29d7c388636.md): when planning same-repo parallel isolated packets, or on first review of an `isolated` task.
+- [Event & recovery reference](rules-reference-c1bef854e75d7c5a3f8fc8913da6f6cb2436ede89831a2e09bdd4224b823efe2.md): BEFORE acting on multi-stage planning, explicit teams choice, task continuation, scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`, client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
 
 ## ACTIVATION (check this before anything else)
 1. Dispatch only when the user explicitly selects this skill (`$dsh-taskbridge`) or explicitly
@@ -42,73 +42,42 @@ text(await tools.mcp__dsh_delegate__delegate_preflight({ workspacePath }));
 ```
 
 ## P0: COMMANDER-OWNED PLANNING AND WORK PACKETS (DECOMPOSITION & DIRECTION)
-1. Codex owns decomposition, direction, scope boundaries and acceptance — NOT line-by-line coding
-   details. Batch read-only inspection of key entry files, specs and existing contracts into 1–2
-   combined reads before dispatching (avoid multi-turn repo-crawling scripts or baseline debugging
-   probes; let DSH own implementation internals). **Boundary readiness before dispatch**: verify
-   whether directly imported same-module helpers/exports are intact or stubbed/missing rather than
-   assuming completeness from symbol names alone, and verify any extra existing repo tests you plan
-   to mandate (name specific in-scope test files/cases — never add an unverified whole test
-   directory as a hard green gate; mark unverified legacy suites reference-only). For a multi-stage
-   goal, read only high-level architecture and shared contracts upfront; load each packet's detailed
-   specification just-in-time before dispatching it. Submit one cohesive packet without
-   `delegate_plan` when DSH can finish it in one shot; split only when cross-subsystem scope risks
-   overloading the worker or independent modules can run in parallel.
-   For manual dispatch in a heavy single repository, prefer one or two broad packets, with at
-   most three.
-2. Before dispatch, tell the operator which packet is next and why. Write a crisp, self-consistent
-   contract brief in `delegate_submit.prompt` so the worker succeeds on the first try:
-   (a) target outcome and spec/doc paths; (b) architectural direction, exact exported signatures,
-   closed return shapes, and high-risk invariants (numeric precision/rounding, explicit default and
-   validation semantics, error contracts, state/idempotency — concise 3–5 line invariants; any
-   blocking invariant must map to an executable check); (c) explicit edit boundaries — allowed
-   target/direct-dependency files vs out-of-scope red lines, instructing the worker to finish
-   in-scope code/tests first and report out-of-scope baseline blockers; (d) a **fixed executable
-   acceptance checklist** locked before dispatch and reused in review (exact commands/steps,
-   expected outcomes, pass criteria, mandated regressions + new unit tests, real entrypoint checks
-   when specified, OS temporary directories for scratch files). **Do NOT dictate line-by-line
-   implementation code, internal variable names, or full pseudocode in `prompt`**.
-   Before adding a whitespace check, run `git ls-files --eol`; in CRLF repos use `git -c core.whitespace=cr-at-eol diff --check` and keep existing line endings and Git config.
-3. Parallel packets require separate authorized workspaces (same-workspace runs serialize exclusively),
-   independent work, non-conflicting ownership and permission under the request and repository
-   AGENTS.md. Never expand scope or let a verification-only packet modify code or rules.
+1. Codex owns decomposition, direction, scope boundaries, overall plan tracking and final acceptance —
+   NOT line-by-line coding details. Batch read-only inspection of key entry files, specs and existing
+   contracts into 1–2 combined reads before dispatching (avoid multi-turn repo-crawling scripts).
+   **Boundary readiness before dispatch**: verify directly imported same-module helpers/exports are
+   intact rather than assuming completeness from symbol names, and verify extra existing repo tests
+   you mandate (name specific files/cases — never add an unverified whole test directory as a hard
+   green gate). Submit one cohesive packet when one shot suffices; for manual dispatch in a heavy
+   single repository, prefer one or two broad packets, with at most three.
+2. Tell the operator which packet is next and why. Write a crisp contract brief in `prompt`:
+   (a) target outcome & spec paths; (b) architecture, exact exported signatures, return shapes,
+   explicit default and validation semantics, and 3–5 line invariants mapped to checks; (c) edit
+   boundaries (in-scope files vs out-of-scope red lines); (d) a **fixed executable acceptance
+   checklist** locked before dispatch and reused in review (commands, pass criteria, OS temporary
+   directories for scratch files). **Do NOT dictate line-by-line implementation code, internal
+   variable names, or full pseudocode in `prompt`**. Before adding a whitespace check, run
+   `git ls-files --eol`; in CRLF repos use `git -c core.whitespace=cr-at-eol diff --check` and
+   keep existing line endings and Git config.
+3. Parallel packets require disjoint scopes/workspaces (shared runs serialize exclusively) and
+   permission under AGENTS.md. Never let a verification-only packet modify code or rules.
 
 ## DISPATCH CONTRACT
-1. **PREFLIGHT (new task chains only)**. Call `delegate_status` first (once per dispatch chain); if the
-   switch is off or a prerequisite is missing, report the reason and pause. Never open the switch
-   yourself or fall back to another execution route.
-   - For read-only workspace validation or checking multiple/uncertain directories, call
-     `delegate_preflight` directly with the exact authorized source `workspacePath`. For a normal
-     single-repo dispatch, you may pass `autoPreflight: true, wait: true` on `delegate_submit` to
-     combine preflight, submit and wait in one call for a clean checkout (a dirty checkout or any
-     block reason returns `submitted: false`; if it returns `submitted: true` with `waitError`, the task WAS already created — never
-     call `delegate_submit` again, and resume with `delegate_wait` on `submitReceipt.taskId`). Reuse
-     verified preflight facts for a same-chain `continueFromTaskId` continuation and never repeat
-     `delegate_status` / `delegate_preflight` on the same source repo unless the source changed or
-     the engine reports a mismatch.
-   - `isolation: "isolated"` (2.0 default): supported clean AND dirty repositories return `ok: true` and
-     auto-submit directly (`autoPreflight: true` passes without dirty-repo confirmation); TaskBridge
-     runs in an isolated slot and three-way promotes accepted edits back to the source working tree
-     on `delegate_review(accepted)` without touching `S/.git`.
-   - `isolation: "shared"` (`PREFLIGHT_CLEAN_REPOSITORY`): submit directly without `overrides` —
-     TaskBridge executes directly in the authorized shared workspace with exclusive per-workspace
-     serialization.
-   - Both isolated and shared execution require an initialized Git repository root with at least one
-     commit. Any `isolation: "block"` (`PREFLIGHT_NOT_A_REPOSITORY`,
-     `PREFLIGHT_NOT_A_REPOSITORY_ROOT`, `PREFLIGHT_NO_COMMITS`): stop and report the reason code
-     (and any reported repository root), and never take over coding locally.
-2. **SUBMIT**. Set a short `title` in user language (verb+object, ~8–18 CJK chars, no project prefix),
-   optional `goalDescription`, exact authorized `workspacePath`, and the P0 brief in `prompt`.
-   - Omit `verificationPlan` by default on ordinary single packets; supply it (`argv`, relative
-     `cwd`, `minPassed`/`maxSkipped`) only when a post-delivery machine gate
-     requires it (ordinary plan trees stay independent).
-   Never override the configured provider,
-   model or reasoning effort, and never send `overrides.timeoutSeconds` unless the operator
-   explicitly asked for a cap (normal runs have no default total execution timeout).
-3. **RECEIPT CHECK**. From `delegate_submit` (or `submitReceipt` when `wait: true`) and the first
-   actionable wait/result receipt, verify source path, `executionWorkspacePath`, isolation, DSH
-   workspace/session identity, and `agentTeams` / `agentTeamsOrigin` / `team.applied` /
-   `team.enabled`. Pause dependent dispatches and report any mismatch.
+1. **PREFLIGHT (new task chains only)**. Call `delegate_status` first; if the switch is off or a prerequisite is missing, report and pause.
+   - Ordinary single-repo dispatch: pass `autoPreflight: true, wait: true` on `delegate_submit`
+     (`PREFLIGHT_CLEAN_REPOSITORY` in `shared` and supported clean/dirty `isolated` repos submit directly; only dirty `shared`, linked worktrees, or `block` return `submitted: false`). Call `delegate_preflight` directly when planning parallel
+     isolated work or checking uncertain paths. On `submitted: true` + `waitError`, resume via
+     `delegate_wait` on `submitReceipt.taskId` — never re-submit.
+   - Any `isolation: "block"` (`PREFLIGHT_NOT_A_REPOSITORY`, `PREFLIGHT_NOT_A_REPOSITORY_ROOT`,
+     `PREFLIGHT_NO_COMMITS`, `PREFLIGHT_SETTINGS_UNAVAILABLE`,
+     `PREFLIGHT_ISOLATION_REQUIRES_FULL_ACCESS`): stop and report without coding locally. Never
+     replace a task while `nativeStopped === false` or `stopUnconfirmed === true`; follow
+     `recovery.recoveryAction`.
+2. **SUBMIT**. Set a concise `title` (user language, verb+object, no project prefix), exact
+   authorized `workspacePath`, and P0 brief in `prompt`. Omit `verificationPlan` and `overrides`
+   by default; never override configured provider/model/effort or `timeoutSeconds`.
+3. **RECEIPT CHECK**. Verify `sourcePath`, `executionWorkspacePath`, `isolation`, DSH session/workspace
+   identity, `reviewPolicy`, and `agentTeams`/`team` facts from the submit/wait receipt; pause on mismatch.
 
 Single repo:
 
@@ -139,11 +108,10 @@ text(await tools.mcp__dsh_delegate__delegate_wait({ taskId }));
 - `wait-limit` — THIS call's own wait budget ran out (`actionable: false` and `terminal: false`):
   call `delegate_wait` on the same `taskId` immediately.
 - `heartbeat`: nothing to report — call `delegate_wait` on the same `taskId`.
-- `ready`: execution finished — this is not acceptance. Call `delegate_result` ONCE
-  (isolated: `compact: true, includeDiff: true`, shared: `compact: true, includeDiff: false`), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
+- `ready`: execution finished — this is not acceptance. Call `delegate_result` ONCE (`{ taskId, view: "auto" }`; older MCP fallback: `compact: true, includeDiff: true` for isolated, `compact: true, includeDiff: false` for shared), then complete **REVIEW BOUNDARY** & **LOCAL VERIFICATION**.
 - `question` / `decisionRequired` / `attention` / `failed` / `cancelled` / `interrupted` / client timeout /
   receipt recovery (`waitError` / `confirmation: "unknown"`): **open and read the complete matching
-  section in [the reference](rules-reference-50f70c8cf714b388682d96b969e75b7f101fa263134a60eba90b38fc67d001c9.md) BEFORE calling the tool** (the reference carries the exact
+  section in [the reference](rules-reference-c1bef854e75d7c5a3f8fc8913da6f6cb2436ede89831a2e09bdd4224b823efe2.md) BEFORE calling the tool** (the reference carries the exact
   `delegate_question_answer` / `delegate_decision` templates, revision / `waitAfterAnswer`
   rules, and recovery steps). Use its control section for an explicit stop/inspect request during a
   blocking wait.
@@ -157,51 +125,30 @@ INDEPENDENT of the delegated task, an inspection the operator explicitly asked f
 diagnosis).
 
 ## REVIEW BOUNDARY (PRAGMATIC ACCEPTANCE)
-When the specified checks passed for the current candidate, start with `diff.incremental`,
-open review findings and affected contracts. Carry forward a durably accepted packet when its
-contents and relevant dependencies are unchanged. Revisit affected areas when interfaces, data
-formats, dependencies or test configuration change, or when the diff is missing or truncated.
-1. Report task state, actual provider/model/effort from the result, confirmed `agentTeams` /
-   `agentTeamsOrigin` / `team.applied` / `team.enabled`, actual execution directory, DSH
-   workspace/session identity, changed-file summary, verification evidence and limitations. Codex
-   remains responsible for reviewing changes/tests, accepting or requesting changes, and deciding
-   any follow-up. Never commit, push, or read/store/relay credentials or connection tokens.
-2. **Pragmatic acceptance bar (prevent nitpick rework)**: review against the fixed pre-dispatch
-   acceptance checklist, explicit spec contracts, error codes and documented boundaries. Request
-   changes (`changes-requested`, consolidated into ONE follow-up via `continueFromTaskId`, freezing
-   downstream packets) ONLY with concrete evidence tied to an agreed acceptance criterion (failing/missing
-   required checks, spec/contract violations, out-of-scope edits, or leftover temp files — except when
-   scratch cleanup is the only remaining issue on a settled ordinary shared task, in which case read the
-   reference to reversibly move task-created scratch files and reverify instead of reopening a task).
-   **Do NOT invent adversarial out-of-spec fuzz probes**: once agreed checks pass for the current
-   candidate, stop writing ad-hoc scripts/heredocs to explore unlisted state combinations (only run
-   missing checklist checks or minimal repros of existing failures). Focus on core changed files,
-   `delivery.handoff` (`summary`, `problems`, `needsHostDecision`), `execution.observedFailures`,
-   `execution.verification`, and (when the handoff is absent or marked `stale: true`) `execution.text`/`finalText`. Confirm 0 failures and no unexpected skips without reading lengthy
-   test boilerplate or logs line-by-line unless diagnosing a failure. Explicitly decide any verified
-   out-of-scope blocker, `scopeEvaluation` finding, open `decisions` item (via `delegate_decision`),
-   or `needsHostDecision` reported by the worker before accepting (unresolved decisions, `unknown`
-   receipts, or blocking scope violations block acceptance and promotion server-side). On failure, send failing names, traceback
-   summary and contract expectation via `continueFromTaskId` instead of multi-turn `python -c` /
-   `node -e` debugging in Codex. **Lock rework scope**: consolidate all confirmed blockers in round
-   1 with the failing invariant and any agreed limit. Re-reviews verify that invariant and its regressions (log unlisted combinations as
-   non-blocking notes and accept (`accepted`)). An unlisted critical-risk exception applies ONLY to
-   crashes, data loss, security bugs, or out-of-scope edits directly proven by existing diff or test
-   output — never by new exploratory scripts after checklist checks pass.
+1. Report task state, actual provider/model/effort, confirmed `agentTeams`/`team`, `reviewPolicy`,
+   execution directory, DSH workspace/session identity, changed-file summary, verification
+   conclusion/exceptions, and limitations. Never commit, push, or leak credentials.
+2. **Pragmatic acceptance bar (prevent nitpick rework)**: review against the fixed executable
+   acceptance checklist. Request changes (`changes-requested`, consolidated into ONE
+   `continueFromTaskId` follow-up) ONLY with concrete evidence tied to an agreed acceptance
+   criterion. Once agreed checks pass for the current candidate, stop writing ad-hoc
+   scripts/heredocs to explore unlisted state combinations. Inspect `delivery.handoff`,
+   `execution.observedFailures`, `verificationConclusion`, and `execution.verification` (resolve
+   blocking `decisions` via `delegate_decision`). **Lock rework scope**: consolidate all confirmed
+   blockers in round 1; re-reviews verify those invariants (log unlisted combinations as
+   non-blocking notes and accept). Unlisted critical-risk exceptions apply ONLY to crashes, data
+   loss, security bugs, or out-of-scope edits directly proven by existing diff or test output —
+   never by new exploratory scripts.
 
 ## LOCAL VERIFICATION
 Read the reference before moving leftover task-created scratch files and running `reverify`.
-After `ready`, match the authorized source, task ID and isolation. Verify `!res.isError` and `data.ok === true`.
-For `shared`, call `tools.mcp__dsh_delegate__delegate_result({ taskId, compact: true, includeDiff: false })`
-once, inspect the checkout and run missing checks once in the confirmed `executionWorkspacePath`.
-For `isolated`, call `delegate_result({ taskId, compact: true, includeDiff: true })` for Store `base..T` / `B₀..T_N` evidence. Never inspect or test a reusable slot. Match checks to `diff.candidate.digest`. On `patchDeferred`/`patchTruncated`, prefer `patchPaths: [...]` for core source files when tests passed, or `patchPage: 0` then `nextPage` with `patchDigest`. Withhold if incomplete.
+After `ready`, match the authorized source, task ID, and frozen `isolation`. Never inspect or test a reusable slot for `isolated`; read the matching mode companion (`shared` or `isolated`) on first review.
+Call `tools.mcp__dsh_delegate__delegate_result({ taskId, view: "auto" })` once (older MCP fallback: `compact: true, includeDiff: true` for isolated, `compact: true, includeDiff: false` for shared). On `patchDeferred`/`patchTruncated`, omit `view` and sample core source/test paths via `patchPaths` or paginate with `patchPage` + `patchDigest`.
+Check `verificationConclusion` and record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`, `receiptOnly: true`, plus `candidate: diff.candidate.digest` after reverify). Confirm `reviewPersistence.state === "saved"` (`reviewPersistence.durable === true`). Shared edits are in place without committing. For isolated delivery also require `promotion.applied === true` before reporting success or proceeding. Only resume a conflict with `resumable: true`. Preserve user files on `needs-attention`. Never send `changes-requested` to a `failed` task; follow `recovery.recoveryAction`.
 
-Then record `delegate_review` (`accepted` or `changes-requested`, `note`, optional `completionSummary`,
-`receiptOnly: true`), passing `candidate: diff.candidate.digest` when accepting a reverified
-delivery. Confirm `reviewPersistence.state === "saved"` (`reviewPersistence.durable === true`;
-report honestly if `saving`/`timed-out`, retry if `failed`). Shared edits are in place without committing.
-For isolated delivery also require `promotion.applied === true` before reporting success or proceeding.
-Only resume a conflict with `resumable: true`. Preserve user files on `needs-attention`.
+```js
+text(await tools.mcp__dsh_delegate__delegate_result({ taskId, view: 'auto' }));
+```
 
 ```js
 text(await tools.mcp__dsh_delegate__delegate_review({ taskId, decision, note, receiptOnly: true }));

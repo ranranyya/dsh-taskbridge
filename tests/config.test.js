@@ -265,9 +265,10 @@ test('removing a provider in use is refused', async () => {
   try {
     const service = new SettingsService(dir);
     await service.replace(validSettings());
+    const current = await service.read();
     await assert.rejects(
-      () => service.removeProvider('relay'),
-      (error) => error.code === 'PROVIDER_IN_USE',
+      () => service.replace({ ...current, providers: [] }),
+      (error) => error.code === 'SELECTION_PROVIDER_UNKNOWN',
     );
   } finally {
     await cleanup(dir);
@@ -365,8 +366,14 @@ test('a project override is reachable through any spelling of the same path', as
   try {
     const service = new SettingsService(dir);
     await service.replace(validSettings());
-    await service.setProjectOverride('C:/Work/Project/', {
-      worker: { providerId: 'relay', model: 'deepseek-chat', reasoningEffort: 'low', timeoutSeconds: 900, maxParallelism: 1, isolation: 'shared' },
+    const base = await service.read();
+    await service.replaceConfiguration({
+      ...base,
+      projectOverrides: {
+        'C:/Work/Project/': {
+          worker: { providerId: 'relay', model: 'deepseek-chat', reasoningEffort: 'low', timeoutSeconds: 900, maxParallelism: 1, isolation: 'shared' },
+        },
+      },
     });
     const stored = await service.read();
     assert.deepEqual(Object.keys(stored.projectOverrides), ['C:\\Work\\Project'], 'the stored key is the canonical display form');
@@ -376,8 +383,8 @@ test('a project override is reachable through any spelling of the same path', as
     assert.deepEqual(effective.provenance.applied, ['project:worker']);
     assert.equal(effective.provenance.projectKey, 'c:\\work\\project');
 
-    // Clearing through a third spelling removes the one stored entry.
-    await service.setProjectOverride('C:\\Work\\Project', null);
+    // Clearing removes the stored entry.
+    await service.replaceConfiguration({ ...stored, projectOverrides: {} });
     assert.deepEqual(Object.keys((await service.read()).projectOverrides), []);
   } finally {
     await cleanup(dir);
@@ -390,26 +397,18 @@ test('concurrent edits to different settings blocks both survive', async () => {
     const service = new SettingsService(dir);
     await service.replace(validSettings());
     await Promise.all([
-      service.setWorker({ providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high', timeoutSeconds: 1200, maxParallelism: 2, isolation: 'shared' }),
+      service.setExecution({ agentTeamsDefault: true }),
       service.setDelegationEnabled(true),
-      service.upsertProvider({
-        id: 'backup',
-        name: 'Backup relay',
-        protocol: 'openai-chat',
-        baseUrl: 'https://relay.example.test/v1',
-        credentialRef: 'BACKUP_KEY',
-        models: [{ id: 'm1', efforts: [] }],
-      }),
+      service.setMonitoring({ selfCheckSeconds: 120, attentionSeconds: 600, repeatFailureThreshold: 4 }),
     ]);
     const stored = await service.read();
-    assert.equal(stored.worker.model, 'deepseek-reasoner', 'the worker edit was not overwritten by a sibling read');
-    assert.equal(stored.worker.timeoutSeconds, 1200);
+    assert.equal(stored.execution.agentTeamsDefault, true, 'the execution edit was not overwritten by a sibling read');
     assert.equal(stored.delegationEnabled, true);
-    assert.deepEqual(stored.providers.map((provider) => provider.id), ['relay', 'backup']);
-    assert.deepEqual(stored.presets, [], 'a provider edit alone must not resurrect dropped presets');
+    assert.equal(stored.monitoring.selfCheckSeconds, 120);
+    assert.deepEqual(stored.presets, [], 'concurrent edits alone must not resurrect dropped presets');
 
     const reloaded = new SettingsService(dir);
-    assert.equal((await reloaded.read()).worker.model, 'deepseek-reasoner', 'the last committed snapshot reached the file');
+    assert.equal((await reloaded.read()).execution.agentTeamsDefault, true, 'the last committed snapshot reached the file');
   } finally {
     await cleanup(dir);
   }
@@ -440,7 +439,7 @@ test('a refused edit does not poison the queue for the next one', async () => {
     const service = new SettingsService(dir);
     await service.replace(validSettings());
     const results = await Promise.allSettled([
-      service.setWorker({ providerId: 'relay', model: 'ghost-model', reasoningEffort: null }),
+      service.replaceConfiguration(validSettings({ worker: { model: 'ghost-model', reasoningEffort: null } })),
       service.setDelegationEnabled(true),
     ]);
     assert.equal(results[0].status, 'rejected');
@@ -478,7 +477,7 @@ test('hooks run in order and a failing beforeCommit leaves the document untouche
 
     order.length = 0;
     await assert.rejects(
-      () => service.setWorker({ providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high' }),
+      () => service.replaceConfiguration(validSettings({ worker: { model: 'deepseek-reasoner', reasoningEffort: 'high' } })),
       /registry refused the provider/,
     );
     assert.deepEqual(order, [['before', 'deepseek-chat', 'deepseek-reasoner']], 'onChanged must not run after a refused pre-commit');
@@ -567,7 +566,7 @@ test('legacy model review and grant settings migrate without affecting execution
     await writeFileAtomic(`${dir}/settings.json`, JSON.stringify(legacy));
     const service = new SettingsService(dir);
     const stored = await service.read();
-    const imported = await service.replaceValidated(legacy);
+    const imported = await service.replace(legacy);
     assert.deepEqual(imported, stored);
     const workerOverride = Object.values(stored.projectOverrides)[0];
     assert.equal(Object.keys(stored.projectOverrides).length, 1);
@@ -712,18 +711,16 @@ test('a legacy reuse value persists across a service restart, and still means no
   }
 });
 
-test('setConversation refuses: there is no mode control left to write', async () => {
+test('retired SettingsService test-only mutators are no longer exposed', async () => {
   const dir = await makeTempDir();
   try {
     const service = new SettingsService(dir);
-    await service.replace(validSettings({ conversation: { mode: 'reuse' } }));
-    await assert.rejects(
-      () => service.setConversation({ mode: 'reuse' }),
-      (error) => error instanceof ConfigError
-        && error.code === 'CONVERSATION_MODE_REMOVED'
-        && error.details.replacement === 'continueFromTaskId',
-    );
-    assert.deepEqual((await service.read()).conversation, { mode: 'reuse' }, 'a refused write changes nothing');
+    for (const removed of [
+      'upsertProvider', 'removeProvider', 'setWorker', 'setConversation',
+      'setProjectOverride', 'setIsolation', 'replaceValidated',
+    ]) {
+      assert.equal(typeof service[removed], 'undefined', `${removed} should be retired`);
+    }
   } finally {
     await cleanup(dir);
   }
@@ -948,7 +945,7 @@ test('settings read/write round trip preserves monitoring', async () => {
 
     const other = new SettingsService(await makeTempDir());
     try {
-      await other.replaceValidated(documentFromDraft(draftFromSettings(projected)));
+      await other.replace(documentFromDraft(draftFromSettings(projected)));
       assert.deepEqual((await other.read()).monitoring, {
         selfCheckSeconds: 90,
         attentionSeconds: 300,
@@ -996,12 +993,12 @@ test('setMonitoring cannot lose a concurrent settings edit', async () => {
     await service.replace(validSettings());
     await Promise.all([
       service.setMonitoring({ selfCheckSeconds: 60, attentionSeconds: 120 }),
-      service.setWorker({ providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high', timeoutSeconds: 900 }),
+      service.setExecution({ agentTeamsDefault: true }),
     ]);
     const settings = await service.read();
     assert.deepEqual(settings.monitoring,
       { selfCheckSeconds: 60, attentionSeconds: 120, repeatFailureThreshold: 3 });
-    assert.equal(settings.worker.model, 'deepseek-reasoner', 'the concurrent worker edit survived');
+    assert.equal(settings.execution.agentTeamsDefault, true, 'the concurrent execution edit survived');
     assert.equal(settings.monitoring.check === undefined, true);
   } finally {
     await cleanup(dir);
@@ -1089,15 +1086,15 @@ test('setExecution validates before writing, persists, and does not lose a concu
     const committed = await service.setExecution({ agentTeamsDefault: true });
     assert.deepEqual(committed.execution, { agentTeamsDefault: true, sandboxMode: 'workspace-write' });
 
-    // A narrow save and a worker edit queued together both survive.
+    // A narrow save and a monitoring edit queued together both survive.
     await Promise.all([
       service.setExecution({ autoApproveFullAccess: false }),
       service.setExecution({ agentTeamsDefault: false }),
-      service.setWorker({ providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high', timeoutSeconds: 900 }),
+      service.setMonitoring({ selfCheckSeconds: 90, attentionSeconds: 300 }),
     ]);
     const settings = await service.read();
     assert.deepEqual(settings.execution, { agentTeamsDefault: false, sandboxMode: 'workspace-write' });
-    assert.equal(settings.worker.model, 'deepseek-reasoner', 'the concurrent worker edit survived');
+    assert.equal(settings.monitoring.selfCheckSeconds, 90, 'the concurrent monitoring edit survived');
 
     // An older settings page can save the whole document without resetting the approval choice.
     await service.replaceConfiguration({ ...settings, execution: { agentTeamsDefault: true } });

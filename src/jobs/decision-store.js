@@ -14,9 +14,10 @@
 //  - Open decisions (`pending_live`, `applying`, `pending_offline`, `unknown`)
 //    are never evicted by ordinary history retention limits.
 
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { writeFileAtomic } from '../config/store.js';
 import * as nodeFs from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import { diagnostic, redactDeep, redactText } from '../config/redact.js';
 
@@ -40,12 +41,6 @@ export const OPEN_DECISION_STATUSES = new Set([
   DECISION_STATUSES.unknown,
 ]);
 
-export const CLOSED_DECISION_STATUSES = new Set([
-  DECISION_STATUSES.applied,
-  DECISION_STATUSES.resolved,
-  DECISION_STATUSES.cancelled,
-]);
-
 export const DECISION_CATEGORIES = Object.freeze([
   'clarification',
   'plan_change',
@@ -59,15 +54,21 @@ export const DECISION_SOURCES = Object.freeze([
   'live-question',
   'delivery-handoff',
   'delivery-text',
+  'optional-verification',
 ]);
 
-export const OFFLINE_RESOLVE_ACTIONS = Object.freeze([
-  'record_decision',
-  'stop_for_redispatch',
-  'terminate',
-  'mark_non_blocking',
-  'link_followup',
-]);
+import {
+  DECISION_NOTE_MAX_CHARS,
+  DECISION_RESIDUAL_RISK_MAX_CHARS,
+  OFFLINE_RESOLVE_ACTIONS,
+  validateDecisionProtocolInput,
+} from '../config/protocol-rules.js';
+export {
+  DECISION_NOTE_MAX_CHARS,
+  DECISION_RESIDUAL_RISK_MAX_CHARS,
+  OFFLINE_RESOLVE_ACTIONS,
+  validateDecisionProtocolInput,
+};
 
 export const DECISION_CODES = Object.freeze({
   notFound: 'DECISION_NOT_FOUND',
@@ -85,7 +86,6 @@ export const DECISION_CODES = Object.freeze({
   disposed: 'DECISION_STORE_DISPOSED',
 });
 
-const WINDOWS_TRANSIENT_RENAME = new Set(['EACCES', 'EBUSY', 'EPERM']);
 const LOCK_STALE_MS = 30_000;
 const LOCK_RETRY_MS = 15;
 const LOCK_TIMEOUT_MS = 5_000;
@@ -252,6 +252,10 @@ function summaryViewOf(record) {
     ...(record.summary ? { summary: record.summary } : {}),
     ...(record.recommendation ? { recommendation: record.recommendation } : {}),
     ...(record.impact ? { impact: record.impact } : {}),
+    ...(record.candidateDigest ? { candidateDigest: record.candidateDigest } : {}),
+    ...(record.optionalCheck === true ? { optionalCheck: true } : {}),
+    ...(record.checkId ? { checkId: record.checkId } : {}),
+    ...(Number.isFinite(record.expiresAt) ? { expiresAt: record.expiresAt } : {}),
     ...(record.liveDeadlineAt !== null && record.liveDeadlineAt !== undefined ? { liveDeadlineAt: record.liveDeadlineAt } : {}),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
@@ -376,7 +380,6 @@ export class DecisionStore {
 
   async writeDocAtomic(taskId, doc) {
     this.ensureActive();
-    await this.ensureDir();
     const target = this.filePathForTask(taskId);
     const payload = JSON.stringify(redactDeep(doc), null, 2);
     if (Buffer.byteLength(payload, 'utf8') > MAX_FILE_BYTES) {
@@ -386,22 +389,9 @@ export class DecisionStore {
         { taskId, limit: MAX_FILE_BYTES },
       );
     }
-    const tmp = join(dirname(target), `.${safeTaskFileName(taskId)}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`);
-    let fh = null;
     try {
-      fh = await this.fs.open(tmp, 'w', 0o600);
-      await fh.writeFile(payload, 'utf8');
-      if (typeof fh.sync === 'function') {
-        await fh.sync();
-      }
-      await fh.close();
-      fh = null;
-      await this.renameWithRetry(tmp, target);
+      await writeFileAtomic(target, payload, { fs: this.fs, durable: true });
     } catch (error) {
-      if (fh !== null) {
-        await fh.close().catch(() => {});
-      }
-      await this.fs.unlink(tmp).catch(() => {});
       if (error instanceof DecisionStoreError) throw error;
       throw new DecisionStoreError(
         DECISION_CODES.persistFailed,
@@ -409,23 +399,6 @@ export class DecisionStore {
         { taskId, cause: error?.code ?? null },
       );
     }
-  }
-
-  async renameWithRetry(src, dest) {
-    let lastError = null;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      try {
-        await this.fs.rename(src, dest);
-        return;
-      } catch (error) {
-        lastError = error;
-        if (!WINDOWS_TRANSIENT_RENAME.has(error?.code) || attempt === 4) {
-          throw error;
-        }
-        await sleep(20 * (attempt + 1));
-      }
-    }
-    throw lastError;
   }
 
   async readDocFromDisk(filePath) {
@@ -607,6 +580,49 @@ export class DecisionStore {
     return fresh;
   }
 
+  // Live and offline decisions share persisted identity and commit ordering.
+  // Keep their deduplication keys and answer eligibility separate.
+  async appendDecision(doc, params, fields) {
+    const { taskId, connectionId } = doc;
+    const now = this.now();
+    const record = {
+      decisionId: typeof params.decisionId === 'string' && params.decisionId.trim() !== ''
+        ? params.decisionId.trim()
+        : `dec_${randomUUID()}`,
+      connectionId,
+      taskId,
+      runId: typeof params.runId === 'string' ? params.runId : null,
+      stage: typeof params.stage === 'string' ? params.stage : null,
+      nodeId: typeof params.nodeId === 'string' ? params.nodeId : null,
+      round: Number.isInteger(params.round) ? params.round : null,
+      sessionId: typeof params.sessionId === 'string' ? params.sessionId : null,
+      callId: typeof params.callId === 'string' ? params.callId : null,
+      callGeneration: Number.isInteger(params.callGeneration) ? params.callGeneration : 1,
+      repoId: typeof params.repoId === 'string' ? params.repoId : (doc.repoId ?? null),
+      scopeRevision: Number.isInteger(params.scopeRevision) ? params.scopeRevision : null,
+      candidateDigest: typeof params.candidateDigest === 'string' ? params.candidateDigest : null,
+      ...(params.optionalCheck === true ? { optionalCheck: true } : {}),
+      ...(typeof params.checkId === 'string' && params.checkId.trim() !== ''
+        ? { checkId: params.checkId.trim().slice(0, 128) } : {}),
+      ...(Number.isFinite(params.expiresAt) ? { expiresAt: Math.trunc(params.expiresAt) } : {}),
+      recommendation: boundedText(params.recommendation, MAX_SUMMARY_CHARS),
+      impact: boundedText(params.impact, MAX_SUMMARY_CHARS),
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+      requiresRedispatch: params.requiresRedispatch === true,
+      unknownReason: null,
+      resolution: null,
+      receipt: null,
+      ...fields,
+    };
+    const nextDoc = { ...doc, updatedAt: now, decisions: [...doc.decisions, record] };
+    await this.writeDocAtomic(taskId, nextDoc);
+    this.docs.set(taskId, nextDoc);
+    return cloneJson(record);
+  }
+
+
   /**
    * Durably persist a live worker question BEFORE it is exposed as answerable.
    * Throws `DECISION_PERSIST_FAILED` if disk persistence fails.
@@ -633,7 +649,6 @@ export class DecisionStore {
       if (questions.length === 0) {
         throw new DecisionStoreError(DECISION_CODES.invalid, 'live decision requires at least one valid question');
       }
-      const now = this.now();
       const summary = boundedText(
         params.summary ?? questions.map((q) => q.question).join(' | '),
         MAX_SUMMARY_CHARS,
@@ -642,52 +657,20 @@ export class DecisionStore {
         ? params.dedupeKey.trim()
         : `live:${requestId}:${hashDigest(questions.map((q) => q.question)).slice(0, 16)}`;
 
-      const record = {
-        decisionId: typeof params.decisionId === 'string' && params.decisionId.trim() !== ''
-          ? params.decisionId.trim()
-          : `dec_${randomUUID()}`,
-        connectionId,
-        taskId,
-        runId: typeof params.runId === 'string' ? params.runId : null,
-        stage: typeof params.stage === 'string' ? params.stage : null,
-        nodeId: typeof params.nodeId === 'string' ? params.nodeId : null,
-        round: Number.isInteger(params.round) ? params.round : null,
+      return this.appendDecision(doc, params, {
         requestId,
-        sessionId: typeof params.sessionId === 'string' ? params.sessionId : null,
-        callId: typeof params.callId === 'string' ? params.callId : null,
-        callGeneration: Number.isInteger(params.callGeneration) ? params.callGeneration : 1,
         source: 'live-question',
         dedupeKey,
-        repoId: typeof params.repoId === 'string' ? params.repoId : (doc.repoId ?? null),
-        scopeRevision: Number.isInteger(params.scopeRevision) ? params.scopeRevision : null,
-        candidateDigest: typeof params.candidateDigest === 'string' ? params.candidateDigest : null,
         category: params.category ? normalizeCategory(params.category) : inferCategoryFromQuestions(questions),
         questions,
         summary,
-        recommendation: boundedText(params.recommendation, MAX_SUMMARY_CHARS),
-        impact: boundedText(params.impact, MAX_SUMMARY_CHARS),
         answerable: params.verificationRequired === true ? false : true,
         verificationRequired: params.verificationRequired === true,
         verificationReason: boundedText(params.verificationReason, 400),
         status: DECISION_STATUSES.pendingLive,
-        revision: 1,
-        createdAt: now,
-        updatedAt: now,
         liveDeadlineAt: Number.isFinite(params.liveDeadlineAt) ? params.liveDeadlineAt : null,
-        requiresRedispatch: params.requiresRedispatch === true,
-        firstReturnedAt: null,
         offlineReason: null,
-        unknownReason: null,
-        resolution: null,
-        receipt: null,
-      };
-
-      const nextDoc = cloneJson(doc);
-      nextDoc.updatedAt = now;
-      nextDoc.decisions.push(record);
-      await this.writeDocAtomic(taskId, nextDoc);
-      this.docs.set(taskId, nextDoc);
-      return cloneJson(record);
+      });
     });
   }
 
@@ -723,33 +706,15 @@ export class DecisionStore {
         throw new DecisionStoreError(DECISION_CODES.persistFailed, 'task reached maximum decision record limit', { taskId });
       }
 
-      const now = this.now();
-      const record = {
-        decisionId: typeof params.decisionId === 'string' && params.decisionId.trim() !== ''
-          ? params.decisionId.trim()
-          : `dec_${randomUUID()}`,
-        connectionId,
-        taskId,
-        runId: typeof params.runId === 'string' ? params.runId : null,
-        stage: typeof params.stage === 'string' ? params.stage : null,
-        nodeId: typeof params.nodeId === 'string' ? params.nodeId : null,
-        round: Number.isInteger(params.round) ? params.round : null,
+      const record = await this.appendDecision(doc, params, {
         requestId: typeof params.requestId === 'string' ? params.requestId : null,
-        sessionId: typeof params.sessionId === 'string' ? params.sessionId : null,
-        callId: typeof params.callId === 'string' ? params.callId : null,
-        callGeneration: Number.isInteger(params.callGeneration) ? params.callGeneration : 1,
         source: normalizeSource(params.source ?? 'delivery-handoff'),
         dedupeKey,
-        repoId: typeof params.repoId === 'string' ? params.repoId : (doc.repoId ?? null),
-        scopeRevision: Number.isInteger(params.scopeRevision) ? params.scopeRevision : null,
-        candidateDigest: typeof params.candidateDigest === 'string' ? params.candidateDigest : null,
         category: params.category ? normalizeCategory(params.category) : inferCategoryFromQuestions(
           questions.length > 0 ? questions : (summary ? [{ question: summary }] : []),
         ),
         questions,
         summary: summary ?? '[verification required: missing or incomplete decision text]',
-        recommendation: boundedText(params.recommendation, MAX_SUMMARY_CHARS),
-        impact: boundedText(params.impact, MAX_SUMMARY_CHARS),
         answerable: false,
         verificationRequired,
         verificationReason: boundedText(
@@ -757,24 +722,10 @@ export class DecisionStore {
           400,
         ),
         status: DECISION_STATUSES.pendingOffline,
-        revision: 1,
-        createdAt: now,
-        updatedAt: now,
         liveDeadlineAt: null,
-        requiresRedispatch: params.requiresRedispatch === true,
-        firstReturnedAt: null,
         offlineReason: boundedText(params.offlineReason ?? 'delivery-handoff', 120),
-        unknownReason: null,
-        resolution: null,
-        receipt: null,
-      };
-
-      const nextDoc = cloneJson(doc);
-      nextDoc.updatedAt = now;
-      nextDoc.decisions.push(record);
-      await this.writeDocAtomic(taskId, nextDoc);
-      this.docs.set(taskId, nextDoc);
-      return { created: true, record: cloneJson(record) };
+      });
+      return { created: true, record };
     });
   }
 
@@ -1035,6 +986,7 @@ export class DecisionStore {
     }
     const note = boundedText(params.note ?? params.reason, MAX_NOTE_CHARS);
     const nonBlockingReason = boundedText(params.nonBlockingReason ?? note, MAX_NOTE_CHARS);
+    const residualRisk = boundedText(params.residualRisk, MAX_SUMMARY_CHARS);
     if (action === 'mark_non_blocking' && !nonBlockingReason) {
       throw new DecisionStoreError(
         DECISION_CODES.invalid,
@@ -1127,7 +1079,11 @@ export class DecisionStore {
       record.resolution = {
         action,
         note,
-        ...(action === 'mark_non_blocking' ? { nonBlocking: true, nonBlockingReason } : {}),
+        ...(action === 'mark_non_blocking' ? {
+          nonBlocking: true,
+          nonBlockingReason,
+          ...(residualRisk ? { residualRisk } : {}),
+        } : {}),
         ...(followUpTaskId ? { followUpTaskId } : {}),
         resolvedAt: now,
         resolvedBy: connectionId,
@@ -1145,26 +1101,6 @@ export class DecisionStore {
       this.docs.set(taskId, nextDoc);
       return { idempotent: false, record: cloneJson(record) };
     });
-  }
-
-  async markReturned(taskId, decisionId) {
-    if (!taskId || !decisionId) return;
-    const doc = this.docs.get(taskId);
-    if (!doc) return;
-    const existing = doc.decisions.find((d) => d.decisionId === decisionId);
-    if (!existing || existing.firstReturnedAt !== null) return;
-    await this.withTaskLock(taskId, async () => {
-      const current = this.docs.get(taskId);
-      if (!current) return;
-      const nextDoc = cloneJson(current);
-      const item = nextDoc.decisions.find((d) => d.decisionId === decisionId);
-      if (!item || item.firstReturnedAt !== null) return;
-      const now = this.now();
-      item.firstReturnedAt = now;
-      nextDoc.updatedAt = now;
-      await this.writeDocAtomic(taskId, nextDoc);
-      this.docs.set(taskId, nextDoc);
-    }).catch(() => {});
   }
 
   /**
@@ -1273,45 +1209,5 @@ export class DecisionStore {
       ...(latestOpen ? { active: latestOpen } : {}),
       items: all.slice(-8),
     };
-  }
-
-  /**
-   * Count open decisions belonging to a repository id (used to warn before
-   * project cleanup without losing unresolved items).
-   */
-  countOpenForRepo(repoId) {
-    if (typeof repoId !== 'string' || repoId.trim() === '') return 0;
-    let count = 0;
-    for (const doc of this.docs.values()) {
-      if (doc.repoId !== repoId) continue;
-      for (const d of doc.decisions) {
-        if (OPEN_DECISION_STATUSES.has(d.status)) count += 1;
-      }
-    }
-    return count;
-  }
-
-  /**
-   * Prune closed-only decision files older than `retainMs`, NEVER touching any
-   * task that still has an open or corrupted decision.
-   */
-  async pruneClosedOlderThan(retainMs) {
-    this.ensureActive();
-    if (!Number.isFinite(retainMs) || retainMs < 0) return { removed: 0 };
-    const cutoff = this.now() - retainMs;
-    let removed = 0;
-    for (const [taskId, doc] of [...this.docs.entries()]) {
-      if (doc.decisions.some((d) => OPEN_DECISION_STATUSES.has(d.status))) continue;
-      if (doc.updatedAt > cutoff) continue;
-      await this.withTaskLock(taskId, async () => {
-        const current = this.docs.get(taskId);
-        if (!current) return;
-        if (current.decisions.some((d) => OPEN_DECISION_STATUSES.has(d.status))) return;
-        await this.fs.unlink(this.filePathForTask(taskId)).catch(() => {});
-        this.docs.delete(taskId);
-        removed += 1;
-      });
-    }
-    return { removed };
   }
 }

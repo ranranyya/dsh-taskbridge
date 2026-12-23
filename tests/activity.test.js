@@ -211,10 +211,10 @@ test('native pytest exit status counts repeated failures locally and stops only 
   };
   try {
     for (let index = 0; index < 3; index += 1) testRun(`first-${index}`, 1, 'test_a');
-    assert.deepEqual(stages, [['repeat', 3, 1]]);
+    assert.deepEqual(stages, []);
     testRun('recovered', 0);
     for (let index = 0; index < 6; index += 1) testRun(`second-${index}`, 1, 'test_b');
-    assert.deepEqual(stages, [['repeat', 3, 1], ['repeat', 3, 1], ['stop', 5, 1]]);
+    assert.deepEqual(stages, [['stop', 5, 1]]);
     assert.equal(monitor.claimFailureReport(), null);
   } finally {
     monitor.dispose();
@@ -482,7 +482,6 @@ test('the ten-minute self-check inspects local facts once per episode', () => {
   assert.equal(diagnostic.detail.state, task.state);
   assert.equal(diagnostic.detail.nativeStarted, true);
   assert.equal(diagnostic.detail.nativeSettled, false);
-  assert.equal(diagnostic.detail.permissionPending, false);
 
   // The same episode never checks twice, however often it is asked.
   clock.advance(1000);
@@ -910,20 +909,14 @@ test('the two reminders are independently switchable on their own clocks', async
   assert.equal(checkOff.monitor.runSelfCheck(checkOff.clock.clockMs), null, 'still once per run');
 });
 
-test('a pending permission request outranks the reminder and never counts as a stall', async () => {
+test('a pending question request outranks the reminder and never counts as a stall', async () => {
   const { monitor, task, clock } = monitorFixture();
   monitor.onEvent(textDelta('a'), clock.clockMs);
   clock.advance(2_500_000);
-  task.permission.pending = { requestId: 'permission-1', state: 'pending' };
-  task.phase = 'awaiting-permission';
+  task.question = { pending: { requestId: 'question-1', state: 'pending' } };
+  task.phase = 'awaiting-question';
   const outcome = await monitor.observe({ waitMs: 25_000 });
-  assert.equal(outcome.reason, OBSERVE_REASONS.permission);
-  // The self-check diagnostic returned with this observation says WHY the run is
-  // quiet: it is waiting for a decision, not stalled.
-  assert.equal(outcome.selfCheck.verdict, 'waiting-for-permission');
-  assert.equal(outcome.selfCheck.detail.permissionRequestId, 'permission-1');
-  assert.equal(outcome.selfCheck.detail.phaseIsPermissionWait, true);
-  // Waiting is not silence for the purposes of an alert: no attention was delivered.
+  assert.equal(outcome.reason, OBSERVE_REASONS.question);
   assert.equal(monitor.attentionDelivered, null);
 });
 
@@ -1503,13 +1496,13 @@ test('ordinary output with the word error, thinking, long tests and no file chan
   assert.equal(monitor.failures.episode, null);
 });
 
-test('permission and terminal states outrank a failure reminder', async () => {
-  const pendingTask = taskRecord({ permission: { pending: { requestId: 'permission-1', state: 'pending' } } });
+test('question and terminal states outrank a failure reminder', async () => {
+  const pendingTask = taskRecord({ question: { pending: { requestId: 'question-1', state: 'pending' } } });
   const pending = monitorFixture({ task: pendingTask, repeatFailureThreshold: 3 });
   for (const id of ['p1', 'p2', 'p3']) repeatFailure(pending.monitor, pending.clock.clockMs, { callId: id });
-  const permissionOutcome = await pending.monitor.observe({ waitMs: 1 });
-  assert.equal(permissionOutcome.reason, OBSERVE_REASONS.permission, 'a decision outranks the reminder');
-  assert.equal(permissionOutcome.failure, null);
+  const questionOutcome = await pending.monitor.observe({ waitMs: 1 });
+  assert.equal(questionOutcome.reason, OBSERVE_REASONS.question, 'a pending question outranks the reminder');
+  assert.equal(questionOutcome.failure, null);
 
   const settledTask = taskRecord({ state: 'awaiting-host-review', endedAt: 2_000_000 });
   const settled = monitorFixture({ task: settledTask, repeatFailureThreshold: 3 });

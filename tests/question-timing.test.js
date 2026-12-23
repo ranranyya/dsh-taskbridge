@@ -99,12 +99,12 @@ test('the question outranks the silence thresholds, and a self-check cannot turn
   assert.notEqual(outcome.reason, OBSERVE_REASONS.attention, 'silence never overrides a pending question');
 });
 
-test('a permission request still wins over a question, because it is the one that can grant', async () => {
+test('retired legacy permission field never overrides a live pending question', async () => {
   const f = monitorFixture();
   f.task.permission.pending = { requestId: 'permission-m-1' };
   f.task.question.pending = { requestId: 'question-m-1' };
   const outcome = await f.monitor.observe({ waitMs: 1_000 });
-  assert.equal(outcome.reason, OBSERVE_REASONS.permission);
+  assert.equal(outcome.reason, OBSERVE_REASONS.question);
 });
 
 test('a task with NO question keeps the ordinary silent wait', async () => {

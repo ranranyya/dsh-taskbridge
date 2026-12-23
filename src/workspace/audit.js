@@ -20,7 +20,7 @@
 // where evidence is required, this module refuses rather than reporting an
 // empty diff — "no changes" and "could not tell" must never look alike.
 
-import { execFile } from 'node:child_process';
+import { runGitRaw } from './placement/store.js';
 import { createHash } from 'node:crypto';
 import { lstat, readFile, readlink, realpath } from 'node:fs/promises';
 import { dirname, resolve as resolvePath, win32 } from 'node:path';
@@ -94,78 +94,27 @@ export function createGitRunner(options = {}) {
   const timeout = Number.isSafeInteger(options.timeoutMs) && options.timeoutMs > 0
     ? options.timeoutMs
     : AUDIT_LIMITS.gitTimeoutMs;
-  return function runGit(cwd, args) {
-    return new Promise((resolvePromise, rejectPromise) => {
-      let launched;
-      try {
-        const prefix = [
-          ...(process.platform === 'win32' ? ['-c', 'core.longpaths=true'] : []),
-          '-c', 'core.quotepath=false',
-          // Disable LFS clean/smudge filters on read-only `git status` as defense in depth
-          // so probing a repo never writes to `.git/lfs/objects` (Spec §5.2, E31).
-          ...(args[0] === 'status'
-            ? ['-c', 'filter.lfs.clean=cat', '-c', 'filter.lfs.smudge=cat', '-c', 'filter.lfs.process=']
-            : []),
-        ];
-        launched = execFile(
-          'git',
-          [...prefix, ...args],
-          {
-            cwd,
-            env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
-            encoding: 'utf8',
-            timeout,
-            maxBuffer: AUDIT_LIMITS.gitMaxBytes,
-            shell: false,
-            windowsHide: true,
-          },
-          (error, stdout, stderr) => {
-            const out = String(stdout ?? '');
-            const err = String(stderr ?? '');
-            if (error === null || error === undefined) {
-              resolvePromise({ stdout: out, stderr: err, code: 0 });
-              return;
-            }
-            const code = typeof error.code === 'number' ? error.code : null;
-            if (code === 0) {
-              resolvePromise({ stdout: out, stderr: err, code: 0 });
-              return;
-            }
-            // A sandbox that denies spawning looks like a missing git; both are
-            // "git cannot be used here", which is a refusal.
-            const denied = denyProcessCreation(error);
-            if (denied !== null) {
-              rejectPromise(new AuditError(AUDIT_CODES.gitUnavailable, 'git is not executable in this environment', { cause: denied }));
-              return;
-            }
-            if (code !== null) {
-              // A git-level failure is data, not an exception: callers inspect it.
-              resolvePromise({ stdout: out, stderr: err, code });
-              return;
-            }
-            rejectPromise(new AuditError(AUDIT_CODES.gitFailed, 'git could not be executed', {
-              cause: typeof error.code === 'string' ? error.code : null,
-            }));
-          },
-        );
-      } catch (error) {
-        // Some confined sandboxes deny process creation synchronously
-        // (`spawn EPERM`). That is the same refusal, not a crash.
-        const denied = denyProcessCreation(error);
-        rejectPromise(denied === null
-          ? new AuditError(AUDIT_CODES.gitFailed, 'git could not be executed', { cause: typeof error?.code === 'string' ? error.code : null })
-          : new AuditError(AUDIT_CODES.gitUnavailable, 'git is not executable in this environment', { cause: denied }));
-        return;
-      }
-      // The child is not needed here; kept for symmetry with execFile's return.
-      void launched;
-    });
+  return async function runGit(cwd, args) {
+    const flags = ['-c', 'core.quotepath=false'];
+    if (args[0] === 'status') {
+      flags.push('-c', 'filter.lfs.clean=cat', '-c', 'filter.lfs.smudge=cat', '-c', 'filter.lfs.process=');
+    }
+    try {
+      return await runGitRaw([...flags, ...args], {
+        cwd, timeoutMs: timeout, maxBytes: AUDIT_LIMITS.gitMaxBytes, maxStderrBytes: AUDIT_LIMITS.gitMaxBytes,
+      });
+    } catch (error) {
+      const denied = denyProcessCreation(error);
+      throw denied === null
+        ? new AuditError(AUDIT_CODES.gitFailed, 'git could not be executed', { cause: error?.code ?? null })
+        : new AuditError(AUDIT_CODES.gitUnavailable, 'git is not executable in this environment', { cause: denied });
+    }
   };
 }
 
 /**
  * Classify a spawn-level failure.
- * @param {object} error - execFile error.
+ * @param {object} error - process error.
  * @returns {string | null} the denied errno, or null when git actually ran.
  */
 function denyProcessCreation(error) {
@@ -459,7 +408,7 @@ export async function captureBaseline(deps, workspacePath, checkStatus) {
     });
   }
   const status = await readStatus(deps, workspacePath);
-  checkStatus?.(facts.head, status);
+  await checkStatus?.(facts.head, status);
   return {
     // The pinned commit the diff is measured against.
     head: facts.head,
@@ -896,12 +845,30 @@ export async function captureDiff(deps, workspacePath, baseline) {
     ...(sensitive.count > 0 ? ['sensitive-content-withheld'] : []),
   ])];
 
+  const preexistingPaths = Array.isArray(baseline?.preexistingPaths)
+    ? baseline.preexistingPaths.map((entry) => (typeof entry === 'string' ? entry : entry?.path)).filter((p) => typeof p === 'string' && p !== '')
+    : [];
+  const preexistingSet = new Set(preexistingPaths);
+  const preexistingOverlapPaths = preexistingSet.size === 0
+    ? []
+    : files.map((entry) => entry.path).filter((p) => preexistingSet.has(p));
+
   return {
     // Which fixed commit this evidence is measured against.
     head: baseHead,
     baseHead,
     dirtyBaseline: baseline?.dirtyBaseline === true,
     preexistingChanges: baseline?.preexistingChanges ?? 0,
+    ...(preexistingPaths.length > 0 ? { preexistingPaths } : {}),
+    ...(baseline?.dirtyBaseline === true ? {
+      attribution: {
+        dirtyBaseline: true,
+        preexistingChanges: baseline?.preexistingChanges ?? 0,
+        preexistingPaths,
+        overlapPaths: preexistingOverlapPaths,
+        attributionAmbiguous: preexistingOverlapPaths.length > 0 || baseline?.statusTruncated === true,
+      },
+    } : {}),
     files,
     fileCount: status.total,
     truncatedFiles: status.truncated || status.total > files.length,

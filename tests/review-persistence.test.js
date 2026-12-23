@@ -26,6 +26,7 @@ import { REVIEW_NOTE_MAX_CHARS } from '../src/jobs/review-note.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgents,
   fakeLlm,
@@ -47,13 +48,17 @@ let nextWorkspace = 0;
  * @returns {Function} runGit fake.
  */
 function reviewGit() {
+  const baselineProbed = new Set();
   return async (cwd, args) => {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
+    if (key === 'rev-parse --show-toplevel') { baselineProbed.add(cwd); return { stdout: `${cwd}\n`, code: 0 }; }
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
-    if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
+    if (args[0] === 'status') {
+      if (baselineProbed.delete(cwd)) return { stdout: '', code: 0 };
+      return { stdout: ' M src/a.js\u0000', code: 0 };
+    }
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
     if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+implementation\n', code: 0 };
     return { stdout: '', code: 0 };
@@ -193,11 +198,7 @@ async function harness() {
     settings,
     locks: new WorkspaceLocks(),
     runGit: reviewGit(),
-    providerRegistry: {
-      async ensure(providers) {
-        return { routes: new Map(providers.map((provider) => [provider.id, `${provider.id}-native`])) };
-      },
-    },
+    ensureRoutes: fakeRoutes,
     history: store,
     delegationEnabled: true,
     logger: { info() {}, warn() {} },

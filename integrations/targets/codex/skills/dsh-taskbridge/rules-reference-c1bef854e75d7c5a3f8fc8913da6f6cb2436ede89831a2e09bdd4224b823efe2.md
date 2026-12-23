@@ -4,45 +4,25 @@ Read the complete section for the current decision.
 
 ## Multi-stage planning
 
-- For a multi-stage goal, define cross-packet interface contracts upfront, record the breakdown
-  with `delegate_plan` (`action: "create"`) before dispatching subtasks, and link each subtask via
-  `planNodeId` (or `parentNodeId`) on `delegate_submit`. Once upstream acceptance is durable and isolated promotion has succeeded, submit the next dependent subtask directly against the same authorized `workspacePath`
-  (without `continueFromTaskId`) so it starts a fresh DSH Session on top of those changes. Advance
-  to the next ready packet after `accepted` (and call `delegate_plan` `action: "review"` after
-  required subtasks pass); on `changes-requested`, freeze dependent downstream packets until fixed
-  via `continueFromTaskId`. A single cohesive task needs no plan tree.
-
-  Code Mode examples. For a single node, pass `title` at the top level. For a batch,
-  use `nodes` in place of top-level `title` and `goalDescription`. Each node has a title;
-  choose at most one of `parentKey` (within the batch) and `parentNodeId` (existing parent).
-
-  ```js
-  text(await tools.mcp__dsh_delegate__delegate_plan({ action: 'create', workspacePath, title }));
-  ```
-
-  ```js
-  text(await tools.mcp__dsh_delegate__delegate_plan({
-    action: 'create', workspacePath, nodes: [
-      { key: 'root', title: goalTitle },
-      { parentKey: 'root', title: packetTitle },
-    ],
-  }));
-  ```
-
-  Once the required children are accepted, record the plan review.
-
-  ```js
-  text(await tools.mcp__dsh_delegate__delegate_plan({ action: 'review', nodeId, decision, note }));
-  ```
+- For a multi-stage goal, Codex owns the overall goal, packet dependencies, task IDs and per-packet
+  receipts in its own session notes (no plugin-side plan tree). Define cross-packet interface
+  contracts upfront and load each packet's detailed specification just-in-time. Dispatch each packet
+  independently with `delegate_submit`, wait silently, and review each packet with `delegate_review`.
+  Once upstream acceptance is durable (`reviewPersistence.durable === true`, and `promotion.applied === true`
+  for isolated), submit the next dependent packet directly against the same authorized `workspacePath`
+  (without `continueFromTaskId`) so it starts a fresh DSH Session on top of those changes. On
+  `changes-requested`, freeze dependent downstream packets until fixed via `continueFromTaskId`.
 
 ## Dispatch details
 
+- Switch & routing invariants: Never open the switch yourself or fall back to another execution route. On any `block` outcome, stop and report the reason code. Never override the configured provider, model or reasoning effort; never send `overrides.timeoutSeconds` unless the operator explicitly asked for a cap. When `delegate_submit` returns `submitted: true` with `waitError`, resume via `delegate_wait` on `submitReceipt.taskId` without re-submitting.
+- Continuation & review invariants: Pass `continueFromTaskId` ONLY when this submission is a follow-up to the same task, using the latest prior task id. Reuse verified preflight facts for a same-chain `continueFromTaskId` continuation, unless the source changed or the engine reports a mismatch. Omit `continueFromTaskId` entirely for an unrelated task; the plugin reuses the parent session on valid continuations, and on refusal do not retry as a new task. Consolidate verified blockers into ONE follow-up via `continueFromTaskId`. Do NOT invent adversarial out-of-spec fuzz probes. Codex remains responsible for delivery review, reports the actual provider/model/effort from the result, and never prints credentials or connection tokens.
+
 - Dirty repository (`PREFLIGHT_DIRTY_REPOSITORY`): (**`shared` mode only**) preflight
-  returns `isolation: "shared"` and reports `changedFiles`, `changedPaths`, and `sensitivePaths` in
-  `facts`. Inspect the reported paths; when in-place execution is safe and the worker must
-  preserve unrelated user changes, submit directly without `autoPreflight` or `overrides`. Use
-  `delegate_preflight` when the combined reply omits paths needed to make that decision. If risk or ownership is
-  unclear, ask one focused question before submitting.
+  returns `isolation: "shared"` with `changedPaths`, `sensitivePaths`, and
+  `sharedChangeConfirmation` in `facts`. Read the `shared` companion file, verify safety, and
+  submit with `autoPreflight: false`, `expectedIsolation: "shared"`, and
+  `sharedChangeConfirmation` (or ask user if unclear).
 - `agentTeams`: pass `true` or `false` ONLY when the user explicitly stated a choice for this
   dispatch; otherwise omit it (new tasks follow the TaskBridge default; continuations inherit
   the chain's choice, and if that task recorded no choice at all, the plugin writes nothing so
@@ -50,15 +30,11 @@ Read the complete section for the current decision.
   `true` OR an explicit `false` stops BEFORE the prompt; report the refusal without retrying a
   different value. An implicit off default reports `applied: false` (NOT "off"). Do not
   describe that run as "teams turned off". One outer task = one concurrency slot.
-- Task threads: every submission starts a NEW DSH task conversation in the selected workspace by
-  default (shared runs serialize exclusively). Pass `continueFromTaskId` ONLY when this
-  submission is a follow-up to that same task (use the latest prior task id with the original
-  source `workspacePath`; the plugin reuses the parent session internally). Omit
-  `continueFromTaskId` entirely for an unrelated task or a new downstream stage. If a
-  continuation is refused, report it and do not retry as a new task. In Code Mode, keep
+- Task threads: every submission starts a NEW DSH task conversation by default. Pass
+  `continueFromTaskId` ONLY for a follow-up to that same task (latest prior taskId + original
+  source `workspacePath`, omit `autoPreflight`). In Code Mode, keep
   `// @exec: {"yield_time_ms": 1200000}` (not 60000 ms) whenever a continuation or subtask
-  submission waits (`wait: true` or `delegate_wait`). Continue with the original source and omit
-  `autoPreflight` on continuation.
+  submission waits.
 
   ```js
   // @exec: {"yield_time_ms": 1200000}
@@ -92,8 +68,9 @@ Read the complete section for the current decision.
      the worker is the WORKER's job to diagnose and fix.
    - There is NO default total execution timeout (`JOB_TIMEOUT` only happens with an explicit cap).
 2. **HANDLE EACH WAIT REASON**:
-   - `question`: routine tool authorization is handled natively by DSH Auto Review under `never`
-     (never attempt to approve commands via questions). When a real task decision arrives (`clarification`, `plan_change`, `scope_change`,
+   - `question`: routine tool permissions follow the frozen `reviewPolicy` natively under `never`
+     (isolated defaults to `full`; shared defaults to DSH Auto Review `auto` unless project-trusted for `full`;
+     never attempt to approve commands via questions). When a real task decision arrives (`clarification`, `plan_change`, `scope_change`,
      `user_choice`, or `blocked`), verify ownership, `decisionId`, `decisionRevision`, `liveDeadlineAt`
      and `questionAnswerable: true` (never answer omitted, truncated or redacted questions).
      - **In-scope clarification**: answer via `delegate_question_answer({ taskId, requestId,
@@ -158,7 +135,7 @@ Read the complete section for the current decision.
   Before recording a review decision, use `dsh-taskbridge-control reverify <taskId>` with the original
   checks as `verificationPlan` on stdin and omit `candidate`. Confirm the expected cleanup delta and
   accept with the returned digest after a passing reverify. Report a blocked reverify and retain the
-  reversible backup. Managed runs retain their frozen candidates and use their existing review controls.
+  reversible backup. Legacy managed-run records stay strictly read-only.
 - Freeze the contract and its accepted limits in the first review. Recheck the original invariant after
   a fix, including any remaining mismatch between producer and consumer limits. Treat a larger case
   beyond an agreed limit as a follow-up observation unless it meets the existing critical-risk exception.

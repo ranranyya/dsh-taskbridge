@@ -29,10 +29,17 @@ export function normalizeVerificationPlan(value) {
   if (!Array.isArray(value) || value.length === 0 || value.length > CHECK_LIMIT) {
     throw new Error(`verificationPlan must contain 1–${CHECK_LIMIT} checks`);
   }
+  const seenIds = new Set();
   return value.map((entry) => {
-    const { argv, cwd = '.', minPassed, maxSkipped, timeoutSeconds = 120, inputs = [], unrelatedPaths = [] } = entry ?? {};
+    const {
+      id, optional,
+      argv, cwd = '.', minPassed, maxSkipped, timeoutSeconds = 120, inputs = [], unrelatedPaths = [],
+    } = entry ?? {};
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)
-      || Object.keys(entry).some((key) => !['argv', 'cwd', 'minPassed', 'maxSkipped', 'timeoutSeconds', 'inputs', 'unrelatedPaths'].includes(key))
+      || Object.keys(entry).some((key) => !['id', 'optional', 'argv', 'cwd', 'minPassed', 'maxSkipped', 'timeoutSeconds', 'inputs', 'unrelatedPaths'].includes(key))
+      || (id !== undefined && (typeof id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/u.test(id)))
+      || (optional !== undefined && typeof optional !== 'boolean')
+      || (optional === true && (typeof id !== 'string' || id === ''))
       || !Array.isArray(argv) || argv.length === 0 || argv.length > 24
       || !argv.every((arg) => typeof arg === 'string' && /^[\p{L}\p{N}_.:\/\\=@%+, -]+$/u.test(arg)
         && arg.trim() === arg && arg.length <= 200)
@@ -41,12 +48,20 @@ export function normalizeVerificationPlan(value) {
       || [minPassed, maxSkipped].some((n) => n !== undefined && (!Number.isSafeInteger(n) || n < 0 || n > 100_000))) {
       throw new Error('verification checks require bounded test/lint argv, a relative cwd and valid limits');
     }
+    if (id !== undefined) {
+      if (seenIds.has(id)) throw new Error('verification check ids must be unique');
+      seenIds.add(id);
+    }
     const extra = declaredPaths(inputs);
     const unrelated = declaredPaths(unrelatedPaths);
     if (extra.some((path) => unrelated.includes(path))) throw new Error('a declared input cannot be unrelated');
-    return { argv: [...argv], cwd, timeoutSeconds,
+    return {
+      ...(id === undefined ? {} : { id }),
+      ...(optional === true ? { optional: true } : {}),
+      argv: [...argv], cwd, timeoutSeconds,
       ...(minPassed === undefined ? {} : { minPassed }), ...(maxSkipped === undefined ? {} : { maxSkipped }),
-      ...(extra.length ? { inputs: extra } : {}), ...(unrelated.length ? { unrelatedPaths: unrelated } : {}) };
+      ...(extra.length ? { inputs: extra } : {}), ...(unrelated.length ? { unrelatedPaths: unrelated } : {}),
+    };
   });
 }
 
@@ -287,7 +302,14 @@ async function executePlan(plan, context, onHost) {
   const checks = [];
   for (const check of plan) {
     const command = check.argv.join(' ');
-    const base = { command, cwd: check.cwd, exitCode: null, source: onHost ? 'host' : 'native' };
+    const base = {
+      command,
+      cwd: check.cwd,
+      exitCode: null,
+      source: onHost ? 'host' : 'native',
+      ...(check.id ? { checkId: check.id } : {}),
+      ...(check.optional === true ? { optional: true } : {}),
+    };
     if (signal?.aborted) break;
     const cwd = await realpath(resolve(workspacePath, check.cwd)).catch(() => null);
     if (!cwd || (cwd !== workspacePath && !isInside(workspacePath, cwd))) {

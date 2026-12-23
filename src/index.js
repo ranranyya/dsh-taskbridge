@@ -41,9 +41,9 @@ import { bindAllowsExternalConnections } from './auth/fence.js';
 import { JobEngine } from './jobs/engine.js';
 import { HistoryStore } from './jobs/history.js';
 import { DecisionStore } from './jobs/decision-store.js';
+import { RuntimePolicyStore } from './config/runtime-policy.js';
 import { ExecutionControl } from './jobs/execution-control.js';
-import { PlanStore } from './jobs/plan-store.js';
-import { TaskDisplayStore } from './jobs/task-display.js';
+import { LegacyPlanReader } from './jobs/plan-store.js';
 import { WorkspaceLocks } from './workspace/locks.js';
 import { createGitRunner } from './workspace/audit.js';
 import { ensureWindowsWorkspaceWriteOwner } from './workspace/windows-acl.js';
@@ -133,8 +133,8 @@ export async function apply(ctx, config = {}) {
 
   const history = new HistoryStore(dataDir);
   const decisions = new DecisionStore(dataDir, { logger });
-  const plans = new PlanStore(dataDir);
-  const taskDisplay = new TaskDisplayStore(dataDir);
+  // Read-only legacy plan reader: never opens `plan.json` unless explicitly queried.
+  const plans = new LegacyPlanReader(dataDir);
   // The task-thread identity map: task id -> the DSH Workspace/Session that task
   // drove, plus the paths a `continueFromTaskId` follow-up is validated against.
   // Keyed by task, never by directory, so nothing here can make a new submission
@@ -160,7 +160,6 @@ export async function apply(ctx, config = {}) {
   const deps = {
     dataDir,
     agents: ctx.agents,
-    agentPresets,
     sessions: ctx.sessions,
     // The native Workspace and Session controllers. Both are read non-strictly
     // and, more importantly, LAZILY: a harness that does not compose them must
@@ -198,7 +197,6 @@ export async function apply(ctx, config = {}) {
     executionControl: new ExecutionControl(dataDir),
     getSandbox: () => ctx.get('sandbox', false),
     plans,
-    taskDisplay,
     logger,
     delegationEnabled: initialSettings.delegationEnabled === true,
     // Startup only refreshes an agent file whose bytes match a shipped template.
@@ -299,6 +297,8 @@ export async function apply(ctx, config = {}) {
   if (decisionRecovery && (decisionRecovery.offlineCount > 0 || decisionRecovery.unknownCount > 0 || decisionRecovery.corruptedCount > 0)) {
     logger?.info?.(`dsh-delegate: recovered decisions (offline=${decisionRecovery.offlineCount}, unknown=${decisionRecovery.unknownCount}, corrupted=${decisionRecovery.corruptedCount})`);
   }
+  const runtimePolicy = new RuntimePolicyStore(dataDir, { runGit: deps.runGit });
+  deps.runtimePolicy = runtimePolicy;
   const engine = new JobEngine(deps);
   deps.engine = engine;
   const desktopVersion = await readFile(join(process.resourcesPath ?? join(process.execPath, '..', 'resources'),
@@ -306,7 +306,7 @@ export async function apply(ctx, config = {}) {
     .then(text => JSON.parse(text).desktopVersion).catch(() => null);
   let hostPort = null;
   deps.describeRuntime = () => {
-    const nativeApproval = inspectNativeApprovalCapabilities(ctx);
+    const nativeApproval = inspectNativeApprovalCapabilities(ctx, deps);
     return {
       hostPort,
       desktopVersion: typeof desktopVersion === 'string' && /^\d+\.\d+\.\d+[a-z0-9.-]*$/iu.test(desktopVersion)
@@ -314,12 +314,18 @@ export async function apply(ctx, config = {}) {
       hostTransport: 'authenticated-loopback',
       hostIntegrations: ['codex', 'antigravity', 'claude-code'],
       capabilityVersion: '2.0',
-      approvalPath: 'dsh-native-auto-review',
+      approvalPath: nativeApproval.trustedFullAccessAvailable
+        ? 'dsh-native-auto-or-trusted-full'
+        : 'dsh-native-auto-review',
       approvalAvailable: nativeApproval.approvalAvailable,
       sandboxPolicyAvailable: nativeApproval.sandboxPolicyAvailable,
       permissionPresetsAvailable: nativeApproval.permissionPresetsAvailable,
       autoPresetAvailable: nativeApproval.autoPresetAvailable,
+      fullPresetAvailable: nativeApproval.fullPresetAvailable,
+      trustedFullAccessGateOpen: nativeApproval.trustedFullAccessGateOpen,
+      trustedFullAccessAvailable: nativeApproval.trustedFullAccessAvailable,
       autoReviewStatus: nativeApproval.autoStatus,
+      agentTeamsAvailable: nativeApproval.agentTeamsAvailable,
       userQuestionsAvailable: nativeApproval.userQuestionsAvailable,
       plugin: name,
       version: pluginVersion,
@@ -383,7 +389,6 @@ export async function apply(ctx, config = {}) {
     // teardown is still durable. The session map is flushed on the same terms.
     await history.dispose();
     decisions.dispose();
-    await plans.dispose();
     await sessionStore.dispose();
     locks.releaseAll();
   });

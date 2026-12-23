@@ -557,8 +557,12 @@ test('POST /catalog maps every row to its registered route', async () => {
       ['backup', 'dsh-delegate:backup'],
     ]);
 
+    const preview = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/catalog`, { effectiveOnly: true });
+    assert.equal(preview.status, 200);
+    assert.deepEqual(llm.calls, [], 'settings preview does not enumerate models again');
     const result = await call(wrapUserPlaneRoutes(deps), 'POST', `${USER_PLANE_PREFIX}/catalog`, {});
     assert.equal(result.status, 200);
+    assert.deepEqual(preview.body.effective, result.body.effective);
     assert.equal(result.body.registration, null);
     assert.deepEqual(result.body.catalog.map((entry) => entry.providerId), ['relay', 'backup']);
     assert.deepEqual([...result.body.catalog.map((entry) => entry.route)], ['dsh-delegate:relay', 'dsh-delegate:backup']);

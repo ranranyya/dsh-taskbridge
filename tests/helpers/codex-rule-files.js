@@ -14,7 +14,19 @@ export function readCodexRuleFiles(path = SHIPPED) {
   return { entry, reference, referencePath };
 }
 
+export function readCodexAllRuleFiles(path = SHIPPED) {
+  const { entry, reference, referencePath } = readCodexRuleFiles(path);
+  const dir = dirname(path);
+  const sharedMatch = entry.match(/\]\((shared-[0-9a-f]{64}\.md)\)/u);
+  const isolatedMatch = entry.match(/\]\((isolated-[0-9a-f]{64}\.md)\)/u);
+  const sharedPath = sharedMatch ? join(dir, sharedMatch[1]) : null;
+  const isolatedPath = isolatedMatch ? join(dir, isolatedMatch[1]) : null;
+  const shared = sharedPath ? readFileSync(sharedPath, 'utf8') : '';
+  const isolated = isolatedPath ? readFileSync(isolatedPath, 'utf8') : '';
+  return { entry, reference, referencePath, shared, sharedPath, isolated, isolatedPath };
+}
+
 export function codexRuleText(path) {
-  const { entry, reference } = readCodexRuleFiles(path);
-  return `${entry}\n${reference}`;
+  const { entry, shared, isolated, reference } = readCodexAllRuleFiles(path);
+  return `${entry}\n${shared}\n${isolated}\n${reference}`;
 }

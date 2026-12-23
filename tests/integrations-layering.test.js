@@ -47,9 +47,11 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   const agy = antigravityRuleText();
   const agySub = readFileSync(join(ROOT, 'integrations/targets/antigravity/agents/dsh-taskbridge.md'), 'utf8');
 
-  // Shared planning philosophy (decompose + direction/guardrails, forbid dictating line-by-line code)
+  // Shared planning philosophy (decompose in host + direction/guardrails, forbid dictating line-by-line code)
   assert.match(codex, /Do NOT dictate line-by-line implementation code/u);
-  assert.match(codex, /delegate_plan/u);
+  assert.doesNotMatch(codex, /delegate_plan/u);
+  assert.doesNotMatch(agy, /delegate_plan/u);
+  assert.doesNotMatch(agySub, /delegate_plan/u);
   assert.match(codex, /manual dispatch in a heavy single repository.*at most three/u);
   assert.match(agy, /大任务先拆包/u);
   assert.match(agy, /禁止代写具体实现/u);
@@ -86,7 +88,7 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   assert.match(agy, /delegate_decision/u);
   assert.match(agy, /`reviewPersistence\.durable === true`/u);
   assert.doesNotMatch(agy, /或已返回 `hostAcceptance`/u);
-  assert.match(agySub, /DSH 原生 Auto Review/u);
+  assert.match(agySub, /按冻结的 `reviewPolicy` 由执行端原生处理/u);
 
   // Host-specific thin Layer-1 boundaries stay separated
   assert.match(codex, /Direct single-chain wait — NO `spawn_agent` \/ `wait_agent` wrapper/u);
@@ -170,7 +172,6 @@ test('Codex reads a bounded entry and loads the existing event rules on demand',
   const p0Section = entry.split('## P0: COMMANDER-OWNED PLANNING AND WORK PACKETS')[1].split('\n## ')[0].replace(/\s+/gu, ' ');
   assert.match(p0Section, /Batch read-only inspection of key entry files, specs and existing contracts into 1–2 combined reads/u);
   assert.match(p0Section, /Boundary readiness before dispatch/u);
-  assert.match(p0Section, /load each packet's detailed specification just-in-time/u);
   assert.match(p0Section, /explicit default and validation semantics/u);
   assert.match(p0Section, /OS temporary directories/u);
   assert.match(p0Section, /git ls-files --eol/u);
@@ -222,6 +223,7 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
   const answers = {
     status: { ok: true },
     submit: { ok: true, task: { taskId: 'task-1' } },
+    result: { ok: true, task: { taskId: 'task-1', isolation: 'isolated', state: 'awaiting-host-review' } },
     observe: { ok: true, reason: 'ready', task: { taskId: 'task-1', state: 'awaiting-host-review' } },
     review: { ok: true, reviewPersistence: { state: 'saved', durable: true } },
     plan: { ok: true },
@@ -273,8 +275,8 @@ test('shipped Codex Code Mode examples pass the MCP argument validator as separa
     }
   }
   assert.deepEqual(names.sort(), [
-    'delegate_decision', 'delegate_plan', 'delegate_plan', 'delegate_plan',
-    'delegate_preflight', 'delegate_question_answer', 'delegate_review', 'delegate_status',
+    'delegate_decision',
+    'delegate_preflight', 'delegate_question_answer', 'delegate_result', 'delegate_review', 'delegate_status',
     'delegate_submit', 'delegate_submit', 'delegate_wait',
   ]);
 });

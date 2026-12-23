@@ -62,13 +62,14 @@ import {
   PERMISSION_DECISION_LABELS,
   PERMISSION_OUTCOME_LABELS,
   PERMISSION_STATE_LABELS,
+  REVIEW_POLICY_LABELS,
   REVIEW_STATE_LABELS,
   REVIEW_VERDICT_LABELS,
   ROUTES,
   TASK_STATES,
-  TREE_ORPHAN_LABELS,
   TREE_STATUS_LABELS,
   TREE_STATUS_TONES,
+  VERIFICATION_CONCLUSION_LABELS,
   antigravityTargetView,
   boundedText,
   changedFiles,
@@ -82,6 +83,7 @@ import {
   describeError,
   documentFromDraft,
   draftFromSettings,
+  findTrustedProjectGrant,
   formatBytes,
   formatTime,
   isCancellable,
@@ -104,14 +106,16 @@ import {
   monitoringOf,
   monitoringText,
   permissionSummary,
-  planCreateRequest,
   precheckDraft,
   precheckMonitoring,
   previewEffective,
   previewProjectKey,
   repeatFailureLine,
+  resolvePreviewReviewPolicy,
   secondsToMinutes,
   SELF_CHECK_LABELS,
+  summarizeTaskTiming,
+  summarizeChainTiming,
   taskActivity,
   taskOutcome,
   taskPhaseLabel,
@@ -134,8 +138,6 @@ import {
   toggleCleanupSelection,
   withSelectionState,
 } from './task-cleanup.js';
-import { projectTaskView } from './task-view.js';
-import { TaskRecordsTable } from './task-records-table.jsx';
 
 /** Plugins-manager config slot this page occupies. */
 export const PLUGIN_CONFIG_SLOT = 'plugins.bundle.config';
@@ -252,28 +254,20 @@ function ModelPicker({ snapshot, store }) {
   const busy = snapshot.loading?.nativeProviders === true;
   const filter = query.trim().toLowerCase();
   const key = (p, m) => JSON.stringify([p.id, m.id]);
-  const onChange = next => {
-    const selected = groups.find(p => p.id === next.providerId);
-    const declaration = selected?.models.find(m => m.id === next.model);
-    if (!declaration) return;
+  const onChange = (selected, declaration, reasoningEffort) => {
     store.editDraft(draft => {
-      let record = draft.providers.find(p => p.id === selected.id);
-      if (!record) {
-        record = { id: selected.id, models: [] };
-        draft.providers.push(record);
-      }
-      // Explicit selection retires legacy connection details. Keep model
-      // declarations for existing presets, never as a source of live choices.
-      Object.assign(record, { source: 'native', protocol: null, baseUrl: null, credentialRef: null });
-      record.name = selected.name || selected.id;
-      const prior = record.models.find(m => m.id === declaration.id);
+      const index = draft.providers.findIndex(p => p.id === selected.id);
+      const models = draft.providers[index]?.models ?? [];
+      const prior = models.find(m => m.id === declaration.id);
+      // Older presets may refer to an effort no longer offered by the picker.
       if (prior) {
-        // Historical presets may still require an old effort. Only live
-        // capabilities are offered here and verified at dispatch.
         prior.efforts = [...new Set([...prior.efforts, ...declaration.efforts])];
         prior.contextWindow = declaration.contextWindow;
-      } else record.models.push({ ...declaration, efforts: [...declaration.efforts] });
-      Object.assign(draft.worker, { providerId: next.providerId, model: next.model, reasoningEffort: next.reasoningEffort });
+      } else models.push(declaration);
+      const record = { id: selected.id, name: selected.name || selected.id, source: 'native', models };
+      if (index < 0) draft.providers.push(record);
+      else draft.providers[index] = record;
+      Object.assign(draft.worker, { providerId: selected.id, model: declaration.id, reasoningEffort });
     }, { immediate: true });
   };
   return <section className="dshdg-card">
@@ -294,11 +288,12 @@ function ModelPicker({ snapshot, store }) {
         <select id="dshdg-worker-model" value={model ? key(provider, model) : ''} disabled={busy}
           onChange={event => {
             const [providerId, id] = JSON.parse(event.target.value);
-            const picked = groups.find(p => p.id === providerId)?.models.find(m => m.id === id);
+            const group = groups.find(p => p.id === providerId);
+            const picked = group?.models.find(m => m.id === id);
             if (!picked) return;
             const effort = picked.efforts.includes(value.reasoningEffort) ? value.reasoningEffort
               : (picked.defaultEffort ?? picked.efforts[0] ?? null);
-            onChange({ providerId, model: id, reasoningEffort: effort });
+            onChange(group, picked, effort);
             setQuery('');
           }}>
           <option value="" disabled>选择执行模型</option>
@@ -322,7 +317,7 @@ function ModelPicker({ snapshot, store }) {
           value={value.reasoningEffort ?? EFFORT_UNSET}
           disabled={model === null || efforts.length === 0}
           onChange={(event) => {
-            onChange({ ...value, reasoningEffort: event.target.value === EFFORT_UNSET ? null : event.target.value });
+            onChange(provider, model, event.target.value === EFFORT_UNSET ? null : event.target.value);
           }}
         >
           <option value={EFFORT_UNSET}>（不指定）</option>
@@ -466,9 +461,10 @@ function AuthorizationPanel({ store, snapshot }) {
  * @param {object} props - `label`, `effective`, `note`.
  * @returns {object} a description list.
  */
-function EffectiveSummary({ label, effective, note }) {
+function EffectiveSummary({ label, effective, note, runtimePolicy = null, projectPath = null }) {
   const worker = effective?.worker ?? {};
   const iso = effective?.isolation ?? null;
+  const reviewPolicy = resolvePreviewReviewPolicy(effective, runtimePolicy, projectPath);
   const carrySummary = iso === null
     ? null
     : (!Array.isArray(iso.carryPaths) || iso.carryPaths.length === 0
@@ -496,6 +492,14 @@ function EffectiveSummary({ label, effective, note }) {
         <dd>{ISOLATION_LABELS[worker.isolation] ?? worker.isolation ?? '—'}</dd>
         <dt>Worker 沙箱权限</dt>
         <dd>{WORKER_SANDBOX_LABELS[worker.sandboxMode] ?? '未采集到'}</dd>
+        <dt>执行端审查策略</dt>
+        <dd data-dshdg-effective-review-policy="">{REVIEW_POLICY_LABELS[reviewPolicy] ?? reviewPolicy}</dd>
+        {reviewPolicy === 'blocked' ? (
+          <>
+            <dt>派工检查</dt>
+            <dd data-dshdg-isolation-blocked="">隔离工作区要求开启完全权限（danger-full-access），当前配置派工会被拒绝。</dd>
+          </>
+        ) : null}
         {iso === null ? null : (
           <>
             <dt>环境初始化命令</dt>
@@ -554,6 +558,65 @@ function validateClientCarryRelativePath(rawInput) {
     return { ok: false, error: '携带路径不能指向 .git 目录。', normalized: '' };
   }
   return { ok: true, error: '', normalized };
+}
+
+function CarryPathEditor({ scope, paths, input, onInput, onChange }) {
+  const [confirmed, setConfirmed] = useState(false);
+  const [error, setError] = useState('');
+  const id = 'dshdg-' + scope + '-carry';
+  const project = scope === 'project';
+  const { ok, normalized, error: problem } = validateClientCarryRelativePath(input);
+  const sensitive = ok && isSensitivePath(normalized);
+  const pathOf = (entry) => typeof entry === 'string' ? entry : entry.path;
+  const changeInput = (value) => {
+    onInput(value);
+    setConfirmed(false);
+    setError('');
+  };
+  const add = () => {
+    if (!ok) return setError(problem);
+    if (sensitive && !confirmed) return setError('该路径命中敏感文件规则，请先勾选下方确认项再添加。');
+    if (!paths.some((entry) => pathOf(entry) === normalized)) {
+      onChange([...paths, sensitive ? { path: normalized, allowSensitive: true } : normalized]);
+    }
+    changeInput('');
+  };
+
+  return (
+    <div className="dshdg-list" data-dshdg-project-carry-custom={project ? '' : undefined}>
+      <div className="dshdg-row">
+        <input id={id + '-input'} type="text" value={input} onChange={(event) => changeInput(event.target.value)}
+          placeholder="仓库相对路径，例如 .env.local 或 fixtures/local.bin" />
+        <button type="button" data-dshdg-project-carry-add={project ? '' : undefined}
+          disabled={input.trim() === ''} onClick={add}>添加携带路径</button>
+      </div>
+      {sensitive && (
+        <label className="dshdg-row" htmlFor={id + '-sensitive-confirm'}>
+          <input id={id + '-sensitive-confirm'} type="checkbox" checked={confirmed}
+            onChange={(event) => { setConfirmed(event.target.checked); setError(''); }} />
+          <span className="dshdg-warn">
+            我确认将该敏感文件携入{project ? '该项目的隔离工作区' : '继承全局设置的隔离工作区'}，文件不会进入审查快照或写回源仓。
+          </span>
+        </label>
+      )}
+      {error && <p className="dshdg-fail">{error}</p>}
+      {paths.length === 0 ? (
+        <p className="dshdg-faint">{project ? '未添加路径，保存后该项目不携带文件。' : '未配置携带文件。'}</p>
+      ) : (
+        <ul className="dshdg-list" data-dshdg-project-carry-list={project ? '' : undefined}>
+          {paths.map((entry) => (
+            <li className="dshdg-item-head" key={pathOf(entry)}>
+              <span className="dshdg-mono">{pathOf(entry)}</span>
+              {entry.allowSensitive && <Badge tone="warn">已显式确认敏感文件</Badge>}
+              <span className="dshdg-spacer" />
+              <button type="button" className="dshdg-danger"
+                onClick={() => onChange(paths.filter((item) => item !== entry))}>移除</button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 function collectProjectCandidates(draft, settings, tasks, selectedProjectPath) {
@@ -662,11 +725,11 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
   const [formCarryMode, setFormCarryMode] = useState('inherit');
   const [formCarryPaths, setFormCarryPaths] = useState([]);
   const [carryInput, setCarryInput] = useState('');
-  const [carrySensitiveChecked, setCarrySensitiveChecked] = useState(false);
   const [formError, setFormError] = useState('');
   const [formNotice, setFormNotice] = useState('');
   const [confirmingRestore, setConfirmingRestore] = useState(false);
   const [confirmingMigrate, setConfirmingMigrate] = useState(false);
+  const [confirmingFullAccess, setConfirmingFullAccess] = useState(false);
 
   const selectedKey = typeof selectedProjectPath === 'string' && selectedProjectPath.trim() !== ''
     ? previewProjectKey(selectedProjectPath)
@@ -674,6 +737,11 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
   const activeCandidate = candidates.find((item) => item.key === selectedKey) ?? null;
   const { key: storedKey, block: existingBlock } = findOverrideEntry(overrides, activeCandidate?.path ?? null);
   const hasExistingOverride = storedKey !== null && existingBlock !== null;
+  const trustedGrant = findTrustedProjectGrant(snapshot.runtimePolicy, activeCandidate?.path ?? null);
+  const hasTrustedGrant = trustedGrant !== null;
+  const fullAccessGateOpen = snapshot.runtimePolicy?.trustedFullAccessGateOpen === true
+    || snapshot.status?.runtime?.trustedFullAccessGateOpen === true;
+  const runtimePolicyBusy = snapshot.loading?.runtimePolicyAction === true;
 
   const hydrateFromBlock = useCallback((block) => {
     const next = deriveProjectForm(block);
@@ -682,10 +750,10 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
     setFormCarryMode(next.carryMode);
     setFormCarryPaths(next.carryPaths);
     setCarryInput('');
-    setCarrySensitiveChecked(false);
     setFormError('');
     setConfirmingRestore(false);
     setConfirmingMigrate(false);
+    setConfirmingFullAccess(false);
   }, []);
 
   const loadedKeyRef = useRef('');
@@ -713,61 +781,16 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
     if (nextOpen && snapshot.tasksLoaded !== true && snapshot.loading?.tasks !== true) {
       void store.refreshTasks?.();
     }
-  };
-
-  const carryCheck = carryInput.trim() === '' ? null : validateClientCarryRelativePath(carryInput);
-  const sensitiveCandidate = carryCheck?.ok === true && isSensitivePath(carryCheck.normalized);
-
-  const addProjectCarryPath = () => {
-    const checked = validateClientCarryRelativePath(carryInput);
-    if (!checked.ok) {
-      setFormError(checked.error);
-      return;
+    if (nextOpen && snapshot.runtimePolicy === null && snapshot.loading?.runtimePolicy !== true) {
+      void store.loadRuntimePolicy?.();
     }
-    if (isSensitivePath(checked.normalized) && !carrySensitiveChecked) {
-      setFormError('该路径命中敏感文件规则，请先勾选下方确认项再添加。');
-      return;
-    }
-    setFormError('');
-    setFormCarryPaths((prev) => {
-      const exists = prev.some((entry) => (typeof entry === 'string' ? entry : entry.path) === checked.normalized);
-      if (exists) return prev;
-      return [...prev, isSensitivePath(checked.normalized)
-        ? { path: checked.normalized, allowSensitive: true }
-        : checked.normalized];
-    });
-    setCarryInput('');
-    setCarrySensitiveChecked(false);
   };
 
   const saveProjectSettings = () => {
     if (activeCandidate === null) return;
     if (formCarryMode === 'custom' && carryInput.trim() !== '') {
-      const checked = validateClientCarryRelativePath(carryInput);
-      if (!checked.ok) {
-        setFormError(checked.error);
-        return;
-      }
-      if (isSensitivePath(checked.normalized) && !carrySensitiveChecked) {
-        setFormError('输入栏中还有未确认添加的敏感文件路径，请先确认添加或清空输入栏。');
-        return;
-      }
       setFormError('输入栏中还有尚未点击「添加携带路径」的内容，请先添加或清空后再保存。');
       return;
-    }
-    if (formCarryMode === 'custom') {
-      for (const entry of formCarryPaths) {
-        const rel = typeof entry === 'string' ? entry : entry?.path;
-        const checked = validateClientCarryRelativePath(rel);
-        if (!checked.ok) {
-          setFormError(checked.error);
-          return;
-        }
-        if (isSensitivePath(checked.normalized) && !(typeof entry === 'object' && entry.allowSensitive === true)) {
-          setFormError(`敏感路径 ${checked.normalized} 缺少显式确认。`);
-          return;
-        }
-      }
     }
     setFormError('');
     const targetPath = storedKey ?? activeCandidate.path;
@@ -798,19 +821,27 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
   };
 
   const confirmRestoreGlobal = () => {
-    if (activeCandidate === null || !hasExistingOverride) return;
-    const removeKey = storedKey;
-    store.editDraft((current) => {
-      const copy = { ...(current.projectOverrides ?? {}) };
-      const currentFound = findOverrideEntry(copy, removeKey);
-      if (currentFound.key !== null) delete copy[currentFound.key];
-      current.projectOverrides = copy;
-    }, { immediate: true });
+    if (activeCandidate === null || (!hasExistingOverride && !hasTrustedGrant)) return;
+    if (hasExistingOverride) {
+      const removeKey = storedKey;
+      store.editDraft((current) => {
+        const copy = { ...(current.projectOverrides ?? {}) };
+        const currentFound = findOverrideEntry(copy, removeKey);
+        if (currentFound.key !== null) delete copy[currentFound.key];
+        current.projectOverrides = copy;
+      }, { immediate: true });
+    }
+    if (hasTrustedGrant) {
+      void store.revokeProjectFullAccess?.(activeCandidate.path, 'restore-global');
+    }
     hydrateFromBlock(null);
-    setFormNotice('已恢复为全局设置。');
+    setFormNotice(hasTrustedGrant
+      ? '已恢复为全局设置，并同步撤销该项目的共享工作区完全权限。'
+      : '已恢复为全局设置。');
   };
 
   const effectiveProjectIsolation = formIsolation || globalIsolation;
+  const effectiveProjectSandbox = existingBlock?.sandboxMode ?? globalSandbox;
   const legacyNotices = [];
   if (existingBlock?.sandboxMode === 'workspace-write') {
     legacyNotices.push('执行保护：沿用工作区写入限制（workspace-write）');
@@ -874,6 +905,13 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
         warn: true,
       });
     }
+  }
+  if (hasTrustedGrant) {
+    restoreChanges.push({
+      label: '共享工作区可信项目完全权限',
+      detail: `已开启（修订 #${trustedGrant.authRevision ?? 1}） → 同步撤销并恢复为 DSH 自动审查`,
+      warn: true,
+    });
   }
 
   return (
@@ -1063,71 +1101,90 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
                     </p>
                   ) : null}
                   {formCarryMode === 'custom' ? (
-                    <div className="dshdg-list" data-dshdg-project-carry-custom="">
+                    <CarryPathEditor key={selectedKey} scope="project" paths={formCarryPaths} input={carryInput}
+                      onInput={(value) => { setCarryInput(value); setFormError(''); }}
+                      onChange={(paths) => { setFormCarryPaths(paths); setFormNotice(''); }} />
+                  ) : null}
+
+                  <div className="dshdg-card" data-dshdg-project-full-access="">
+                    <div className="dshdg-row">
+                      <strong>共享工作区可信项目完全权限</strong>
+                      <span className="dshdg-spacer" />
+                      <Badge tone={effectiveProjectIsolation === 'isolated' || hasTrustedGrant ? 'warn' : 'off'}>
+                        {effectiveProjectIsolation === 'isolated'
+                          ? (fullAccessGateOpen ? '隔离模式默认已开启' : '门控已关闭（自动审查）')
+                          : (hasTrustedGrant ? `已开启（修订 #${trustedGrant.authRevision ?? 1}）` : '未开启（默认自动审查）')}
+                      </Badge>
+                    </div>
+                    {effectiveProjectSandbox === 'workspace-write' ? (
+                      <p className="dshdg-hint">
+                        当前项目仍受「工作区写入（workspace-write）」限制，不会启用完全权限例外。
+                      </p>
+                    ) : effectiveProjectIsolation === 'isolated' ? (
+                      <p className="dshdg-hint">
+                        隔离工作区默认已启用完全权限（由独立槽位、越界哨兵与审后三方并入保护源仓），无需在此单独授权。
+                      </p>
+                    ) : !fullAccessGateOpen ? (
+                      <p className="dshdg-hint" data-dshdg-project-full-access-gated="">
+                        当前完全权限门控已关闭。本项目共享工作区使用 DSH 自动审查。
+                      </p>
+                    ) : hasTrustedGrant ? (
+                      <div className="dshdg-list">
+                        <p className="dshdg-warn">
+                          该项目共享工作区已跳过 DSH 自动审查并直接使用完全权限（仅限本机共享模式；撤销后立即停止新准入并中止本项目的活跃共享完全权限任务，不影响隔离任务）。
+                        </p>
+                        <div className="dshdg-row">
+                          <button
+                            type="button"
+                            className="dshdg-danger"
+                            data-dshdg-project-full-access-revoke=""
+                            disabled={runtimePolicyBusy}
+                            onClick={() => { void store.revokeProjectFullAccess?.(activeCandidate.path, 'operator-revoked'); }}
+                          >
+                            {runtimePolicyBusy ? '正在撤销…' : '立即撤销共享完全权限'}
+                          </button>
+                        </div>
+                      </div>
+                    ) : confirmingFullAccess ? (
+                      <div className="dshdg-warn" data-dshdg-project-full-access-confirm="">
+                        <p><strong>确认对可信项目开启共享工作区完全权限（关闭 DSH 自动审查）？</strong></p>
+                        <ul>
+                          <li>仅对当前项目的共享工作区（原地直改源仓）生效；</li>
+                          <li>共享模式直接修改源仓且并非操作系统级沙箱，无隔离槽位兜底，完全权限命令可直接改动本机文件与访问网络；</li>
+                          <li>本机单独保存授权记录，不随项目设置导出，可随时在此一键撤销并立即中止相关共享运行。</li>
+                        </ul>
+                        <div className="dshdg-row">
+                          <button
+                            type="button"
+                            className="dshdg-danger"
+                            data-dshdg-project-full-access-submit=""
+                            disabled={runtimePolicyBusy}
+                            onClick={async () => {
+                              const res = await store.grantProjectFullAccess?.(activeCandidate.path);
+                              if (res?.ok) setConfirmingFullAccess(false);
+                            }}
+                          >
+                            {runtimePolicyBusy ? '正在保存…' : '确认开启共享完全权限'}
+                          </button>
+                          <button type="button" onClick={() => setConfirmingFullAccess(false)}>
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
                       <div className="dshdg-row">
-                        <input
-                          id="dshdg-project-carry-input"
-                          type="text"
-                          value={carryInput}
-                          placeholder="仓库相对路径，例如 .env.local 或 fixtures/local.bin"
-                          onChange={(event) => {
-                            setCarryInput(event.target.value);
-                            setCarrySensitiveChecked(false);
-                            setFormError('');
-                          }}
-                        />
+                        <span className="dshdg-hint">仅推荐对完全信任且需原地直改、高频运行本地命令/测试的共享项目按需开启。</span>
                         <button
                           type="button"
-                          data-dshdg-project-carry-add=""
-                          disabled={carryInput.trim() === ''}
-                          onClick={addProjectCarryPath}
+                          data-dshdg-project-full-access-open=""
+                          disabled={runtimePolicyBusy}
+                          onClick={() => setConfirmingFullAccess(true)}
                         >
-                          添加携带路径
+                          开启共享完全权限
                         </button>
                       </div>
-                      {sensitiveCandidate ? (
-                        <label className="dshdg-row" htmlFor="dshdg-project-carry-sensitive-confirm">
-                          <input
-                            id="dshdg-project-carry-sensitive-confirm"
-                            type="checkbox"
-                            checked={carrySensitiveChecked}
-                            onChange={(event) => {
-                              setCarrySensitiveChecked(event.target.checked);
-                              setFormError('');
-                            }}
-                          />
-                          <span className="dshdg-warn">我明确确认将该敏感文件携入该项目的隔离工作区（不会进入审查快照或写回源仓）</span>
-                        </label>
-                      ) : null}
-                      {formCarryPaths.length === 0 ? (
-                        <p className="dshdg-faint">尚未添加自定义携带路径；直接保存将等效为不携带。</p>
-                      ) : (
-                        <ul className="dshdg-list" data-dshdg-project-carry-list="">
-                          {formCarryPaths.map((entry) => {
-                            const relPath = typeof entry === 'string' ? entry : entry.path;
-                            const isSens = typeof entry === 'object' && entry.allowSensitive === true;
-                            return (
-                              <li className="dshdg-item-head" key={relPath}>
-                                <span className="dshdg-mono">{relPath}</span>
-                                {isSens ? <Badge tone="warn">已显式确认敏感文件</Badge> : null}
-                                <span className="dshdg-spacer" />
-                                <button
-                                  type="button"
-                                  className="dshdg-danger"
-                                  onClick={() => {
-                                    setFormCarryPaths((prev) => prev.filter((item) => (typeof item === 'string' ? item : item.path) !== relPath));
-                                    setFormNotice('');
-                                  }}
-                                >
-                                  移除
-                                </button>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      )}
-                    </div>
-                  ) : null}
+                    )}
+                  </div>
 
                   {formError === '' ? null : <p className="dshdg-fail" role="alert">{formError}</p>}
                   {formNotice === '' ? null : <p className="dshdg-hint" role="status">{formNotice}</p>}
@@ -1145,7 +1202,7 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
                       type="button"
                       className="dshdg-danger"
                       data-dshdg-project-restore=""
-                      disabled={!hasExistingOverride}
+                      disabled={!hasExistingOverride && !hasTrustedGrant}
                       onClick={() => {
                         setConfirmingRestore(true);
                         setFormNotice('');
@@ -1155,7 +1212,7 @@ function ProjectSettingsCard({ store, snapshot, selectedProjectPath, onSelectPro
                     </button>
                   </div>
 
-                  {confirmingRestore && hasExistingOverride ? (
+                  {confirmingRestore && (hasExistingOverride || hasTrustedGrant) ? (
                     <div className="dshdg-warn" data-dshdg-project-restore-confirm="">
                       <p>
                         <strong>{`确认将项目「${activeCandidate.name}」（${activeCandidate.path}）恢复为全局设置？`}</strong>
@@ -1466,10 +1523,6 @@ function IsolationSettingsCard({ store, snapshot }) {
   const draft = snapshot.draft;
   const iso = isolationOf(draft);
   const [carryInput, setCarryInput] = useState('');
-  const [carrySensitiveChecked, setCarrySensitiveChecked] = useState(false);
-  const [carryError, setCarryError] = useState('');
-  const trimmedCarry = carryInput.trim().replaceAll('\\', '/').replace(/^\.\//u, '');
-  const sensitiveCandidate = trimmedCarry !== '' && isSensitivePath(trimmedCarry);
 
   const editIso = (mutate, options) => {
     store.editDraft((current) => {
@@ -1479,26 +1532,6 @@ function IsolationSettingsCard({ store, snapshot }) {
     }, options);
   };
 
-  const addCarryPath = () => {
-    if (trimmedCarry === '') return;
-    if (trimmedCarry.startsWith('/') || /^[A-Za-z]:/u.test(trimmedCarry) || trimmedCarry.split('/').includes('..')) {
-      setCarryError('携带路径必须是仓库内相对路径，且不能包含 ..');
-      return;
-    }
-    if (sensitiveCandidate && !carrySensitiveChecked) {
-      setCarryError('该路径命中敏感文件规则，请先勾选下方确认项再添加。');
-      return;
-    }
-    setCarryError('');
-    editIso((next) => {
-      const existing = next.carryPaths.some((entry) => (typeof entry === 'string' ? entry : entry.path) === trimmedCarry);
-      if (!existing) {
-        next.carryPaths.push(sensitiveCandidate ? { path: trimmedCarry, allowSensitive: true } : trimmedCarry);
-      }
-    }, { immediate: true });
-    setCarryInput('');
-    setCarrySensitiveChecked(false);
-  };
 
   return (
     <div className="dshdg-card" data-dshdg-isolation-settings="">
@@ -1600,63 +1633,8 @@ function IsolationSettingsCard({ store, snapshot }) {
       <p className="dshdg-hint">
         用于运行时必需、但不进入审查快照和 diff 的本地文件（如 <code>.env.local</code> 或大体积测试数据），绝不会覆盖源仓文件。
       </p>
-      <div className="dshdg-row">
-        <input
-          id="dshdg-isolation-carry-input"
-          type="text"
-          value={carryInput}
-          placeholder="仓库相对路径，例如 .env.local 或 fixtures/local.bin"
-          onChange={(event) => {
-            setCarryInput(event.target.value);
-            setCarrySensitiveChecked(false);
-            setCarryError('');
-          }}
-        />
-        <button type="button" onClick={addCarryPath} disabled={trimmedCarry === ''}>
-          添加携带路径
-        </button>
-      </div>
-      {sensitiveCandidate ? (
-        <label className="dshdg-row" htmlFor="dshdg-isolation-carry-sensitive-confirm">
-          <input
-            id="dshdg-isolation-carry-sensitive-confirm"
-            type="checkbox"
-            checked={carrySensitiveChecked}
-            onChange={(event) => {
-              setCarrySensitiveChecked(event.target.checked);
-              setCarryError('');
-            }}
-          />
-          <span className="dshdg-warn">我明确确认将该敏感文件携入隔离区（不会进入快照或审查 diff，也不会写回源仓）</span>
-        </label>
-      ) : null}
-      {carryError ? <p className="dshdg-fail">{carryError}</p> : null}
-      {iso.carryPaths.length === 0 ? <p className="dshdg-faint">未配置携带文件。</p> : (
-        <ul className="dshdg-list">
-          {iso.carryPaths.map((entry) => {
-            const relPath = typeof entry === 'string' ? entry : entry.path;
-            const isSens = typeof entry === 'object' && entry.allowSensitive === true;
-            return (
-              <li className="dshdg-item-head" key={relPath}>
-                <span className="dshdg-mono">{relPath}</span>
-                {isSens ? <Badge tone="warn">已显式确认敏感文件</Badge> : null}
-                <span className="dshdg-spacer" />
-                <button
-                  type="button"
-                  className="dshdg-danger"
-                  onClick={() => {
-                    editIso((next) => {
-                      next.carryPaths = next.carryPaths.filter((item) => (typeof item === 'string' ? item : item.path) !== relPath);
-                    }, { immediate: true });
-                  }}
-                >
-                  移除
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
+      <CarryPathEditor scope="isolation" paths={iso.carryPaths} input={carryInput} onInput={setCarryInput}
+        onChange={(paths) => editIso((next) => { next.carryPaths = paths; }, { immediate: true })} />
     </div>
   );
 }
@@ -1679,7 +1657,7 @@ function ExecutionPanel({ store, snapshot }) {
     setSelectedProjectPath(nextPath);
     void store.loadCatalog(nextPath || null);
   }, [store]);
-  const preview = draft === null ? null : previewEffective(draft, projectPath);
+  const preview = draft === null ? null : previewEffective(draft, projectPath, snapshot.runtimePolicy);
   const served = snapshot.catalog?.effective ?? null;
   if (draft === null) return <p className="dshdg-faint">正在读取设置…</p>;
   return (
@@ -1823,6 +1801,8 @@ function ExecutionPanel({ store, snapshot }) {
         <EffectiveSummary
           label={projectPath ? `保存后生效（项目：${projectDisplayName(projectPath)}）` : '保存后生效（全局设置预览）'}
           effective={preview}
+          runtimePolicy={snapshot.runtimePolicy}
+          projectPath={projectPath}
           note={preview.applied.length === 0
             ? (projectPath ? '当前项目沿用全局设置。' : '未命中项目覆盖。')
             : `已应用：${preview.applied.join('；')}`}
@@ -1838,6 +1818,8 @@ function ExecutionPanel({ store, snapshot }) {
         <EffectiveSummary
           label={projectPath ? `宿主当前实际生效（项目：${projectDisplayName(projectPath)}）` : '宿主当前实际生效'}
           effective={served}
+          runtimePolicy={snapshot.runtimePolicy}
+          projectPath={projectPath}
           note="这是任务真正会用的配置快照；模型目录无法解析时会在这里显示拒绝原因。"
         />
       )}
@@ -2010,11 +1992,19 @@ function TaskVerification({ store, task }) {
   const [running, setRunning] = useState(false);
   const [feedback, setFeedback] = useState(null);
   const verification = task.execution?.verification;
+  const conclusion = task.verificationConclusion ?? null;
   const pending = task.state === 'awaiting-host-verification';
   const plan = verification?.hostVerification?.plan;
   const candidate = task.diff?.candidate?.digest;
-  if (!pending && verification?.source !== 'host'
-    && !verification?.checks?.some((check) => check.sandboxEnforcement === 'partial')) return null;
+  const hasChecks = Array.isArray(verification?.checks) && verification.checks.length > 0;
+  if (!pending && conclusion === null && !hasChecks && verification?.source !== 'host') return null;
+
+  const conclusionCode = conclusion?.code ?? null;
+  const conclusionLabel = conclusion?.label
+    ?? (conclusionCode ? (VERIFICATION_CONCLUSION_LABELS[conclusionCode] ?? conclusionCode) : null);
+  const conclusionTone = conclusionCode === 'passed'
+    ? 'on'
+    : (conclusionCode === 'unverified' ? 'off' : 'warn');
 
   async function verify() {
     setRunning(true);
@@ -2032,7 +2022,24 @@ function TaskVerification({ store, task }) {
 
   return (
     <div className="dshdg-card" data-dshdg-host-verification="">
-      <h4>登记验收</h4>
+      <div className="dshdg-row">
+        <h4>验证结论与登记验收</h4>
+        <span className="dshdg-spacer" />
+        {conclusionLabel ? (
+          <Badge tone={conclusionTone} data-dshdg-verification-conclusion={conclusionCode ?? ''}>
+            {conclusionLabel}
+          </Badge>
+        ) : null}
+      </div>
+      {conclusionCode === 'partial_with_host_exception' ? (
+        <p className="dshdg-warn" data-dshdg-verification-exception="">
+          {`存在原始失败项，宿主已记录非阻塞例外：${conclusion?.exceptionReason ?? '未填写原因'}`
+            + (Number.isInteger(conclusion?.rawExitCode) ? `（原始退出码 ${conclusion.rawExitCode}）` : '')}
+        </p>
+      ) : null}
+      {conclusionCode === 'failed' && Number.isInteger(conclusion?.rawExitCode) ? (
+        <p className="dshdg-fail">{`原始检查退出码：${conclusion.rawExitCode}`}</p>
+      ) : null}
       {(verification?.checks ?? []).map((check, index) => (
         <p key={index}>
           <code>{check.command}</code>{' · '}
@@ -2168,6 +2175,12 @@ function TaskDetail({ store, task }) {
   const error = task.error ?? execution?.error ?? null;
   const permission = permissionSummary(task);
   const evidence = Array.isArray(task.permission?.evidence) ? task.permission.evidence : [];
+  const timing = summarizeTaskTiming(task);
+  const policyFailure = task.policyFailure ?? execution?.policyFailure ?? task.permission?.policyFailure ?? null;
+  const effectiveReviewPolicy = typeof task.reviewPolicy === 'string'
+    ? task.reviewPolicy
+    : (worker.sandboxMode === 'workspace-write' ? 'restricted' : 'auto');
+  const stopUnconfirmed = task.stopUnconfirmed === true || task.nativeStopped === false;
   return (
     <div className="dshdg-item">
       <div className="dshdg-item-head">
@@ -2190,6 +2203,19 @@ function TaskDetail({ store, task }) {
         </button>
       </div>
       <p className="dshdg-muted">{outcome.note}</p>
+      {stopUnconfirmed || task.cleanupError || task.recovery?.recoveryAction ? (
+        <div className="dshdg-warn" data-dshdg-task-stop-recovery="">
+          {stopUnconfirmed ? (
+            <p><strong>停止未确认：</strong>原生执行尚未确认完全停稳，工作区租约保持受保护状态，禁止复用或替代派工。</p>
+          ) : null}
+          {task.cleanupError ? (
+            <p>{`收尾/释放异常：${typeof task.cleanupError === 'string' ? task.cleanupError : (task.cleanupError.message ?? task.cleanupError.code ?? '未知异常')}`}</p>
+          ) : null}
+          {task.recovery?.recoveryAction ? (
+            <p>{`当前可执行恢复动作：${task.recovery.recoveryAction}${task.recovery.reason ? `（${task.recovery.reason}）` : ''}`}</p>
+          ) : null}
+        </div>
+      ) : null}
       <OpenTaskSession key={task.taskId} store={store} taskId={task.taskId} />
       <TaskVerification key={'verification-' + task.taskId} store={store} task={task} />
       <TaskPlacementDetail task={task} />
@@ -2211,6 +2237,8 @@ function TaskDetail({ store, task }) {
         <dd className="dshdg-mono">{worker.reasoningEffort ?? '（不指定）'}</dd>
         <dt>工作区模式</dt>
         <dd>{ISOLATION_LABELS[task.isolation ?? worker.isolation] ?? task.isolation ?? worker.isolation ?? '—'}</dd>
+        <dt>执行端审查策略</dt>
+        <dd data-dshdg-task-review-policy="">{REVIEW_POLICY_LABELS[effectiveReviewPolicy] ?? effectiveReviewPolicy}</dd>
         <dt>阶段</dt>
         <dd>
           {/* A finished/reviewed run never says "waiting for host review" here: that is the
@@ -2252,6 +2280,21 @@ function TaskDetail({ store, task }) {
         <dd>{formatTime(task.createdAt)}</dd>
         <dt>结束</dt>
         <dd>{formatTime(task.endedAt)}</dd>
+        {timing.stopConfirmedAt !== null ? (
+          <>
+            <dt>停稳确认</dt>
+            <dd data-dshdg-task-stop-confirmed="">{formatTime(timing.stopConfirmedAt)}</dd>
+          </>
+        ) : null}
+        <dt>阶段耗时拆解</dt>
+        <dd data-dshdg-task-timing="">
+          {[
+            `Worker 执行 ${timing.workerExecutionMs === null ? '未知' : formatDuration(timing.workerExecutionMs)}`,
+            `原生审核（执行内子项） ${timing.nativeReviewMs === null ? '未知' : formatDuration(timing.nativeReviewMs)}`,
+            `等待宿主审查（独立于执行） ${timing.awaitingHostReviewMs === null ? '未知' : formatDuration(timing.awaitingHostReviewMs)}`,
+            timing.recoveryOverheadMs !== null ? `停稳/恢复 ${formatDuration(timing.recoveryOverheadMs)}` : null,
+          ].filter(Boolean).join(' · ')}
+        </dd>
         <dt>用量</dt>
         <dd>{execution?.usage === null || execution?.usage === undefined ? '不可用' : boundedText(execution.usage, 600)}</dd>
         <dt>宿主验收</dt>
@@ -2319,16 +2362,30 @@ function TaskDetail({ store, task }) {
       ) : null}
 
       <h4>执行端保护与宿主决策</h4>
-      {(task.execution?.nativeReview ?? task.permission?.nativeReview) ? (() => {
-        const nr = task.execution?.nativeReview ?? task.permission?.nativeReview;
+      {(task.execution?.nativeReview ?? task.permission?.nativeReview ?? task.reviewPolicy) ? (() => {
+        const nr = task.execution?.nativeReview ?? task.permission?.nativeReview ?? {};
+        const policyLine = effectiveReviewPolicy === 'full'
+          ? (task.isolation === 'shared'
+            ? '执行端策略：共享工作区可信项目完全权限（danger-full-access + never，未启用 Auto Review）'
+            : '执行端策略：隔离工作区完全权限（danger-full-access + never，未启用 Auto Review）')
+          : (effectiveReviewPolicy === 'auto' || nr.autoReview
+            ? '执行端审查：DSH Auto Review (auto + never)'
+            : `执行端保护：${nr.mode ?? 'workspace-write'} + never`);
         return (
           <p className="dshdg-hint" data-dshdg-native-review-summary="">
-            {nr.autoReview ? '执行端审查：DSH Auto Review (auto + never)' : `执行端保护：${nr.mode ?? 'workspace-write'} + never`}
-            {` · 审查拒绝 ${nr.autoReviewDenied ?? 0} 次 · 复核失败 ${nr.autoReviewFailed ?? 0} 次`}
+            {policyLine}
+            {effectiveReviewPolicy !== 'full' ? ` · 审查拒绝 ${nr.autoReviewDenied ?? 0} 次 · 复核失败 ${nr.autoReviewFailed ?? 0} 次` : ''}
             {nr.drifted ? ` · 策略漂移中断（${nr.driftReason ?? 'policy-drift'}）` : ''}
           </p>
         );
       })() : null}
+      {policyFailure ? (
+        <p className="dshdg-fail" data-dshdg-policy-failure="">
+          {`审核组件故障（${policyFailure.category ?? 'AUTO_REVIEW_FAILED'}）：${policyFailure.reason ?? '未提供详情'}`
+            + (policyFailure.toolName ? ` · 涉及工具 ${policyFailure.toolName}` : '')
+            + ' · 未执行该工具（不降级放行）'}
+        </p>
+      ) : null}
       {task.decisions && task.decisions.totalCount > 0 ? (
         <p className="dshdg-hint" data-dshdg-decision-summary="">
           宿主决策记录：总计 {task.decisions.totalCount} 条 · 待处理 {task.decisions.openCount ?? 0} 条
@@ -2391,7 +2448,7 @@ function IsolationCleanupCard({ store, snapshot }) {
         </button>
       </div>
       <p className="dshdg-hint">
-        「删除执行环境」仅释放隔离工作树与依赖目录，不影响审查存储中的候选与历史写回记录；「删除审查存储」会永久清除尚未写回的候选与冲突记录（不可逆），与「移除空工作区登记」相互独立。
+        「删除执行环境」仅释放隔离工作树与依赖目录，不影响审查存储中的候选与历史写回记录；「删除审查存储」会永久清除尚未写回的候选与冲突记录（不可逆）。DSH 原生对话与工作区请在 DSH 界面自行管理。
       </p>
       {snapshot.isolationStorageError ? <p className="dshdg-warn">{snapshot.isolationStorageError}</p> : null}
       {repos.length === 0 ? <p className="dshdg-faint">当前没有已创建的隔离工作区目录。</p> : (
@@ -2587,62 +2644,6 @@ function TaskListNote({ task, onOpen }) {
 /** How many rounds of one chain are listed without expanding that chain further. */
 const CHAIN_ROUNDS_VISIBLE = 3;
 
-/**
- * Whether `node` is visible, given the set of COLLAPSED keys.
- *
- * The model is "expanded by default, minus what the operator collapsed", not "a
- * fresh set of open ids". A background refresh replaces every node object, so an
- * expansion state kept as "open ids" would silently re-collapse everything the
- * operator had opened (the bug this shape prevents): a retained set of CLOSED keys
- * survives the replacement and keeps the tree exactly as the operator left it.
- * @param {object} node - projected node (its `nodeId` is the identity).
- * @param {Set<string>} collapsed - keys the operator closed.
- * @returns {boolean} true when the node itself should be drawn.
- */
-function treeNodeTitle(node) {
-  if (typeof node.displayTitle === 'string' && node.displayTitle !== '') return node.displayTitle;
-  if (typeof node.title === 'string' && node.title !== '') return node.title;
-  return '未命名节点';
-}
-
-/**
- * The node ids a create form may offer as a parent, in tree order.
- *
- * It lists exactly what the host returned: a node id from the projection, with its
- * title as the label. The SELECTED value is the real id, so "same title in two
- * projects" stays two distinct choices, and nothing is inferred from a title.
- * @param {object | null} view - `taskTreeView(...)`.
- * @returns {object[]} `{ nodeId, label, depth }` entries.
- */
-function planParentChoices(view) {
-  if (view === null || view === undefined) return [];
-  const choices = [];
-  const walk = (node, depth) => {
-    if (node === null || typeof node !== 'object' || typeof node.nodeId !== 'string') return;
-    if (node.kind === 'plan') choices.push({ nodeId: node.nodeId, label: treeNodeTitle(node), depth });
-    for (const child of Array.isArray(node.children) ? node.children : []) walk(child, depth + 1);
-  };
-  for (const root of Array.isArray(view.roots) ? view.roots : []) walk(root, 0);
-  return choices;
-}
-
-function chainsOfTreeNode(node) {
-  if (node.kind === 'plan') return node.executions ?? [];
-  return node.chain ? [node.chain] : [];
-}
-
-/**
- * One execution chain: its rounds, plus — in selection mode — its cleanup checkbox.
- *
- * The checkbox is the ONLY control that changes the cleanup selection, and it is
- * driven entirely by the host's `cleanup` block on this chain: a chain the host says
- * is ineligible is drawn disabled with the reason, so a refusal can never be produced
- * by a row the page offered as removable.
- * @param {object} props - `chain`, `store`, `snapshot`, `onOpen`, `expanded`, `onToggle`,
- *   `cleanup` (`{ active, selection, candidates, onToggle }` or null), `forceExpanded`,
- *   `newestFirst` (draw the last round, i.e. the one carrying the live session, first).
- * @returns {object} the chain block.
- */
 function ChainRounds({ chain, store, snapshot, onOpen, expanded, onToggle, cleanup, forceExpanded, newestFirst = false }) {
   const ordered = chain.rounds ?? [];
   // The NEWEST round is the only one that can still own a live native session, so the
@@ -2653,8 +2654,23 @@ function ChainRounds({ chain, store, snapshot, onOpen, expanded, onToggle, clean
   const candidate = cleanup?.candidates?.find((entry) => entry.chainId === chain.chainId) ?? null;
   const checked = candidate !== null
     && Array.isArray(cleanup?.selection?.[chain.chainId]);
+  const chainTiming = ordered.length >= 2 ? summarizeChainTiming(ordered) : null;
   return (
     <div className="dshdg-tree-execution" data-dshdg-chain={chain.chainId}>
+      {chainTiming !== null ? (
+        <p className="dshdg-hint" data-dshdg-chain-timing={chain.chainId}>
+          {[
+            `链汇总（提交 ${chainTiming.counts.submissions} / 实启 ${chainTiming.counts.actualStarts} / 启前阻断 ${chainTiming.counts.blockedBeforeStart} / 返工 ${chainTiming.counts.reworkRounds} 轮）`,
+            `墙钟 ${chainTiming.wallClock.totalWallClockMs === null ? '未知' : formatDuration(chainTiming.wallClock.totalWallClockMs)}`,
+            `Worker 执行 ${chainTiming.phases.workerExecutionMs === null ? '未知' : formatDuration(chainTiming.phases.workerExecutionMs)}`,
+            `原生审核（执行内） ${chainTiming.phases.nativeReviewMs === null ? '未知' : formatDuration(chainTiming.phases.nativeReviewMs)}`,
+            `宿主审查等待 ${chainTiming.phases.awaitingHostReviewMs === null ? '未知' : formatDuration(chainTiming.phases.awaitingHostReviewMs)}`,
+            chainTiming.phases.recoveryOverheadMs !== null ? `停稳/恢复 ${formatDuration(chainTiming.phases.recoveryOverheadMs)}` : null,
+            chainTiming.overlapWarning ? `重叠区间 ${formatDuration(chainTiming.overlapMs)}（已并集去重）` : null,
+            chainTiming.missingFields.length > 0 ? `缺项：${chainTiming.missingFields.join('、')}` : null,
+          ].filter(Boolean).join(' · ')}
+        </p>
+      ) : null}
       {cleanup?.active === true && candidate !== null ? (
         <div className="dshdg-cleanup-row" data-dshdg-cleanup-row={chain.chainId}>
           <label className="dshdg-cleanup-check">
@@ -2708,6 +2724,7 @@ function InlineTaskDetail({ store, task, view, onClose }) {
 function ChainRoundRow({ store, round, snapshot, onOpen }) {
   const task = round.task ?? {};
   const outcome = taskOutcome(task);
+  const phase = outcome.phaseLabel;
   const progress = taskProgress(task);
   const model = task.route?.model ?? task.effective?.worker?.model ?? null;
   const activityAt = task.activity?.lastActivityAt;
@@ -2719,6 +2736,7 @@ function ChainRoundRow({ store, round, snapshot, onOpen }) {
         <span className="dshdg-faint dshdg-mono">{`第 ${round.round} 轮`}</span>
         <span>{task.title || task.taskId || '未记录标题'}</span>
         <Badge tone={outcome.tone}>{outcome.label}</Badge>
+        {phase ? <span className="dshdg-faint">{phase}</span> : null}
         <span className="dshdg-spacer" />
         {round.position === 'first' ? <span className="dshdg-faint">首轮</span> : <span className="dshdg-faint">整改轮次</span>}
         <button
@@ -2746,9 +2764,7 @@ function ChainRoundRow({ store, round, snapshot, onOpen }) {
           {[progress.headline, model, Number.isFinite(activityAt) ? `最近活动 ${formatTime(activityAt)}` : null].filter(Boolean).join(' · ')}
         </p>
       )}
-      {typeof task.hostAcceptance?.note === 'string' && task.hostAcceptance.note !== ''
-        ? <p className="dshdg-hint dshdg-note-preview">{`审查意见：${boundedText(task.hostAcceptance.note, 200)}`}</p>
-        : null}
+      {detail ? null : <TaskListNote task={task} onOpen={() => { void onOpen(task.taskId); }} />}
       {detail === null ? null : (
         <InlineTaskDetail store={store} task={detail} view={snapshot.taskDetailView} onClose={() => {
           store.closeTask();
@@ -2759,668 +2775,120 @@ function ChainRoundRow({ store, round, snapshot, onOpen }) {
   );
 }
 
-/**
- * One projected node: header, goals, completion, children and every chain round.
- *
- * Accessibility/behaviour choices that are load-bearing:
- *   * the expand/collapse control is a real `<button>` with `aria-expanded` and
- *     `aria-controls`, so it is reachable and operable by keyboard; Enter and Space
- *     both reach it through the native button behaviour;
- *   * the indented child list is a `<ul role="group">`, which is the structure a
- *     screen reader announces as a nested group;
- *   * nothing focuses itself on render, so a refresh cannot steal focus;
- *   * a `plan` node with no execution and no execution anywhere below it is drawn
- *     as unexecuted, and the page never labels it "done".
- * @param {object} props - `node`, `store`, `snapshot`, `collapsed`, `setCollapsed`,
- *   `expandedRounds`, `setExpandedRounds`, `onOpen`.
- * @returns {object} the node.
- */
-function TaskTreeItem({ node, store, snapshot, collapsed, setCollapsed, expandedRounds, setExpandedRounds, onOpen, onArchive, forceOpen, cleanup }) {
-  const children = Array.isArray(node.children) ? node.children : [];
-  const key = node.nodeId;
-  const open = forceOpen || !collapsed.has(key);
-  const status = typeof node.nodeStatus === 'string' ? node.nodeStatus : 'unknown';
-  const chains = chainsOfTreeNode(node);
-  const orphanLabel = node.orphan === null || node.orphan === undefined
-    ? null
-    : (TREE_ORPHAN_LABELS[node.orphan.kind] ?? '关系不完整，暂列在此');
-  const goal = typeof node.goalDescription === 'string' && node.goalDescription.trim() !== ''
-    ? node.goalDescription.trim()
-    : null;
-  const completion = typeof node.completionSummary === 'string' && node.completionSummary.trim() !== ''
-    ? node.completionSummary.trim()
-    : null;
-  const toggle = () => {
-    const next = new Set(collapsed);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
-    setCollapsed(next);
-  };
-  return (
-    <li className="dshdg-tree-node" data-dshdg-tree-node={key} data-dshdg-node-kind={node.kind ?? 'unknown'}>
-      <div className="dshdg-tree-row">
-        <button
-          type="button"
-          className="dshdg-tree-toggle"
-          data-dshdg-tree-toggle={key}
-          aria-expanded={open}
-          aria-controls={`dshdg-tree-children-${key}`}
-          disabled={forceOpen}
-          onClick={toggle}
-        >
-          {open ? '收起' : '展开'}
-        </button>
-        <span className="dshdg-tree-title">{treeNodeTitle(node)}</span>
-        <Badge tone={TREE_STATUS_TONES[status] ?? 'off'}>{TREE_STATUS_LABELS[status] ?? status}</Badge>
-        {node.kind === 'plan' && node.executed !== true
-          ? <span className="dshdg-faint">尚未执行</span>
-          : null}
-        {node.kind === 'task' && node.standalone === true ? <span className="dshdg-faint">独立任务</span> : null}
-        {node.childProgress?.total > 0 ? <span className="dshdg-faint">{`子任务 ${node.childProgress.total} · ${node.childProgress.accepted} 已通过`}</span> : null}
-        {onArchive && !node.displayArchiveInherited && (node.displayArchived || status === 'accepted') ? (
-          <button type="button" disabled={snapshot.loading?.displayArchive === true}
-            onClick={() => { void onArchive(node, !node.displayArchived); }}>
-            {node.displayArchived ? '恢复显示' : '归档'}
-          </button>
-        ) : null}
-        {typeof node.roundCount === 'number' && node.roundCount > 0
-          ? <span className="dshdg-faint">{`${node.roundCount} 轮`}</span>
-          : null}
-      </div>
-      {orphanLabel === null ? null : <p className="dshdg-warn">{orphanLabel}</p>}
-      {open ? (
-        <div id={`dshdg-tree-children-${key}`} className="dshdg-tree-body">
-          {goal === null ? null : <p className="dshdg-hint">{`目标：${boundedText(goal, 400)}`}</p>}
-          {completion === null ? null : <p className="dshdg-hint">{`已完成：${boundedText(completion, 400)}`}</p>}
-          {chains.map((chain) => <ChainRounds key={chain.chainId} chain={chain} store={store} snapshot={snapshot}
-            onOpen={onOpen} expanded={expandedRounds.has(chain.chainId)} forceExpanded={forceOpen}
-            cleanup={cleanup} onToggle={() => setExpandedRounds((old) => {
-              const next = new Set(old);
-              if (next.has(chain.chainId)) next.delete(chain.chainId);
-              else next.add(chain.chainId);
-              return next;
-            })} />)}
-          {children.length === 0 ? null : (
-            <ul className="dshdg-tree-children" role="group" aria-label={`${treeNodeTitle(node)} 的子节点`}>
-              {children.map((child) => (
-                <TaskTreeItem
-                  key={child.nodeId}
-                  node={child}
-                  store={store}
-                  snapshot={snapshot}
-                  collapsed={collapsed}
-                  setCollapsed={setCollapsed}
-                  expandedRounds={expandedRounds}
-                  setExpandedRounds={setExpandedRounds}
-                  onOpen={onOpen}
-                  onArchive={onArchive}
-                  forceOpen={forceOpen}
-                  cleanup={cleanup}
-                />
-              ))}
-            </ul>
-          )}
-        </div>
-      ) : null}
-    </li>
-  );
-}
-
-function TaskTreePanel({ store, snapshot, onOpen }) {
-  const nav = useContext(SessionNavigation);
-  const view = snapshot.tree ?? null;
-  const [foldedProjects, setFoldedProjects] = useState(new Set());
-  const [recordView, setRecordView] = useState('recent');
-  const [collapsed, setCollapsed] = useState(() => new Set());
-  const [expandedRounds, setExpandedRounds] = useState(() => new Set());
-  const [projectKey, setProjectKey] = useState('');
-  const [filter, setFilter] = useState('all');
-  const [search, setSearch] = useState('');
-  const [fromDay, setFromDay] = useState('');
-  const [toDay, setToDay] = useState('');
-  const [archiveError, setArchiveError] = useState(null);
-  // Selection mode. `cleanupSelection` maps a chain id to the EXACT task ids that
-  // were ticked; `cleanupConfirm` opens the confirmation, which is the only place a
-  // batch is sent. Leaving the mode (or cancelling) clears both.
-  const [cleanupMode, setCleanupMode] = useState(false);
-  const [cleanupSelection, setCleanupSelection] = useState({});
-  const [cleanupConfirm, setCleanupConfirm] = useState(false);
-  const [cleanupOptions, setCleanupOptions] = useState({
-    archiveSessions: false,
-    cleanPlans: false,
-    cleanSlots: false,
-  });
-  const [emptyWsOpen, setEmptyWsOpen] = useState(false);
-  const [emptyWsSelected, setEmptyWsSelected] = useState({});
-  const [emptyWsConfirm, setEmptyWsConfirm] = useState(false);
-  const [emptyWsOutcome, setEmptyWsOutcome] = useState(null);
-  if (view === null) {
-    return <p className="dshdg-faint" data-dshdg-tree-unavailable="">
-      {snapshot.tasksError ? '任务树读取失败，下面显示已有记录。' : '当前宿主按列表显示任务。'}
-    </p>;
-  }
-  const counts = view.counts ?? {};
-  const canArchive = view.displayArchiveAvailable === true;
-  const dateRange = { from: fromDay, to: toDay };
-  const { groups, recent, archiveCount, dateError, dateRangeText } = projectTaskView(view, {
-    projectKey, filter: canArchive ? filter : (filter === 'archive' ? 'all' : filter), search,
-    selectedTaskId: snapshot.taskDetail?.taskId ?? null,
-    dateRange,
-  });
-  // A reversed range is stated and NOT applied: the page keeps showing what it
-  // showed before rather than answering a different question than the one asked.
-  // The projection has already applied exactly the same rule to the same values.
-  const rangeActive = dateError === null && (dateRange.from !== '' || dateRange.to !== '');
-  const roots = recordView === 'recent'
-    ? recent.map(({ chain, node }) => ({ nodeId: node.nodeId, kind: node.kind, chain }))
-    : groups.flatMap((group) => group.roots);
-  const candidates = cleanupCandidates({ roots });
-  const canCleanup = view.cleanupAvailable === true && (view.counts?.taskChains ?? 0) > 0;
-  const canSweepOrphans = view.cleanupAvailable === true && typeof store?.cleanupOrphans === 'function';
-  const canPreviewEmptyWs = typeof store?.previewEmptyWorkspaces === 'function'
-    && typeof store?.cleanupEmptyWorkspaces === 'function';
-  const emptyWsPreviewBusy = snapshot.loading?.emptyWorkspacesPreview === true;
-  const emptyWsCleanupBusy = snapshot.loading?.emptyWorkspacesCleanup === true;
-  const emptyWsPreview = snapshot.emptyWorkspacesPreview ?? null;
-  const emptyWsRemovable = Array.isArray(emptyWsPreview?.removable) ? emptyWsPreview.removable : [];
-  const emptyWsRetained = Array.isArray(emptyWsPreview?.retained) ? emptyWsPreview.retained : [];
-  const emptyWsSelectedIds = emptyWsRemovable
-    .map((entry) => entry.workspaceId)
-    .filter((id) => emptyWsSelected[id] === true);
-  async function toggleEmptyWsPreview() {
-    if (emptyWsOpen) {
-      setEmptyWsOpen(false);
-      setEmptyWsConfirm(false);
-      return;
-    }
-    setEmptyWsOpen(true);
-    setEmptyWsConfirm(false);
-    setEmptyWsOutcome(null);
-    const res = await store.previewEmptyWorkspaces();
-    if (res?.ok && Array.isArray(res.preview?.removable)) {
-      const nextSel = {};
-      for (const entry of res.preview.removable) nextSel[entry.workspaceId] = true;
-      setEmptyWsSelected(nextSel);
-    }
-  }
-  async function confirmEmptyWsCleanup() {
-    if (emptyWsCleanupBusy || emptyWsSelectedIds.length === 0) return;
-    const res = await store.cleanupEmptyWorkspaces(emptyWsSelectedIds);
-    if (res?.ok) {
-      setEmptyWsOutcome(res.outcome ?? null);
-      setEmptyWsSelected({});
-      setEmptyWsConfirm(false);
-    }
-  }
-  const cleanupActive = cleanupMode && canCleanup;
-  const cleanupBusy = snapshot.loading?.cleanup === true;
-  const orphanSweepBusy = snapshot.loading?.cleanupOrphans === true;
-  const summary = cleanupSelectionSummary(cleanupSelection, candidates);
-  const mayDelete = dateError === null && !cleanupBusy && summary.executable;
-  function clearSelection() {
-    setCleanupSelection({});
-    setCleanupConfirm(false);
-  }
-  function applyPresetSelection(preset) {
-    setCleanupSelection(selectCleanupCandidatesByPreset(candidates, preset));
-    setCleanupConfirm(false);
-  }
-  function toggleCleanupOption(key) {
-    setCleanupOptions((prev) => ({ ...prev, [key]: !prev[key] }));
-    setCleanupConfirm(false);
-  }
-  async function runOrphanSweep() {
-    if (orphanSweepBusy || cleanupBusy) return;
-    await store.cleanupOrphans({ hostWorkspaces: nav?.workspaces });
-  }
-  const updateFilter = (setter) => (event) => {
-    setter(event.target.value);
-    clearSelection();
-    store.closeTask();
-  };
-  const clearDays = () => {
-    setFromDay('');
-    setToDay('');
-    clearSelection();
-    store.closeTask();
-  };
-  async function archive(node, archived) {
-    setArchiveError(null);
-    const result = await store.setDisplayArchive(node.nodeId, archived);
-    if (!result.ok) setArchiveError(describeError(result.error));
-    else if (archived && snapshot.taskDetail) store.closeTask();
-  }
-  function leaveCleanup() {
-    setCleanupMode(false);
-    clearSelection();
-    setCleanupOptions({ archiveSessions: false, cleanPlans: false, cleanSlots: false });
-  }
-  function onToggleChain(candidate) {
-    setCleanupSelection((old) => toggleCleanupSelection(old, withSelectionState(candidate, old[candidate.chainId])));
-    setCleanupConfirm(false);
-  }
-  async function confirmCleanup() {
-    if (!mayDelete) return;
-    const result = await store.cleanupTasks(cleanupSelection, {
-      ...cleanupOptions,
-      hostWorkspaces: nav?.workspaces,
-    });
-    if (result.ok) leaveCleanup();
-    setCleanupConfirm(false);
-  }
-  const cleanup = cleanupActive ? { active: true, selection: cleanupSelection, candidates, onToggle: onToggleChain } : null;
-  function changeView(next) {
-    if (recordView === next) return;
-    setRecordView(next);
-    clearSelection();
-    store.closeTask();
-  }
-  /**
-   * A 最近任务 row was just expanded: read ITS most recent round through the same
-   * `store.openTask` every other 详情 entry uses, so the row's detail block shows the
-   * existing `TaskDetail` — including the existing 打开会话 control and the rounds a
-   * continuation chain has. A collapsed row reads nothing.
-   * @param {object} chain - the row's execution chain.
-   * @returns {void}
-   */
-  function openRecentDetail(chain) {
-    const rounds = Array.isArray(chain?.rounds) ? chain.rounds : [];
-    const latest = rounds[rounds.length - 1];
-    const taskId = latest?.taskId;
-    if (typeof taskId === 'string' && taskId !== '') void store.openTask(taskId);
-  }
-  function renderRecordDetails({ chain, node, archiveInherited }) {
-    const mayArchive = canArchive && node.kind === 'task' && !archiveInherited
-      && (node.displayArchived || chain.nodeStatus === 'accepted');
-    return (
-      <div className="dshdg-record-detail">
-        {chain.goalDescription ? <p className="dshdg-hint">{'目标：' + boundedText(chain.goalDescription, 400)}</p> : null}
-        {chain.completionSummary ? <p className="dshdg-hint">{'已完成：' + boundedText(chain.completionSummary, 400)}</p> : null}
-        {/* The chain's rounds, newest LAST round first so 打开会话 is in reach without
-            scrolling past every older round; the row above already shows the count. */}
-        <ChainRounds chain={chain} store={store} snapshot={snapshot} onOpen={onOpen} forceExpanded newestFirst />
-        {mayArchive ? (
-          <button type="button" disabled={snapshot.loading?.displayArchive === true}
-            onClick={() => { void archive(node, !node.displayArchived); }}>
-            {node.displayArchived ? '恢复显示' : '归档'}
-          </button>
-        ) : null}
-      </div>
-    );
-  }
-  return (
-    <section className="dshdg-card" aria-labelledby="dshdg-tree-title" data-dshdg-task-tree="">
-      <div className="dshdg-row">
-        <h3 id="dshdg-tree-title">任务中心</h3>
-        <span className="dshdg-spacer" />
-        <div className="dshdg-record-views" role="group" aria-label="显示方式">
-          <button type="button" aria-pressed={recordView === 'recent'} onClick={() => changeView('recent')} data-dshdg-record-view="recent">
-            最近任务
-          </button>
-          <button type="button" aria-pressed={recordView === 'tree'} onClick={() => changeView('tree')} data-dshdg-record-view="tree">
-            按仓库
-          </button>
-        </div>
-        {canPreviewEmptyWs ? (
-          <button
-            type="button"
-            data-dshdg-empty-ws-toggle=""
-            aria-pressed={emptyWsOpen}
-            disabled={emptyWsPreviewBusy || emptyWsCleanupBusy || cleanupBusy}
-            title="预览已核实为空的隔离工作区登记（仅移除 DSH 侧栏登记，绝不删除磁盘文件、源仓、执行环境缓存、任务记录或任何对话）"
-            onClick={() => { void toggleEmptyWsPreview(); }}
-          >
-            {emptyWsPreviewBusy ? '正在扫描空工作区…' : (emptyWsOpen ? '收起空工作区登记' : '移除空工作区登记')}
-          </button>
-        ) : null}
-        {canSweepOrphans ? (
-          <button
-            type="button"
-            data-dshdg-cleanup-orphans=""
-            disabled={orphanSweepBusy || cleanupBusy}
-            title="归档任务记录已删除的派工对话，并移除已清空的 TaskBridge 派工工作区分组（绝不触碰共享工作区与源码）"
-            onClick={() => { void runOrphanSweep(); }}
-          >
-            {orphanSweepBusy ? '正在清理残留…' : '清理残留派工对话'}
-          </button>
-        ) : null}
-        {canCleanup ? (
-          <button
-            type="button"
-            className={cleanupActive ? 'dshdg-danger' : undefined}
-            data-dshdg-cleanup-toggle=""
-            aria-pressed={cleanupActive}
-            disabled={cleanupBusy || (!cleanupActive && dateError !== null)}
-            onClick={() => {
-              if (cleanupActive) leaveCleanup();
-              else {
-                setCleanupMode(true);
-                setCleanupConfirm(false);
-              }
-            }}
-          >
-            {cleanupActive ? '退出清理' : '清理记录'}
-          </button>
-        ) : null}
-      </div>
-      <div className="dshdg-tree-filters">
-        <label>项目<select value={projectKey} onChange={updateFilter(setProjectKey)}>
-          <option value="">所有项目</option>
-          {view.projects.map((p) => <option key={p.projectKey} value={p.projectKey}>{p.shortPath ? `${p.name} · ${p.shortPath}` : p.name}</option>)}
-        </select></label>
-        <label>状态<select value={filter} onChange={updateFilter(setFilter)}>
-          <option value="all">全部</option>
-          <option value="attention">需要处理</option>
-          <option value="active">执行中</option>
-          <option value="done">已完成</option>
-          {canArchive ? <option value="archive">{`已归档（${archiveCount}）`}</option> : null}
-        </select></label>
-        <label>搜索<input type="search" value={search} onChange={updateFilter(setSearch)} placeholder="项目、标题或任务编号" /></label>
-        <label>创建日期（起）<input type="date" value={fromDay} data-dshdg-tree-day-from="" max={toDay === '' ? undefined : toDay}
-          aria-invalid={dateError !== null} onChange={updateFilter(setFromDay)} /></label>
-        <label>创建日期（止）<input type="date" value={toDay} data-dshdg-tree-day-to="" min={fromDay === '' ? undefined : fromDay}
-          aria-invalid={dateError !== null} onChange={updateFilter(setToDay)} /></label>
-        <span className="dshdg-tree-day-actions">
-          <button type="button" data-dshdg-tree-day-clear="" disabled={!rangeActive && dateError === null}
-            onClick={clearDays}>清除日期</button>
-        </span>
-      </div>
-      <p className="dshdg-hint" data-dshdg-tree-day-hint="">
-        {rangeActive
-          ? `按创建日期筛选：${dateRangeText.from ?? '不限'} 至 ${dateRangeText.to ?? '不限'}（两端都含当天；任一整改轮次创建于该范围时保留整条链）`
-          : '按创建日期筛选：可只填开始或结束日期。两端相同时查询当天。'}
-      </p>
-      {dateError === null ? null : <p className="dshdg-warn" role="alert" data-dshdg-tree-day-error="">{`${dateError}。日期筛选未生效，任务树仍按其它条件显示。`}</p>}
-      {filter === 'archive' ? <p className="dshdg-hint">归档只影响任务的显示。会话和历史仍按原规则保留。</p> : null}
-      {view.displayArchiveError ? <p className="dshdg-warn" role="alert">归档记录暂不可读，已显示全部任务。</p> : null}
-      {archiveError ? <p className="dshdg-warn" role="alert">{`更新归档失败。${archiveError}`}</p> : null}
-      {view.cleanupError && view.cleanupError !== 'CLEANUP_UNAVAILABLE' ? (
-        <p className="dshdg-warn" role="alert">清理状态暂不可用，任务树照常显示。</p>
-      ) : null}
-      {emptyWsOpen ? (
-        <div className="dshdg-cleanup-bar" data-dshdg-empty-ws-panel="">
-          <div className="dshdg-row">
-            <strong>空工作区登记预览</strong>
-            <span className="dshdg-spacer" />
-            <button
-              type="button"
-              data-dshdg-empty-ws-refresh=""
-              disabled={emptyWsPreviewBusy || emptyWsCleanupBusy}
-              onClick={() => { void store.previewEmptyWorkspaces(); setEmptyWsConfirm(false); }}
-            >
-              重新扫描
-            </button>
-          </div>
-          <p className="dshdg-hint">
-            仅列出已核实由 TaskBridge 新建且完全为空（无活跃对话、无归档对话、无活动租约、无保留任务引用）的隔离工作区登记。移除登记绝不删除磁盘目录、源仓、槽位缓存、Store、Git 元数据、任务记录或任何对话。
-          </p>
-          {snapshot.emptyWorkspacesError ? (
-            <p className="dshdg-warn" role="alert">{snapshot.emptyWorkspacesError}</p>
-          ) : null}
-          {emptyWsPreview && emptyWsPreview.snapshotAvailable === false ? (
-            <p className="dshdg-warn" role="alert">{emptyWsPreview.reasonLabel ?? '当前无法读取完整的 DSH 工作区快照，暂不清理。'}</p>
-          ) : null}
-          {emptyWsPreview && emptyWsPreview.snapshotAvailable !== false ? (
-            <>
-              {emptyWsRemovable.length === 0 ? (
-                <p className="dshdg-faint" data-dshdg-empty-ws-none="">当前没有可移除的空隔离工作区登记。</p>
-              ) : (
-                <div data-dshdg-empty-ws-removable="">
-                  {emptyWsRemovable.map((entry) => (
-                    <label key={entry.workspaceId} className="dshdg-row" style={{ gap: '8px', marginBottom: '4px' }}>
-                      <input
-                        type="checkbox"
-                        checked={emptyWsSelected[entry.workspaceId] === true}
-                        disabled={emptyWsCleanupBusy}
-                        onChange={(event) => {
-                          setEmptyWsSelected((prev) => ({ ...prev, [entry.workspaceId]: event.target.checked }));
-                          setEmptyWsConfirm(false);
-                        }}
-                      />
-                      <span>
-                        <strong>{entry.title || entry.workspaceId}</strong>
-                        {entry.path ? <span className="dshdg-faint">{` · ${entry.path}`}</span> : null}
-                      </span>
-                    </label>
-                  ))}
-                  <div className="dshdg-row" style={{ marginTop: '8px' }}>
-                    {!emptyWsConfirm ? (
-                      <button
-                        type="button"
-                        className="dshdg-danger"
-                        data-dshdg-empty-ws-confirm-step=""
-                        disabled={emptyWsCleanupBusy || emptyWsSelectedIds.length === 0}
-                        onClick={() => setEmptyWsConfirm(true)}
-                      >
-                        {`移除所选 ${emptyWsSelectedIds.length} 个空工作区登记`}
-                      </button>
-                    ) : (
-                      <>
-                        <span className="dshdg-warn">
-                          {`确认仅移除 ${emptyWsSelectedIds.length} 个空工作区登记？（不动磁盘、源仓、任务记录与对话）`}
-                        </span>
-                        <button
-                          type="button"
-                          className="dshdg-danger"
-                          data-dshdg-empty-ws-execute=""
-                          disabled={emptyWsCleanupBusy}
-                          onClick={() => { void confirmEmptyWsCleanup(); }}
-                        >
-                          {emptyWsCleanupBusy ? '正在移除…' : '确认移除'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={emptyWsCleanupBusy}
-                          onClick={() => setEmptyWsConfirm(false)}
-                        >
-                          取消
-                        </button>
-                      </>
-                    )}
-                  </div>
-                </div>
-              )}
-              {emptyWsRetained.length > 0 ? (
-                <details style={{ marginTop: '8px' }} data-dshdg-empty-ws-retained="">
-                  <summary className="dshdg-faint">{`保留原位的工作区（${emptyWsRetained.length} 个）`}</summary>
-                  <ul className="dshdg-hint" style={{ marginTop: '4px', paddingLeft: '18px' }}>
-                    {emptyWsRetained.map((entry) => (
-                      <li key={entry.workspaceId}>
-                        {`${entry.title || entry.workspaceId}：${entry.reasonLabel ?? entry.reason}`}
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              ) : null}
-            </>
-          ) : null}
-          {emptyWsOutcome ? (
-            <p className="dshdg-hint" data-dshdg-empty-ws-outcome="">
-              {`本次结果：已移除 ${emptyWsOutcome.removed?.length ?? 0} 个，跳过 ${emptyWsOutcome.skipped?.length ?? 0} 个，失败 ${emptyWsOutcome.failed?.length ?? 0} 个。`}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-      {cleanupActive ? (
-        <div className="dshdg-cleanup-bar" data-dshdg-cleanup-bar="">
-          <p className="dshdg-hint" data-dshdg-cleanup-counts="">
-            {`已选 ${summary.chains} 条执行链 / 共 ${summary.rounds} 轮`}
-          </p>
-          <div className="dshdg-row" data-dshdg-cleanup-presets="">
-            <span className="dshdg-hint">快捷选择（当前筛选视图）：</span>
-            <button
-              type="button"
-              data-dshdg-cleanup-preset="all"
-              disabled={cleanupBusy}
-              onClick={() => applyPresetSelection('all')}
-            >
-              全选可清理
-            </button>
-            <button
-              type="button"
-              data-dshdg-cleanup-preset="accepted"
-              disabled={cleanupBusy}
-              onClick={() => applyPresetSelection('accepted')}
-            >
-              全选已审查通过
-            </button>
-            <button
-              type="button"
-              data-dshdg-cleanup-preset="failed-cancelled"
-              disabled={cleanupBusy}
-              onClick={() => applyPresetSelection('failed-cancelled')}
-            >
-              全选已失败/已取消
-            </button>
-          </div>
-          <div className="dshdg-cleanup-options" data-dshdg-cleanup-options="">
-            <label className="dshdg-check">
-              <input
-                type="checkbox"
-                data-dshdg-cleanup-opt="archiveSessions"
-                checked={cleanupOptions.archiveSessions}
-                disabled={cleanupBusy}
-                onChange={() => toggleCleanupOption('archiveSessions')}
-              />
-              <span>同时归档对应的 DSH 派工对话（空掉的 TaskBridge 派工工作区分组也会从侧栏移除，不影响磁盘文件与你自己的普通对话）</span>
-            </label>
-            <label className="dshdg-check">
-              <input
-                type="checkbox"
-                data-dshdg-cleanup-opt="cleanPlans"
-                checked={cleanupOptions.cleanPlans}
-                disabled={cleanupBusy}
-                onChange={() => toggleCleanupOption('cleanPlans')}
-              />
-              <span>同时清理已无关联任务的空规划节点</span>
-            </label>
-            <label className="dshdg-check">
-              <input
-                type="checkbox"
-                data-dshdg-cleanup-opt="cleanSlots"
-                checked={cleanupOptions.cleanSlots}
-                disabled={cleanupBusy}
-                onChange={() => toggleCleanupOption('cleanSlots')}
-              />
-              <span>同时删除已空闲的关联隔离槽位目录（仅删隔离副本槽位，绝不触碰源码仓；有保留任务或租用中自动跳过）</span>
-            </label>
-          </div>
-          {cleanupConfirm ? null : <p className="dshdg-warn">{cleanupWarningText()}</p>}
-          {Object.keys(cleanupSelection).length === 0 ? null : summary.problems.map((problem) => (
-            <p className="dshdg-warn" role="alert" key={problem} data-dshdg-cleanup-problem="">{problem}</p>
-          ))}
-          {cleanupConfirm ? (
-            <div className="dshdg-row" data-dshdg-cleanup-confirm-dialog="" role="alertdialog" aria-label="确认永久删除记录">
-              <span>
-                {cleanupConfirmText(summary, cleanupOptions)}
-              </span>
-              <button
-                type="button"
-                className="dshdg-danger"
-                data-dshdg-cleanup-confirm=""
-                disabled={!mayDelete}
-                onClick={() => { void confirmCleanup(); }}
-              >
-                {snapshot.loading?.cleanup === true ? '正在删除…' : '确认删除'}
-              </button>
-              <button type="button" data-dshdg-cleanup-cancel="" disabled={cleanupBusy} onClick={() => setCleanupConfirm(false)}>取消</button>
-            </div>
-          ) : (
-            <div className="dshdg-row">
-              <button
-                type="button"
-                className="dshdg-danger"
-                data-dshdg-cleanup-review=""
-                disabled={!mayDelete}
-                onClick={() => setCleanupConfirm(true)}
-              >
-                下一步：确认删除
-              </button>
-              <button type="button" data-dshdg-cleanup-reset="" onClick={clearSelection}>
-                清空选择
-              </button>
-            </div>
-          )}
-        </div>
-      ) : null}
-      {recordView === 'recent' ? (
-        <TaskRecordsTable records={recent} hasPlans={counts.planNodes > 0} hasRecords={counts.taskChains > 0}
-          cleanup={cleanup} cleanupBusy={cleanupBusy} renderDetails={renderRecordDetails} onToggleExpand={openRecentDetail} />
-      ) : groups.length === 0 ? (
-        <p className="dshdg-faint" data-dshdg-tree-empty="">{view.roots.length === 0 ? '还没有规划节点或执行记录。' : '没有符合当前条件的任务。'}</p>
-      ) : groups.map((group) => (
-        <section className="dshdg-tree-project" key={group.projectKey} data-dshdg-project={group.projectKey}>
-          <h4><button type="button" aria-expanded={!foldedProjects.has(group.projectKey)}
-            onClick={() => setFoldedProjects(previous => {
-              const next = new Set(previous);
-              if (!next.delete(group.projectKey)) next.add(group.projectKey);
-              return next;
-            })}>
-            {foldedProjects.has(group.projectKey) ? '▸ ' : '▾ '}{group.name} {group.shortPath ? <small>{group.shortPath}</small> : null}
-          </button></h4>
-          <p className="dshdg-hint">{`任务 ${group.count.total} · 需要处理 ${group.count.attention}`}</p>
-          <ul className="dshdg-tree-roots" hidden={foldedProjects.has(group.projectKey)}>
-            {group.roots.map((node) => <TaskTreeItem key={node.nodeId} node={node} store={store} snapshot={snapshot}
-              collapsed={collapsed} setCollapsed={setCollapsed} expandedRounds={expandedRounds} setExpandedRounds={setExpandedRounds}
-              onOpen={onOpen} onArchive={canArchive ? archive : null}
-              forceOpen={search.trim() !== '' || filter !== 'all' || rangeActive || cleanupActive}
-              cleanup={cleanup} />)}
-          </ul>
-        </section>
-      ))}
-    </section>
-  );
-}
-
 function TasksPanel({ store, snapshot }) {
   const tasks = snapshot.tasks ?? [];
+  const serverChains = Array.isArray(snapshot.chains) ? snapshot.chains : null;
+  const chains = useMemo(() => {
+    if (serverChains !== null) return serverChains;
+    return tasks.map((task) => ({
+      chainId: task.taskId,
+      rootTaskId: task.taskId,
+      latestTaskId: task.taskId,
+      taskIds: [task.taskId],
+      roundCount: 1,
+      rounds: [task],
+      displayTitle: task.title || task.taskId,
+      title: task.title || null,
+      goalDescription: task.goalDescription ?? null,
+      completionSummary: task.hostAcceptance?.completionSummary ?? null,
+      planNodeId: task.planNodeId ?? null,
+      nodeStatus: task.state,
+      isolation: task.isolation ?? null,
+      sourcePath: task.sourcePath ?? task.workspacePath ?? null,
+      projectKey: task.sourcePath ?? task.workspacePath ?? 'unverified',
+      projectName: task.sourcePath ? task.sourcePath.split(/[\\/]+/u).filter(Boolean).pop() : '未核实项目',
+      createdAt: task.createdAt ?? 0,
+      updatedAt: task.endedAt ?? task.startedAt ?? task.createdAt ?? 0,
+    }));
+  }, [serverChains, tasks]);
+
   const detail = snapshot.taskDetail;
   const plan = useTaskAutoRefresh({ store, snapshot });
   const liveCount = tasks.filter(isLiveTask).length;
-  const detailRef = useRef(null);
-  /**
-   * Open one task's detail from ANYWHERE in this panel (tree round, flat row, note).
-   *
-   * One handler for every entry point, so the tree cannot grow a second, subtly
-   * different way of opening a task. It is the store's existing action: the same
-   * request, the same refusal reporting, the same focus/scroll counter.
-   * @param {string} taskId - stable task identity from the projection.
-   * @returns {void}
-   */
+  const [expandedRounds, setExpandedRounds] = useState(() => new Set());
+  const [projectFilter, setProjectFilter] = useState('all');
+  const [cleanupMode, setCleanupMode] = useState(false);
+  const [cleanupSelection, setCleanupSelection] = useState({});
+  const [confirmCleanup, setConfirmCleanup] = useState(false);
+
   const openTask = useCallback((taskId) => {
     if (typeof taskId !== 'string' || taskId === '') return;
     void store.openTask(taskId);
   }, [store]);
-  const treeView = snapshot.tree ?? null;
-  const flatOnly = treeView === null;
-  // The dependency is the count of SUCCESSFUL opens, not the task object: a background
-  // list refresh recomposes `taskDetail` (same task, merged row) and must NOT steal the
-  // operator's focus. A first open, a repeat open of the SAME task and a switch to a
-  // DIFFERENT task each bump the counter, so each one focuses and scrolls.
-  const detailView = snapshot.taskDetailView ?? 0;
-  useLayoutEffect(() => {
-    if (detailView === 0 || !flatOnly) return;
-    const node = detailRef.current;
-    if (node === null || node === undefined) return;
-    try {
-      node.focus({ preventScroll: true });
-    } catch {
-      // A non-focusable environment (or a test double) is not a reason to break render.
+
+  const projects = useMemo(() => {
+    const map = new Map();
+    for (const ch of chains) {
+      const key = ch.projectKey ?? 'unverified';
+      if (!map.has(key)) map.set(key, { key, name: ch.projectName ?? key, count: 0 });
+      map.get(key).count += 1;
     }
-    try {
-      node.scrollIntoView?.({ block: 'start', behavior: 'smooth' });
-    } catch {
-      // Scrolling is best-effort; focus already moved the operator's reading point.
+    return [...map.values()];
+  }, [chains]);
+
+  const visibleChains = useMemo(() => {
+    if (projectFilter === 'all') return chains;
+    return chains.filter((ch) => (ch.projectKey ?? 'unverified') === projectFilter);
+  }, [chains, projectFilter]);
+
+  const rawCandidates = useMemo(() => cleanupCandidates(chains), [chains]);
+  const candidates = useMemo(() => rawCandidates.map((cand) => (
+    Object.hasOwn(cleanupSelection, cand.chainId)
+      ? withSelectionState(cand, cleanupSelection[cand.chainId])
+      : cand
+  )), [rawCandidates, cleanupSelection]);
+  const summary = useMemo(
+    () => cleanupSelectionSummary(cleanupSelection, candidates),
+    [cleanupSelection, candidates],
+  );
+  const cleanupAvailable = snapshot.cleanupAvailable === true && serverChains !== null;
+  const cleanupBusy = snapshot.loading?.cleanup === true;
+
+  const toggleChainExpanded = (chainId) => {
+    setExpandedRounds((prev) => {
+      const next = new Set(prev);
+      if (next.has(chainId)) next.delete(chainId);
+      else next.add(chainId);
+      return next;
+    });
+  };
+
+  const handleToggleCleanup = (candidate) => {
+    setConfirmCleanup(false);
+    setCleanupSelection((prev) => toggleCleanupSelection(prev, candidate));
+  };
+
+  const handlePreset = (preset) => {
+    setConfirmCleanup(false);
+    setCleanupSelection(selectCleanupCandidatesByPreset(
+      candidates,
+      preset,
+      new Set(visibleChains.map((c) => c.chainId)),
+    ));
+  };
+
+  const handleConfirmCleanup = async () => {
+    const outcome = await store.cleanupTasks(cleanupSelection);
+    if (outcome?.ok === true) {
+      setCleanupSelection({});
+      setConfirmCleanup(false);
+      setCleanupMode(false);
     }
-  }, [detailView, flatOnly]);
+  };
+
   const changing = hasChangingRecords([
     ...tasks,
     ...(detail === null || detail === undefined ? [] : [detail]),
   ]);
+
+  const cleanupProps = cleanupMode && cleanupAvailable
+    ? { active: true, selection: cleanupSelection, candidates, onToggle: handleToggleCleanup }
+    : null;
+
   return (
     <div className="dshdg-panel">
       <div className="dshdg-row">
-        <p className="dshdg-muted">这里只记录执行事实。执行完成不等于被接受：“等待宿主审查”要由宿主端单独给出结论。</p>
+        <p className="dshdg-muted">这里只记录执行事实与续接链。执行完成不等于被接受：“等待宿主审查”要由宿主端单独给出结论。</p>
         <span className="dshdg-spacer" />
         <span className="dshdg-hint" data-dshdg-refresh-hint="">
           {changing !== true
@@ -3433,12 +2901,9 @@ function TasksPanel({ store, snapshot }) {
       </div>
       {plan.refreshError !== null && plan.refreshError !== undefined ? (
         <p className="dshdg-warn">
-          自动刷新失败（{String(plan.refreshError)}），下面仍是上次读取的内容；可点“刷新”重试。
+          {`自动刷新失败（${String(plan.refreshError)}），下面仍是上次读取的内容；可点“刷新”重试。`}
         </p>
       ) : null}
-      {/* A read that FAILED is stated once, here, right above what it could not
-          refresh. It is separate from "no records": an empty list must never stand in
-          for a refused read. */}
       {snapshot.tasksError !== null && snapshot.tasksError !== undefined ? (
         <p className="dshdg-warn" role="alert" data-dshdg-tasks-error="">
           {`读取任务记录失败：${describeError(snapshot.tasksError)}。下面仍是上次读取的内容，可能已经过时；可点“刷新”重试。`}
@@ -3452,70 +2917,149 @@ function TasksPanel({ store, snapshot }) {
       {detail === null && snapshot.taskDetailLoading === true ? (
         <p className="dshdg-hint" role="status">正在读取任务详情…</p>
       ) : null}
-      {/* Legacy hosts keep the list's original detail presentation. */}
-      {detail === null || !flatOnly ? null : (
-        <div
-          ref={detailRef}
-          tabIndex={-1}
-          data-dshdg-task-detail=""
-          aria-label="任务详情"
-        >
-          <TaskDetail store={store} task={detail} />
+
+      <section className="dshdg-card" aria-labelledby="dshdg-tasks-list-title" data-dshdg-task-list="">
+        <div className="dshdg-row">
+          <h3 id="dshdg-tasks-list-title">{`任务执行链（${visibleChains.length} 条 / 共 ${tasks.length} 轮）`}</h3>
+          {projects.length > 1 ? (
+            <select
+              aria-label="按仓库筛选"
+              value={projectFilter}
+              onChange={(e) => setProjectFilter(e.target.value)}
+            >
+              <option value="all">{`全部仓库（${chains.length}）`}</option>
+              {projects.map((p) => (
+                <option key={p.key} value={p.key}>{`${p.name}（${p.count}）`}</option>
+              ))}
+            </select>
+          ) : null}
+          <span className="dshdg-spacer" />
+          {cleanupAvailable ? (
+            <button
+              type="button"
+              data-dshdg-cleanup-toggle=""
+              disabled={cleanupBusy}
+              onClick={() => {
+                setCleanupMode((prev) => !prev);
+                setCleanupSelection({});
+                setConfirmCleanup(false);
+              }}
+            >
+              {cleanupMode ? '退出清理记录' : '清理记录'}
+            </button>
+          ) : null}
         </div>
-      )}
-      <TaskTreePanel store={store} snapshot={snapshot} onOpen={openTask} />
-      <IsolationCleanupCard store={store} snapshot={snapshot} />
-      {flatOnly && tasks.length === 0 ? <p className="dshdg-faint">还没有任务记录。</p> : null}
-      {flatOnly ? (
-        <div className="dshdg-list" data-dshdg-flat-list="">
-          {tasks.map((task) => {
-            const progress = taskProgress(task);
-            // The ONE headline for this task: it already reflects a recorded review, so
-            // the raw state label can never sit next to a "审查通过" badge contradicting it.
-            const outcome = taskOutcome(task);
-            // Only a phase that says something DIFFERENT is shown (a live run); a finished
-            // or reviewed task would otherwise repeat its own headline.
-            const phase = outcome.phaseLabel;
-            return (
-              <div className="dshdg-item" key={task.taskId}>
-                <div className="dshdg-item-head">
-                  <span>{task.title || task.taskId}</span>
-                  <Badge tone={outcome.tone}>
-                    {outcome.label}
-                  </Badge>
-                  {phase === null ? null : <Badge tone={progress.tone}>{phase}</Badge>}
-                  <span className="dshdg-mono dshdg-faint">
-                    {task.config?.worker?.model ?? task.effective?.worker?.model ?? '—'}
-                    {' / '}
-                    {task.config?.worker?.reasoningEffort ?? task.effective?.worker?.reasoningEffort ?? '不指定'}
-                  </span>
-                  <span className="dshdg-spacer" />
-                  <span className="dshdg-faint">{formatTime(task.createdAt)}</span>
-                  <button
-                    type="button"
-                    disabled={snapshot.taskDetailLoading === true}
-                    onClick={() => openTask(task.taskId)}
-                  >
-                    {snapshot.taskDetailLoading === true && snapshot.taskDetail?.taskId !== task.taskId
-                      ? '读取中…'
-                      : '详情'}
-                  </button>
-                  <button
-                    type="button"
-                    className="dshdg-danger"
-                    disabled={!isCancellable(task.state)}
-                    onClick={() => { void store.cancelTask(task.taskId); }}
-                  >
-                    取消
-                  </button>
-                </div>
-                <p className="dshdg-hint">{progress.headline}</p>
-                <TaskListNote task={task} onOpen={() => openTask(task.taskId)} />
+
+        {cleanupMode && cleanupAvailable ? (
+          <div className="dshdg-cleanup-bar" data-dshdg-cleanup-bar="">
+            <div className="dshdg-row" data-dshdg-cleanup-presets="">
+              <button type="button" data-dshdg-cleanup-preset="all" disabled={cleanupBusy} onClick={() => handlePreset('all')}>全选可清理</button>
+              <button type="button" data-dshdg-cleanup-preset="accepted" disabled={cleanupBusy} onClick={() => handlePreset('accepted')}>全选已审查通过</button>
+              <button type="button" data-dshdg-cleanup-preset="failed-cancelled" disabled={cleanupBusy} onClick={() => handlePreset('failed-cancelled')}>全选已失败/已取消</button>
+              <button type="button" data-dshdg-cleanup-reset="" onClick={() => { setCleanupSelection({}); setConfirmCleanup(false); }}>清空选择</button>
+              <span className="dshdg-spacer" />
+              <span className="dshdg-hint" data-dshdg-cleanup-counts="">{`已选 ${summary.chains} 条执行链 / 共 ${summary.rounds} 轮`}</span>
+            </div>
+            {confirmCleanup ? null : <p className="dshdg-warn">{cleanupWarningText()}</p>}
+            {Object.keys(cleanupSelection).length === 0 ? null : summary.problems.map((problem) => (
+              <p className="dshdg-warn" role="alert" key={problem} data-dshdg-cleanup-problem="">{problem}</p>
+            ))}
+            {confirmCleanup ? (
+              <div className="dshdg-row" data-dshdg-cleanup-confirm-dialog="" role="alertdialog" aria-label="确认永久删除记录">
+                <span>{cleanupConfirmText(summary)}</span>
+                <button
+                  type="button"
+                  className="dshdg-danger"
+                  data-dshdg-cleanup-confirm=""
+                  disabled={!summary.executable || cleanupBusy}
+                  onClick={() => { void handleConfirmCleanup(); }}
+                >
+                  {cleanupBusy ? '正在删除…' : '确认删除'}
+                </button>
+                <button type="button" data-dshdg-cleanup-cancel="" disabled={cleanupBusy} onClick={() => setConfirmCleanup(false)}>取消</button>
               </div>
-            );
-          })}
-        </div>
-      ) : null}
+            ) : (
+              <div className="dshdg-row">
+                <button
+                  type="button"
+                  className="dshdg-danger"
+                  data-dshdg-cleanup-review=""
+                  disabled={!summary.executable || cleanupBusy}
+                  onClick={() => setConfirmCleanup(true)}
+                >
+                  下一步：确认删除
+                </button>
+              </div>
+            )}
+          </div>
+        ) : null}
+
+        {visibleChains.length === 0 ? (
+          <p className="dshdg-faint">还没有任务记录。</p>
+        ) : (
+          <ul className="dshdg-list">
+            {visibleChains.map((chain) => {
+              const statusKey = chain.nodeStatus ?? 'unknown';
+              const statusLabel = TREE_STATUS_LABELS[statusKey] ?? statusKey;
+              const statusTone = TREE_STATUS_TONES[statusKey] ?? 'off';
+              return (
+                <li className="dshdg-item" key={chain.chainId} data-dshdg-chain-card={chain.chainId}>
+                  <div className="dshdg-item-head">
+                    <strong>{chain.displayTitle || chain.title || chain.chainId}</strong>
+                    <Badge tone={statusTone}>{statusLabel}</Badge>
+                    {chain.isolation ? <Badge tone="off">{ISOLATION_LABELS[chain.isolation] ?? chain.isolation}</Badge> : null}
+                    {chain.legacyPlan ? (
+                      <Badge tone="off">{`历史计划（只读）：${chain.legacyPlan.title || chain.legacyPlan.nodeId}`}</Badge>
+                    ) : (chain.planNodeId ? <Badge tone="off">{`历史计划 ${chain.planNodeId}`}</Badge> : null)}
+                    <span className="dshdg-spacer" />
+                    <span className="dshdg-mono dshdg-faint">{chain.projectName ?? ''}</span>
+                    <span className="dshdg-faint">{formatTime(chain.updatedAt || chain.createdAt)}</span>
+                  </div>
+                  {chain.goalDescription ? <p className="dshdg-hint">{chain.goalDescription}</p> : null}
+                  {chain.completionSummary ? <p className="dshdg-hint">{`验收摘要：${chain.completionSummary}`}</p> : null}
+                  <ChainRounds
+                    chain={chain}
+                    store={store}
+                    snapshot={snapshot}
+                    onOpen={openTask}
+                    expanded={expandedRounds.has(chain.chainId)}
+                    onToggle={() => toggleChainExpanded(chain.chainId)}
+                    cleanup={cleanupProps}
+                    forceExpanded={false}
+                  />
+                </li>
+              );
+            })}
+          </ul>
+        )}
+        {snapshot.plans?.available === false ? (
+          <p className="dshdg-hint" data-dshdg-legacy-plans-error="">
+            历史规划文件（plan.json）不可读或已损坏，只读保护已启用；清理任务记录前请先检查数据目录中的 plan.json。
+          </p>
+        ) : null}
+        {Array.isArray(snapshot.legacyPlans) && snapshot.legacyPlans.length > 0 ? (
+          <details className="dshdg-card" data-dshdg-legacy-plans="">
+            <summary>{`历史规划记录（只读 · ${snapshot.legacyPlans.length} 条）`}</summary>
+            <p className="dshdg-hint">2.0 起规划管理改由宿主端负责；此处仅保留历史 plan.json 的只读查看入口，不提供新建或修改操作。</p>
+            <ul className="dshdg-list">
+              {snapshot.legacyPlans.map((node) => (
+                <li className="dshdg-item" key={node.nodeId} data-dshdg-legacy-plan-node={node.nodeId}>
+                  <div className="dshdg-item-head">
+                    <strong>{node.title || node.nodeId}</strong>
+                    {node.status ? <Badge tone="off">{String(node.status)}</Badge> : null}
+                    <span className="dshdg-spacer" />
+                    <span className="dshdg-mono dshdg-faint">{node.nodeId}</span>
+                  </div>
+                  {node.parentNodeId ? <p className="dshdg-faint">{`父规划节点：${node.parentNodeId}`}</p> : null}
+                  {node.goalDescription ? <p className="dshdg-hint">{node.goalDescription}</p> : null}
+                </li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
+      </section>
+
+      <IsolationCleanupCard store={store} snapshot={snapshot} />
       <p className="dshdg-faint">{`状态集合：${TASK_STATES.map(taskStateLabel).join(' / ')}`}</p>
     </div>
   );
@@ -3589,7 +3133,7 @@ function CodexPanel({ store, snapshot }) {
         <span className="dshdg-mono">rules-reference-*.md</span>
         {' 装进 Codex 目录，并在 Codex 的 '}
         <span className="dshdg-mono">config.toml</span>
-        {' 里登记本插件的 stdio MCP 服务（全套 10 个 delegate_* 工具：delegate_status / delegate_preflight / delegate_plan / delegate_submit / delegate_wait / delegate_decision / delegate_question_answer / delegate_result / delegate_review / delegate_cancel）。'
+        {' 里登记本插件的 stdio MCP 服务（全套 9 个 delegate_* 工具：delegate_status / delegate_preflight / delegate_submit / delegate_wait / delegate_decision / delegate_question_answer / delegate_result / delegate_review / delegate_cancel）。'
           + '首次安装只会由你点击触发：打开本页、安装或升级本插件都不会自动创建技能文件或 MCP 条目。'
           + '若目录里存在早期版本写入且未经你改动的旧子智能体文件（agents/dsh-taskbridge.toml / agents/dsh-delegate.toml），'
           + '插件会在升级或安装时自动迁移为原生技能并安全移除旧文件；你手动改过的旧文件会原样保留不删。'
@@ -3933,7 +3477,6 @@ export {
   describeCodexOutcome,
   describeError,
   documentFromDraft,
-  planCreateRequest,
 };
 
 export {
@@ -3949,7 +3492,6 @@ export {
   cleanupSelectionSummary,
   cleanupWarningText,
   describeCleanupOutcome,
-  describeOrphanCleanupOutcome,
   pruneCleanupSelection,
   selectCleanupCandidatesByPreset,
   toggleCleanupSelection,

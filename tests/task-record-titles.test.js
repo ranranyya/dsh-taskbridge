@@ -9,7 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { taskTitle } from '../src/jobs/title.js';
-import { buildTaskTree, groupContinuationChains } from '../src/jobs/task-tree.js';
+import { groupContinuationChains } from '../src/jobs/task-tree.js';
 
 /** One task view as the engine publishes it (`createdAt` epoch ms, no prompt). */
 function task(over = {}) {
@@ -330,20 +330,20 @@ test('a submitted task is queryable in the projection and the title survives the
   submitted.title = taskTitle(undefined, '# 执行任务规则\n\n修复任务记录缺失与标题显示');
 
   // Visible while running, in the DEFAULT projection.
-  const running = buildTaskTree({ planNodes: [], tasks: [submitted] });
-  assert.equal(running.flatNodes.length, 1);
-  assert.equal(running.roots[0].displayTitle, '修复任务记录缺失与标题显示');
+  const running = groupContinuationChains([submitted]);
+  assert.equal(running.length, 1);
+  assert.equal(running[0].displayTitle, '修复任务记录缺失与标题显示');
 
   // After the run ends, the durable row carries the same title and rebuilds the same
   // heading — the persisted record is not re-derived from a prompt it no longer has.
   const stored = { ...submitted, state: 'awaiting-host-review', archived: true, live: false };
-  const reloaded = buildTaskTree({ planNodes: [], tasks: [stored] });
-  assert.equal(reloaded.roots[0].displayTitle, '修复任务记录缺失与标题显示');
-  assert.equal(reloaded.roots[0].title, stored.title);
+  const reloaded = groupContinuationChains([stored]);
+  assert.equal(reloaded[0].displayTitle, '修复任务记录缺失与标题显示');
+  assert.equal(reloaded[0].title, stored.title);
 
   // A record stored by an OLDER build with no title still reads, labelled honestly.
   const legacy = { ...submitted, taskId: 'task-legacy-0009', title: undefined };
-  const legacyTree = buildTaskTree({ planNodes: [], tasks: [legacy] });
-  assert.equal(legacyTree.roots[0].titleMissing, true);
-  assert.match(legacyTree.roots[0].displayTitle, /^未记录标题/u);
+  const legacyChains = groupContinuationChains([legacy]);
+  assert.equal(legacyChains[0].titleMissing, true);
+  assert.match(legacyChains[0].displayTitle, /^未记录标题/u);
 });

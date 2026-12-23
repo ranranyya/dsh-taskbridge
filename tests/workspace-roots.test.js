@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { repoKeyBaseFor } from '../src/workspace/placement/store.js';
 import { wrapUserPlaneRoutes } from '../src/http/user-plane.js';
 import { SessionStore, placeSession, readLegacyParentReceipt } from '../src/runtime/session-placement.js';
-import { previewEmptyWorkspaces } from '../src/jobs/record-cleanup.js';
+import * as recordCleanup from '../src/jobs/record-cleanup.js';
 import { fakeSessionController, fakeWorkspaceController } from './helpers/fakes.js';
 
 async function fixture(t) {
@@ -86,7 +86,7 @@ test('legacy parent workspace receipt is refused fail-closed even with matching 
   await assert.rejects(placeSession(deps, request), /leased slot/);
   deps.workspaces.create = origCreate;
 
-  // Restore valid receipt and verify empty workspace cleanup retains the legacy parent untouched.
+  // Restore valid receipt and verify retired empty-workspace routes return 410 while legacy parent stays protected.
   await writeFile(receiptPath, JSON.stringify({
     version: 1,
     workspaceId: parentId,
@@ -95,10 +95,15 @@ test('legacy parent workspace receipt is refused fail-closed even with matching 
   }));
   map.set(parentId, { workspaceId: parentId, path: root, title: 'TaskBridge · 派工', sessionIds: [] });
   await deps.sessionStore.rememberOwnedWorkspaces([parentId]);
-  const preview = await previewEmptyWorkspaces(deps);
-  assert.equal(preview.removable.some((w) => w.workspaceId === parentId), false);
-  const retained = preview.retained.find((w) => w.workspaceId === parentId);
-  assert.equal(retained?.reason, 'legacy-parent-registration');
+  assert.equal(typeof recordCleanup.previewEmptyWorkspaces, 'undefined');
+  const routes = wrapUserPlaneRoutes(deps);
+  const emptyGet = routes.find((r) => r.path.endsWith('/workspaces/empty-preview'));
+  const emptyPost = routes.find((r) => r.path.endsWith('/workspaces/cleanup-empty'));
+  assert.equal((await emptyGet.fetch(new Request('http://127.0.0.1/api/dsh-delegate/workspaces/empty-preview'))).status, 410);
+  assert.equal((await emptyPost.fetch(new Request('http://127.0.0.1/api/dsh-delegate/workspaces/cleanup-empty', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ confirm: true }),
+  }))).status, 410);
+  assert.equal(map.has(parentId), true);
 });
 
 test('isolated dispatch refuses the root, a mismatched slot, and a missing or wrong native cwd', async (t) => {

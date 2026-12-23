@@ -23,9 +23,11 @@ import {
   DEFAULT_WORKER_SANDBOX_MODE,
   ISOLATION_MODES,
   WORKER_SANDBOX_MODES,
+  PROVIDER_ID_PATTERN,
   defaultIsolationSettings,
 } from '../config/defaults.js';
 import { isSensitivePath } from '../config/redact.js';
+export { summarizeTaskTiming, summarizeChainTiming } from '../jobs/timing-diagnostics.js';
 
 // Task-record cleanup helpers. The page draws the checkbox state from these and the
 // store builds its request with them, so both sides share ONE projection. They are
@@ -46,7 +48,6 @@ export {
   cleanupSelectionSummary,
   cleanupWarningText,
   describeCleanupOutcome,
-  describeOrphanCleanupOutcome,
   pruneCleanupSelection,
   selectCleanupCandidatesByPreset,
   toggleCleanupSelection,
@@ -93,21 +94,10 @@ export const ROUTES = Object.freeze({
   tasksGet: `${USER_PLANE_PREFIX}/tasks/get`,
   tasksVerifyOnHost: `${USER_PLANE_PREFIX}/tasks/verify-on-host`,
   tasksCancel: `${USER_PLANE_PREFIX}/tasks/cancel`,
-  // One explicit action: remove the durable records of the selected finished
-  // execution chains. It is a `POST`, never a load-time or refresh-time write, and it
-  // only ever names chains and their exact rounds.
+  // One explicit action: remove the durable TaskBridge records of selected finished chains.
   tasksCleanup: `${USER_PLANE_PREFIX}/tasks/cleanup`,
-  tasksCleanupOrphans: `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`,
-  // The one planning write the page has: a batch of planning nodes. It creates
-  // records only — it cannot dispatch, authorize or review anything.
-  plans: `${USER_PLANE_PREFIX}/plans`,
-  displayArchive: `${USER_PLANE_PREFIX}/tasks/display-archive`,
   // The durable task → Workspace/Session identity map, narrowed to identity fields.
-  // The native session-row marker reads it to identify dispatches.
   sessionMap: `${USER_PLANE_PREFIX}/session-map`,
-  // Preview and explicit confirmation cleanup for verified-empty isolated DSH Workspaces.
-  emptyWorkspacesPreview: `${USER_PLANE_PREFIX}/workspaces/empty-preview`,
-  emptyWorkspacesCleanup: `${USER_PLANE_PREFIX}/workspaces/cleanup-empty`,
   // One path, two methods: `GET` diagnoses, `POST` performs one explicit action.
   codex: `${USER_PLANE_PREFIX}/codex`,
   claudeCode: USER_PLANE_PREFIX + '/claude-code',
@@ -116,6 +106,9 @@ export const ROUTES = Object.freeze({
   isolationDeleteSlot: `${USER_PLANE_PREFIX}/isolation/slots/delete`,
   isolationDeleteStore: `${USER_PLANE_PREFIX}/isolation/store/delete`,
   isolationMigrationAction: `${USER_PLANE_PREFIX}/isolation/migration-action`,
+  runtimePolicy: `${USER_PLANE_PREFIX}/runtime-policy`,
+  runtimePolicyGrant: `${USER_PLANE_PREFIX}/runtime-policy/grant`,
+  runtimePolicyRevoke: `${USER_PLANE_PREFIX}/runtime-policy/revoke`,
 });
 
 /** A refusal or transport failure carrying the contract's stable code. */
@@ -295,70 +288,14 @@ export function createApi(options = {}) {
     async getSessionMap() {
       return await request('GET', ROUTES.sessionMap);
     },
-    /**
-     * Strictly read-only preview of verified-empty isolated DSH Workspaces.
-     * @returns {Promise<object>} `{ snapshotAvailable, removable, retained }`.
-     */
-    async previewEmptyWorkspaces() {
-      return await request('GET', ROUTES.emptyWorkspacesPreview);
-    },
-    /**
-     * Explicitly unregister confirmed verified-empty isolated DSH Workspaces.
-     * @param {string[]} workspaceIds - explicit list of workspace ids to unregister.
-     * @returns {Promise<object>} `{ removed, skipped, failed, retained }`.
-     */
-    async cleanupEmptyWorkspaces(workspaceIds) {
-      return await request('POST', ROUTES.emptyWorkspacesCleanup, {
-        confirm: true,
-        workspaceIds: Array.isArray(workspaceIds) ? workspaceIds : [],
-      });
-    },
-    /**
-     * Cancel a task as the operator.
-     * @param {string} taskId - task identity.
-     * @returns {Promise<object>} `{ task }`.
-     */
+    /** Cancel a task as the operator. */
     async cancelTask(taskId) {
       return await request('POST', ROUTES.tasksCancel, { taskId });
     },
-    /**
-     * Remove the durable records of finished execution chains (operator-confirmed).
-     *
-     * The body is exactly `{ confirm: true, chains: [{ chainId, taskIds }] }`: the
-     * chains the operator ticked and the exact rounds the page displayed. The host
-     * re-checks every one of them against the unfiltered current records and refuses
-     * the whole batch when any is unknown, changed or still depended on, so a refusal
-     * means nothing was removed.
-     * @param {{ chains: Array<{ chainId: string, taskIds: string[] }> }} body - selected chains.
-     * @returns {Promise<object>} `{ chains, tasks, deletedTaskIds, remaining, retained }`.
-     */
+    /** Remove the durable TaskBridge records of finished execution chains (operator-confirmed). */
     async cleanupTasks(body) {
       const chains = Array.isArray(body?.chains) ? body.chains : [];
-      const payload = { confirm: true, chains };
-      if (body?.archiveSessions === true) payload.archiveSessions = true;
-      if (body?.cleanPlans === true) payload.cleanPlans = true;
-      if (body?.cleanSlots === true) payload.cleanSlots = true;
-      return await request('POST', ROUTES.tasksCleanup, payload);
-    },
-    async cleanupOrphans(options = {}) {
-      const payload = { confirm: true };
-      if (typeof options?.archiveSessions === 'boolean') payload.archiveSessions = options.archiveSessions;
-      return await request('POST', ROUTES.tasksCleanupOrphans, payload);
-    },
-    /**
-     * Create a batch of planning nodes.
-     *
-     * The body is exactly `{ workspacePath?, parentNodeId?, nodes: [...] }`. It
-     * deliberately names no connection: the host always writes for the fixed local
-     * caller, and a body that tried to name one is refused rather than ignored.
-     * @param {object} body - `{ workspacePath?, parentNodeId?, nodes }`.
-     * @returns {Promise<object>} `{ nodes, executed: false, switch }`.
-     */
-    async createPlans(body) {
-      return await request('POST', ROUTES.plans, body);
-    },
-    async setDisplayArchive(nodeId, archived) {
-      return await request('POST', ROUTES.displayArchive, { nodeId, archived });
+      return await request('POST', ROUTES.tasksCleanup, { confirm: true, chains });
     },
     /**
      * Diagnose the Codex integration. Read-only on the host.
@@ -405,6 +342,26 @@ export function createApi(options = {}) {
     /** Apply a D7 migration banner choice (`keep` or `revert-shared`). */
     async runIsolationMigrationAction(action) {
       return await request('POST', ROUTES.isolationMigrationAction, { action });
+    },
+    /** Read machine-private trusted isolated full-access policy and gate posture. */
+    async getRuntimePolicy() {
+      return await request('GET', ROUTES.runtimePolicy);
+    },
+    /** Grant trusted isolated full-access for one project after explicit risk confirmation. */
+    async grantRuntimePolicy(sourcePath, options = {}) {
+      return await request('POST', ROUTES.runtimePolicyGrant, {
+        sourcePath,
+        confirmedRisk: options.confirmedRisk === true,
+        ...(Number.isSafeInteger(options.expectedRevision) ? { expectedRevision: options.expectedRevision } : {}),
+      });
+    },
+    /** Revoke trusted isolated full-access for one project and stop active full tasks. */
+    async revokeRuntimePolicy(sourcePath, options = {}) {
+      return await request('POST', ROUTES.runtimePolicyRevoke, {
+        sourcePath,
+        ...(typeof options.reason === 'string' && options.reason !== '' ? { reason: options.reason } : {}),
+        ...(Number.isSafeInteger(options.expectedRevision) ? { expectedRevision: options.expectedRevision } : {}),
+      });
     },
   };
 }
@@ -536,15 +493,6 @@ export const CONVERSATION_POLICY_LABEL = '每次提交默认新开对话；只�
 export function conversationOf(draft) {
   const requested = draft?.conversation?.mode;
   return { mode: CONVERSATION_MODES.includes(requested) ? requested : CONVERSATION_MODES[0] };
-}
-
-/**
- * Chinese label for one conversation mode.
- * @param {string} mode - mode id.
- * @returns {string} label, falling back to the raw id.
- */
-export function conversationModeLabel(mode) {
-  return CONVERSATION_LABELS[mode] ?? String(mode ?? '未设置');
 }
 
 /**
@@ -812,6 +760,63 @@ export const WORKER_SANDBOX_LABELS = Object.freeze({
   'danger-full-access': '完全权限',
 });
 
+/** Chinese labels for unified execution reviewPolicy (`restricted` / `auto` / `full` / `pending` / `blocked`). */
+export const REVIEW_POLICY_LABELS = Object.freeze({
+  restricted: '受限工作区写入（workspace-write）',
+  auto: 'DSH 自动审查（Auto Review）',
+  full: '完全权限（无自动审查）',
+  pending: '待核实（需加载共享可信项目策略）',
+  blocked: '不可派工（隔离工作区需开启完全权限）',
+});
+
+/** Chinese labels for unified 5-state verificationConclusion. */
+export const VERIFICATION_CONCLUSION_LABELS = Object.freeze({
+  passed: '验证通过',
+  failed: '验证失败',
+  environment_blocked: '环境阻断',
+  partial_with_host_exception: '部分验证通过，宿主确认例外',
+  unverified: '未验证',
+});
+
+/** Find an active trusted-project full-access grant matching `projectPath`. */
+export function findTrustedProjectGrant(runtimePolicy, projectPath) {
+  if (!runtimePolicy || typeof runtimePolicy !== 'object' || typeof projectPath !== 'string' || projectPath.trim() === '') {
+    return null;
+  }
+  const projects = Array.isArray(runtimePolicy.projects) ? runtimePolicy.projects : [];
+  const wanted = previewProjectKey(projectPath);
+  return projects.find((entry) => entry && (entry.status === 'granted' || entry.status === 'active')
+    && typeof entry.sourcePath === 'string'
+    && previewProjectKey(entry.sourcePath) === wanted) ?? null;
+}
+
+/** Resolve the operator-facing `reviewPolicy` for an effective snapshot preview. */
+export function resolvePreviewReviewPolicy(effective, runtimePolicy = null, projectPath = null) {
+  const worker = effective?.worker ?? {};
+  const hasProject = typeof projectPath === 'string' && projectPath.trim() !== '';
+  if (worker.isolationDispatchBlocked === true
+    || (worker.isolation === 'isolated' && worker.sandboxMode === 'workspace-write')) {
+    return 'blocked';
+  }
+  if (worker.sandboxMode === 'workspace-write') return 'restricted';
+  if (worker.reviewPolicyPendingVerification === true
+    || (hasProject && worker.isolation === 'shared'
+      && (runtimePolicy === null || runtimePolicy === undefined || runtimePolicy.available === false))) {
+    return 'pending';
+  }
+  if (typeof worker.reviewPolicy === 'string' && worker.reviewPolicy in REVIEW_POLICY_LABELS) {
+    return worker.reviewPolicy;
+  }
+  if (worker.isolation === 'isolated') {
+    return runtimePolicy?.trustedFullAccessGateOpen === false ? 'auto' : 'full';
+  }
+  if (worker.isolation === 'shared' && runtimePolicy?.trustedFullAccessGateOpen === true
+    && findTrustedProjectGrant(runtimePolicy, projectPath) !== null) {
+    return 'full';
+  }
+  return 'auto';
+}
+
 /** Chinese labels for the self-check verdicts the host publishes. */
 export const SELF_CHECK_LABELS = Object.freeze({
   'executor-alive-silent': '执行器健在，这段时间没有新输出',
@@ -821,9 +826,6 @@ export const SELF_CHECK_LABELS = Object.freeze({
   'waiting-for-permission': '正在等待本次调用授权决定',
   settled: '任务已经结束',
 });
-
-/** Chinese label for the repeated-failure reminder kind. */
-export const REPEATED_FAILURE_LABEL = '同一操作连续失败';
 
 /**
  * One line describing the repeated-failure reminder on a task page.
@@ -1033,8 +1035,7 @@ export function describeAntigravityOutcome(outcome) {
   return parts.join('；') + '。';
 }
 
-/** Provider protocols this stage supports. */
-export const SUPPORTED_PROTOCOLS = Object.freeze(['openai-chat']);
+export { SUPPORTED_PROTOCOLS } from '../config/defaults.js';
 
 // ---------------------------------------------------------------------------
 // Settings draft
@@ -1077,6 +1078,17 @@ export function defaultDraft() {
   };
 }
 
+// The picker only edits native models. Preserve old declarations for saved presets.
+function providerDeclarations(providers = []) {
+  return providers.map(({ id, name, source = 'custom', models = [], protocol, baseUrl, credentialRef }) => ({
+    id, name, source,
+    models: models.map(({ id, efforts = [], contextWindow }) => ({
+      id, efforts: [...efforts], ...(contextWindow == null ? {} : { contextWindow }),
+    })),
+    ...(source === 'native' ? {} : { protocol, baseUrl, credentialRef: credentialRef || null }),
+  }));
+}
+
 /**
  * Turn a served public settings document into an editable draft.
  *
@@ -1091,22 +1103,7 @@ export function draftFromSettings(document) {
   return {
     schemaVersion: typeof source.schemaVersion === 'number' ? source.schemaVersion : base.schemaVersion,
     delegationEnabled: source.delegationEnabled === true,
-    providers: Array.isArray(source.providers)
-      ? source.providers.map((provider) => ({
-        id: String(provider.id ?? ''),
-        name: String(provider.name ?? ''),
-        source: provider.source ?? 'custom',
-        protocol: provider.source === 'native' ? null : String(provider.protocol ?? 'openai-chat'),
-        baseUrl: provider.source === 'native' ? null : String(provider.baseUrl ?? ''),
-        credentialRef: provider.source === 'native' ? null : (provider.credentialRef ?? null),
-        models: Array.isArray(provider.models)
-          ? provider.models.map((model) => ({
-            id: String(model.id ?? ''),
-            efforts: Array.isArray(model.efforts) ? [...model.efforts] : [],
-          }))
-          : [],
-      }))
-      : [],
+    providers: providerDeclarations(source.providers),
     worker: {
       ...base.worker,
       ...(source.worker ?? {}),
@@ -1125,28 +1122,10 @@ export function draftFromSettings(document) {
     execution: executionOf(source),
     isolation: isolationOf(source),
     projectOverrides: Object.fromEntries(Object.entries(source.projectOverrides ?? {})
-      .filter(([, block]) => block?.review === undefined
-        || block.worker !== undefined
-        || block.sandboxMode !== undefined
-        || block.isolation !== undefined
-        || block.carryPaths !== undefined
-        || block.setupCommand !== undefined
-        || block.maxSlotsPerRepo !== undefined)
-      .map(([path, block]) => [path, {
-        ...(block?.worker === undefined ? {} : { worker: clone(block.worker) }),
-        ...(block?.isolation === undefined || block.isolation === null || block.isolation === '' ? {} : { isolation: block.isolation }),
-        ...(block?.sandboxMode === undefined || block.sandboxMode === null || block.sandboxMode === '' ? {} : { sandboxMode: block.sandboxMode }),
-        ...(block?.carryPaths === undefined ? {} : { carryPaths: clone(block.carryPaths) }),
-        ...(block?.setupCommand === undefined || block.setupCommand === null || block.setupCommand === '' ? {} : { setupCommand: block.setupCommand }),
-        ...(block?.maxSlotsPerRepo === undefined || block.maxSlotsPerRepo === null ? {} : { maxSlotsPerRepo: block.maxSlotsPerRepo }),
-      }])),
-    presets: Array.isArray(source.presets)
-      ? source.presets.filter((preset) => preset.worker != null).map((preset) => ({
-        id: String(preset.id ?? ''),
-        name: String(preset.name ?? preset.id ?? ''),
-        worker: { ...preset.worker },
-      }))
-      : [],
+      .map(([path, { review, ...block }]) => [path, clone(block)])
+      .filter(([, block]) => Object.keys(block).length > 0)),
+    presets: (source.presets ?? []).filter((preset) => preset.worker != null)
+      .map(({ id, name = id, worker }) => ({ id, name, worker: { ...worker } })),
     // Read back through the same resolver the save path uses, so a document written
     // before this field existed opens with the default and an inert stored `reuse`
     // is preserved verbatim rather than silently rewritten.
@@ -1164,21 +1143,7 @@ export function documentFromDraft(draft) {
   return {
     schemaVersion: source.schemaVersion ?? 1,
     delegationEnabled: source.delegationEnabled === true,
-    providers: (source.providers ?? []).map((provider) => {
-      const common = {
-        id: provider.id,
-        name: provider.name,
-        source: provider.source ?? 'custom',
-        models: (provider.models ?? []).map((model) => ({ id: model.id, efforts: [...(model.efforts ?? [])] })),
-      };
-      if (common.source === 'native') return common;
-      return {
-        ...common,
-        protocol: provider.protocol,
-        baseUrl: provider.baseUrl,
-        credentialRef: provider.credentialRef === '' ? null : (provider.credentialRef ?? null),
-      };
-    }),
+    providers: providerDeclarations(source.providers),
     worker: { ...source.worker },
     // Sent on every save, normalized to whole seconds: the host refuses anything
     // else, and a document that omitted the block would store the defaults.
@@ -1188,11 +1153,7 @@ export function documentFromDraft(draft) {
     execution: executionOf(source),
     isolation: isolationOf(source),
     projectOverrides: clone(source.projectOverrides ?? {}),
-    presets: (source.presets ?? []).map((preset) => ({
-      id: preset.id,
-      name: preset.name,
-      worker: { ...preset.worker },
-    })),
+    presets: clone(source.presets ?? []),
     // Sent on every save only so the round-trip is faithful. It is inert: the host
     // validates it as a retired value and no run consults it.
     conversation: conversationOf(source),
@@ -1210,7 +1171,7 @@ export function documentFromDraft(draft) {
  * @param {string | null} [projectPath] - optional project layer.
  * @returns {{ worker: object, monitoring: object, isolation: object, applied: string[] }} preview.
  */
-export function previewEffective(draft, projectPath = null) {
+export function previewEffective(draft, projectPath = null, runtimePolicy = null) {
   const applied = [];
   let worker = { ...(draft?.worker ?? {}) };
   let sandboxMode = executionOf(draft).sandboxMode;
@@ -1252,6 +1213,26 @@ export function previewEffective(draft, projectPath = null) {
       }
     }
   }
+  const effectiveIsolation = worker.isolation ?? DEFAULT_ISOLATION;
+  const hasProject = typeof projectPath === 'string' && projectPath.trim() !== '';
+  const isolationDispatchBlocked = effectiveIsolation === 'isolated' && sandboxMode === 'workspace-write';
+  const reviewPolicyPendingVerification = !isolationDispatchBlocked
+    && hasProject
+    && effectiveIsolation === 'shared'
+    && sandboxMode === 'danger-full-access'
+    && (runtimePolicy === null || runtimePolicy === undefined || runtimePolicy.available === false);
+  const reviewPolicy = resolvePreviewReviewPolicy(
+    { worker: { isolation: effectiveIsolation, sandboxMode, isolationDispatchBlocked, reviewPolicyPendingVerification } },
+    runtimePolicy,
+    projectPath,
+  );
+  if (reviewPolicy === 'full') {
+    applied.push(effectiveIsolation === 'shared'
+      ? '共享工作区可信项目完全权限（已跳过自动审查）'
+      : '隔离工作区完全权限（已跳过自动审查）');
+  } else if (isolationDispatchBlocked) {
+    applied.push('隔离工作区需开启完全权限，当前不可派工');
+  }
   return {
     // `executionTimeoutSeconds` mirrors the host: `null` is the documented state "no
     // total execution deadline", and the legacy stored value is carried separately so
@@ -1259,6 +1240,9 @@ export function previewEffective(draft, projectPath = null) {
     worker: {
       ...worker,
       sandboxMode,
+      reviewPolicy,
+      ...(reviewPolicyPendingVerification ? { reviewPolicyPendingVerification: true } : {}),
+      ...(isolationDispatchBlocked ? { isolationDispatchBlocked: true } : {}),
       providerRoute: worker.providerId ?? null,
       executionTimeoutSeconds: null,
     },
@@ -1290,23 +1274,6 @@ export function previewProjectKey(value) {
   }
   return windows ? (root === 2 ? '//' : '') + parts.join('/') : '/' + parts.join('/');
 }
-
-/**
- * Reusable presets and project overrides live inside the same settings document.
- * @param {object} draft - editable document.
- * @returns {string[]} duplicate provider ids.
- */
-export function duplicateProviderIds(draft) {
-  const seen = new Set();
-  const duplicates = new Set();
-  for (const provider of draft?.providers ?? []) {
-    if (seen.has(provider.id)) duplicates.add(provider.id);
-    seen.add(provider.id);
-  }
-  return [...duplicates];
-}
-
-const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,159}$/;
 
 /**
  * Pre-flight checks for the write button.
@@ -1444,19 +1411,6 @@ export function isCancellable(state) {
 export function taskPhaseLabel(phase) {
   if (typeof phase !== 'string' || phase === '') return '—';
   return TASK_PHASE_LABELS[phase] ?? phase;
-}
-
-/**
- * Whether the worker is waiting for an ORDINARY QUESTION answer.
- *
- * Answering a question authorizes nothing, so the UI presents it as a question
- * rather than a permission approval card.
- * @param {object} task - task view.
- * @returns {boolean} true when a question is outstanding.
- */
-export function isAwaitingQuestion(task) {
-  if (task?.question?.waiting === true) return true;
-  return task?.phase === 'awaiting-question';
 }
 
 /**
@@ -1930,15 +1884,6 @@ export function hostReviewLine(task, formatTime) {
   return outcome.decided ? `${outcome.label}${at}（结论已保存）` : `${outcome.label}${at}`;
 }
 
-/**
- * Length of a review note in Unicode code points.
- * @param {unknown} value - note.
- * @returns {number} code-point count (0 for a non-string).
- */
-export function reviewNoteChars(value) {
-  return typeof value === 'string' ? Array.from(value).length : 0;
-}
-
 /** How many code points of a review note a LIST shows. */
 export const REVIEW_NOTE_PREVIEW_CHARS = 200;
 
@@ -2345,6 +2290,18 @@ export function describeError(error) {
     JOB_BOUNDARY_VIOLATION: '检测到 Worker 越界访问源仓或 Store；默认拒绝签收，经人工确认后可带确认参数签收。',
     JOB_ISOLATION_REQUIRES_FULL_ACCESS: '隔离工作区需要完全权限（danger-full-access），请调整权限或对该项目改用原地直改。',
     JOB_SLOT_UNAVAILABLE: '隔离槽位或 Store 不可用（例如浅克隆、部分克隆、Git LFS 或路径重叠），请检查配置或改用原地直改。',
+    JOB_AUTO_REVIEW_FAILED: 'DSH 自动审查组件发生故障，未执行该工具并已中止任务（绝不降级放行）。',
+    JOB_SHARED_CHANGE_CONFIRMATION_STALE: '共享工作区确认后源码或暂存区已变化，请重新预检并再次确认。',
+    JOB_ISOLATION_MISMATCH: '项目当前工作区模式与派工预期不一致，请重新预检。',
+    JOB_NATIVE_STOP_UNCONFIRMED: '原任务尚未确认停稳，已暂停复用工作区与替代派工。',
+    RUNTIME_POLICY_FULL_ACCESS_GATE_DISABLED: '共享工作区可信项目完全权限门控已关闭。',
+    RUNTIME_POLICY_REVISION_CONFLICT: '权限策略修订号已变化，请刷新后再试。',
+    RUNTIME_POLICY_IDENTITY_UNVERIFIABLE: '无法核验目标仓库的真实身份（请确认为已初始化的 Git 根目录）。',
+    RUNTIME_POLICY_PERSIST_FAILED: '本机权限策略落盘失败，请检查文件权限后重试。',
+    RUNTIME_POLICY_PATH_INVALID: '项目路径无效（须为已初始化 Git 仓库根目录的绝对路径）。',
+    RUNTIME_POLICY_CONFIRMATION_REQUIRED: '请先明确确认风险后再开启共享工作区完全权限。',
+    RUNTIME_POLICY_CORRUPTED: '本机权限策略文件损坏，已按安全默认回退为自动审查。',
+    RUNTIME_POLICY_UNAVAILABLE: '当前宿主未启用本机权限策略存储。',
   };
   const known = messages[code];
   if (known !== undefined) return `${known}（${code}）`;
@@ -2357,40 +2314,26 @@ export function describeError(error) {
 // Task tree: the host's projection, read as data (never re-derived here)
 // ---------------------------------------------------------------------------
 
-/**
- * Chinese label for one projected node status.
- *
- * These are the host's own status keys (`src/jobs/task-tree.js`). The page maps the
- * key to a word; it never invents a status, and an unknown key is shown verbatim so
- * a newer host degrades to a readable string instead of a blank.
- */
+/** Chinese label for one chain status key. */
 export const TREE_STATUS_LABELS = Object.freeze({
-  planned: '计划中（尚未执行）',
   running: '执行中',
-  'awaiting-permission': '等待逐次授权',
   'awaiting-question': '等待回答问题',
   'awaiting-host-review': '等待宿主审查',
   'awaiting-host-verification': '等待宿主复验',
   'changes-requested': '需要修正',
   accepted: '审查通过',
-  'children-accepted': '子项均已通过，等待汇总审查',
-  'in-progress': '进行中',
   failed: '已失败',
   cancelled: '已取消',
   interrupted: '已中断',
   unknown: '状态未知',
 });
 
-/** Badge tone for one projected node status. */
+/** Badge tone for one chain status key. */
 export const TREE_STATUS_TONES = Object.freeze({
   accepted: 'on',
   running: 'on',
-  planned: 'off',
-  'children-accepted': 'warn',
-  'in-progress': 'off',
   'awaiting-host-review': 'warn',
   'awaiting-host-verification': 'warn',
-  'awaiting-permission': 'warn',
   'awaiting-question': 'warn',
   'changes-requested': 'warn',
   failed: 'warn',
@@ -2399,216 +2342,29 @@ export const TREE_STATUS_TONES = Object.freeze({
   unknown: 'off',
 });
 
-/** How a broken relation is described, in the operator's own terms. */
-export const TREE_ORPHAN_LABELS = Object.freeze({
-  'missing-parent': '父节点不在当前记录中，暂列在此',
-  'missing-plan-node': '计划节点不在当前记录中，暂列在此',
-  'cycle-broken': '检测到父节点环路，已在此处断开',
-});
-
-/**
- * The tree as the page should render it, or `null` when there is nothing to draw.
- *
- * Two inputs are accepted, both from the host: the structured `tree` (with `roots`)
- * and the flat `tree` (`flatNodes` only). The flat form is not re-parented — doing
- * that in the browser would be exactly the relation guessing the projection
- * exists to prevent — it only ORDERs the host's own `depth` values per `nodeId`,
- * and every identity still comes from the host.
- *
- * A host that answered no tree at all (an older version) yields `null`, and the
- * caller falls back to the flat list. An EMPTY tree is a real answer and is
- * reported separately (`roots: []` with counts), so "nothing planned yet" never
- * reads like "this host cannot show plans".
- *
- * `cleanupAvailable`/`cleanupError` are carried through when the host states them, and
- * are ABSENT when it does not: a page must not offer a removal action an older host
- * would refuse.
- * @param {object} body - the `/tasks` response body.
- * @returns {{ roots: object[], flatNodes: object[], counts: object, projects: object[] } | null} view.
- */
-export function taskTreeView(body) {
-  const tree = body?.tree;
-  if (tree === null || tree === undefined || typeof tree !== 'object' || Array.isArray(tree)) return null;
-  const projects = Array.isArray(tree.projects) ? tree.projects : [];
-  const counts = tree.counts !== null && typeof tree.counts === 'object' && !Array.isArray(tree.counts)
-    ? tree.counts
-    : {};
-  const display = tree.displayArchiveAvailable === undefined ? {} : {
-    displayArchiveAvailable: tree.displayArchiveAvailable, displayArchiveError: tree.displayArchiveError,
-  };
-  // Task-record cleanup. An absent block means the host predates the feature (the page
-  // then hides the action), while a present one states whether it is available and why.
-  const cleanup = tree.cleanupAvailable === undefined ? {} : {
-    cleanupAvailable: tree.cleanupAvailable === true,
-    cleanupError: typeof tree.cleanupError === 'string' ? tree.cleanupError : null,
-  };
-  if (Array.isArray(tree.roots)) {
-    return { roots: tree.roots.filter(isRenderableNode), flatNodes: flatOfRoots(tree.roots), counts, projects, ...display, ...cleanup };
-  }
-  if (Array.isArray(tree.flatNodes)) {
-    const roots = rootsFromFlatNodes(tree.flatNodes);
-    // The flat shape carries no chain detail, so its chains expose no cleanup facts:
-    // the page then hides the action instead of offering a checkbox that would fail.
-    return { roots, flatNodes: tree.flatNodes.filter(isRenderableNode), counts, projects, ...display, ...cleanup };
-  }
-  // A tree object with neither shape is not a tree: treat it as an older host.
-  return null;
-}
-
-/**
- * Rebuild the nesting a flat projection already describes.
- *
- * Only `resolvedParentNodeId` (the host's RESOLVED parent, after orphan detection
- * and cycle breaking) is used, and only to nest; nothing is matched by title,
- * time or position. A node whose resolved parent is missing from the same answer
- * stays at the root rather than disappearing.
- * @param {object[]} flatNodes - host `flatNodes` in pre-order.
- * @returns {object[]} root nodes with `children`.
- */
-export function rootsFromFlatNodes(flatNodes) {
-  const list = Array.isArray(flatNodes) ? flatNodes.filter(isRenderableNode) : [];
-  const byId = new Map();
-  const wrappers = list.map((node) => {
-    const wrapper = { ...node, children: [] };
-    if (!byId.has(node.nodeId)) byId.set(node.nodeId, wrapper);
-    return wrapper;
-  });
-  const roots = [];
-  for (const wrapper of wrappers) {
-    const parentId = typeof wrapper.resolvedParentNodeId === 'string' ? wrapper.resolvedParentNodeId : null;
-    const parent = parentId === null || parentId === wrapper.nodeId ? undefined : byId.get(parentId);
-    if (parent === undefined) roots.push(wrapper);
-    else parent.children.push(wrapper);
-  }
-  return roots;
-}
-
-/** Pre-order flatten of structured roots, for counting and for tests. */
-function flatOfRoots(roots) {
-  const out = [];
-  const walk = (node) => {
-    if (!isRenderableNode(node)) return;
-    out.push(node);
-    for (const child of Array.isArray(node.children) ? node.children : []) walk(child);
-  };
-  for (const node of roots) walk(node);
-  return out;
-}
-
-/** A node the page can key and draw: a stable identity is the one hard requirement. */
-function isRenderableNode(node) {
-  return node !== null && typeof node === 'object' && typeof node.nodeId === 'string' && node.nodeId !== '';
-}
-
-/** The tree slice of one `/tasks` answer, or null when the host sent none. */
-function treeOf(body) {
-  return taskTreeView(body);
-}
-
-/** The plan-document section of one `/tasks` answer, bounded to what the page states. */
 function plansSummaryOf(body) {
   const plans = body?.plans;
   if (plans === null || plans === undefined || typeof plans !== 'object' || Array.isArray(plans)) return null;
   return {
     available: plans.available === true,
     count: Number.isFinite(plans.count) ? plans.count : 0,
+    readOnly: plans.readOnly !== false,
     reason: typeof plans.reason === 'string' ? plans.reason : null,
   };
 }
 
-/** The state patch one successful list read produces. */
 function listPatchOf(body) {
-  const view = treeOf(body);
+  const chains = Array.isArray(body?.chains) ? body.chains : null;
   return {
     tasks: Array.isArray(body?.tasks) ? body.tasks : [],
-    tree: view,
-    treeAvailable: view !== null,
+    chains,
+    legacyPlans: Array.isArray(body?.legacyPlans) ? body.legacyPlans : [],
+    cleanupAvailable: body?.cleanupAvailable === true,
+    cleanupError: typeof body?.cleanupError === 'string' ? body.cleanupError : null,
     plans: plansSummaryOf(body),
     tasksError: null,
-    // Every successful list read marks the surface as hydrated, empty or not.
     tasksLoaded: true,
   };
-}
-
-/**
- * Project the plan-creation form state onto the request body `PlanStore.create` takes.
- *
- * It lives in this framework-free module so the browser page, the DOM tests and any
- * future caller share ONE projection; `src/client/index.jsx` re-exports it.
- *
- * Rules:
- *   * rows become a batch with positional keys (`row-1`, `row-2`, …), so two rows may
- *     carry the SAME title and still be two distinct nodes;
- *   * a row pointing at another row becomes `parentKey` — the only in-batch link
- *     `plan.json` understands, and how one request builds several levels;
- *   * a row pointing at an existing node, or a whole batch attached through the
- *     selector, becomes `parentNodeId` with the REAL id (never a title);
- *   * a blank row is dropped, so an empty trailing row cannot fail a valid batch; a
- *     link to a row that is blank or gone is REFUSED rather than quietly creating the
- *     node at another level;
- *   * a root row keeps its own title/goal; the form's dedicated title/goal describe
- *     the FIRST root, and are refused when every row already has a parent (they would
- *     otherwise become a node nobody asked for);
- *   * nothing is invented: no `connectionId` (the host fixes the owner), no id, no
- *     acceptance, and a workspace only when one was actually chosen.
- * @param {object} draft - `{ title, goal, parentNodeId, workspacePath, rows }`.
- * @returns {{ body: object, problems: string[] }} request and local precheck problems.
- */
-export function planCreateRequest(draft) {
-  const rows = Array.isArray(draft?.rows) ? draft.rows : [];
-  const problems = [];
-  const kept = [];
-  const batchKeyOf = new Map();
-  rows.forEach((row, index) => {
-    const title = typeof row?.title === 'string' ? row.title.trim() : '';
-    if (title === '') return;
-    kept.push({ row, index, title });
-    batchKeyOf.set(index, `row-${kept.length}`);
-  });
-  if (kept.length === 0) {
-    problems.push('至少填写一个节点标题');
-    return { body: { nodes: [] }, problems };
-  }
-  const items = kept.map(({ row, index, title }) => {
-    const item = { key: batchKeyOf.get(index), title };
-    const goal = typeof row.goalDescription === 'string' ? row.goalDescription.trim() : '';
-    if (goal !== '') item.goalDescription = goal;
-    const parent = typeof row.parent === 'string' ? row.parent : '';
-    if (parent.startsWith('row:')) {
-      const target = Number.parseInt(parent.slice(4), 10);
-      const key = Number.isInteger(target) ? batchKeyOf.get(target) : undefined;
-      if (key === undefined) {
-        problems.push(`第 ${index + 1} 行的父节点“第 ${target + 1} 行”没有标题，无法作为父节点`);
-      } else if (key === item.key) {
-        problems.push(`第 ${index + 1} 行不能作为自己的父节点`);
-      } else {
-        item.parentKey = key;
-      }
-    } else if (parent !== '') {
-      item.parentNodeId = parent;
-    }
-    return item;
-  });
-  if (problems.length > 0) return { body: { nodes: items }, problems };
-
-  const firstRoot = items.findIndex((item) => item.parentKey === undefined && item.parentNodeId === undefined);
-  const formTitle = typeof draft?.title === 'string' ? draft.title.trim() : '';
-  const formGoal = typeof draft?.goal === 'string' ? draft.goal.trim() : '';
-  if (firstRoot >= 0) {
-    if (formTitle !== '') items[firstRoot].title = formTitle;
-    if (formGoal !== '') items[firstRoot].goalDescription = formGoal;
-  } else if (formTitle !== '') {
-    // Every row already names a parent: the batch is a set of children, and the title
-    // cannot silently become a node the operator did not add a row for.
-    problems.push('所有行都指定了父节点；标题只用于根节点，请清空标题或加一行根节点');
-  }
-
-  const body = { nodes: items };
-  const attachTo = typeof draft?.parentNodeId === 'string' ? draft.parentNodeId : '';
-  if (attachTo !== '') body.parentNodeId = attachTo;
-  const workspacePath = typeof draft?.workspacePath === 'string' ? draft.workspacePath.trim() : '';
-  if (workspacePath !== '') body.workspacePath = workspacePath;
-  return { body, problems };
 }
 
 // ---------------------------------------------------------------------------
@@ -2707,36 +2463,14 @@ export function createStore(options = {}) {
     catalog: null,
     catalogProjectPath: null,
     catalogError: null,
-    modelCatalog: {},
     tasks: [],
-    /**
-     * The host's task-tree projection, exactly as `/tasks` served it.
-     *
-     * `null` means "this host answered no tree" — either an older host (the key is
-     * absent) or a failed read. The two are kept apart on purpose: a failed read
-     * publishes `tasksError`, an older host only publishes `treeAvailable: false`,
-     * and the page falls back to the flat list in BOTH cases instead of rendering
-     * an invented hierarchy. Relations are never re-derived in the browser.
-     */
-    tree: null,
-    treeAvailable: false,
+    chains: null,
+    legacyPlans: [],
+    cleanupAvailable: false,
+    cleanupError: null,
     plans: null,
-    /**
-     * Whether a `/tasks` read has ever SUCCEEDED in this store.
-     *
-     * The task records page decides whether its first tick
-     * must read at once or may wait a full interval: a store that already holds a
-     * published list does not need an immediate read, an UNREAD one does. A list of
-     * zero tasks cannot express that distinction by itself — "empty" and "never read"
-     * look identical — which is why this fact is recorded rather than inferred.
-     */
     tasksLoaded: false,
-    /** The refused list read, or null. Distinguishes "failed" from "empty". */
     tasksError: null,
-    /** The last refused plan create, or null; the form shows it and keeps its input. */
-    planCreateError: null,
-    /** Node ids of the last SUCCESSFUL plan create, in the host's order. */
-    planCreateResult: null,
     taskDetail: null,
     // Visible feedback for the detail click: a spinner flag, and the refusal itself so
     // the panel can say WHY nothing opened instead of staying silent.
@@ -2760,6 +2494,8 @@ export function createStore(options = {}) {
     antigravityOutcome: null,
     isolationStorage: null,
     isolationStorageError: null,
+    runtimePolicy: null,
+    runtimePolicyError: null,
   };
   /** @type {Set<() => void>} */
   const listeners = new Set();
@@ -2952,7 +2688,7 @@ export function createStore(options = {}) {
         next.dirty = false;
       }
       patch(next);
-      if (state.catalogProjectPath !== null) void store.loadCatalog(state.catalogProjectPath);
+      void store.loadCatalog();
       return { ok: true };
     } catch (error) {
       // The refusals arrive verbatim (the host is the authority); nothing is guessed.
@@ -3058,7 +2794,7 @@ export function createStore(options = {}) {
       patch({ catalogProjectPath: projectPath, catalog: null, catalogError: null });
       return await track('catalog', async () => {
         try {
-          const body = await api.getCatalog(projectPath === null ? {} : { projectPath });
+          const body = await api.getCatalog({ projectPath, effectiveOnly: true });
           if (request === catalogRequest) patch({ catalog: body, catalogError: null });
           return { ok: true, catalog: body };
         } catch (error) {
@@ -3410,31 +3146,6 @@ export function createStore(options = {}) {
       }
     },
 
-    /**
-     * Create planning nodes from the page, then read them back from the host.
-     *
-     * The form owns its own input (the page keeps the draft, including on failure, so
-     * a refused batch never costs the operator what they typed); this method only
-     * sends one batch and then re-reads the records through the EXISTING refresh
-     * path, which is what makes the new nodes appear with the host's own status,
-     * sequence and parent resolution instead of a locally guessed one.
-     * @param {object} body - `{ workspacePath?, parentNodeId?, nodes }`.
-     * @returns {Promise<{ ok: boolean, nodes?: object[], error?: unknown }>} outcome.
-     */
-    async setDisplayArchive(nodeId, archived) {
-      return await track('displayArchive', async () => {
-        try {
-          await api.setDisplayArchive(nodeId, archived);
-          const outcome = await store.refreshTasks('manual');
-          if (outcome.skipped === 'in-flight') await store.loadTasks();
-          return { ok: true };
-        } catch (error) {
-          notify('error', `无法更新展示归档。${describeError(error)}`);
-          return { ok: false, error };
-        }
-      });
-    },
-
     /** Read the task list. */
     async loadTasks() {
       return await track('tasks', async () => {
@@ -3528,11 +3239,11 @@ export function createStore(options = {}) {
       });
     },
 
-    /** Remove a confirmed selection whose exact rounds still match the current tree. */
-    async cleanupTasks(selection, options = {}) {
+    /** Remove a confirmed selection whose exact rounds still match the current chain list. */
+    async cleanupTasks(selection) {
       const view = cleanup;
-      const candidates = view.candidates(state.tree ?? null);
-      const prepared = view.request(selection ?? {}, candidates, options);
+      const candidates = view.candidates(state.chains ?? []);
+      const prepared = view.request(selection ?? {}, candidates);
       if (prepared.problems.length > 0) {
         notify('error', prepared.problems[0]);
         return { ok: false, error: new ApiError('CLEANUP_INVALID', prepared.problems[0]) };
@@ -3540,9 +3251,6 @@ export function createStore(options = {}) {
       return await track('cleanup', async () => {
         try {
           const outcome = await api.cleanupTasks(prepared.body);
-          if (outcome?.cleaned && options?.hostWorkspaces) {
-            await reconcileHostWorkspacesWithCleaned(options.hostWorkspaces, outcome.cleaned);
-          }
           const deleted = view.outcome(outcome);
           const sentence = view.describe(outcome);
           if (sentence === '') throw new ApiError('CLEANUP_RESULT_UNCONFIRMED', '宿主未确认删除结果');
@@ -3550,8 +3258,6 @@ export function createStore(options = {}) {
           if (state.taskDetail !== null && deleted.deletedTaskIds.includes(state.taskDetail.taskId)) {
             store.closeTask();
           }
-          // Re-read through the normal path: the tree, the counts and each chain's
-          // eligibility come from the host, never from this response.
           const refreshed = await store.refreshTasks('manual');
           if (refreshed?.ok === false) {
             notify('error', '记录已删除，但列表暂时读取失败；请点“刷新”重试。');
@@ -3561,92 +3267,7 @@ export function createStore(options = {}) {
         } catch (error) {
           const refused = error?.code?.startsWith('CLEANUP_') && error.code !== 'CLEANUP_RESULT_UNCONFIRMED';
           notify('error', refused ? describeError(error) : '未能确认清理结果，请查看刷新后的任务记录。');
-          // The selection was made from a tree this host no longer agrees with.
           await store.refreshTasks('manual');
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /** Sweep residual dispatched sessions whose task records were already removed. */
-    async cleanupOrphans(options = {}) {
-      if (typeof api.cleanupOrphans !== 'function') {
-        notify('error', '当前宿主未提供残留清理接口。');
-        return { ok: false };
-      }
-      return await track('cleanupOrphans', async () => {
-        try {
-          const outcome = await api.cleanupOrphans({
-            archiveSessions: options?.archiveSessions !== false,
-          });
-          if (outcome?.cleaned && options?.hostWorkspaces) {
-            await reconcileHostWorkspacesWithCleaned(options.hostWorkspaces, outcome.cleaned);
-          }
-          const sentence = typeof cleanup.describeOrphans === 'function'
-            ? cleanup.describeOrphans(outcome)
-            : '已完成已删记录派工对话清理。';
-          notify('success', sentence || '已完成残留清理。');
-          await store.refreshTasks('manual');
-          return { ok: true, outcome };
-        } catch (error) {
-          notify('error', describeError(error));
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /** Strictly read-only preview of verified-empty isolated DSH Workspaces. */
-    async previewEmptyWorkspaces() {
-      if (typeof api.previewEmptyWorkspaces !== 'function') {
-        return { ok: false, unsupported: true };
-      }
-      return await track('emptyWorkspacesPreview', async () => {
-        try {
-          const preview = await api.previewEmptyWorkspaces();
-          patch({
-            emptyWorkspacesPreview: preview,
-            emptyWorkspacesError: null,
-          });
-          return { ok: true, preview };
-        } catch (error) {
-          const msg = describeError(error);
-          patch({ emptyWorkspacesError: msg });
-          return { ok: false, error };
-        }
-      });
-    },
-
-    /** Unregister explicitly confirmed verified-empty isolated DSH Workspaces. */
-    async cleanupEmptyWorkspaces(workspaceIds) {
-      if (typeof api.cleanupEmptyWorkspaces !== 'function') {
-        notify('error', '当前宿主未提供空工作区整理接口。');
-        return { ok: false, unsupported: true };
-      }
-      return await track('emptyWorkspacesCleanup', async () => {
-        try {
-          const outcome = await api.cleanupEmptyWorkspaces(workspaceIds);
-          const removedCount = Array.isArray(outcome?.removed) ? outcome.removed.length : 0;
-          const skippedCount = Array.isArray(outcome?.skipped) ? outcome.skipped.length : 0;
-          const failedCount = Array.isArray(outcome?.failed) ? outcome.failed.length : 0;
-          const parts = [];
-          if (removedCount > 0) parts.push(`已移除 ${removedCount} 个空工作区登记`);
-          if (skippedCount > 0) parts.push(`跳过 ${skippedCount} 个`);
-          if (failedCount > 0) parts.push(`失败 ${failedCount} 个`);
-          notify(
-            failedCount > 0 ? 'error' : 'success',
-            `${parts.length > 0 ? parts.join('，') : '未移除任何工作区登记'}（磁盘文件、源仓、槽位缓存与对话均保留）。`,
-          );
-          if (typeof api.previewEmptyWorkspaces === 'function') {
-            try {
-              const refreshed = await api.previewEmptyWorkspaces();
-              patch({ emptyWorkspacesPreview: refreshed, emptyWorkspacesError: null });
-            } catch {
-              // Best-effort preview refresh.
-            }
-          }
-          return { ok: true, outcome };
-        } catch (error) {
-          notify('error', describeError(error));
           return { ok: false, error };
         }
       });
@@ -3734,6 +3355,78 @@ export function createStore(options = {}) {
       });
     },
 
+    /** Read machine-private trusted-project policy (`runtime-policy.json`) on demand. */
+    async loadRuntimePolicy() {
+      if (typeof api.getRuntimePolicy !== 'function') return { ok: false, unsupported: true };
+      return await track('runtimePolicy', async () => {
+        try {
+          const body = await api.getRuntimePolicy();
+          patch({ runtimePolicy: body, runtimePolicyError: null });
+          return { ok: true, policy: body };
+        } catch (error) {
+          if (error?.code === 'HTTP_404' || error?.code === 'USER_PLANE_UNKNOWN_ROUTE') {
+            patch({ runtimePolicy: null, runtimePolicyError: null });
+            return { ok: false, unsupported: true };
+          }
+          patch({ runtimePolicyError: describeError(error) });
+          return { ok: false, error };
+        }
+      });
+    },
+
+    /** Grant trusted shared full-access for one project after explicit risk confirmation. */
+    async grantProjectFullAccess(sourcePath) {
+      if (typeof api.grantRuntimePolicy !== 'function') {
+        notify('error', '当前宿主未提供本机可信项目权限接口。');
+        return { ok: false, unsupported: true };
+      }
+      return await track('runtimePolicyAction', async () => {
+        try {
+          const expectedRevision = Number.isSafeInteger(state.runtimePolicy?.revision)
+            ? state.runtimePolicy.revision
+            : undefined;
+          const body = await api.grantRuntimePolicy(sourcePath, { confirmedRisk: true, expectedRevision });
+          notify('success', '已为该项目开启共享工作区可信项目完全权限（仅对本项目共享模式生效，可随时撤销）。');
+          await store.loadRuntimePolicy();
+          if (state.catalogProjectPath !== null) void store.loadCatalog(state.catalogProjectPath);
+          return { ok: true, result: body };
+        } catch (error) {
+          notify('error', describeError(error));
+          await store.loadRuntimePolicy();
+          return { ok: false, error };
+        }
+      });
+    },
+
+    /** Revoke trusted shared full-access for one project and stop active shared full tasks. */
+    async revokeProjectFullAccess(sourcePath, reason = 'operator-revoked') {
+      if (typeof api.revokeRuntimePolicy !== 'function') {
+        return { ok: false, unsupported: true };
+      }
+      return await track('runtimePolicyAction', async () => {
+        try {
+          const expectedRevision = Number.isSafeInteger(state.runtimePolicy?.revision)
+            ? state.runtimePolicy.revision
+            : undefined;
+          const body = await api.revokeRuntimePolicy(sourcePath, { reason, expectedRevision });
+          const aborted = Array.isArray(body?.abortedTaskIds) ? body.abortedTaskIds.length : 0;
+          notify(
+            'success',
+            aborted > 0
+              ? `已撤销该项目的共享工作区完全权限，并已请求停止 ${aborted} 个运行中的共享完全权限任务。`
+              : '已撤销该项目的共享工作区完全权限，后续共享任务恢复 DSH 自动审查。',
+          );
+          await store.loadRuntimePolicy();
+          if (state.catalogProjectPath !== null) void store.loadCatalog(state.catalogProjectPath);
+          return { ok: true, result: body };
+        } catch (error) {
+          notify('error', describeError(error));
+          await store.loadRuntimePolicy();
+          return { ok: false, error };
+        }
+      });
+    },
+
     /**
      * Load everything the page needs; tolerates the short cold-start window right after
      * "Enable immediately" when the frontend mounts before backend HTTP routes finish
@@ -3816,172 +3509,4 @@ export function createStore(options = {}) {
   };
 
   return store;
-}
-
-const ISOLATED_WORKSPACE_TITLE_CLIENT_RE = /^.+ · 隔离区(?:\s+[1-9]\d*)?(?:\s+·\s+[^\s·][^·]*)?$/u;
-
-function isManagedWorkspaceTitleClient(title) {
-  if (typeof title !== 'string') return false;
-  const trimmed = title.trim();
-  return trimmed.startsWith('TaskBridge · ') || ISOLATED_WORKSPACE_TITLE_CLIENT_RE.test(trimmed);
-}
-
-async function tryClientDeleteWorkspace(wsService, workspaceId) {
-  const attempts = [
-    () => (typeof wsService.deleteWorkspace === 'function' ? wsService.deleteWorkspace(workspaceId) : undefined),
-    () => (typeof wsService.delete === 'function' ? wsService.delete({ workspaceId }) : undefined),
-    () => (typeof wsService.delete === 'function' ? wsService.delete(workspaceId) : undefined),
-    () => (typeof wsService.removeWorkspace === 'function' ? wsService.removeWorkspace(workspaceId) : undefined),
-  ];
-  for (const attempt of attempts) {
-    try {
-      const result = attempt();
-      if (result === undefined) continue;
-      await result;
-      return true;
-    } catch {
-      // Best-effort client-side workspace removal.
-    }
-  }
-  return false;
-}
-
-export async function reconcileHostWorkspacesWithCleaned(hostWorkspacesOrGetter, cleaned) {
-  if (!cleaned || typeof cleaned !== 'object') return;
-  let wsService = null;
-  try {
-    wsService = typeof hostWorkspacesOrGetter === 'function' ? hostWorkspacesOrGetter() : hostWorkspacesOrGetter;
-  } catch {
-    wsService = null;
-  }
-  if (!wsService || typeof wsService !== 'object') return;
-
-  const readClientSnapshot = () => {
-    if (typeof wsService.list?.getSnapshot !== 'function') return null;
-    try {
-      const snap = wsService.list.getSnapshot();
-      if (!snap || snap.phase !== 'ready' || !Array.isArray(snap.items)) return null;
-      return snap;
-    } catch {
-      return null;
-    }
-  };
-
-  const preSnapshot = readClientSnapshot();
-  const preArchivedSet = new Set(Array.isArray(preSnapshot?.archivedSessionIds) ? preSnapshot.archivedSessionIds : []);
-  const clientArchivedSet = new Set();
-
-  // Only reconcile sessions the server explicitly left pending for the client.
-  // Never re-archive sessions that already succeeded or already failed on the server.
-  const hasExplicitPending = Array.isArray(cleaned.pendingArchiveSessionIds);
-  const pendingTargets = hasExplicitPending
-    ? cleaned.pendingArchiveSessionIds.filter((sid) => typeof sid === 'string' && sid.trim() !== '')
-    : (Array.isArray(cleaned.failedArchiveSessions) || Array.isArray(cleaned.alreadyArchivedSessionIds)
-      ? []
-      : (Array.isArray(cleaned.archivedSessionIds) ? cleaned.archivedSessionIds : []));
-
-  if (typeof wsService.archiveSession === 'function' && pendingTargets.length > 0) {
-    const remainingPending = [];
-    const ensureArray = (key) => {
-      if (!Array.isArray(cleaned[key])) cleaned[key] = [];
-      return cleaned[key];
-    };
-    for (const sessionId of pendingTargets) {
-      if (typeof sessionId !== 'string' || sessionId.trim() === '') continue;
-      if (hasExplicitPending && preArchivedSet.has(sessionId)) {
-        const already = ensureArray('alreadyArchivedSessionIds');
-        if (!already.includes(sessionId)) already.push(sessionId);
-        continue;
-      }
-      try {
-        // Browser-side `IWorkspaces.archiveSession(sessionId)` accepts a string.
-        await wsService.archiveSession(sessionId);
-        clientArchivedSet.add(sessionId);
-        if (hasExplicitPending) {
-          const archived = ensureArray('archivedSessionIds');
-          if (!archived.includes(sessionId)) archived.push(sessionId);
-        }
-      } catch (error) {
-        const code = typeof error?.code === 'string' ? error.code : null;
-        const msg = String(error?.message ?? error ?? '');
-        if (code === 'session/not-found' || /\bsession\/not-found\b/i.test(msg)) {
-          if (hasExplicitPending) {
-            const missing = ensureArray('missingSessionIds');
-            if (!missing.includes(sessionId)) missing.push(sessionId);
-          }
-        } else if (hasExplicitPending) {
-          const failed = ensureArray('failedArchiveSessions');
-          const reason = (code === 'workspace/session-active' || /\bworkspace\/sessions?-active\b/i.test(msg))
-            ? 'session-active'
-            : 'archive-failed';
-          failed.push({ sessionId, reason, code: code ?? 'ARCHIVE_FAILED', retryable: true });
-        } else {
-          remainingPending.push(sessionId);
-        }
-      }
-    }
-    if (hasExplicitPending) {
-      cleaned.pendingArchiveSessionIds = remainingPending;
-    }
-  }
-
-  // Avoid duplicate workspace deletion when the server already read the complete snapshot
-  // and client reconciliation did not newly archive any pending sessions.
-  if (cleaned.snapshotRead === true && clientArchivedSet.size === 0) return;
-
-  const hasDeleteMethod = typeof wsService.deleteWorkspace === 'function'
-    || typeof wsService.delete === 'function'
-    || typeof wsService.removeWorkspace === 'function';
-  if (!hasDeleteMethod) return;
-
-  const snapshot = readClientSnapshot();
-  if (!snapshot) return;
-
-  // Require trusted plugin ownership proof from the host response; title prefix alone is never enough.
-  const trustedOwned = new Set(Array.isArray(cleaned.ownedWorkspaceIds) ? cleaned.ownedWorkspaceIds : []);
-  if (trustedOwned.size === 0) return;
-
-  const alreadyRemoved = new Set(Array.isArray(cleaned.removedWorkspaceIds) ? cleaned.removedWorkspaceIds : []);
-  const activeWorkspaces = new Set(Array.isArray(cleaned.activeWorkspaceIds) ? cleaned.activeWorkspaceIds : []);
-  const archivedSet = new Set(Array.isArray(snapshot.archivedSessionIds) ? snapshot.archivedSessionIds : []);
-  for (const sid of clientArchivedSet) archivedSet.add(sid);
-
-  const candidates = [];
-  const seen = new Set();
-  for (const wid of Array.isArray(cleaned.candidateWorkspaceIds) ? cleaned.candidateWorkspaceIds : []) {
-    if (typeof wid === 'string' && wid !== '' && trustedOwned.has(wid) && !seen.has(wid)) {
-      seen.add(wid);
-      candidates.push(wid);
-    }
-  }
-  if (cleaned.sweepOwnedEmpty === true) {
-    for (const wid of trustedOwned) {
-      if (typeof wid === 'string' && wid !== '' && !seen.has(wid)) {
-        seen.add(wid);
-        candidates.push(wid);
-      }
-    }
-  }
-
-  const expectedTitles = cleaned.ownedWorkspaceExpectedTitles && typeof cleaned.ownedWorkspaceExpectedTitles === 'object'
-    ? cleaned.ownedWorkspaceExpectedTitles
-    : null;
-  const byId = new Map(snapshot.items.filter((item) => item && typeof item.workspaceId === 'string').map((item) => [item.workspaceId, item]));
-  for (const workspaceId of candidates) {
-    if (alreadyRemoved.has(workspaceId) || activeWorkspaces.has(workspaceId)) continue;
-    const item = byId.get(workspaceId);
-    if (!item) continue;
-    if (expectedTitles !== null && Object.hasOwn(expectedTitles, workspaceId)) {
-      if (typeof expectedTitles[workspaceId] !== 'string' || item.title !== expectedTitles[workspaceId]) continue;
-    } else if (!isManagedWorkspaceTitleClient(item.title)) {
-      continue;
-    }
-    if (!Array.isArray(item.sessionIds)) continue;
-    if (item.sessionIds.some((sid) => !archivedSet.has(sid))) continue;
-    if (await tryClientDeleteWorkspace(wsService, workspaceId)) {
-      alreadyRemoved.add(workspaceId);
-      if (!Array.isArray(cleaned.removedWorkspaceIds)) cleaned.removedWorkspaceIds = [];
-      cleaned.removedWorkspaceIds.push(workspaceId);
-    }
-  }
 }

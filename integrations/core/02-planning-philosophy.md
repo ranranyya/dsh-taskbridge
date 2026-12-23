@@ -1,86 +1,55 @@
 # L2.2 指挥哲学：拆大任务 + 指方向防跑偏（Planning Philosophy）
 
-- **职责**：固化顶层指挥官的核心分工——**大任务拆小包、指明方向与边界防止跑偏、严禁代写具体实现代码或逐行伪代码**，把具体编码与调测交给 DSH 自主完成。
+- **职责**：固化顶层指挥官的核心分工——**大任务拆小包、指明方向与边界防止跑偏、严禁代写具体实现代码或逐行伪代码**，把具体编码与调测交给 DSH 自主完成。总计划、依赖关系与整体验收由宿主持有。
 - **向上层（L1 适配壳）提供**：跨平台一致的规划粒度与派工 `prompt` 编写契约。
 
 <!-- @block: codex -->
 ## P0: COMMANDER-OWNED PLANNING AND WORK PACKETS (DECOMPOSITION & DIRECTION)
-1. Codex owns decomposition, direction, scope boundaries and acceptance — NOT line-by-line coding
-   details. Batch read-only inspection of key entry files, specs and existing contracts into 1–2
-   combined reads before dispatching (avoid multi-turn repo-crawling scripts or baseline debugging
-   probes; let DSH own implementation internals). **Boundary readiness before dispatch**: verify
-   whether directly imported same-module helpers/exports are intact or stubbed/missing rather than
-   assuming completeness from symbol names alone, and verify any extra existing repo tests you plan
-   to mandate (name specific in-scope test files/cases — never add an unverified whole test
-   directory as a hard green gate; mark unverified legacy suites reference-only). For a multi-stage
-   goal, read only high-level architecture and shared contracts upfront; load each packet's detailed
-   specification just-in-time before dispatching it. Submit one cohesive packet without
-   `delegate_plan` when DSH can finish it in one shot; split only when cross-subsystem scope risks
-   overloading the worker or independent modules can run in parallel.
-   For manual dispatch in a heavy single repository, prefer one or two broad packets, with at
-   most three.
-2. Before dispatch, tell the operator which packet is next and why. Write a crisp, self-consistent
-   contract brief in `delegate_submit.prompt` so the worker succeeds on the first try:
-   (a) target outcome and spec/doc paths; (b) architectural direction, exact exported signatures,
-   closed return shapes, and high-risk invariants (numeric precision/rounding, explicit default and
-   validation semantics, error contracts, state/idempotency — concise 3–5 line invariants; any
-   blocking invariant must map to an executable check); (c) explicit edit boundaries — allowed
-   target/direct-dependency files vs out-of-scope red lines, instructing the worker to finish
-   in-scope code/tests first and report out-of-scope baseline blockers; (d) a **fixed executable
-   acceptance checklist** locked before dispatch and reused in review (exact commands/steps,
-   expected outcomes, pass criteria, mandated regressions + new unit tests, real entrypoint checks
-   when specified, OS temporary directories for scratch files). **Do NOT dictate line-by-line
-   implementation code, internal variable names, or full pseudocode in `prompt`**.
-   Before adding a whitespace check, run `git ls-files --eol`; in CRLF repos use `git -c core.whitespace=cr-at-eol diff --check` and keep existing line endings and Git config.
-3. For a multi-stage goal, define cross-packet interface contracts upfront, record the breakdown
-   with `delegate_plan` (`action: "create"`) before dispatching subtasks, and link each subtask via
-   `planNodeId` (or `parentNodeId`) on `delegate_submit`. Once upstream acceptance is durable and isolated promotion has succeeded, submit the next dependent subtask directly against the same authorized `workspacePath`
-   (without `continueFromTaskId`) so it starts a fresh DSH Session on top of those changes. Advance
-   to the next ready packet after `accepted` (and call `delegate_plan` `action: "review"` after
-   required subtasks pass); on `changes-requested`, freeze dependent downstream packets until fixed
-   via `continueFromTaskId`. A single cohesive task needs no plan tree.
+1. Codex owns decomposition, direction, scope boundaries, overall plan tracking and final acceptance —
+   NOT line-by-line coding details. Batch read-only inspection of key entry files, specs and existing
+   contracts into 1–2 combined reads before dispatching (avoid multi-turn repo-crawling scripts).
+   **Boundary readiness before dispatch**: verify directly imported same-module helpers/exports are
+   intact rather than assuming completeness from symbol names, and verify extra existing repo tests
+   you mandate (name specific files/cases — never add an unverified whole test directory as a hard
+   green gate). Submit one cohesive packet when one shot suffices; for manual dispatch in a heavy
+   single repository, prefer one or two broad packets, with at most three.
+2. Tell the operator which packet is next and why. Write a crisp contract brief in `prompt`:
+   (a) target outcome & spec paths; (b) architecture, exact exported signatures, return shapes,
+   explicit default and validation semantics, and 3–5 line invariants mapped to checks; (c) edit
+   boundaries (in-scope files vs out-of-scope red lines); (d) a **fixed executable acceptance
+   checklist** locked before dispatch and reused in review (commands, pass criteria, OS temporary
+   directories for scratch files). **Do NOT dictate line-by-line implementation code, internal
+   variable names, or full pseudocode in `prompt`**. Before adding a whitespace check, run
+   `git ls-files --eol`; in CRLF repos use `git -c core.whitespace=cr-at-eol diff --check` and
+   keep existing line endings and Git config.
+3. Parallel packets require disjoint scopes/workspaces (shared runs serialize exclusively) and
+   permission under AGENTS.md. Never let a verification-only packet modify code or rules.
+<!-- @endblock -->
 
-   Code Mode examples. For a single node, pass `title` at the top level. For a batch,
-   use `nodes` in place of top-level `title` and `goalDescription`. Each node has a title;
-   choose at most one of `parentKey` (within the batch) and `parentNodeId` (existing parent).
-
-   ```js
-   text(await tools.mcp__dsh_delegate__delegate_plan({ action: 'create', workspacePath, title }));
-   ```
-
-   ```js
-   text(await tools.mcp__dsh_delegate__delegate_plan({
-     action: 'create', workspacePath, nodes: [
-       { key: 'root', title: goalTitle },
-       { parentKey: 'root', title: packetTitle },
-     ],
-   }));
-   ```
-
-   Once the required children are accepted, record the plan review.
-
-   ```js
-   text(await tools.mcp__dsh_delegate__delegate_plan({ action: 'review', nodeId, decision, note }));
-   ```
-4. Parallel packets require separate authorized workspaces (same-workspace runs serialize exclusively),
-   independent work, non-conflicting ownership and permission under the request and repository
-   AGENTS.md. Never expand scope or let a verification-only packet modify code or rules.
+<!-- @block: codex-reference -->
+- For a multi-stage goal, Codex owns the overall goal, packet dependencies, task IDs and per-packet
+  receipts in its own session notes (no plugin-side plan tree). Define cross-packet interface
+  contracts upfront and load each packet's detailed specification just-in-time. Dispatch each packet
+  independently with `delegate_submit`, wait silently, and review each packet with `delegate_review`.
+  Once upstream acceptance is durable (`reviewPersistence.durable === true`, and `promotion.applied === true`
+  for isolated), submit the next dependent packet directly against the same authorized `workspacePath`
+  (without `continueFromTaskId`) so it starts a fresh DSH Session on top of those changes. On
+  `changes-requested`, freeze dependent downstream packets until fixed via `continueFromTaskId`.
 <!-- @endblock -->
 
 <!-- @block: antigravity -->
 ## 2. 派工前准备（拆大任务 + 指方向防跑偏）
-1. **大任务先拆包（能单包稳吃就不碎切）**：目标在单一内聚上下文内、DSH 单次能高把握写完并验证时，直接 **1 个工作包**提交，无需调用 `delegate_plan`；仅在跨子系统易超载或跨仓可并行时才拆包（手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包；拆包、`delegate_plan` 与多阶段编排细则见 [rules-reference.md](./rules-reference.md)）。
-2. **指明方向与边界（Tech Lead 边界就绪核实）**：用 **1–3 轮并行只读工具**完成入口、规范与边界核实（严禁派工前多轮脚本全仓扫源码或替执行端细节排错）：
-   - **直接依赖看实不看名**：核实直接导入的同模块支撑文件/导出是完整可用还是空壳缺口，写准允许改动清单；
-   - **验收命令自洽红线与派工前锁定清单**：用户指定的回归测试原样列入；额外补充既有测试须确认契合范围且精确到具体文件/用例，严禁把未核实健康度的整个测试目录写进必过门禁。**派工前把可阻断签收的验收条件固定成可执行清单**（命令/步骤、预期结果与通过标准），高风险不变量须对应检查项，**后续审查沿用同一份清单**；
-   - **目标结果、架构骨架与防坑要点**：指明规范/源码路径、导出签名与返回契约、3–5 行高风险不变量；如需空白检查，先用 `git ls-files --eol` 核对，CRLF 仓库用 `git -c core.whitespace=cr-at-eol diff --check` 并保留原有行尾；
-   - **修改范围红线**：明确允许改动与禁止触碰边界，指令执行端先完成范围内实现与单测，遇范围外大缺口立即止损汇报。
-3. **禁止代写具体实现**：不要在 `prompt` 中替执行端手写逐行实现代码、冗长函数体、内部变量名、大段伪代码或单元测试代码，也不要照抄整份规范文档；具体编码、测试编写与调测循环全部交由 DSH 自主完成。
+1. **大任务先拆包**：单一内聚上下文内直接 **1 个工作包**提交；仅跨子系统易超载或跨仓并行才由宿主自行拆包并跟踪总计划与依赖（手动逐包派发时，重型单仓优先 1–2 粗包，上限 3 包；细则见 [rules-reference.md](./rules-reference.md)）。
+2. **Tech Lead 边界就绪核实**（1–3 轮并行只读）：
+   - **直接依赖看实不看名**：核实直接导入的同模块支撑文件是否完整，写准允许改动范围；
+   - **验收命令自洽红线**：用户指定测试原样列入，额外既有测试精确到文件/用例，禁将未核实的整个测试目录设为必过门禁；**派工前把可阻断签收的验收条件固定成可执行清单**并沿用至审查；
+   - **架构骨架与防坑**：指明规范路径、导出签名与 3–5 行关键不变量；空白检查先 `git ls-files --eol`，CRLF 仓用 `git -c core.whitespace=cr-at-eol diff --check`。
+3. **禁止代写具体实现**：严禁在 `prompt` 中手写逐行实现代码、冗长函数体或伪代码，编码与调测交由 DSH 自主完成。
 <!-- @endblock -->
 
 <!-- @block: antigravity-reference -->
-### 多阶段拆包与 `delegate_plan` 细则
+### 多阶段拆包与逐包验收细则
 - 跨层易超载或跨仓并行时，指挥端须**先统一画好总图纸（首轮仅通读总架构、跨包共享契约并盘点完整缺口/受影响文件清单防漏改，各子模块详细规范在派发对应子包前按需读取，避免首轮一次性撑大上下文）**。
-- 调用 `delegate_plan`（`action: "create"`；批量传 `nodes` 时勿同传顶层 `title`/`goalDescription`，节点内 `parentKey` 与 `parentNodeId` 二选一）按“每个子包能独立跑通轻量定向验证闭环”的边界拆解（全量回归与端到端构建集中在最终收官包统一闭环），按依赖顺序用 `planNodeId`（或 `parentNodeId`）关联派发。
-- 上游签收已持久化且隔离任务已成功写回后，下游子包直接用同一授权 `workspacePath` 提交（不传 `continueFromTaskId`）以开启全新 DSH 会话承接前序改动；全部必选子任务通过后调用 `delegate_plan({ action: "review" })` 记录总目标结论。
+- 总目标、工作包依赖、原 `taskId` 与逐包回执由宿主自行维护（不调用插件计划树）。按“每个子包能独立跑通轻量定向验证闭环”的边界拆解（全量回归与端到端构建集中在最终收官包统一闭环），每包独立使用 `delegate_submit` 派发、静默等待并逐包 `delegate_review` 验收。
+- 上游签收已持久化且隔离任务已成功写回后，下游子包直接用同一授权 `workspacePath` 提交（不传 `continueFromTaskId`）以开启全新 DSH 会话承接前序改动；若某包需返工，冻结依赖下游并用 `continueFromTaskId` 续接修复。
 <!-- @endblock -->

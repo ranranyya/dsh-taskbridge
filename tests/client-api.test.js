@@ -29,7 +29,7 @@ test('native provider source survives settings round trips without custom endpoi
       id: 'workbuddy',
       name: 'Workbuddy',
       source: 'native',
-      models: [{ id: 'deepseek-v4.1-flash', efforts: ['high'] }],
+      models: [{ id: 'deepseek-v4.1-flash', efforts: ['high'], contextWindow: 131072 }],
     }],
   };
 
@@ -38,6 +38,7 @@ test('native provider source survives settings round trips without custom endpoi
 
   assert.equal(draft.providers[0].source, 'native');
   assert.equal(provider.source, 'native');
+  assert.equal(provider.models[0].contextWindow, 131072);
   assert.equal(Object.hasOwn(provider, 'baseUrl'), false);
   assert.equal(Object.hasOwn(provider, 'protocol'), false);
   assert.equal(Object.hasOwn(provider, 'credentialRef'), false);

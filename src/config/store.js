@@ -10,16 +10,16 @@
 // `commit`, which works on its own deep copy.
 
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import * as nodeFs from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
 const WINDOWS_TRANSIENT_RENAME = new Set(['EACCES', 'EBUSY', 'EPERM']);
 
-async function renameWithRetry(temp, target) {
+async function renameWithRetry(fs, temp, target) {
   let delay = 20;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await rename(temp, target);
+      await fs.rename(temp, target);
       return;
     } catch (error) {
       const transient = process.platform === 'win32' && WINDOWS_TRANSIENT_RENAME.has(error?.code ?? '');
@@ -37,14 +37,24 @@ async function renameWithRetry(temp, target) {
  * @param {string} content - complete next content.
  * @returns {Promise<void>} resolves after the rename.
  */
-export async function writeFileAtomic(filename, content) {
-  await mkdir(dirname(filename), { recursive: true, mode: 0o700 });
-  const temp = `${filename}.${randomBytes(6).toString('hex')}.tmp`;
+export async function writeFileAtomic(filename, content, { fs = nodeFs, durable = false } = {}) {
+  await fs.mkdir(dirname(filename), { recursive: true, mode: 0o700 });
+  const temp = filename + '.' + randomBytes(8).toString('hex') + '.tmp';
   try {
-    await writeFile(temp, content, { mode: 0o600, flag: 'wx' });
-    await renameWithRetry(temp, filename);
+    if (durable) {
+      const fh = await fs.open(temp, 'wx', 0o600);
+      try {
+        await fh.writeFile(content);
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+    } else {
+      await fs.writeFile(temp, content, { mode: 0o600, flag: 'wx' });
+    }
+    await renameWithRetry(fs, temp, filename);
   } catch (error) {
-    await rm(temp, { force: true });
+    if (error?.code !== 'EEXIST') await fs.rm?.(temp, { force: true }).catch(() => {});
     throw error;
   }
 }
@@ -128,7 +138,7 @@ export class JsonDocument {
   async readOnce() {
     let raw;
     try {
-      raw = await readFile(this.path, 'utf8');
+      raw = await nodeFs.readFile(this.path, 'utf8');
     } catch (error) {
       if (error?.code === 'ENOENT') {
         this.loadedFromDisk = false;

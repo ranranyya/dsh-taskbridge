@@ -106,7 +106,7 @@ Once verified, hand off substantial implementation or refactoring packages from 
 | **Worker permissions & verification** | **Default full access (auto-restored) + 3-state overrides + candidate digest gate** | Follows host global policy | Rarely binds candidate digests or verification gates |
 | **Live visibility** | **Native project workspace sessions (badged) + Task board** | Mixed into main chat context | Main chat only sees a text summary |
 | **Out-of-sandbox approvals** | **Per-call `allow-once` bound to exact `tool/call` fingerprint & hash-pinned `task-command`** | Follows host global policy | Rarely verifies exact call fingerprints |
-| **Multi-stage work** | Host-managed packets with `delegate_plan` and per-task review | Manual context assembly | Manual progression |
+| **Multi-stage work** | Host-managed packets with per-task review and `continueFromTaskId` | Manual context assembly | Manual progression |
 
 ## Why TaskBridge
 
@@ -115,7 +115,7 @@ Frontier reasoning models excel at system design and code review, yet burning th
 - **L1 Host-native zero-busy-wait adapters:**
   - **Codex (`1.9.0+` Native Skill):** Installs a compact entry `skills/dsh-taskbridge/SKILL.md` plus an on-demand reference appendix so the active Codex session calls `tools.mcp__dsh_delegate__*` directly in Code Mode (avoiding bulk `ALL_TOOLS` dumps) and drives a single `delegate_submit({ autoPreflight: true, wait: true })` + `delegate_wait` chain (`yield_time_ms: 1200000` with `tool_timeout_sec = 3660`), retiring untouched legacy `.toml` subagents automatically.
   - **Antigravity** uses the local wait wrapper with a task ID. It can use MCP waits when no terminal is available.
-- **L2 Shared architect-style dispatch core:** Unified single-source rules across hosts — **decompose large multi-subsystem goals (`delegate_plan`) + steer architecture, exported contracts, and scope redlines (never dictating line-by-line code or pseudocode in prompts) + enforce pragmatic checklist-driven review (consolidate real blockers into one rework round; never invent out-of-spec fuzz probes)**.
+- **L2 Shared architect-style dispatch core:** Unified single-source rules across hosts — **decompose large multi-subsystem goals in the host + steer architecture, exported contracts, and scope redlines (never dictating line-by-line code or pseudocode in prompts) + enforce pragmatic checklist-driven review (consolidate real blockers into one rework round; never invent out-of-spec fuzz probes)**.
 - **L3 Bounded compact MCP protocol:** Single-line JSON payloads, one-call `autoPreflight` submission, compact diff-free result summaries (`compact: true, includeDiff: false`), and lightweight review receipts (`receiptOnly: true`).
 - **Workspace and verification**. Review sealed isolated changes and the structured handoff, including unresolved checks, before accepting.
 
@@ -276,11 +276,11 @@ The configuration UI mounts at `plugins.bundle.config` under **Plugins → Insta
 
 ### 4. MCP (`stdio`) Surface & Continuation Rules
 
-`bin/dsh-delegate-mcp.js` (`dsh-delegate-mcp` / `dsh-taskbridge-mcp`) exposes 10 bounded tools: `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_question_answer`, `delegate_decision`, `delegate_review`, and `delegate_plan` (the legacy `delegate_permission_decide` tool is retired and returns `PERMISSION_CHANNEL_RETIRED`).
+`bin/dsh-delegate-mcp.js` (`dsh-delegate-mcp` / `dsh-taskbridge-mcp`) exposes 9 bounded tools: `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_question_answer`, `delegate_decision`, and `delegate_review` (legacy `delegate_permission_decide` and `delegate_plan` are retired).
 
 - **Loopback discovery:** Connects to DSH over loopback via `$DSH_HOME/data/dsh-delegate/runtime-endpoint.json` (re-read before every tool call, surviving DSH port changes across restarts without editing host configs).
 - **Session continuation (`continueFromTaskId`):** Omitting `continueFromTaskId` always opens a fresh DSH Session. A continuation requires the same authenticated `connectionId` (`local-mcp` for local stdio), source repository and a continuable parent. For an isolated task, the Store supplies the parent candidate if its slot has been reused. To resume a shared task after switching modes, explicitly select `shared`.
-- **Managed stages.** `delegate_plan` starts each stage in the same checkout after validating its predecessor's candidate.
+- **Host-side planning.** Large goals are decomposed and tracked in the host; TaskBridge executes bounded single-packet deliveries and explicit `continueFromTaskId` follow-ups.
 - **Preflight (`delegate_preflight`).** Read-only check returning `isolated` or `shared` for a usable checkout and `block` for an unusable path. On a dirty checkout, combined submission can proceed in isolated mode. In shared mode, inspect the changed paths before resubmitting without `autoPreflight`.
 
 ### 5. Codex Runtime Resolution & Ownership Safety
@@ -305,7 +305,7 @@ node bin/dsh-delegate-codex-agent.js remove    # Remove plugin-managed entries o
 
 Before delivering a prompt, TaskBridge applies native DSH session policy and verifies read-back through DSH's own services (upgraded in 2.0 to native DSH Auto Review + durable host task decisions):
 
-- **Native DSH Auto Review (`auto` + `never`):** By default (`danger-full-access` in isolated or shared mode), TaskBridge selects DSH's native `auto` permission preset (`permissionPresets.set(session, 'auto')`), pins `approval/policy` to `'never'`, reads back all four facts (`current === 'auto'`, `sandboxPolicy.mode === 'danger-full-access'`, `workspaceRoot`, `approval === 'never'`), and arms a constant-time runtime policy guard (`permission-presets/catalog-changed` + prepended `tools/pre-execute`). Bare `danger-full-access + never` without verified Auto Review is refused (`RUN_AUTO_REVIEW_UNAVAILABLE`), and legacy per-call `delegate_permission_decide` / `POST /tasks/permission` is retired (`410 PERMISSION_CHANNEL_RETIRED`).
+- **Isolated Full Access (`danger-full-access` + `never`) & Shared Native DSH Auto Review (`auto` + `never`):** Isolated workspace runs default to DSH's native `danger-full-access` preset with `approval/policy = 'never'` (source protected by isolated slots, boundary observer, and three-way merge review). Shared workspace runs default to DSH's native `auto` permission preset (`permissionPresets.set(session, 'auto')`) + `'never'` with four-fact read-back and a constant-time runtime policy guard (`RUN_AUTO_REVIEW_UNAVAILABLE` if unavailable), and can opt into `danger-full-access` per trusted repository via local `runtime-policy.json` (revocable anytime). Legacy per-call `delegate_permission_decide` / `POST /tasks/permission` is retired (`410 PERMISSION_CHANNEL_RETIRED`).
 - **Restricted legacy projects (`workspace-write` + `never`):** Projects retaining a legacy `workspace-write` ceiling stay on `workspace-write + never` until explicitly migrated or restored to global settings in **Execution Settings → Project Settings (Advanced)**; ordinary project edits never silently clear legacy limits. Manual JSON config import/export (`exportDocument` / `exportSettings`) is retired in `2.0.0-test16` — back up `<DSH_HOME>/data/dsh-delegate/settings.json` directly before downgrading.
 - **Durable Host Decisions & Optional `taskScope`:** Worker task questions (`ask_user_question`) and delivery `needsHostDecision` items persist durably in `<dataDir>/decisions/` and are answered via `delegate_question_answer` (live) or `delegate_decision` (`list`/`get`/`resolve`). Unresolved/corrupted decisions and declared `taskScope` violations block `delegate_review(accepted)` and promotion. See [`docs/worker-permissions.md`](./docs/worker-permissions.md).
 

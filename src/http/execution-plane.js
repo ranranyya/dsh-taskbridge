@@ -11,13 +11,13 @@ import {
   TASK_DESCRIPTION_FIELDS,
   canonicalTaskDescription,
 } from '../jobs/task-descriptions.js';
+import { compactHostAcceptance, pickEssentialDeliveryFacts, validateDecisionProtocolInput } from '../config/protocol-rules.js';
 import { PLAN_CODES } from '../jobs/plan-store.js';
-import { buildTaskTree } from '../jobs/task-tree.js';
 import { recordedDirectoryIs } from '../jobs/continuation-identity.js';
 import { normalizePatchPaths } from '../workspace/placement/review-diff.js';
 
-/** Route prefix owned by this plane. Deliberately not under `/api`. */
-export const EXECUTION_PREFIX = '/dsh-delegate/x';
+import { EXECUTION_PREFIX } from '../config/host-paths.js';
+export { EXECUTION_PREFIX };
 
 /**
  * Upper bound on one observation request, in milliseconds.
@@ -228,18 +228,35 @@ async function submitTask({ req, res, connection, deps }) {
   }
   // The canonical value travels on; the engine re-derives the same form (a no-op).
   const goalField = goal.value === null ? {} : { goalDescription: goal.value };
-  if (body.planNodeId !== undefined && typeof body.planNodeId !== 'string') {
-    throw new HttpError(400, 'JOB_PLAN_REF_INVALID', 'planNodeId must be a string', { field: 'planNodeId' });
+  if (body.planNodeId !== undefined && body.planNodeId !== null && body.planNodeId !== '') {
+    throw new HttpError(410, PLAN_CODES.retired, 'planNodeId is retired in TaskBridge 2.0; manage plans in the host and use continueFromTaskId for follow-ups', {
+      field: 'planNodeId',
+      retired: true,
+    });
   }
-  if (body.parentNodeId !== undefined && typeof body.parentNodeId !== 'string') {
-    throw new HttpError(400, 'JOB_PLAN_REF_INVALID', 'parentNodeId must be a string', { field: 'parentNodeId' });
+  if (body.parentNodeId !== undefined && body.parentNodeId !== null && body.parentNodeId !== '') {
+    throw new HttpError(410, PLAN_CODES.retired, 'parentNodeId is retired in TaskBridge 2.0; manage plans in the host and use continueFromTaskId for follow-ups', {
+      field: 'parentNodeId',
+      retired: true,
+    });
   }
-  const hierarchyFields = {
-    ...(body.planNodeId === undefined ? {} : { planNodeId: body.planNodeId }),
-    ...(body.parentNodeId === undefined ? {} : { parentNodeId: body.parentNodeId }),
-  };
+  const hierarchyFields = {};
+  if (body.expectedIsolation !== undefined
+    && body.expectedIsolation !== 'shared' && body.expectedIsolation !== 'isolated') {
+    throw new HttpError(400, 'JOB_OVERRIDE_INVALID', 'expectedIsolation must be "shared" or "isolated"', { field: 'expectedIsolation' });
+  }
+  if (body.sharedChangeConfirmation !== undefined
+    && (typeof body.sharedChangeConfirmation !== 'string'
+      || body.sharedChangeConfirmation.trim() === ''
+      || body.sharedChangeConfirmation.length > 128)) {
+    throw new HttpError(400, 'JOB_SHARED_CHANGE_CONFIRMATION_INVALID', 'sharedChangeConfirmation must be a non-empty string', {
+      field: 'sharedChangeConfirmation',
+    });
+  }
   const executionFields = {
     ...(body.checkoutConfirmation === undefined ? {} : { checkoutConfirmation: body.checkoutConfirmation }),
+    ...(body.expectedIsolation === undefined ? {} : { expectedIsolation: body.expectedIsolation }),
+    ...(body.sharedChangeConfirmation === undefined ? {} : { sharedChangeConfirmation: body.sharedChangeConfirmation }),
     ...(body.requestId === undefined ? {} : { requestId: body.requestId }),
     ...(body.runId === undefined ? {} : { runId: body.runId }),
     ...(body.verificationPlan === undefined ? {} : { verificationPlan: body.verificationPlan }),
@@ -250,6 +267,18 @@ async function submitTask({ req, res, connection, deps }) {
     executionFields.autoPreflight = true;
     executionFields.prepareSubmission = async (request) => {
       preflightResult = await preflightWorkspace({ runGit: deps.runGit, settings: deps.settings }, request);
+      if (body.expectedIsolation !== undefined
+        && preflightResult.ok === true
+        && preflightResult.isolation !== 'block'
+        && preflightResult.isolation !== body.expectedIsolation) {
+        throw new HttpError(409, 'JOB_ISOLATION_MISMATCH',
+          `expected workspace isolation "${body.expectedIsolation}", but preflight resolved "${preflightResult.isolation}"`, {
+            expectedIsolation: body.expectedIsolation,
+            actualIsolation: preflightResult.isolation,
+            preflight: preflightResult,
+            recoveryAction: 'recheck-workspace-mode',
+          });
+      }
       if (!canAutoSubmit(preflightResult)) {
         throw new HttpError(409, 'JOB_AUTO_PREFLIGHT_BLOCKED', 'workspace preflight blocked submission', { preflight: preflightResult });
       }
@@ -354,11 +383,16 @@ async function cancelTask({ req, res, connection, deps }) {
   if (typeof body.taskId !== 'string') {
     throw new HttpError(400, 'TASK_ID_REQUIRED', 'taskId is required');
   }
-  const existing = deps.engine.get(body.taskId);
-  if (existing.connectionId !== connection.connectionId) {
+  let existing = null;
+  try {
+    existing = deps.engine.get(body.taskId);
+  } catch (error) {
+    if (error?.code !== 'JOB_TASK_NOT_FOUND') throw error;
+  }
+  if (existing !== null && existing.connectionId !== connection.connectionId) {
     throw new HttpError(404, 'JOB_TASK_NOT_FOUND', 'no such task for this connection');
   }
-  const task = await deps.engine.cancel(body.taskId, 'connection');
+  const task = await deps.engine.cancel(body.taskId, 'connection', { connectionId: connection.connectionId });
   sendJson(res, 200, { ok: true, task });
 }
 
@@ -470,58 +504,50 @@ async function answerQuestion({ req, res, connection, deps }) {
   sendJson(res, 200, { ok: true, ...result });
 }
 
-const DECISION_FIELDS = Object.freeze([
-  'action', 'taskId', 'decisionId', 'revision', 'resolution',
-  'note', 'nonBlockingReason', 'idempotencyKey', 'followUpTaskId', 'includeClosed', 'keepOffline',
-]);
-
 async function manageDecisions({ req, res, connection, deps }) {
   const body = await readJsonBody(req);
-  for (const key of Object.keys(body)) {
-    if (!DECISION_FIELDS.includes(key)) {
-      throw new HttpError(400, 'DECISION_INVALID', `unknown decision field ${JSON.stringify(key)}`);
-    }
+  const checked = validateDecisionProtocolInput(body);
+  if (!checked.ok) {
+    throw new HttpError(
+      400,
+      'DECISION_INVALID',
+      checked.message,
+      {
+        ...(typeof body?.action === 'string' ? { action: body.action.trim() } : {}),
+        ...(checked.field ? { field: checked.field } : {}),
+      },
+    );
   }
-  const action = typeof body.action === 'string' ? body.action.trim() : '';
-  if (action === 'list') {
+  const input = checked.normalized;
+  if (input.action === 'list') {
     const items = deps.engine.listDecisions(connection.connectionId, {
-      includeClosed: body.includeClosed === true,
-      ...(typeof body.taskId === 'string' ? { taskId: body.taskId } : {}),
+      includeClosed: input.includeClosed === true,
+      ...(input.taskId ? { taskId: input.taskId } : {}),
     });
     sendJson(res, 200, { ok: true, decisions: items, openCount: deps.engine.openDecisionCount(connection.connectionId) });
     return;
   }
-  if (action === 'get') {
-    if (typeof body.taskId !== 'string' || body.taskId.trim() === '') {
-      throw new HttpError(400, 'DECISION_INVALID', 'taskId is required for decision get');
-    }
-    const result = deps.engine.getDecision(connection.connectionId, body.taskId, {
-      ...(typeof body.decisionId === 'string' ? { decisionId: body.decisionId } : {}),
+  if (input.action === 'get') {
+    const result = deps.engine.getDecision(connection.connectionId, input.taskId, {
+      ...(input.decisionId ? { decisionId: input.decisionId } : {}),
     });
     sendJson(res, 200, { ok: true, ...result });
     return;
   }
-  if (action === 'resolve') {
-    const resolutionAction = typeof body.resolution === 'string' ? body.resolution.trim() : '';
-    if (!resolutionAction) {
-      throw new HttpError(400, 'DECISION_INVALID', 'resolution is required for decision resolve');
-    }
-    const result = await deps.engine.resolveDecision({
-      connectionId: connection.connectionId,
-      taskId: body.taskId,
-      decisionId: body.decisionId,
-      revision: body.revision,
-      action: resolutionAction,
-      note: body.note,
-      nonBlockingReason: body.nonBlockingReason,
-      idempotencyKey: body.idempotencyKey,
-      followUpTaskId: body.followUpTaskId,
-      keepOffline: body.keepOffline === true,
-    });
-    sendJson(res, 200, { ok: true, ...result });
-    return;
-  }
-  throw new HttpError(400, 'DECISION_INVALID', 'action must be one of "list", "get", or "resolve"');
+  const result = await deps.engine.resolveDecision({
+    connectionId: connection.connectionId,
+    taskId: input.taskId,
+    decisionId: input.decisionId,
+    revision: input.revision,
+    action: input.resolution,
+    note: input.note,
+    nonBlockingReason: input.nonBlockingReason,
+    residualRisk: input.residualRisk,
+    idempotencyKey: input.idempotencyKey,
+    followUpTaskId: input.followUpTaskId,
+    keepOffline: input.keepOffline === true,
+  });
+  sendJson(res, 200, { ok: true, ...result });
 }
 const REVIEW_FIELDS = Object.freeze([
   'taskId',
@@ -640,8 +666,9 @@ async function reverifyDelivery({ req, res, connection, deps }) {
 }
 
 async function reconcileSubmission({ req, res, connection, deps }) {
-  const { taskId, confirmation } = await readJsonBody(req);
-  const result = await deps.engine.reconcileSubmission(connection.connectionId, taskId, confirmation);
+  const { taskId, requestId, confirmation } = await readJsonBody(req);
+  const target = requestId !== undefined ? { taskId, requestId } : taskId;
+  const result = await deps.engine.reconcileSubmission(connection.connectionId, target, confirmation);
   sendJson(res, 200, { ok: true, ...result });
 }
 
@@ -768,7 +795,7 @@ async function historyObservation(deps, taskId, connection) {
       taskId: view.taskId,
       state: view.state,
       phase: view.phase,
-      ...(typeof row.nativeStopped === 'boolean' ? { nativeStopped: row.nativeStopped } : {}),
+      ...pickEssentialDeliveryFacts(view, { includeDelivery: false }),
       title: view.title ?? null,
       createdAt: view.createdAt ?? null,
       startedAt: view.startedAt ?? null,
@@ -776,18 +803,7 @@ async function historyObservation(deps, taskId, connection) {
       route: view.route ?? null,
       connectionId: view.connectionId ?? null,
       selfApproved: false,
-      // The CONCLUSION's status and time, never its body: a wait stays short (R5) and the
-      // full note is read on demand through `delegate_result`.
-      hostAcceptance: acceptance === null
-        ? null
-        : {
-          accepted: acceptance.accepted === true,
-          state: acceptance.state ?? null,
-          acceptedAt: acceptance.acceptedAt ?? null,
-          by: acceptance.by ?? null,
-          noteChars: acceptance.noteChars ?? 0,
-          noteOmitted: true,
-        },
+      hostAcceptance: acceptance === null ? null : compactHostAcceptance(acceptance),
       reviewPersistence: view.reviewPersistence,
       source: 'history',
       evidence: view.evidence,
@@ -889,181 +905,12 @@ async function preflight({ req, res, deps, connection }) {
   sendJson(res, 200, result);
 }
 
-const PLAN_ALLOWED_FIELDS = Object.freeze({
-  create: Object.freeze(['action', 'title', 'goalDescription', 'parentNodeId', 'workspacePath', 'nodes']),
-  update: Object.freeze(['action', 'nodeId', 'title', 'goalDescription', 'workspacePath', 'parentNodeId']),
-  review: Object.freeze(['action', 'nodeId', 'decision', 'note', 'completionSummary']),
-  get: Object.freeze(['action', 'nodeId']),
-  list: Object.freeze(['action', 'workspacePath']),
-});
-
-async function managePlans({ req, res, connection, deps }) {
-  const body = await readJsonBody(req);
-  const action = typeof body.action === 'string' ? body.action.trim() : '';
-  const allowedFields = PLAN_ALLOWED_FIELDS[action];
-  if (allowedFields === undefined) {
-    throw new HttpError(400, PLAN_CODES.invalid, 'action must be one of create, update, review, get, list');
-  }
-  for (const key of Object.keys(body)) {
-    if (!allowedFields.includes(key)) {
-      throw new HttpError(400, PLAN_CODES.invalid, `plan ${action} does not accept field ${JSON.stringify(key)}`, {
-        action,
-        field: key,
-      });
-    }
-  }
-
-  if (action === 'create' || action === 'update') {
-    if (deps.engine.posture().authorized !== true) {
-      throw new HttpError(403, 'DELEGATION_DISABLED', 'delegation is disabled in DSH settings');
-    }
-  }
-
-  const plans = deps.plans ?? deps.engine?.plans ?? null;
-  if (plans === null || typeof plans.load !== 'function') {
-    throw new HttpError(503, 'JOB_PLAN_STORE_UNAVAILABLE', 'the plan store is unavailable in this deployment');
-  }
-
-  const connectionId = connection.connectionId;
-
-  if (action === 'create') {
-    const resolveExternalParent = typeof deps.engine?.resolveHierarchyParentFacts === 'function'
-      ? (parentId, connId, existingPlanMap) => deps.engine.resolveHierarchyParentFacts(parentId, connId, existingPlanMap)
-      : undefined;
-    const outcome = await plans.create({ ...body, connectionId }, { resolveExternalParent });
-    sendJson(res, 201, {
-      ok: true,
-      ...(outcome.node !== undefined ? { node: outcome.node } : {}),
-      nodes: outcome.nodes,
-    });
-    return;
-  }
-
-  if (action === 'update') {
-    const node = await plans.update({ ...body, connectionId });
-    sendJson(res, 200, { ok: true, node });
-    return;
-  }
-
-  if (action === 'review') {
-    const outcome = await plans.review({ ...body, connectionId });
-    sendJson(res, 200, { ok: true, node: outcome.node, replayed: outcome.replayed });
-    return;
-  }
-
-  if (action === 'get') {
-    const nodeId = typeof body.nodeId === 'string' ? body.nodeId.trim() : '';
-    if (nodeId === '') {
-      throw new HttpError(400, PLAN_CODES.invalid, 'nodeId is required for plan get', { field: 'nodeId' });
-    }
-    const node = await plans.get(nodeId, connectionId);
-    if (node === null) {
-      throw new HttpError(404, PLAN_CODES.nodeNotFound, 'no such plan node for this connection', { nodeId });
-    }
-    const { planNodes, tasks } = await connectionTreeInputs(deps, connectionId);
-    const tree = buildTaskTree({ planNodes, tasks });
-    const treeNode = findTreeNode(tree.roots, node.nodeId);
-    sendJson(res, 200, {
-      ok: true,
-      node,
-      treeNode: treeNode === null ? null : compactTreeNodeSummary(treeNode),
-    });
-    return;
-  }
-
-  let { planNodes, tasks } = await connectionTreeInputs(deps, connectionId);
-  if (body.workspacePath !== undefined) {
-    if (typeof body.workspacePath !== 'string' || body.workspacePath.trim() === '') {
-      throw new HttpError(400, PLAN_CODES.invalid, 'workspacePath must be a non-empty string when provided', {
-        field: 'workspacePath',
-      });
-    }
-    const targetWs = body.workspacePath.trim();
-    planNodes = planNodes.filter((n) => (
-      (n.sourcePath !== null || n.sourcePathDigest !== null)
-      && recordedDirectoryIs({ path: n.sourcePath, digest: n.sourcePathDigest }, targetWs)
-    ));
-    tasks = tasks.filter((t) => (
-      (t.sourcePath !== null || t.sourcePathDigest !== null)
-      && recordedDirectoryIs({ path: t.sourcePath, digest: t.sourcePathDigest }, targetWs)
-    ));
-  }
-  const tree = buildTaskTree({ planNodes, tasks });
-  sendJson(res, 200, {
-    ok: true,
-    nodes: planNodes,
-    tree: {
-      flatNodes: tree.flatNodes,
-      orphans: tree.orphans,
-      projects: tree.projects,
-      counts: tree.counts,
-    },
-  });
-}
-
-async function connectionTreeInputs(deps, connectionId) {
-  const plans = deps.plans ?? deps.engine?.plans ?? null;
-  const planNodes = plans && typeof plans.load === 'function'
-    ? await plans.load({ connectionId })
-    : [];
-  const live = typeof deps.engine?.list === 'function'
-    ? deps.engine.list({ connectionId })
-    : [];
-  const liveIds = new Set(live.map((t) => t.taskId));
-  const historyStore = deps.history ?? deps.engine?.history ?? null;
-  const tasks = [...live];
-  if (historyStore && typeof historyStore.load === 'function') {
-    const stored = await historyStore.load();
-    for (const row of Array.isArray(stored) ? stored : []) {
-      if (!row || row.connectionId !== connectionId || liveIds.has(row.taskId)) continue;
-      tasks.push(typeof deps.engine?.historyViewOf === 'function' ? deps.engine.historyViewOf(row) : row);
-    }
-  }
-  return { planNodes, tasks };
-}
-
-function findTreeNode(nodes, nodeId) {
-  for (const node of nodes) {
-    if (node.nodeId === nodeId) return node;
-    const found = findTreeNode(node.children ?? [], nodeId);
-    if (found !== null) return found;
-  }
-  return null;
-}
-
-function compactTreeNodeSummary(treeNode) {
-  return {
-    nodeId: treeNode.nodeId,
-    kind: treeNode.kind,
-    parentNodeId: treeNode.parentNodeId,
-    depth: treeNode.depth,
-    title: treeNode.title,
-    displayTitle: treeNode.displayTitle,
-    goalDescription: treeNode.goalDescription,
-    completionSummary: treeNode.completionSummary,
-    executed: treeNode.executed,
-    nodeStatus: treeNode.nodeStatus,
-    orphan: treeNode.orphan,
-    projectKey: treeNode.projectKey,
-    executions: (treeNode.executions ?? []).map((ch) => ({
-      chainId: ch.chainId,
-      rootTaskId: ch.rootTaskId,
-      latestTaskId: ch.latestTaskId,
-      roundCount: ch.roundCount,
-      taskIds: ch.taskIds,
-      nodeStatus: ch.nodeStatus,
-      brokenContinuation: ch.brokenContinuation,
-    })),
-    children: (treeNode.children ?? []).map((child) => ({
-      nodeId: child.nodeId,
-      kind: child.kind,
-      title: child.displayTitle,
-      executed: child.executed,
-      nodeStatus: child.nodeStatus,
-      roundCount: child.kind === 'plan'
-        ? child.executions.reduce((s, e) => s + e.roundCount, 0)
-        : child.chain.roundCount,
-      childCount: child.children.length,
-    })),
-  };
+async function managePlans({ req }) {
+  await readJsonBody(req).catch(() => ({}));
+  throw new HttpError(
+    410,
+    PLAN_CODES.retired,
+    'delegate_plan and /plans are retired in TaskBridge 2.0; refresh your host integration and manage plans in the host',
+    { retired: true, action: 'refresh-host-integration' },
+  );
 }

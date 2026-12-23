@@ -18,21 +18,16 @@ import {
   rememberSession,
 } from '../src/runtime/session-placement.js';
 import {
+  CLEANUP_CODES,
   runCleanup,
-  runOrphanCleanup,
-  cleanupEmptyDispatchedWorkspaces,
 } from '../src/jobs/record-cleanup.js';
 import { HistoryStore } from '../src/jobs/history.js';
-import { PlanStore } from '../src/jobs/plan-store.js';
 import { JobEngine, JOB_CODES, TASK_STATES } from '../src/jobs/engine.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
+import { describeCleanupOutcome } from '../src/client/api.js';
 import {
-  reconcileHostWorkspacesWithCleaned,
-  describeCleanupOutcome,
-  describeOrphanCleanupOutcome,
-} from '../src/client/api.js';
-import {
+  fakeRoutes,
   fakeWorkspaceController,
   fakeSessionController,
   fakeAgents,
@@ -156,37 +151,7 @@ test('P2-01: follow timeout fails closed and pre-delete concurrent new session p
     assert.equal(timedOut, null);
     assert.equal(aborted, 1);
 
-    // Concurrent new session added between initial snapshot and pre-delete re-check
-    let snapReads = 0;
-    const deleted = [];
-    const racyWs = {
-      async *follow() {
-        snapReads += 1;
-        yield {
-          type: 'baseline',
-          value: {
-            items: [{
-              workspaceId: 'ws-race',
-              title: 'TaskBridge · race',
-              sessionIds: snapReads === 1 ? ['s-archived'] : ['s-archived', 's-brand-new'],
-            }],
-            archivedSessionIds: ['s-archived'],
-          },
-        };
-      },
-      async delete(req) {
-        deleted.push(req?.workspaceId ?? req);
-      },
-    };
-    const out = await cleanupEmptyDispatchedWorkspaces(
-      { workspaces: racyWs, sessionStore: sessions },
-      { candidateWorkspaceIds: ['ws-race'], archivedSessionIds: ['s-archived'] },
-    );
-    assert.equal(snapReads, 2, 'must re-read live snapshot right before delete');
-    assert.deepEqual(out.removedWorkspaceIds, []);
-    assert.deepEqual(deleted, []);
-
-    // Pre-existing user workspace (workspaceCreated: false) with spoofed prefix is never owned or deleted
+    // Pre-existing user workspace (workspaceCreated: false) with spoofed prefix is never owned
     await rememberSession(
       sessions,
       { workspaceId: 'ws-user-preexisting', workspaceCreated: false, sessionId: 's-user-1' },
@@ -194,23 +159,6 @@ test('P2-01: follow timeout fails closed and pre-delete concurrent new session p
     );
     const owned = await sessions.listOwnedWorkspaceIds();
     assert.equal(owned.includes('ws-user-preexisting'), false);
-    const spoofWs = {
-      async list() {
-        return {
-          items: [{ workspaceId: 'ws-user-preexisting', title: 'TaskBridge · spoofed-user', sessionIds: [] }],
-          archivedSessionIds: [],
-        };
-      },
-      async delete(req) {
-        deleted.push(`BAD:${req?.workspaceId ?? req}`);
-      },
-    };
-    const spoofOut = await cleanupEmptyDispatchedWorkspaces(
-      { workspaces: spoofWs, sessionStore: sessions },
-      { candidateWorkspaceIds: ['ws-user-preexisting'], sweepOwnedEmpty: true },
-    );
-    assert.deepEqual(spoofOut.removedWorkspaceIds, []);
-    assert.deepEqual(deleted, []);
     await sessions.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -218,225 +166,51 @@ test('P2-01: follow timeout fails closed and pre-delete concurrent new session p
 });
 
 // ---------------------------------------------------------------------------
-// P2-02 (T13 / T14): 5-session partial archive, dedupe, retryability, client sync
+// S3: Coupled native session archiving / workspace deletion is retired
 // ---------------------------------------------------------------------------
 
-test('P2-02 (T14): 5-session partial archive reports exact receipts, avoids double-call on business refusal, preserves failed mappings, and retries cleanly', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tb-p202-'));
+test('S3: runCleanup never invokes native session archive or workspace delete and refuses coupled flags', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tb-s3-nocouple-'));
   try {
     const repo = join(dir, 'repo');
     await mkdir(repo, { recursive: true });
     const history = new HistoryStore(dir);
-    const plans = new PlanStore(dir);
     const sessions = new SessionStore(dir);
-
-    // 5 sessions across 6 tasks (t1a + t1b share sess-ok-1 to verify deduplication)
-    const rows = [
-      { taskId: 't1a', workspaceId: 'ws-ok-1', sessionId: 'sess-ok-1' },
-      { taskId: 't1b', workspaceId: 'ws-ok-1', sessionId: 'sess-ok-1', continueFromTaskId: 't1a' },
-      { taskId: 't2', workspaceId: 'ws-ok-2', sessionId: 'sess-ok-2' },
-      { taskId: 't3', workspaceId: 'ws-already', sessionId: 'sess-already' },
-      { taskId: 't4', workspaceId: 'ws-busy', sessionId: 'sess-busy' },
-      { taskId: 't5', workspaceId: 'ws-err', sessionId: 'sess-err' },
-    ];
-    for (const r of rows) {
-      await history.save(makeHistoryRow(r.taskId, {
-        executionPath: repo,
-        workspaceId: r.workspaceId,
-        sessionId: r.sessionId,
-        continueFromTaskId: r.continueFromTaskId ?? null,
-      }));
-      await sessions.put({
-        taskId: r.taskId,
-        sourcePath: repo,
-        executionPath: repo,
-        workspaceId: r.workspaceId,
-        workspaceCreated: true,
-        sessionId: r.sessionId,
-        isolation: 'shared',
-      });
-    }
-
-    const archivedSet = new Set(['sess-already']);
-    const archiveCalls = [];
-    const deletedWorkspaces = [];
-    let allowBusyAndErr = false;
-
-    const workspaces = {
-      async archiveSession(arg) {
-        archiveCalls.push(arg);
-        assert.equal(typeof arg, 'object', 'server must call archiveSession({ sessionId }) without falling back on business errors');
-        assert.equal(arg.stopActivity, undefined, 'must never pass stopActivity: true');
-        const sid = arg.sessionId;
-        if (sid === 'sess-busy' && !allowBusyAndErr) {
-          throw Object.assign(new Error('Session is active'), { code: 'workspace/session-active' });
-        }
-        if (sid === 'sess-err' && !allowBusyAndErr) {
-          throw new Error('temporary rpc timeout');
-        }
-        archivedSet.add(sid);
-        return { archivedSessionIds: [...archivedSet] };
-      },
-      async *follow() {
-        const all = [
-          { workspaceId: 'ws-ok-1', title: 'TaskBridge · ok-1', sessionIds: ['sess-ok-1'] },
-          { workspaceId: 'ws-ok-2', title: 'TaskBridge · ok-2', sessionIds: ['sess-ok-2'] },
-          { workspaceId: 'ws-already', title: 'TaskBridge · already', sessionIds: ['sess-already'] },
-          { workspaceId: 'ws-busy', title: 'TaskBridge · busy', sessionIds: ['sess-busy'] },
-          { workspaceId: 'ws-err', title: 'TaskBridge · err', sessionIds: ['sess-err'] },
-        ];
-        yield {
-          type: 'baseline',
-          value: {
-            items: all.filter((w) => !deletedWorkspaces.includes(w.workspaceId)),
-            archivedSessionIds: [...archivedSet],
-            pinnedSessionIds: [],
-          },
-        };
-      },
-      async delete(req) {
-        deletedWorkspaces.push(req.workspaceId);
-        return { deleted: true };
+    const row = makeHistoryRow('t-s3-only', { executionPath: repo, workspaceId: 'ws-1', sessionId: 'sess-1' });
+    await history.save({ ...row, nativeStopped: true, cleanupSettled: true });
+    await history.flush();
+    await sessions.put({ taskId: 't-s3-only', sourcePath: repo, executionPath: repo, workspaceId: 'ws-1', sessionId: 'sess-1', isolation: 'shared' });
+    let archiveCalls = 0;
+    let deleteCalls = 0;
+    const deps = {
+      dataDir: dir,
+      history,
+      sessionStore: sessions,
+      engine: { list: () => [] },
+      workspaces: {
+        async archiveSession() { archiveCalls += 1; },
+        async delete() { deleteCalls += 1; },
       },
     };
-
-    const deps = { history, plans, sessionStore: sessions, workspaces, engine: { list: () => [], forgetCleanedRecords: () => {}, reserveCleanupIds: () => () => {} } };
-
-    const first = await runCleanup(deps, {
+    await assert.rejects(
+      () => runCleanup(deps, {
+        confirm: true,
+        chains: [{ chainId: 't-s3-only', taskIds: ['t-s3-only'] }],
+        archiveSessions: true,
+      }),
+      (err) => err.code === CLEANUP_CODES.retiredOption && err.details?.retired === true && err.details?.deleted === 0,
+    );
+    assert.equal(archiveCalls, 0);
+    assert.equal(deleteCalls, 0);
+    const res = await runCleanup(deps, {
       confirm: true,
-      archiveSessions: true,
-      chains: [
-        { chainId: 't1a', taskIds: ['t1a', 't1b'] },
-        { chainId: 't2', taskIds: ['t2'] },
-        { chainId: 't3', taskIds: ['t3'] },
-        { chainId: 't4', taskIds: ['t4'] },
-        { chainId: 't5', taskIds: ['t5'] },
-      ],
+      chains: [{ chainId: 't-s3-only', taskIds: ['t-s3-only'] }],
     });
-
-    // Exact receipts: 2 newly archived, 1 already-archived, 2 failed
-    assert.deepEqual([...first.cleaned.archivedSessionIds].sort(), ['sess-ok-1', 'sess-ok-2']);
-    assert.deepEqual(first.cleaned.alreadyArchivedSessionIds, ['sess-already']);
-    assert.equal(first.cleaned.failedArchiveSessions.length, 2);
-    assert.deepEqual(
-      first.cleaned.failedArchiveSessions.map((f) => [f.sessionId, f.reason]).sort(),
-      [['sess-busy', 'session-active'], ['sess-err', 'archive-failed']],
-    );
-
-    // Deduplicated (sess-ok-1 called once, sess-already not called, sess-busy/sess-err called once each)
-    assert.deepEqual(
-      archiveCalls.map((c) => c.sessionId).sort(),
-      ['sess-busy', 'sess-err', 'sess-ok-1', 'sess-ok-2'],
-    );
-
-    // Empty succeeded/already-archived workspaces removed; failed workspaces preserved
-    assert.deepEqual([...deletedWorkspaces].sort(), ['ws-already', 'ws-ok-1', 'ws-ok-2']);
-
-    // Failed session mappings are preserved for orphan retry; succeeded/already-archived forgotten
-    assert.deepEqual((await sessions.list()).map((r) => r.taskId).sort(), ['t4', 't5']);
-
-    // User-facing summary mentions both archived count and retryable failures
-    const desc = describeCleanupOutcome(first);
-    assert.match(desc, /归档 2 个派工对话/u);
-    assert.match(desc, /1 个派工对话此前已归档/u);
-    assert.match(desc, /2 个派工对话暂未归档/u);
-
-    // Client compensation does NOT re-call archiveSession on already-archived or failed sessions,
-    // and does NOT re-delete already-removed workspaces.
-    let clientArchiveCalls = 0;
-    let clientDeleteCalls = 0;
-    await reconcileHostWorkspacesWithCleaned({
-      async archiveSession() { clientArchiveCalls += 1; },
-      async deleteWorkspace() { clientDeleteCalls += 1; },
-      list: { getSnapshot: () => ({ phase: 'ready', items: [], archivedSessionIds: [] }) },
-    }, first.cleaned);
-    assert.equal(clientArchiveCalls, 0);
-    assert.equal(clientDeleteCalls, 0);
-
-    // Now sessions become idle -> retry via cleanup-orphans succeeds and cleans remaining workspaces
-    allowBusyAndErr = true;
-    const retry = await runOrphanCleanup(deps, { confirm: true });
-    assert.equal(retry.orphanSessionsForgotten, 2);
-    assert.deepEqual([...retry.cleaned.archivedSessionIds].sort(), ['sess-busy', 'sess-err']);
-    assert.deepEqual(retry.cleaned.failedArchiveSessions, []);
-    assert.deepEqual([...retry.cleaned.removedWorkspaceIds].sort(), ['ws-busy', 'ws-err']);
-    assert.deepEqual(await sessions.list(), []);
-
-    // Repeating orphan cleanup is idempotent and reports nothing left
-    const again = await runOrphanCleanup(deps, { confirm: true });
-    assert.equal(again.orphanSessionsForgotten, 0);
-    assert.deepEqual(again.cleaned.archivedSessionIds, []);
-    assert.match(describeOrphanCleanupOutcome(again), /未发现已删记录的残留派工对话/u);
-
-    await sessions.dispose();
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('P2-02: session/not-found is reported under missingSessionIds and client reconciliation handles pendingArchiveSessionIds', async () => {
-  const dir = await mkdtemp(join(tmpdir(), 'tb-p202-missing-'));
-  try {
-    const repo = join(dir, 'repo');
-    await mkdir(repo, { recursive: true });
-    const history = new HistoryStore(dir);
-    const sessions = new SessionStore(dir);
-
-    await sessions.put({ taskId: 't-gone', sourcePath: repo, executionPath: repo, workspaceId: 'ws-1', sessionId: 'sess-gone', isolation: 'shared' });
-    const missingWs = {
-      async archiveSession() {
-        throw Object.assign(new Error('not found'), { code: 'session/not-found' });
-      },
-    };
-    const res = await runOrphanCleanup(
-      { history, sessionStore: sessions, workspaces: missingWs, engine: { list: () => [] } },
-      { confirm: true },
-    );
-    assert.deepEqual(res.cleaned.archivedSessionIds, []);
-    assert.deepEqual(res.cleaned.missingSessionIds, ['sess-gone']);
-    assert.equal(res.orphanSessionsForgotten, 1);
-    assert.deepEqual(await sessions.list(), []);
-    assert.match(describeOrphanCleanupOutcome(res), /清理 1 个已不存在的对话映射/u);
-
-    // Client compensation only processes pendingArchiveSessionIds and ownedWorkspaceIds
-    const clientCalls = [];
-    const clientDeleted = [];
-    const pendingCleaned = {
-      archivedSessionIds: [],
-      alreadyArchivedSessionIds: [],
-      missingSessionIds: [],
-      pendingArchiveSessionIds: ['sess-pending', 'sess-pre-archived'],
-      failedArchiveSessions: [],
-      removedWorkspaceIds: [],
-      snapshotRead: false,
-      ownedWorkspaceIds: ['ws-owned-pending'],
-      candidateWorkspaceIds: ['ws-owned-pending', 'ws-not-owned'],
-    };
-    await reconcileHostWorkspacesWithCleaned({
-      async archiveSession(sid) {
-        clientCalls.push(sid);
-      },
-      async deleteWorkspace(wid) {
-        clientDeleted.push(wid);
-      },
-      list: {
-        getSnapshot: () => ({
-          phase: 'ready',
-          items: [
-            { workspaceId: 'ws-owned-pending', title: 'TaskBridge · pending', sessionIds: ['sess-pending'] },
-            { workspaceId: 'ws-not-owned', title: 'TaskBridge · spoofed', sessionIds: [] },
-          ],
-          archivedSessionIds: ['sess-pre-archived'],
-        }),
-      },
-    }, pendingCleaned);
-    assert.deepEqual(clientCalls, ['sess-pending']);
-    assert.deepEqual(pendingCleaned.archivedSessionIds, ['sess-pending']);
-    assert.deepEqual(pendingCleaned.alreadyArchivedSessionIds, ['sess-pre-archived']);
-    assert.deepEqual(pendingCleaned.pendingArchiveSessionIds, []);
-    assert.deepEqual(clientDeleted, ['ws-owned-pending']);
-    assert.deepEqual(pendingCleaned.removedWorkspaceIds, ['ws-owned-pending']);
-
+    assert.equal(res.deletedTaskIds.length, 1);
+    assert.equal(archiveCalls, 0, 'pure record cleanup must never archive native sessions');
+    assert.equal(deleteCalls, 0, 'pure record cleanup must never delete native workspaces');
+    assert.equal((await sessions.list()).length, 1, 'session mapping stays intact for native DSH management');
+    assert.match(describeCleanupOutcome(res), /1 条/);
     await sessions.dispose();
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -543,13 +317,7 @@ async function createBlockedHarness(dir, { archivedSessionIds, turnEndEvent }) {
     policyServices: () => defaultPolicyServices,
     locks: new WorkspaceLocks(),
     runGit: blockedTestGit(),
-    providerRegistry: {
-      async ensure(providers) {
-        const routes = new Map();
-        for (const p of providers) routes.set(p.id, `${p.id}-native`);
-        return { routes };
-      },
-    },
+    ensureRoutes: fakeRoutes,
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     delegationEnabled: true,
     logger: { info() {}, warn() {} },

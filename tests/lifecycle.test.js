@@ -9,11 +9,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-// The installed native registry, used to prove the runner's identity call shape
-// against the real validation instead of only against the fake.
-import { AgentRegistry } from '@deepseek-ai/dsh-agent';
-import { Context } from '@deepseek-ai/cordis';
-
 import {
   DEFAULT_MAX_TOKENS,
   MAX_TOKENS_BOUNDS,
@@ -21,7 +16,6 @@ import {
   RUN_CODES,
   RUN_OUTCOMES,
   RunError,
-  resolveSessionIdentity,
   runAgent,
   userMessage,
 } from '../src/runtime/agent-runner.js';
@@ -185,44 +179,6 @@ test('an invalid budget is refused before an agent exists, never clamped or drop
   assert.equal(agents.created.length, 0, 'no request may be made with an unusable budget');
 });
 
-// --- The unplaced creation contract -----------------------------------------
-//
-// Two paths exist in the runner and they are not interchangeable:
-//
-//  * a PLACED run (the default for every worker task) drives the Agent that
-//    `ctx.sessionController.resolveAgent` returns for a Session already created
-//    in a DSH Workspace. It never calls `agents.create`, never mounts a preset
-//    (the Session's own composition is what the Agent joined), and its identity
-//    is the Session's;
-//  * an UNPLACED run (`allowUnplaced: true`) creates its own Agent through
-//    `agents.create`, which is where the preset mount, the `meta.cwd`, the model
-//    options and the caller-owned session identity are observable.
-//
-// The review is the production caller of the unplaced path (it must not join the
-// operator's Workspace history or be resumable by a later `reuse` run), so the
-// tests below — which all assert on the CREATION call — state that mode
-// explicitly instead of relying on it as an implicit default.
-
-test('the default preset is mounted before the prompt is delivered', async () => {
-  const order = [];
-  const presets = fakeAgentPresets({ order });
-  const agents = fakeAgents({ respond: { text: 'ok' }, order });
-
-  await runAgent(depsFor(agents, presets), {
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-
-  assert.equal(presets.mounts.length, 1, 'the default native preset must be mounted exactly once');
-  // The preset identity is left to the registry: no id means "the default".
-  assert.equal(presets.mounts[0].id, undefined);
-  assert.deepEqual(order, ['mount', 'followup'], 'the composition must exist before the turn starts');
-  assert.equal(presets.mounts[0].ctx, agents.created[0].agentCtx, 'the mount must join this agent scope');
-});
-
 test('a placed run mounts no second composition onto its resolved agent', async () => {
   // The property that keeps a worker run's tool surface intact: the Agent it
   // drives already joined a composition when the Session was created, and
@@ -242,129 +198,21 @@ test('a placed run mounts no second composition onto its resolved agent', async 
   assert.equal(agents.created.length, 0, 'and no agent may be created beside the Session');
 });
 
-test('a missing preset registry is refused before an agent exists', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  const workspaces = fakeWorkspaceController();
-  await assert.rejects(
-    () => runAgent({ agents, workspaces, sessionController: fakeSessionController({ workspaces }) }, {
-      prompt: 'go',
-      cwd: CWD,
-      selection: SELECTION,
-      timeoutMs: 5000,
-    }),
-    (error) => error instanceof RunError && error.code === RUN_CODES.agentPresetsUnavailable,
-  );
-  assert.equal(agents.created.length, 0);
+test('the session controller supplies the agent even without a preset registry or factory', async () => {
+  const deps = depsFor(fakeAgents({ respond: { text: 'done' } }));
+  delete deps.agentPresets;
+  delete deps.agents.create;
+  const run = await runAgent(deps, { prompt: 'test', cwd: CWD, selection: SELECTION });
+  assert.equal(run.outcome, 'completed');
+  assert.equal(deps.sessionController.creates.length, 1);
+  assert.deepEqual(deps.sessionController.resolves, [run.sessionId]);
 });
 
-// --- Explicit preset selection ----------------------------------------------
-//
-// The worker path keeps leaving the identity to the registry, so nothing about a
-// default deployment changes. The review path names the composition it measured,
-// and the runner is the one place that decides whether such a name may be
-// mounted at all: a caller that does not OWN the id cannot re-point a run at a
-// composition it did not define.
-
-test('a caller-owned preset id is forwarded to the mount, and the default is still default', async () => {
-  const presets = fakeAgentPresets();
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  const ownership = { owns: (id) => id === 'owned-review-preset' };
-
-  await runAgent(depsFor(agents, presets), {
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-    presetId: 'owned-review-preset',
-    presetOwnership: ownership,
-    allowUnplaced: true,
-  });
-  assert.equal(presets.mounts[0].id, 'owned-review-preset', 'the named composition must be the one mounted');
-
-  // A run that names nothing still asks for the registry default.
-  await runAgent(depsFor(agents, presets), {
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-  assert.equal(presets.mounts[1].id, undefined);
-});
-
-test('a preset id the caller does not own is refused before an agent exists', async () => {
-  const presets = fakeAgentPresets();
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-
-  for (const request of [
-    { presetId: 'somebody-elses-preset' },
-    { presetId: 'somebody-elses-preset', presetOwnership: { owns: () => false } },
-    // A "ownership" object without the call the runner needs is not ownership.
-    { presetId: 'x', presetOwnership: { owns: 'yes' } },
-    { presetId: 'x', presetOwnership: {} },
-  ]) {
-    await assert.rejects(
-      () => runAgent(depsFor(agents, presets), {
-        prompt: 'go',
-        cwd: CWD,
-        selection: SELECTION,
-        timeoutMs: 5000,
-        allowUnplaced: true,
-        ...request,
-      }),
-      (error) => error instanceof RunError && error.code === RUN_CODES.presetNotOwned,
-      JSON.stringify(request),
-    );
-  }
-  assert.equal(agents.created.length, 0, 'no agent may be created for a preset the caller does not own');
-  assert.equal(presets.mounts.length, 0, 'and no composition may be mounted');
-});
-
-test('a preset registry without mount is refused the same way', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  const workspaces = fakeWorkspaceController();
-  await assert.rejects(
-    () => runAgent({ agents, agentPresets: {}, workspaces, sessionController: fakeSessionController({ workspaces }) }, {
-      prompt: 'go',
-      cwd: CWD,
-      selection: SELECTION,
-      timeoutMs: 5000,
-    }),
-    (error) => error instanceof RunError && error.code === RUN_CODES.agentPresetsUnavailable,
-  );
-  assert.equal(agents.created.length, 0);
-});
-
-test('a preset mount failure fails the run closed and delivers no prompt', async () => {
-  const presets = fakeAgentPresets({ fail: new Error('preset roster is empty') });
-  const agents = fakeAgents({ respond: { text: 'should not run' } });
-
-  await assert.rejects(
-    () => runAgent(depsFor(agents, presets), {
-      prompt: 'go',
-      cwd: CWD,
-      selection: SELECTION,
-      timeoutMs: 5000,
-      allowUnplaced: true,
-    }),
-    (error) => error instanceof RunError && error.code === RUN_CODES.presetMountFailed,
-  );
-  assert.equal(presets.mounts.length, 1);
-  assert.equal(agents.created.length, 1, 'the attempted agent is still accounted for');
-  assert.equal(agents.created[0].followups.length, 0, 'no prompt may reach an unmounted agent');
-  assert.equal(agents.created[0].disposed, false, 'a factory that never published sells no handle to dispose');
-});
-
-test('the workspace cwd reaches the native session metadata', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  await runAgent(depsFor(agents), {
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-  assert.equal(agents.created[0].meta.cwd, CWD);
+test('direct session IDs cannot replace controller placement', async () => {
+  const deps = depsFor(fakeAgents({ respond: { text: 'done' } }));
+  const run = await runAgent(deps, { sessionId: 'foreign', prompt: 'test', cwd: CWD, selection: SELECTION });
+  assert.notEqual(run.sessionId, 'foreign');
+  assert.deepEqual(deps.sessionController.resolves, [run.sessionId]);
 });
 
 test('a placed run resolves its Session in the run\'s execution directory', async () => {
@@ -393,99 +241,6 @@ test('an omitted effort is sent as absent, never defaulted', async () => {
   assert.equal(result.selection.reasoningEffort, null, 'an omitted effort must stay absent');
 });
 
-test('an omitted effort is absent in the unplaced create options too', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  await runAgent(depsFor(agents), {
-    prompt: 'go',
-    cwd: CWD,
-    selection: { providerRoute: 'relay', model: 'deepseek-chat', reasoningEffort: null },
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-  assert.equal('reasoningEffort' in agents.created[0].options, false);
-});
-
-test('cancellation before creation settles still disposes the arriving handle', async () => {
-  let releaseCreate;
-  // Resolved once the factory has actually been entered, so the abort below
-  // happens mid-creation rather than before the run started (a run aborted before
-  // it starts never reaches the factory at all — that is a separate case).
-  let creationEntered;
-  const entered = new Promise((resolvePromise) => { creationEntered = resolvePromise; });
-  const agents = {
-    created: [],
-    disposed: [],
-    async create(request) {
-      // Resolve creation only when the test says so, to model a slow factory.
-      const gate = new Promise((resolvePromise) => { releaseCreate = resolvePromise; });
-      creationEntered();
-      await gate;
-      const record = { options: request.agentOptions ?? {}, meta: request.meta, followups: [], cancels: [], disposed: false };
-      record.agent = {
-        id: 'agent-late',
-        session: { id: 'session-late' },
-        followup: (message) => record.followups.push(message),
-        cancel: () => {},
-        whenIdle: async () => {},
-      };
-      const handle = {
-        agent: record.agent,
-        dispose: async () => {
-          record.disposed = true;
-          agents.disposed.push(record);
-        },
-      };
-      agents.created.push(record);
-      return handle;
-    },
-  };
-
-  const controller = new AbortController();
-  // This test is about the creation/disposal race on the CREATION path, so it
-  // states `allowUnplaced` and a caller-owned identity: a placed run never calls
-  // `agents.create` and therefore has no creation race to model.
-  const pending = runAgent({ agents, agentPresets: fakeAgentPresets() }, {
-    prompt: 'long task',
-    cwd: CWD,
-    sessionId: 'session-late',
-    selection: SELECTION,
-    timeoutMs: 60_000,
-    signal: controller.signal,
-    allowUnplaced: true,
-  });
-
-  // Cancel while creation is still in flight.
-  await entered;
-  controller.abort();
-  releaseCreate();
-  const result = await pending;
-
-  assert.equal(result.outcome, RUN_OUTCOMES.cancelled);
-  assert.equal(agents.created.length, 1);
-  assert.equal(agents.created[0].followups.length, 0, 'the prompt must not reach a cancelled run');
-  assert.equal(agents.disposed.length, 1, 'the late handle must be disposed');
-});
-
-test('an already-cancelled signal never creates an agent', async () => {
-  const agents = fakeAgents({ respond: { text: 'should not run' } });
-  const presets = fakeAgentPresets();
-  const controller = new AbortController();
-  controller.abort();
-
-  const result = await runAgent(depsFor(agents, presets), {
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 60_000,
-    signal: controller.signal,
-  });
-
-  assert.equal(result.outcome, RUN_OUTCOMES.cancelled);
-  assert.equal(result.aborted, true);
-  assert.equal(agents.created.length, 0, 'a cancelled run must not create an agent at all');
-  assert.equal(presets.mounts.length, 0, 'nor mount a composition for it');
-});
-
 test('a run cancelled before it starts creates no Workspace and no Session', async () => {
   // The orphan this guards against: a cancelled task that still claimed a
   // Workspace (and created a Session in it) leaves an empty group in DSH that no
@@ -509,70 +264,6 @@ test('a run cancelled before it starts creates no Workspace and no Session', asy
   assert.equal(deps.testControllers.sessionController.resolves.length, 0, 'nor may an Agent be resolved');
   assert.equal(agents.created.length, 0);
   assert.equal(result.conversation, null, 'a run that was never placed reports no placement');
-});
-
-test('cancellation during a pending mount disposes the late handle and never prompts', async () => {
-  let releaseMount;
-  const mountGate = new Promise((resolvePromise) => { releaseMount = resolvePromise; });
-  const presets = fakeAgentPresets({ defer: mountGate });
-  const agents = fakeAgents({ respond: { text: 'should not run' } });
-
-  const controller = new AbortController();
-  // The unplaced creation path: this test is about a run cancelled while its
-  // preset mount is still in flight, which only the created-agent path performs.
-  const pending = runAgent({ agents, agentPresets: presets }, {
-    prompt: 'go',
-    cwd: CWD,
-    sessionId: 'session-mount-late',
-    selection: SELECTION,
-    timeoutMs: 60_000,
-    signal: controller.signal,
-    allowUnplaced: true,
-  });
-
-  // The mount is entered asynchronously inside `agents.create`, so wait until it
-  // has actually been entered before aborting: an abort that lands before the
-  // factory is reached is the "already cancelled" case, not this one.
-  while (presets.mounts.length === 0) await new Promise((resolvePromise) => { setImmediate(resolvePromise); });
-  controller.abort();
-  releaseMount();
-  const result = await pending;
-  // The run is already terminal, but the factory it abandoned is still
-  // unwinding; the runner disposes the handle as soon as that handle exists, so
-  // give it the tick it needs before asserting ownership is gone.
-  await new Promise((resolvePromise) => { setImmediate(resolvePromise); });
-
-  assert.equal(result.outcome, RUN_OUTCOMES.cancelled);
-  assert.equal(presets.mounts.length, 1, 'the mount was entered before the latch closed');
-  assert.ok(agents.created.length <= 1);
-  for (const record of agents.created) {
-    assert.equal(record.followups.length, 0, 'the prompt must not reach a cancelled run');
-    assert.equal(record.disposed, true, 'the handle must not outlive the run');
-  }
-});
-
-test('a timeout produces a distinct outcome and disposes the agent', async () => {
-  const agents = fakeAgents({
-    script: async ({ record }) => {
-      // Absorb the prompt and stay busy, so the agent never becomes idle and only
-      // the runner's own timeout can end this run.
-      record.agent.followup = (message) => {
-        record.followups.push(message);
-        record.idle = false;
-      };
-    },
-  });
-
-  const result = await runAgent(depsFor(agents), {
-    prompt: 'slow task',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 60,
-    allowUnplaced: true,
-  });
-
-  assert.equal(result.outcome, RUN_OUTCOMES.timedOut);
-  assert.equal(agents.created[0].disposed, true);
 });
 
 test('a placed run times out the same way, and the resolved agent is never disposed', async () => {
@@ -712,11 +403,12 @@ test('a runaway stream is clamped while it is collected', async () => {
 
 test('an oversized prompt is refused before an agent exists', async () => {
   const agents = fakeAgents();
+  const deps = depsFor(agents);
   await assert.rejects(
-    () => runAgent(depsFor(agents), { prompt: 'x'.repeat(200_001), cwd: CWD, selection: SELECTION }),
+    () => runAgent(deps, { prompt: 'x'.repeat(200_001), cwd: CWD, selection: SELECTION }),
     (error) => error instanceof RunError && error.code === RUN_CODES.promptTooLarge,
   );
-  assert.equal(agents.created.length, 0);
+  assert.equal(deps.testControllers.workspaces.creates.length, 0);
 });
 
 test('a missing agent registry is a refusal', async () => {
@@ -742,39 +434,6 @@ test('diagnostics are bounded and redacted', () => {
   assert.equal(long.length, 100);
   assert.equal(diagnostic('token=abcdefghij').includes('abcdefghij'), false);
 });
-
-// --- Session/agent identity -------------------------------------------------
-//
-// `CreateAgentOptions.sessionId` is REQUIRED and the native factory creates the
-// session, and the agent, under exactly that id: `AgentRegistry.enter()` throws
-// `agent id "<id>" does not match session id "<session>"` otherwise, which is how
-// a real DSH run failed with `agent id "undefined" does not match session id
-// "session-1"`. These tests pin the identity contract from both ends — a fake
-// that enforces it and the installed registry that defines it.
-
-const SESSION_ID_SHAPE = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-test('an omitted session id is generated once and used for creation', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-
-  const result = await runAgent(depsFor(agents), {
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-
-  assert.equal(agents.created.length, 1);
-  const passed = agents.created[0].sessionId;
-  assert.equal(typeof passed, 'string', 'agents.create must receive a string identity');
-  assert.match(passed, SESSION_ID_SHAPE);
-  // The identity that was created is the identity that is reported, on both
-  // fields, because the native registry publishes them as one value.
-  assert.equal(result.sessionId, passed);
-  assert.equal(result.agentId, passed);
-});
-
 test('a placed run takes its identity from the Session, and mints none of its own', async () => {
   // The placed counterpart: the identity is the DSH Session's, not a generated
   // one, and no `agents.create` call happens at all.
@@ -788,31 +447,6 @@ test('a placed run takes its identity from the Session, and mints none of its ow
   assert.equal(created.length, 1, 'exactly one Session is created for one run');
   assert.equal(result.sessionId, result.conversation.sessionId);
   assert.match(result.sessionId, /^session-\d+$/, 'a placed identity is the Session the controller created');
-});
-
-test('two runs without an id receive two distinct identities', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-
-  const first = await runAgent(depsFor(agents), {
-    prompt: 'a',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-  const second = await runAgent(depsFor(agents), {
-    prompt: 'b',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-
-  assert.equal(agents.created.length, 2);
-  assert.notEqual(agents.created[0].sessionId, agents.created[1].sessionId, 'a shared id would collide in the registry');
-  assert.notEqual(first.sessionId, second.sessionId);
-  assert.match(first.sessionId, SESSION_ID_SHAPE);
-  assert.match(second.sessionId, SESSION_ID_SHAPE);
 });
 
 test('two placed runs in one directory get two Sessions in one Workspace', async () => {
@@ -829,152 +463,4 @@ test('two placed runs in one directory get two Sessions in one Workspace', async
   assert.equal(first.conversation.reused, false);
   assert.equal(second.conversation.reused, false);
   assert.equal(deps.testControllers.workspaces.creates.length, 2, 'the Workspace is resolved once per run');
-});
-
-test('a null session id counts as absent and is generated', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  const result = await runAgent(depsFor(agents), {
-    sessionId: null,
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-    allowUnplaced: true,
-  });
-  assert.match(agents.created[0].sessionId, SESSION_ID_SHAPE);
-  assert.equal(result.sessionId, agents.created[0].sessionId);
-});
-
-test('an explicit session id is preserved verbatim', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-
-  const result = await runAgent(depsFor(agents), {
-    sessionId: 'session-caller-owned-7',
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-  });
-
-  assert.equal(agents.created[0].sessionId, 'session-caller-owned-7', 'the caller owns the identity it supplied');
-  assert.equal(result.sessionId, 'session-caller-owned-7');
-  assert.equal(result.agentId, 'session-caller-owned-7');
-});
-
-test('the identity resolver preserves what it is given and fills only an omission', () => {
-  assert.deepEqual(resolveSessionIdentity('session-given'), { value: 'session-given', generated: false });
-  const absent = resolveSessionIdentity(undefined);
-  assert.equal(absent.generated, true);
-  assert.match(absent.value, SESSION_ID_SHAPE);
-  assert.notEqual(resolveSessionIdentity(undefined).value, resolveSessionIdentity(undefined).value);
-  const nulled = resolveSessionIdentity(null);
-  assert.equal(nulled.generated, true);
-  assert.match(nulled.value, SESSION_ID_SHAPE);
-  // A wrong type is the caller's bug, not an omission: it is not silently
-  // replaced by a generated identity.
-  assert.deepEqual(resolveSessionIdentity(42), { value: 42, generated: false });
-});
-
-test('a session id the native registry cannot admit is refused before any agent exists', async () => {
-  for (const [requested, pattern] of [
-    ['   ', /blank/],
-    [42, /string/],
-  ]) {
-    const agents = fakeAgents({ respond: { text: 'ok' } });
-    await assert.rejects(
-      () => runAgent(depsFor(agents), {
-        sessionId: requested,
-        prompt: 'go',
-        cwd: CWD,
-        selection: SELECTION,
-        timeoutMs: 5000,
-      }),
-      (error) => error instanceof RunError
-        && error.code === RUN_CODES.sessionIdUnusable
-        && pattern.test(error.details.reason),
-      `sessionId ${JSON.stringify(requested)} must be refused with a stated reason`,
-    );
-    assert.equal(agents.created.length, 0, 'no agent may be created under an unusable identity');
-  }
-});
-
-test('a session id already live in the process is refused before any agent exists', async () => {
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  const first = await runAgent(depsFor(agents), {
-    sessionId: 'session-live-dup',
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 5000,
-  });
-  assert.equal(first.outcome, RUN_OUTCOMES.completed);
-
-  await assert.rejects(
-    () => runAgent(depsFor(agents), {
-      sessionId: 'session-live-dup',
-      prompt: 'go again',
-      cwd: CWD,
-      selection: SELECTION,
-      timeoutMs: 5000,
-    }),
-    (error) => error instanceof RunError
-      && error.code === RUN_CODES.sessionIdUnusable
-      && /live agent already owns/.test(error.details.reason),
-  );
-  assert.equal(agents.created.length, 1, 'the second run must not attempt a duplicate identity');
-});
-
-test('the runner refuses a factory that would mint no identity, rather than reporting a mismatch', async () => {
-  // The strict fake is the guard: it rejects a create call without a string
-  // identity with the native registry's own message. A runner that regressed to
-  // `sessionId: undefined` would fail here instead of shipping a run whose agent
-  // could never be published.
-  const agents = fakeAgents({ respond: { text: 'ok' } });
-  const strictCall = await agents.create({ meta: { cwd: CWD } }).catch((error) => error);
-  assert.ok(strictCall instanceof Error);
-  assert.match(strictCall.message, /agent id "undefined" does not match session id/);
-});
-
-test('the installed AgentRegistry rejects a create call with no identity, so the runner must generate one', async () => {
-  // The acceptance failure reproduced against the real native validation: an
-  // agent constructed with no id cannot be entered beside a real session id.
-  const ctx = new Context();
-  try {
-    const registry = new AgentRegistry(ctx);
-    assert.throws(
-      () => registry.enter({ id: undefined, session: { id: 'session-1' } }, undefined),
-      /agent id "undefined" does not match session id "session-1"/,
-      'the native registry is the authority this change is shaped around',
-    );
-    // The shape the runner now produces enters cleanly.
-    const detach = registry.enter({ id: 'session-1', session: { id: 'session-1' } }, undefined);
-    assert.equal(typeof detach, 'function');
-    assert.equal(registry.get('session-1')?.id, 'session-1');
-    detach();
-    assert.equal(registry.get('session-1'), undefined);
-  } finally {
-    await ctx.dispose?.();
-  }
-});
-
-test('a cancelled run still reports the identity it owns', async () => {
-  const agents = fakeAgents({ respond: { text: 'should not run' } });
-  const controller = new AbortController();
-  controller.abort();
-
-  const result = await runAgent(depsFor(agents), {
-    sessionId: 'session-cancel-owned',
-    prompt: 'go',
-    cwd: CWD,
-    selection: SELECTION,
-    timeoutMs: 60_000,
-    signal: controller.signal,
-  });
-
-  assert.equal(result.outcome, RUN_OUTCOMES.cancelled);
-  assert.equal(agents.created.length, 0);
-  // No handle exists, so the agent id names the identity the run would have
-  // owned instead of being null beside a live session id.
-  assert.equal(result.sessionId, 'session-cancel-owned');
-  assert.equal(result.agentId, 'session-cancel-owned');
 });

@@ -147,6 +147,22 @@ export class WorkspaceLocks {
   }
 
   /**
+   * Release a lease with explicit outcome semantics distinguishing a valid release,
+   * an already-absent lock, and a foreign owner mismatch (W3 / §4.5).
+   * @param {string} workspacePath - locked workspace.
+   * @param {string} nonce - lease nonce returned by {@link acquire}.
+   * @returns {'released' | 'already-absent' | 'owner-mismatch'}
+   */
+  releaseWithStatus(workspacePath, nonce) {
+    const key = lockKey(workspacePath);
+    this.sweepKey(key);
+    const existing = this.held.get(key);
+    if (existing === undefined) return 'already-absent';
+    if (existing.nonce !== nonce) return 'owner-mismatch';
+    return this.release(workspacePath, nonce) ? 'released' : 'owner-mismatch';
+  }
+
+  /**
    * Release a lease. A release with the wrong nonce is a no-op, so one job can
    * never release another job's lock.
    * @param {string} workspacePath - locked workspace.

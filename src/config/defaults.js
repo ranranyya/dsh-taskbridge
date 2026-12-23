@@ -15,6 +15,7 @@ export const HISTORY_FILE = 'jobs.json';
 
 /** Provider wire protocols this stage actually supports. */
 export const SUPPORTED_PROTOCOLS = Object.freeze(['openai-chat']);
+export const PROVIDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,159}$/;
 
 /**
  * Workspace isolation modes.

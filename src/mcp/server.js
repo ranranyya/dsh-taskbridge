@@ -79,20 +79,38 @@ import {
   readTaskDescription,
 } from '../jobs/task-descriptions.js';
 import {
-  MAX_PLAN_BATCH,
-  PLAN_TITLE_MAX_CHARS,
-} from '../jobs/plan-store.js';
+  ACTIONABLE_REASONS,
+  DECISION_RESIDUAL_RISK_MAX_CHARS,
+  DEFAULT_WAIT_SECONDS,
+  DEFAULT_WAIT_SECONDS_ENV_VAR,
+  MAX_PATCH_PATHS,
+  MAX_WAIT_SECONDS,
+  MIN_WAIT_SECONDS,
+  OBSERVE_WAIT_MS,
+  QUESTION_BOUNDS,
+  WAIT_LIMIT_REASON,
+  compactHostAcceptance,
+  isQuestionAnswerable,
+  normalizePatchPaths,
+  pickEssentialDeliveryFacts,
+  validateDecisionProtocolInput,
+} from '../config/protocol-rules.js';
 import { waitForTask } from './wait.js';
 import { QUESTION_ANSWER_KIND, createCallMetrics, correlationId } from './metrics.js';
 // Legacy per-call permission approval is retired in TaskBridge 2.0.
 const PERMISSION_CHANNEL_RETIRED = 'PERMISSION_CHANNEL_RETIRED';
 const LEGACY_AUTO_FULL_ACCESS_DECIDER = 'auto-full-access';
 import { reportedVersion } from '../version.js';
-import { canAutoSubmit } from '../workspace/preflight.js';
-import { MAX_PATCH_PATHS, normalizePatchPaths } from '../workspace/placement/review-diff.js';
-// The question answer's own bounds, re-exported so the MCP schema and the runtime agree on
-// the custom-text limit rather than restating it.
-import { QUESTION_BOUNDS } from '../runtime/questions.js';
+export {
+  ACTIONABLE_REASONS,
+  DEFAULT_WAIT_SECONDS,
+  DEFAULT_WAIT_SECONDS_ENV_VAR,
+  MAX_WAIT_SECONDS,
+  MIN_WAIT_SECONDS,
+  OBSERVE_WAIT_MS,
+  WAIT_LIMIT_REASON,
+  isQuestionAnswerable,
+};
 
 /** Protocol revisions this server can speak, newest first (as the SDK lists them). */
 export const SUPPORTED_PROTOCOL_VERSIONS = Object.freeze([
@@ -152,20 +170,6 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
  * the plane clamps anything larger, so a longer value here would only make the
  * client believe it had asked for something the server does not do.
  */
-export const OBSERVE_WAIT_MS = 25_000;
-
-/** Default deadline of one `delegate_wait` call, in seconds (one hour). */
-export const DEFAULT_WAIT_SECONDS = 3_600;
-
-/** Optional environment variable to override default wait seconds per host (e.g. Antigravity 150s soft-limit). */
-export const DEFAULT_WAIT_SECONDS_ENV_VAR = 'DSH_DELEGATE_DEFAULT_WAIT_SECONDS';
-
-/** Longest deadline one `delegate_wait` call may ask for, in seconds (one hour). */
-export const MAX_WAIT_SECONDS = 3_600;
-
-/** Shortest deadline one `delegate_wait` call may ask for, in seconds. */
-export const MIN_WAIT_SECONDS = 1;
-
 /**
  * Longest `delegate_review` note, in Unicode code points.
  *
@@ -204,13 +208,6 @@ export const MAX_CALL_LOG = 256;
  * `heartbeat` is deliberately absent: it is the engine's internal "nothing changed
  * yet" signal, consumed by the wait loop and never surfaced as an answer.
  */
-export const ACTIONABLE_REASONS = Object.freeze([
-  'attention', 'question', 'needs-verification', 'ready', 'failed', 'cancelled', 'interrupted',
-]);
-
-/** The reason a wait that reached its own deadline reports. */
-export const WAIT_LIMIT_REASON = 'wait-limit';
-
 /** JSON-RPC error codes used here (the standard set, not invented ones). */
 export const RPC_ERRORS = Object.freeze({
   parse: -32700,
@@ -328,6 +325,17 @@ export const TOOLS = Object.freeze([
           type: 'string',
           description: 'Confirm linked SOURCE. Echo facts.checkoutConfirmation with autoPreflight off.',
         },
+        expectedIsolation: {
+          type: 'string',
+          enum: ['shared', 'isolated'],
+          description: 'Optional mode equality check ("shared" | "isolated"). Refused before workspace write on mismatch; never alters settings.',
+        },
+        sharedChangeConfirmation: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 128,
+          description: 'Confirm dirty shared checkout. Echo facts.sharedChangeConfirmation from delegate_preflight; re-verified inside source lock.',
+        },
         autoPreflight: {
           type: 'boolean',
           description: 'Preflight first (default false). Dirty confirmation only for shared.',
@@ -348,18 +356,6 @@ export const TOOLS = Object.freeze([
           // The bound is counted in Unicode code points, not in UTF-16 units.
           codePointLength: true,
           description: 'Goal, <=2000 cp.',
-        },
-        planNodeId: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 256,
-          description: 'Optional plan- nodeId.',
-        },
-        parentNodeId: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 256,
-          description: 'Optional parent plan/task id.',
         },
         taskScope: {
           type: 'object',
@@ -404,6 +400,11 @@ export const TOOLS = Object.freeze([
         },
         includeDiff: { type: 'boolean', description: 'Include patchText (large isolated compact diffs defer via patchDeferred).' },
         compact: { type: 'boolean', description: 'Compact metadata (omits patch unless includeDiff: true).' },
+        view: {
+          type: 'string',
+          enum: ['auto'],
+          description: 'Auto-select result shape by frozen task isolation ("shared": compact without patch; "isolated": compact with sealed diff). Cannot combine with compact, includeDiff, patchPaths, or patchPage.',
+        },
       },
       required: ['taskId'],
       additionalProperties: false,
@@ -548,7 +549,7 @@ export const TOOLS = Object.freeze([
   Object.freeze({
     name: 'delegate_decision',
     title: 'List, read, or resolve host decisions',
-    description: 'Low-frequency offline decision inbox (list/get/resolve). Never executes commands or changes grants.',
+    description: 'Offline decision inbox. list: optional taskId; get: requires taskId (decisionId alone cannot locate task); resolve: requires taskId, decisionId, resolution (+ note/nonBlockingReason for mark_non_blocking, followUpTaskId for link_followup).',
     annotations: Object.freeze({
       title: 'List, read, or resolve host decisions',
       readOnlyHint: false,
@@ -560,8 +561,8 @@ export const TOOLS = Object.freeze([
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['list', 'get', 'resolve'], description: 'list, get, or resolve.' },
-        taskId: { type: 'string' },
-        decisionId: { type: 'string' },
+        taskId: { type: 'string', minLength: 1, maxLength: 128 },
+        decisionId: { type: 'string', minLength: 1, maxLength: 128 },
         revision: { type: 'integer', minimum: 1 },
         resolution: {
           type: 'string',
@@ -569,8 +570,9 @@ export const TOOLS = Object.freeze([
         },
         note: { type: 'string', maxLength: 4000 },
         nonBlockingReason: { type: 'string', maxLength: 4000 },
-        idempotencyKey: { type: 'string', maxLength: 128 },
-        followUpTaskId: { type: 'string' },
+        residualRisk: { type: 'string', minLength: 1, maxLength: DECISION_RESIDUAL_RISK_MAX_CHARS },
+        idempotencyKey: { type: 'string', minLength: 1, maxLength: 128 },
+        followUpTaskId: { type: 'string', minLength: 1, maxLength: 128 },
         includeClosed: { type: 'boolean' },
         keepOffline: { type: 'boolean' },
       },
@@ -624,95 +626,6 @@ export const TOOLS = Object.freeze([
         },
       },
       required: ['taskId', 'decision', 'note'],
-      additionalProperties: false,
-    }),
-  }),
-  Object.freeze({
-    name: 'delegate_plan',
-    title: 'Manage multi-level task plan tree',
-    description: 'Create, read, update or review durable plan nodes.',
-    annotations: Object.freeze({
-      title: 'Manage multi-level task plan tree',
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    }),
-    inputSchema: Object.freeze({
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['create', 'update', 'review', 'get', 'list'],
-          description: 'Plan operation.',
-        },
-        nodeId: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 256,
-          description: 'Target plan- id.',
-        },
-        parentNodeId: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 256,
-          description: 'Optional parent id (create only).',
-        },
-        workspacePath: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 4096,
-          description: 'Source repository path.',
-        },
-        title: {
-          type: 'string',
-          minLength: 1,
-          maxLength: PLAN_TITLE_MAX_CHARS,
-          codePointLength: true,
-          description: 'Node title (1..120 cp).',
-        },
-        goalDescription: {
-          type: 'string',
-          maxLength: MAX_TASK_DESCRIPTION_CHARS,
-          codePointLength: true,
-          description: 'Goal, <=2000 cp.',
-        },
-        decision: {
-          type: 'string',
-          enum: ['accepted', 'changes-requested'],
-          description: 'Review decision.',
-        },
-        note: {
-          type: 'string',
-          maxLength: MAX_REVIEW_NOTE_CHARS,
-          codePointLength: true,
-          description: 'Review note (<=8000 cp).',
-        },
-        completionSummary: {
-          type: 'string',
-          maxLength: MAX_TASK_DESCRIPTION_CHARS,
-          codePointLength: true,
-          description: 'Optional summary (<=2000 cp).',
-        },
-        nodes: {
-          type: 'array',
-          description: `Batch of 1..${MAX_PLAN_BATCH} nodes for create (omit top-level title/goalDescription).`,
-          items: {
-            type: 'object',
-            properties: {
-              key: { type: 'string', minLength: 1, maxLength: 64, description: 'Batch item key.' },
-              parentKey: { type: 'string', minLength: 1, maxLength: 64, description: 'Parent batch key (exclusive with parentNodeId).' },
-              parentNodeId: { type: 'string', minLength: 1, maxLength: 256, description: 'Stored parent plan/task id.' },
-              title: { type: 'string', minLength: 1, maxLength: PLAN_TITLE_MAX_CHARS, codePointLength: true, description: 'Node title.' },
-              goalDescription: { type: 'string', maxLength: MAX_TASK_DESCRIPTION_CHARS, codePointLength: true, description: 'Optional goal.' },
-              workspacePath: { type: 'string', minLength: 1, maxLength: 4096, description: 'Optional source path.' },
-            },
-            required: ['title'],
-            additionalProperties: false,
-          },
-        },
-      },
-      required: ['action'],
       additionalProperties: false,
     }),
   }),
@@ -773,7 +686,6 @@ const TOOL_ROUTES = Object.freeze({
   delegate_question_answer: 'question',
   delegate_decision: 'decision',
   delegate_review: 'review',
-  delegate_plan: 'plan',
   delegate_preflight: 'preflight',
   // No plane route: the census is this process's own and travels to no backend.
 });
@@ -793,7 +705,7 @@ function canonicalizeToolDescription(tool, key, field) {
  */
 export const MCP_ONLY_ARGUMENTS = Object.freeze({
   delegate_submit: Object.freeze(['wait', 'waitSeconds']),
-  delegate_result: Object.freeze(['includeDiff']),
+  delegate_result: Object.freeze(['includeDiff', 'compact', 'view']),
   delegate_question_answer: Object.freeze(['waitAfterAnswer']),
 });
 
@@ -1006,6 +918,15 @@ function validateArgs(tool, args) {
     }
   }
   if (tool.name === 'delegate_result') {
+    if (out.view !== undefined) {
+      if (out.compact !== undefined || out.includeDiff !== undefined
+        || out.patchPaths !== undefined || out.patchPage !== undefined || out.patchDigest !== undefined) {
+        throw new McpError(
+          'MCP_ARGUMENTS_INVALID',
+          'delegate_result.view cannot be combined with compact, includeDiff, patchPaths, patchPage, or patchDigest; omit view when paging patches',
+        );
+      }
+    }
     if (out.patchPaths !== undefined) {
       try {
         out.patchPaths = normalizePatchPaths(out.patchPaths);
@@ -1030,64 +951,25 @@ function validateArgs(tool, args) {
       throw new McpError('MCP_ARGUMENTS_INVALID', 'delegate_result cannot combine reviewNoteOffset and completionSummaryOffset');
     }
   }
-  if (tool.name === 'delegate_plan') {
-    validatePlanArgs(out);
+  if (tool.name === 'delegate_decision') {
+    validateDecisionArgs(out);
   }
   return out;
 }
 
-
-const PLAN_ACTION_ALLOWED = Object.freeze({
-  create: Object.freeze(['action', 'title', 'goalDescription', 'parentNodeId', 'workspacePath', 'nodes']),
-  update: Object.freeze(['action', 'nodeId', 'title', 'goalDescription', 'workspacePath']),
-  review: Object.freeze(['action', 'nodeId', 'decision', 'note', 'completionSummary']),
-  get: Object.freeze(['action', 'nodeId']),
-  list: Object.freeze(['action', 'workspacePath']),
-});
-
-function validatePlanArgs(out) {
-  const action = out.action;
-  const allowed = PLAN_ACTION_ALLOWED[action];
-  for (const key of Object.keys(out)) {
-    if (!allowed.includes(key)) {
-      throw new McpError('MCP_ARGUMENTS_INVALID', `delegate_plan action "${action}" does not accept ${JSON.stringify(key)}`);
-    }
+function validateDecisionArgs(out) {
+  const checked = validateDecisionProtocolInput(out);
+  if (checked.ok) return;
+  if (checked.kind === 'invalid_action') {
+    throw new McpError('MCP_ARGUMENT_ENUM', `delegate_decision: ${checked.message}`);
   }
-  if (action === 'create') {
-    if (out.nodes !== undefined) {
-      if (out.nodes.length === 0 || out.nodes.length > MAX_PLAN_BATCH) {
-        throw new McpError('MCP_ARGUMENT_RANGE', `delegate_plan.nodes must contain 1..${MAX_PLAN_BATCH} items`);
-      }
-      if (out.title !== undefined || out.goalDescription !== undefined) {
-        throw new McpError('MCP_ARGUMENTS_INVALID', 'delegate_plan cannot combine batch `nodes` with top-level `title` or `goalDescription`');
-      }
-    } else if (typeof out.title !== 'string' || out.title.trim() === '') {
-      throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_plan create requires `title` (or a non-empty `nodes` batch)');
-    }
-    return;
+  if (checked.kind === 'required') {
+    throw new McpError('MCP_ARGUMENT_REQUIRED', `delegate_decision: ${checked.message}`);
   }
-  if (action === 'update') {
-    if (typeof out.nodeId !== 'string' || out.nodeId.trim() === '') {
-      throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_plan update requires `nodeId`');
-    }
-    if (out.title === undefined && out.goalDescription === undefined && out.workspacePath === undefined) {
-      throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_plan update requires at least one of `title`, `goalDescription` or `workspacePath`');
-    }
-    return;
+  if (checked.kind === 'range') {
+    throw new McpError('MCP_ARGUMENT_RANGE', `delegate_decision: ${checked.message}`);
   }
-  if (action === 'review') {
-    for (const req of ['nodeId', 'decision', 'note']) {
-      if (typeof out[req] !== 'string' || out[req].trim() === '') {
-        throw new McpError('MCP_ARGUMENT_REQUIRED', `delegate_plan review requires a non-empty \`${req}\``);
-      }
-    }
-    return;
-  }
-  if (action === 'get') {
-    if (typeof out.nodeId !== 'string' || out.nodeId.trim() === '') {
-      throw new McpError('MCP_ARGUMENT_REQUIRED', 'delegate_plan get requires `nodeId`');
-    }
-  }
+  throw new McpError('MCP_ARGUMENTS_INVALID', `delegate_decision: ${checked.message}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -1425,14 +1307,6 @@ function boundQuestionBlock(block, path, collect, budget) {
  * @param {object} question - the published question block.
  * @returns {boolean} true only when the whole question set was published.
  */
-export function isQuestionAnswerable(question) {
-  if (question === null || typeof question !== 'object') return false;
-  if (!Array.isArray(question.questions) && question.pending !== undefined) return isQuestionAnswerable(question.pending);
-  if (question.questionsOmitted === true) return false;
-  if (question.state !== undefined && question.state !== 'pending') return false;
-  return Array.isArray(question.questions) && question.questions.length > 0;
-}
-
 /**
  * The character budget a pending question block may occupy in one answer.
  *
@@ -1719,13 +1593,31 @@ function verbatimDescription(source) {
  * @returns {object} bounded record.
  */
 function boundAcceptance(acceptance, path, collect, omitNoteText = false, omitSummaryText = false) {
-  if (omitNoteText) return omitNote(acceptance, `${path}.note`, collect, omitSummaryText);
   const out = {};
+  const keepKeys = new Set(['accepted', 'state', 'acceptedAt', 'by', 'noteChars', 'noteOmitted',
+    'completionSummaryChars', 'completionSummaryOmitted']);
   for (const [key, value] of Object.entries(acceptance)) {
-    if (key === 'note' && typeof value === 'string') {
-      out[key] = reviewNoteLength(value) <= REVIEW_NOTE_MAX_CHARS
-        ? value
-        : boundValue(value, `${path}.note`, REVIEW_NOTE_MAX_CHARS, collect);
+    if (key === 'note') {
+      if (omitNoteText) {
+        const length = typeof value === 'string' ? Array.from(value).length : 0;
+        if (value !== undefined && value !== null) {
+          collect.push({
+            path: `${path}.note`,
+            field: 'text',
+            keptChars: 0,
+            omittedChars: length,
+            detail: 'the review note is read with delegate_result reviewNoteOffset/reviewNoteLimit',
+          });
+        }
+        out.noteChars = acceptance.noteChars ?? length;
+        out.noteOmitted = true;
+      } else if (typeof value === 'string') {
+        out.note = reviewNoteLength(value) <= REVIEW_NOTE_MAX_CHARS
+          ? value
+          : boundValue(value, `${path}.note`, REVIEW_NOTE_MAX_CHARS, collect);
+      } else {
+        out.note = boundValue(value, `${path}.note`, 240, collect);
+      }
       continue;
     }
     if (key === 'completionSummary') {
@@ -1743,81 +1635,18 @@ function boundAcceptance(acceptance, path, collect, omitNoteText = false, omitSu
             detail: 'the completion summary is read with delegate_result completionSummaryOffset/completionSummaryLimit',
           });
         } else {
-          out[key] = value;
+          out.completionSummary = value;
         }
       } else {
-        out[key] = boundValue(value, `${path}.completionSummary`, 240, collect);
+        out.completionSummary = boundValue(value, `${path}.completionSummary`, 240, collect);
       }
       continue;
     }
-    if (['accepted', 'state', 'acceptedAt', 'by', 'noteChars', 'noteOmitted',
-      'completionSummaryChars', 'completionSummaryOmitted'].includes(key)) {
-      out[key] = value;
-      continue;
-    }
-    out[key] = boundValue(value, `${path}.${key}`, 240, collect);
+    out[key] = keepKeys.has(key) ? value : boundValue(value, `${path}.${key}`, 240, collect);
   }
-  return out;
-}
-
-/**
- * Drop the note body (it is pageable) and keep a legal summary unless explicitly omitted.
- * @param {object} acceptance - host-acceptance record.
- * @param {string} path - JSON path of the note.
- * @param {object[]} collect - truncation records.
- * @param {boolean} [omitSummaryText] - omit a legal summary explicitly when even it cannot fit.
- * @returns {object} the acceptance with an explicitly omitted note and bounded summary.
- */
-function omitNote(acceptance, path, collect, omitSummaryText = false) {
-  const basePath = path.replace(/\.note$/u, '');
-  const length = typeof acceptance.note === 'string' ? Array.from(acceptance.note).length : 0;
-  if (acceptance.note !== undefined && acceptance.note !== null) {
-    collect.push({
-      path,
-      field: 'text',
-      keptChars: 0,
-      omittedChars: length,
-      detail: 'the review note is read with delegate_result reviewNoteOffset/reviewNoteLimit',
-    });
-  }
-  const { note, completionSummary, ...rest } = acceptance;
-  void note;
-  const out = {};
-  for (const [key, value] of Object.entries(rest)) {
-    if (['accepted', 'state', 'acceptedAt', 'by', 'noteChars', 'noteOmitted',
-      'completionSummaryChars', 'completionSummaryOmitted'].includes(key)) {
-      out[key] = value;
-    } else {
-      out[key] = boundValue(value, `${basePath}.${key}`, 240, collect);
-    }
-  }
-  out.noteChars = acceptance.noteChars ?? length;
-  out.noteOmitted = true;
-  if (completionSummary !== undefined && completionSummary !== null) {
-    if (typeof completionSummary === 'string' && reviewNoteLength(completionSummary) <= TASK_DESCRIPTION_MAX_CHARS) {
-      if (omitSummaryText) {
-        const summaryLen = reviewNoteLength(completionSummary);
-        out.completionSummaryChars = acceptance.completionSummaryChars ?? summaryLen;
-        out.completionSummaryOmitted = true;
-        collect.push({
-          path: `${basePath}.completionSummary`,
-          field: 'text',
-          keptChars: 0,
-          omittedChars: summaryLen,
-          detail: 'the completion summary is read with delegate_result completionSummaryOffset/completionSummaryLimit',
-        });
-      } else {
-        out.completionSummary = completionSummary;
-      }
-    } else {
-      // Not a description this build would have stored: bound it and state the cut.
-      out.completionSummary = boundValue(
-        completionSummary,
-        `${basePath}.completionSummary`,
-        240,
-        collect,
-      );
-    }
+  if (omitNoteText && out.noteOmitted !== true) {
+    out.noteChars = acceptance.noteChars ?? 0;
+    out.noteOmitted = true;
   }
   return out;
 }
@@ -2010,23 +1839,28 @@ function minimalReceipt(receipt) {
   return out;
 }
 
-/** Keep the whole live question and any applied receipt / ack verdict when other result data is large. */
+function criticalEnvelope(value, fallbackTaskId = null) {
+  return {
+    ok: value.ok,
+    ...(value.runId !== undefined ? { runId: value.runId } : {}),
+    ...(value.stage !== undefined ? { stage: value.stage } : {}),
+    ...(value.stageCount !== undefined ? { stageCount: value.stageCount } : {}),
+    ...(value.candidate !== undefined ? { candidate: value.candidate } : {}),
+    taskId: value.taskId ?? value.task?.taskId ?? fallbackTaskId,
+    state: value.state ?? value.task?.state ?? null,
+    phase: value.phase ?? value.task?.phase ?? null,
+    reason: value.reason ?? null,
+    actionable: typeof value.actionable === 'boolean' ? value.actionable : true,
+  };
+}
+
 function rescueQuestion(value, fullTextChars) {
   if (value?.question === null || typeof value?.question !== 'object') return null;
   for (const budget of [QUESTION_WIRE_BUDGET, 0]) {
     const records = [];
     const question = boundQuestionBlock(value.question, 'question', records, budget);
     const payload = {
-      ok: value.ok,
-      ...(value.runId !== undefined ? { runId: value.runId } : {}),
-      ...(value.stage !== undefined ? { stage: value.stage } : {}),
-      ...(value.stageCount !== undefined ? { stageCount: value.stageCount } : {}),
-      ...(value.candidate !== undefined ? { candidate: value.candidate } : {}),
-      taskId: value.taskId ?? value.task?.taskId ?? null,
-      state: value.state ?? value.task?.state ?? null,
-      phase: value.phase ?? value.task?.phase ?? null,
-      reason: value.reason,
-      actionable: value.actionable,
+      ...criticalEnvelope(value),
       terminal: value.terminal,
       question,
       questionAnswerable: isQuestionAnswerable(question),
@@ -2035,44 +1869,23 @@ function rescueQuestion(value, fullTextChars) {
     };
     const answerReceipt = minimalReceipt(value.answerReceipt);
     if (answerReceipt !== null) payload.answerReceipt = answerReceipt;
-    // A long QUESTION answer can equally follow an applied acknowledgment: the rescue
-    // must keep that verdict verbatim, or the host re-asks what already happened.
     const questionRescueAck = minimalFailureAck(value.failureAck);
     if (questionRescueAck !== null) {
       records.push({ path: 'failureAck', field: 'ack', detail: 'the acknowledgment verdict is retained verbatim' });
       payload.failureAck = questionRescueAck;
     }
-    const redacted = redactDeepStrings(payload);
-    const compact = JSON.stringify(redacted);
+    const compact = JSON.stringify(redactDeepStrings(payload));
     if (compact.length <= MAX_TOOL_TEXT_CHARS) return { text: compact, isError: false };
   }
   return null;
 }
 
-/**
- * Last-resort projection when an oversized answer carries an already-applied
- * `answerReceipt` or `failureAck`: drop the bulky body rather than losing the verdict.
- * @param {unknown} value - the answer that did not fit.
- * @param {number} fullTextChars - size of the original answer, for the record.
- * @returns {{ text: string, isError: boolean } | null} bounded receipt payload, or null.
- */
 function rescueReceipt(value, fullTextChars) {
   const answerReceipt = minimalReceipt(value?.answerReceipt);
   const failureAck = minimalFailureAck(value?.failureAck);
   if (answerReceipt === null && failureAck === null) return null;
   const records = [];
-  const payload = {
-    ok: value.ok,
-    ...(value.runId !== undefined ? { runId: value.runId } : {}),
-    ...(value.stage !== undefined ? { stage: value.stage } : {}),
-    ...(value.stageCount !== undefined ? { stageCount: value.stageCount } : {}),
-    ...(value.candidate !== undefined ? { candidate: value.candidate } : {}),
-    taskId: value.taskId ?? value.task?.taskId ?? answerReceipt?.taskId ?? null,
-    state: value.state ?? value.task?.state ?? null,
-    phase: value.phase ?? value.task?.phase ?? null,
-    reason: value.reason ?? null,
-    actionable: typeof value.actionable === 'boolean' ? value.actionable : true,
-  };
+  const payload = criticalEnvelope(value, answerReceipt?.taskId ?? null);
   if (answerReceipt !== null) {
     records.push({ path: 'answerReceipt', field: 'receipt', detail: 'identity and application facts retained; bulky evidence omitted' });
     payload.answerReceipt = answerReceipt;
@@ -2288,10 +2101,28 @@ export function createMcpServer(options) {
       } else if (name === 'delegate_submit') {
         result = await submitAnswer(payload, context);
       } else if (name === 'delegate_result') {
-        const { includeDiff, compact, ...resultBody } = payload;
+        const { includeDiff, compact, view, ...resultBody } = payload;
         result = await callExecution(route, resultBody);
         const isPagedPatchRead = resultBody.patchPage !== undefined || resultBody.patchPaths !== undefined;
-        const omitPatch = includeDiff === false || (compact === true && includeDiff !== true);
+        let effectiveCompact = compact === true;
+        let omitPatch = includeDiff === false || (compact === true && includeDiff !== true);
+        let autoViewUnknownIsolation = false;
+
+        if (view === 'auto' && !isPagedPatchRead && result?.ok === true && result.task && typeof result.task === 'object') {
+          const frozenIsolation = result.task.isolation;
+          if (frozenIsolation === 'shared') {
+            effectiveCompact = true;
+            omitPatch = true;
+          } else if (frozenIsolation === 'isolated') {
+            effectiveCompact = true;
+            omitPatch = false;
+          } else {
+            effectiveCompact = true;
+            omitPatch = true;
+            autoViewUnknownIsolation = true;
+          }
+        }
+
         if (!isPagedPatchRead && omitPatch && result?.ok === true && result.task?.diff && typeof result.task.diff === 'object') {
           result = {
             ...result,
@@ -2306,10 +2137,15 @@ export function createMcpServer(options) {
             },
           };
         }
-        if (!isPagedPatchRead && compact === true && result?.ok === true && result.task && typeof result.task === 'object') {
+        if (!isPagedPatchRead && effectiveCompact && result?.ok === true && result.task && typeof result.task === 'object') {
           const compacted = compactResultTask(result.task, omitPatch);
+          if (autoViewUnknownIsolation) {
+            compacted.isolationUnknown = true;
+            compacted.evidenceGap = 'Task isolation mode is missing or unrecognized; refusing to guess delivery location or auto-accept.';
+          }
           const compactedResponse = {
             ...result,
+            ...(view === 'auto' ? { view: 'auto' } : {}),
             task: compacted,
           };
           if (!omitPatch && compacted.isolation === 'isolated'
@@ -2318,6 +2154,7 @@ export function createMcpServer(options) {
             const rawPatchBytes = Buffer.byteLength(result.task.diff.patchText, 'utf8');
             result = {
               ...result,
+              ...(view === 'auto' ? { view: 'auto' } : {}),
               task: {
                 ...compacted,
                 diff: {
@@ -2332,7 +2169,7 @@ export function createMcpServer(options) {
           } else {
             result = compactedResponse;
           }
-        } else if (!isPagedPatchRead && compact !== true && !omitPatch && result?.ok === true && result.task && typeof result.task === 'object'
+        } else if (!isPagedPatchRead && !effectiveCompact && !omitPatch && result?.ok === true && result.task && typeof result.task === 'object'
           && typeof result.task.diff?.patchText === 'string' && result.task.diff.patchText.length > 0
           && !fitsBound(result)) {
           // Before boundedJson zeros patchText under MAX_TOOL_TEXT_CHARS, try compacting
@@ -2442,35 +2279,20 @@ export function createMcpServer(options) {
     throwIfRequestCancelled(context);
     const { autoPreflight, wait, waitSeconds, ...rawSubmitBody } = payload;
     const runId = options.runId;
-    const serverPreflight = rawSubmitBody.requestId !== undefined || runId !== undefined;
     const submitBody = {
       ...rawSubmitBody,
       ...(runId === undefined ? {} : { runId }),
       ...(autoPreflight === true && rawSubmitBody.continueFromTaskId === undefined ? { autoPreflight } : {}),
     };
-    let preflightResult = null;
-    if (!serverPreflight && autoPreflight === true
-      && submitBody.continueFromTaskId === undefined) {
-      try {
-        preflightResult = await callExecution(
-          'preflight',
-          {
-            workspacePath: submitBody.workspacePath,
-          },
-          ...(context?.signal !== undefined ? [{ signal: context.signal }] : []),
-        );
-      } catch (error) {
-        throwIfRequestCancelled(context);
-        throw error;
-      }
-      throwIfRequestCancelled(context);
-      if (!canAutoSubmit(preflightResult)) {
-        return compactSubmitReply({ ok: true, submitted: false, preflight: preflightResult });
-      }
-    }
     throwIfRequestCancelled(context);
-    const submitted = await callExecution('submit', submitBody);
-    preflightResult = submitted?.preflight ?? preflightResult;
+    // WP03 (§6.1): Execute combined preflight once on the execution plane instead of
+    // issuing a duplicate client-side preflight + server-side preflight pair.
+    const submitted = await callExecution(
+      'submit',
+      submitBody,
+      ...(context?.signal !== undefined ? [{ signal: context.signal }] : []),
+    );
+    let preflightResult = submitted?.preflight ?? null;
     if (submitted?.submitted === false) return compactSubmitReply(submitted);
     if (wait !== true) {
       return compactSubmitReply({
@@ -3100,101 +2922,54 @@ export async function serveStdio(options) {
 // reader returns the body a page at a time: every page carries its own total, so a caller
 // can reassemble the EXACT text and can tell a complete read from a partial one.
 
-/**
- * Build the page answer for one `reviewNoteOffset` read, or null for a normal result.
- * @param {object} payload - validated `delegate_result` arguments.
- * @param {object} result - the plane's answer.
- * @returns {object | null} the page answer, or null when this is not a paged read.
- */
-function reviewNotePage(payload, result) {
-  if (payload?.reviewNoteOffset === undefined) return null;
+function pagedAcceptanceField(payload, result, { offsetKey, limitKey, defaultLimit, field, responseKey, charsKey }) {
+  if (payload?.[offsetKey] === undefined) return null;
   const task = result?.task !== null && typeof result?.task === 'object' ? result.task : null;
   const acceptance = task?.hostAcceptance ?? result?.hostAcceptance ?? null;
-  const note = typeof acceptance?.note === 'string' ? acceptance.note : '';
-  const points = Array.from(note);
-  const offset = Math.min(payload.reviewNoteOffset, points.length);
-  const limit = payload.reviewNoteLimit ?? DEFAULT_REVIEW_NOTE_PAGE_CHARS;
+  const raw = typeof acceptance?.[field] === 'string' ? acceptance[field] : '';
+  const points = Array.from(raw);
+  const offset = Math.min(payload[offsetKey], points.length);
+  const limit = payload[limitKey] ?? defaultLimit;
   const slice = points.slice(offset, offset + limit).join('');
   const next = offset + (offset + limit < points.length ? limit : points.length - offset);
   return {
     ok: true,
     taskId: task?.taskId ?? payload.taskId,
     state: task?.state ?? null,
-    reviewNote: {
+    [responseKey]: {
       offset,
       limit,
       text: slice,
-      noteChars: points.length,
+      [charsKey]: points.length,
       nextOffset: next < points.length ? next : null,
       complete: next >= points.length,
-      // Stated so a paged read is never confused with "the task has no analysis".
-      present: note !== '',
+      present: raw !== '',
     },
-    hostAcceptance: acceptance === null
-      ? null
-      : {
-        accepted: acceptance.accepted === true,
-        state: acceptance.state ?? null,
-        acceptedAt: acceptance.acceptedAt ?? null,
-        by: acceptance.by ?? null,
-        noteChars: points.length,
-        noteOmitted: true,
-        ...(typeof acceptance.completionSummary === 'string' && acceptance.completionSummary !== ''
-          ? {
-            completionSummaryChars: Array.from(acceptance.completionSummary).length,
-            completionSummaryOmitted: true,
-          }
-          : {}),
-      },
+    hostAcceptance: acceptance === null ? null : compactHostAcceptance(acceptance),
     reviewPersistence: task?.reviewPersistence ?? null,
   };
 }
 
-/**
- * Build the page answer for one `completionSummaryOffset` read, or null for a normal result.
- * @param {object} payload - validated `delegate_result` arguments.
- * @param {object} result - the plane's answer.
- * @returns {object | null} the page answer, or null when this is not a summary paged read.
- */
+function reviewNotePage(payload, result) {
+  return pagedAcceptanceField(payload, result, {
+    offsetKey: 'reviewNoteOffset',
+    limitKey: 'reviewNoteLimit',
+    defaultLimit: DEFAULT_REVIEW_NOTE_PAGE_CHARS,
+    field: 'note',
+    responseKey: 'reviewNote',
+    charsKey: 'noteChars',
+  });
+}
+
 function completionSummaryPage(payload, result) {
-  if (payload?.completionSummaryOffset === undefined) return null;
-  const task = result?.task !== null && typeof result?.task === 'object' ? result.task : null;
-  const acceptance = task?.hostAcceptance ?? result?.hostAcceptance ?? null;
-  const summary = typeof acceptance?.completionSummary === 'string' ? acceptance.completionSummary : '';
-  const points = Array.from(summary);
-  const offset = Math.min(payload.completionSummaryOffset, points.length);
-  const limit = payload.completionSummaryLimit ?? DEFAULT_COMPLETION_SUMMARY_PAGE_CHARS;
-  const slice = points.slice(offset, offset + limit).join('');
-  const next = offset + (offset + limit < points.length ? limit : points.length - offset);
-  const noteChars = typeof acceptance?.note === 'string'
-    ? Array.from(acceptance.note).length
-    : (typeof acceptance?.noteChars === 'number' ? acceptance.noteChars : 0);
-  return {
-    ok: true,
-    taskId: task?.taskId ?? payload.taskId,
-    state: task?.state ?? null,
-    completionSummary: {
-      offset,
-      limit,
-      text: slice,
-      summaryChars: points.length,
-      nextOffset: next < points.length ? next : null,
-      complete: next >= points.length,
-      present: summary !== '',
-    },
-    hostAcceptance: acceptance === null
-      ? null
-      : {
-        accepted: acceptance.accepted === true,
-        state: acceptance.state ?? null,
-        acceptedAt: acceptance.acceptedAt ?? null,
-        by: acceptance.by ?? null,
-        noteChars,
-        noteOmitted: true,
-        ...(summary !== '' ? { completionSummaryChars: points.length, completionSummaryOmitted: true } : {}),
-      },
-    reviewPersistence: task?.reviewPersistence ?? null,
-  };
+  return pagedAcceptanceField(payload, result, {
+    offsetKey: 'completionSummaryOffset',
+    limitKey: 'completionSummaryLimit',
+    defaultLimit: DEFAULT_COMPLETION_SUMMARY_PAGE_CHARS,
+    field: 'completionSummary',
+    responseKey: 'completionSummary',
+    charsKey: 'summaryChars',
+  });
 }
 
 /**
@@ -3249,13 +3024,27 @@ function compactPreflight(preflight) {
     'ok', 'reason', 'isolation', 'workspacePath', 'sourcePath', 'changedFiles', 'head', 'message',
   ].filter((key) => key in preflight).map((key) => [key, preflight[key]])));
   if (preflight.facts?.clean === false) {
-    const { changedFiles, changedPaths = [], sensitivePaths = [], changedPathsTruncated } = preflight.facts;
+    const {
+      changedFiles, changedPaths = [], sensitivePaths = [], changedPathsTruncated,
+      sharedChangeConfirmation, sharedChangeUnconfirmable, sharedChangeUnconfirmableReason,
+    } = preflight.facts;
     const sample = (paths) => paths.filter((path) => typeof path === 'string' && Buffer.byteLength(path) <= 120).slice(0, 6);
     const changed = sample(changedPaths);
     const sensitive = sample(sensitivePaths);
-    out.facts = { clean: false, changedFiles, changedPaths: changed, sensitivePaths: sensitive,
+    out.facts = {
+      clean: false,
+      changedFiles,
+      changedPaths: changed,
+      sensitivePaths: sensitive,
       changedPathsTruncated: changedPathsTruncated === true || changed.length < changedPaths.length
-        || sensitive.length < sensitivePaths.length };
+        || sensitive.length < sensitivePaths.length,
+      ...(typeof sharedChangeConfirmation === 'string' && sharedChangeConfirmation !== ''
+        ? { sharedChangeConfirmation }
+        : {}),
+      ...(sharedChangeUnconfirmable === true
+        ? { sharedChangeUnconfirmable: true, sharedChangeUnconfirmableReason }
+        : {}),
+    };
   }
   if (preflight.facts?.gitFile) {
     const { writeTarget, checkoutConfirmation } = preflight.facts;
@@ -3362,16 +3151,20 @@ function compactDiffIncremental(inc, diff) {
 function compactResultTask(task, omitPatch = false) {
   if (task === null || typeof task !== 'object' || Array.isArray(task)) return task;
   const out = {};
-  const omitWhenNull = new Set(['continueFromTaskId', 'planNodeId', 'runId', 'error', 'cancelledBy', 'hostAcceptance']);
+  const omitWhenNull = new Set(['continueFromTaskId', 'planNodeId', 'runId', 'error', 'cancelledBy', 'hostAcceptance', 'cleanupError']);
   for (const key of [
     'taskId', 'state', 'title', 'phase', 'startedAt', 'endedAt', 'runId',
-    'sourcePath', 'workspacePath', 'executionWorkspacePath', 'isolation',
+    'sourcePath', 'workspacePath', 'executionWorkspacePath', 'isolation', 'reviewPolicy',
     'route', 'diff', 'continueFromTaskId', 'planNodeId',
-    'error', 'cancelledBy', 'taskScope',
+    'error', 'cancelledBy', 'nativeStopped', 'stopUnconfirmed', 'cleanupSettled', 'cleanupPersistenceFailed', 'cleanupError',
+    'recovery', 'verificationConclusion', 'taskScope',
     'agentTeams', 'agentTeamsOrigin',
     'hostAcceptance', 'selfApproved',
   ]) {
     if (key in task && !(omitWhenNull.has(key) && task[key] === null)) out[key] = task[key];
+  }
+  if (task.permission?.policyFailure) {
+    out.policyFailure = task.permission.policyFailure;
   }
   if (out.phase === out.state) delete out.phase;
   if (out.selfApproved === false) delete out.selfApproved;
@@ -3593,156 +3386,128 @@ function compactResultTask(task, omitPatch = false) {
     out.delivery = delivery;
   }
   if (omitPatch && Buffer.byteLength(JSON.stringify(out)) > 6000) {
+    // Prose-first trim: shrink long acceptance notes and execution text BEFORE
+    // falling back so normal deliveries with long notes keep every structured fact.
+    if (out.hostAcceptance && typeof out.hostAcceptance === 'object') {
+      out.hostAcceptance = compactHostAcceptance(out.hostAcceptance);
+    }
+    if (out.execution && typeof out.execution.text === 'string' && out.execution.text.length > 480) {
+      out.execution = { ...out.execution, text: out.execution.text.slice(-480), textMode: 'tail' };
+    }
+    const proseTrimmed = { ...out, detailsOmitted: true };
+    if (Buffer.byteLength(JSON.stringify(proseTrimmed)) <= 6000) return proseTrimmed;
+
     const { state, taskId, executionWorkspacePath, sourcePath, isolation, route, error, reviewPersistence, hostAcceptance } = out;
-    const compactConversation = out.conversation && typeof out.conversation === 'object' && !Array.isArray(out.conversation)
-      ? {
-        ...(out.conversation.workspaceId !== undefined ? { workspaceId: out.conversation.workspaceId } : {}),
-        ...(out.conversation.sessionId !== undefined ? { sessionId: out.conversation.sessionId } : {}),
-      }
-      : null;
-    const compactHandoff = (handoff, limits) => {
+    const pick = (obj, keys) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return undefined;
+      const res = {};
+      for (const k of keys) if (obj[k] !== undefined) res[k] = obj[k];
+      return Object.keys(res).length > 0 ? res : undefined;
+    };
+    const compactConversation = pick(out.conversation, ['workspaceId', 'sessionId']);
+    const compactHandoff = (handoff, lim) => {
       if (!handoff || typeof handoff !== 'object' || Array.isArray(handoff)) return undefined;
-      const trimList = (items, maxItems) => (Array.isArray(items) && maxItems > 0
-        ? items.slice(0, maxItems)
-          .filter((entry) => typeof entry === 'string' && entry.trim() !== '')
-          .map((entry) => diagnostic(entry, limits.handoffItemLimit))
+      const trimList = (items, max) => (Array.isArray(items) && max > 0
+        ? items.slice(0, max).filter((e) => typeof e === 'string' && e.trim() !== '').map((e) => diagnostic(e, lim.handoffItemLimit))
         : []);
-      const problems = trimList(handoff.problems, 10);
-      const needsHostDecision = trimList(handoff.needsHostDecision, 6);
-      const legacySummary = [...(Array.isArray(handoff.completed) ? handoff.completed : []),
+      const legacy = [...(Array.isArray(handoff.completed) ? handoff.completed : []),
         ...(Array.isArray(handoff.checks) ? handoff.checks : [])].join('; ');
-      const summary = diagnostic(handoff.summary || legacySummary, limits.summaryLimit);
-      const completed = trimList(handoff.completed, limits.handoffLegacyMax);
-      const checks = trimList(handoff.checks, Math.min(2, limits.handoffLegacyMax));
+      const summary = diagnostic(handoff.summary || legacy, lim.summaryLimit);
+      const completed = trimList(handoff.completed, lim.handoffLegacyMax);
+      const checks = trimList(handoff.checks, Math.min(2, lim.handoffLegacyMax));
       return {
         ...(summary !== null ? { summary } : {}),
         ...(completed.length > 0 ? { completed } : {}),
         ...(checks.length > 0 ? { checks } : {}),
-        problems,
-        needsHostDecision,
+        problems: trimList(handoff.problems, 10),
+        needsHostDecision: trimList(handoff.needsHostDecision, 6),
         ...(handoff.source !== undefined ? { source: handoff.source } : {}),
         ...(handoff.stale === true ? { stale: true } : {}),
       };
     };
-    const compactErrorDetails = (rawError) => {
-      const raw = rawError?.details;
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-      const details = {};
-      if (raw.providerFailure && typeof raw.providerFailure === 'object' && !Array.isArray(raw.providerFailure)) {
-        details.providerFailure = raw.providerFailure;
+    const errRaw = error?.details && typeof error.details === 'object' && !Array.isArray(error.details) ? error.details : null;
+    const errDetails = (() => {
+      if (!errRaw) return undefined;
+      const d = {
+        ...(errRaw.providerFailure && typeof errRaw.providerFailure === 'object' && !Array.isArray(errRaw.providerFailure)
+          ? { providerFailure: errRaw.providerFailure } : {}),
+        ...(typeof errRaw.status === 'string' && errRaw.status !== '' ? { status: diagnostic(errRaw.status, 40) } : {}),
+        ...(errRaw.turnEnd && typeof errRaw.turnEnd === 'object' && !Array.isArray(errRaw.turnEnd) ? { turnEnd: { reason: errRaw.turnEnd.reason ?? null } } : {}),
+        ...(errRaw.usage && typeof errRaw.usage === 'object' && !Array.isArray(errRaw.usage) ? { usage: errRaw.usage } : {}),
+        ...(typeof errRaw.reason === 'string' && errRaw.reason !== '' ? { reason: diagnostic(errRaw.reason, 180) } : {}),
+      };
+      for (const k of ['operationDigest', 'toolName', 'policyRule', 'code', 'blockReason', 'failureReason']) {
+        if (typeof errRaw[k] === 'string' && errRaw[k] !== '') d[k] = diagnostic(errRaw[k], 120);
       }
-      if (typeof raw.status === 'string' && raw.status !== '') details.status = diagnostic(raw.status, 40);
-      if (raw.turnEnd && typeof raw.turnEnd === 'object' && !Array.isArray(raw.turnEnd)) {
-        details.turnEnd = { reason: raw.turnEnd.reason ?? null };
+      for (const k of ['exitCode', 'failedCases', 'repeats', 'passed', 'failed', 'skipped', 'total', 'minPassed', 'maxSkipped']) {
+        if (Number.isSafeInteger(errRaw[k])) d[k] = errRaw[k];
       }
-      if (raw.usage && typeof raw.usage === 'object' && !Array.isArray(raw.usage)) {
-        details.usage = raw.usage;
-      }
-      for (const key of ['operationDigest', 'toolName', 'policyRule', 'code', 'blockReason', 'failureReason']) {
-        if (typeof raw[key] === 'string' && raw[key] !== '') details[key] = diagnostic(raw[key], 120);
-      }
-      if (typeof raw.reason === 'string' && raw.reason !== '') details.reason = diagnostic(raw.reason, 180);
-      for (const key of ['exitCode', 'failedCases', 'repeats', 'passed', 'failed', 'skipped', 'total', 'minPassed', 'maxSkipped']) {
-        if (Number.isSafeInteger(raw[key])) details[key] = raw[key];
-      }
-      return Object.keys(details).length > 0 ? details : undefined;
-    };
-    const compactVerification = (verification, { commandLimit, cwdLimit, diagnosticLimit, includeText }) => ({
-      status: verification.status ?? null,
-      ...(verification.snapshot !== undefined ? { snapshot: verification.snapshot } : {}),
-      ...(['host', 'native'].includes(verification.source) ? { source: verification.source } : {}),
-      ...(Number.isSafeInteger(verification.editsObserved) ? { editsObserved: verification.editsObserved } : {}),
-      ...(Number.isSafeInteger(verification.testRuns) ? { testRuns: verification.testRuns } : {}),
-      ...(Number.isSafeInteger(verification.lastTestExitCode) || verification.lastTestExitCode === null
-        ? { lastTestExitCode: verification.lastTestExitCode } : {}),
-      ...(Number.isSafeInteger(verification.gateRetries) ? { gateRetries: verification.gateRetries } : {}),
-      ...(Array.isArray(verification.checks) ? {
-        checks: verification.checks.slice(0, 5)
-          .filter((check) => check && typeof check === 'object')
-          .map((check) => ({
-            ...Object.fromEntries([
-              'status', 'exitCode', 'blockReason', 'failureReason', 'passed', 'failed', 'skipped', 'total',
-              'minPassed', 'maxSkipped', 'countSource', 'sandboxEnforcement', 'source',
-            ].filter((key) => key in check && check[key] !== undefined).map((key) => [key, check[key]])),
-            ...(includeText && typeof check.command === 'string' && check.command !== ''
-              ? { command: diagnostic(check.command, commandLimit) } : {}),
-            ...(includeText && cwdLimit > 0 && typeof check.cwd === 'string' && check.cwd !== ''
-              ? { cwd: diagnostic(check.cwd, cwdLimit) } : {}),
-            ...(includeText && diagnosticLimit > 0 && typeof check.diagnostic === 'string' && check.diagnostic !== ''
-              ? { diagnostic: diagnostic(check.diagnostic, diagnosticLimit) } : {}),
-          })),
+      return Object.keys(d).length > 0 ? d : undefined;
+    })();
+    const compactVerification = (v, lim) => ({
+      status: v.status ?? null,
+      ...(v.snapshot !== undefined ? { snapshot: v.snapshot } : {}),
+      ...(['host', 'native'].includes(v.source) ? { source: v.source } : {}),
+      ...(v.optionalOnlyFailure === true ? { optionalOnlyFailure: true } : {}),
+      ...(v.verificationException ? { verificationException: v.verificationException } : {}),
+      ...pick(v, ['editsObserved', 'testRuns', 'lastTestExitCode', 'gateRetries']),
+      ...(Array.isArray(v.checks) ? {
+        checks: v.checks.slice(0, 5).filter((c) => c && typeof c === 'object').map((c) => ({
+          ...pick(c, ['status', 'exitCode', 'blockReason', 'failureReason', 'passed', 'failed', 'skipped', 'total', 'minPassed', 'maxSkipped', 'countSource', 'sandboxEnforcement', 'source']),
+          ...(lim.includeText && typeof c.command === 'string' && c.command !== '' ? { command: diagnostic(c.command, lim.commandLimit) } : {}),
+          ...(lim.includeText && lim.cwdLimit > 0 && typeof c.cwd === 'string' && c.cwd !== '' ? { cwd: diagnostic(c.cwd, lim.cwdLimit) } : {}),
+          ...(lim.includeText && lim.diagnosticLimit > 0 && typeof c.diagnostic === 'string' && c.diagnostic !== '' ? { diagnostic: diagnostic(c.diagnostic, lim.diagnosticLimit) } : {}),
+        })),
       } : {}),
     });
-    const compactObservedFailures = (items, { commandLimit, excerptLimit }) => items.slice(0, 5)
-      .filter((item) => item && typeof item === 'object')
-      .map((item) => ({
-        ...(typeof item.command === 'string' && item.command !== '' ? { command: diagnostic(item.command, commandLimit) } : {}),
-        ...(Number.isSafeInteger(item.exitCode) || item.exitCode === null ? { exitCode: item.exitCode } : {}),
-        ...(typeof item.blockReason === 'string' && item.blockReason !== '' ? { blockReason: item.blockReason } : {}),
-        ...(typeof item.latestBlockReason === 'string' && item.latestBlockReason !== ''
-          ? { latestBlockReason: item.latestBlockReason } : {}),
-        ...(typeof item.excerpt === 'string' && item.excerpt !== '' && excerptLimit > 0
-          ? { excerpt: diagnostic(item.excerpt, excerptLimit) } : {}),
-        ...(typeof item.latestBlockExcerpt === 'string' && item.latestBlockExcerpt !== '' && excerptLimit > 0
-          ? { latestBlockExcerpt: diagnostic(item.latestBlockExcerpt, excerptLimit) } : {}),
-      }));
-    const errDetails = compactErrorDetails(error);
-    const buildFallback = (limits) => {
-      const fbHandoff = compactHandoff(taskHandoff, limits);
-      const fbDiffFiles = Array.isArray(out.diff?.files)
-        ? out.diff.files.slice(0, limits.diffFilesLimit)
-        : undefined;
-      const fbPermission = out.permission
-        ? {
-          ...(out.permission.summary !== undefined ? { summary: out.permission.summary } : {}),
-          ...(out.permission.standingSandboxMode !== undefined ? { standingSandboxMode: out.permission.standingSandboxMode } : {}),
-          ...(limits.permissionDetails && Array.isArray(out.permission.nonAutoDecisions) && out.permission.nonAutoDecisions.length > 0
-            ? { nonAutoDecisions: out.permission.nonAutoDecisions.slice(-3).map(({ decisionReason, ...decision }) => ({ ...decision,
-              ...(decisionReason ? { decisionReason: diagnostic(decisionReason, limits.diagnosticLimit) } : {}) })) } : {}),
-        }
-        : null;
+    const compactObservedFailures = (items, lim) => items.slice(0, 5).filter((i) => i && typeof i === 'object').map((i) => ({
+      ...(typeof i.command === 'string' && i.command !== '' ? { command: diagnostic(i.command, lim.commandLimit) } : {}),
+      ...(Number.isSafeInteger(i.exitCode) || i.exitCode === null ? { exitCode: i.exitCode } : {}),
+      ...pick(i, ['blockReason', 'latestBlockReason']),
+      ...(typeof i.excerpt === 'string' && i.excerpt !== '' && lim.excerptLimit > 0 ? { excerpt: diagnostic(i.excerpt, lim.excerptLimit) } : {}),
+      ...(typeof i.latestBlockExcerpt === 'string' && i.latestBlockExcerpt !== '' && lim.excerptLimit > 0 ? { latestBlockExcerpt: diagnostic(i.latestBlockExcerpt, lim.excerptLimit) } : {}),
+    }));
+    const essentialFacts = pickEssentialDeliveryFacts(out, { includeDelivery: true });
+    const fbAcceptance = hostAcceptance ? compactHostAcceptance(hostAcceptance) : undefined;
+    const buildFallback = (lim) => {
+      const fbHandoff = compactHandoff(taskHandoff, lim);
+      const fbDiffFiles = Array.isArray(out.diff?.files) ? out.diff.files.slice(0, lim.diffFilesLimit) : undefined;
+      const fbPermission = out.permission ? {
+        ...pick(out.permission, ['summary', 'standingSandboxMode']),
+        ...(lim.permissionDetails && Array.isArray(out.permission.nonAutoDecisions) && out.permission.nonAutoDecisions.length > 0
+          ? { nonAutoDecisions: out.permission.nonAutoDecisions.slice(-3).map(({ decisionReason, ...dec }) => ({
+            ...dec, ...(decisionReason ? { decisionReason: diagnostic(decisionReason, lim.diagnosticLimit) } : {}),
+          })) } : {}),
+      } : null;
       return {
         ...boundSubmitFields({ state, taskId, executionWorkspacePath, sourcePath, isolation, sessionId, workspaceId }),
-        ...(out.decisions ? { decisions: {
-          blocked: out.decisions.blocked ?? null, corrupted: out.decisions.corrupted ?? null,
-          openCount: out.decisions.openCount ?? null, unknownCount: out.decisions.unknownCount ?? null,
-          totalCount: out.decisions.totalCount ?? null,
-          ...(out.decisions.active ? { active: {
-            decisionId: out.decisions.active.decisionId ?? null, revision: out.decisions.active.revision ?? null,
-            status: out.decisions.active.status ?? null,
-          } } : {}),
-        } } : {}),
+        ...essentialFacts,
         ...(out.scopeEvaluation ? { scopeEvaluation: {
           mode: out.scopeEvaluation.mode ?? null, checked: out.scopeEvaluation.checked ?? null,
           blocking: out.scopeEvaluation.blocking ?? null, detailsOmitted: true,
-          manualReviewRequired: [out.scopeEvaluation.violations, out.scopeEvaluation.manualReviewReasons,
-            out.scopeEvaluation.ambiguousDirtyPaths].some(items => items?.length > 0),
+          manualReviewRequired: [out.scopeEvaluation.violations, out.scopeEvaluation.manualReviewReasons, out.scopeEvaluation.ambiguousDirtyPaths].some((x) => x?.length > 0),
         } } : {}),
-        ...(out.question?.waiting || out.question?.pending ? { question: {
-          waiting: true, pending: { requestId: out.question.pending?.requestId ?? null }, detailsOmitted: true,
-        } } : {}),
-        ...(route === undefined || !limits.includeMetadata ? {} : { route }),
-        ...(compactConversation && Object.keys(compactConversation).length > 0 ? { conversation: compactConversation } : {}),
-        ...(error ? { error: { code: error.code ?? 'JOB_ERROR', message: diagnostic(error.message, limits.errorLimit),
-          ...(errDetails && limits.includeMetadata ? { details: errDetails } : {}) } } : {}),
-        ...(reviewPersistence === undefined ? {} : { reviewPersistence: limits.includeMetadata ? reviewPersistence : {
-          state: reviewPersistence?.state, durable: reviewPersistence?.durable, accepted: reviewPersistence?.accepted } }),
-        ...(hostAcceptance ? { hostAcceptance: { state: hostAcceptance.state ?? null, accepted: hostAcceptance.accepted === true,
-          noteOmitted: true } } : {}),
+        ...(out.question?.waiting || out.question?.pending ? { question: { waiting: true, pending: { requestId: out.question.pending?.requestId ?? null }, detailsOmitted: true } } : {}),
+        ...(route !== undefined && lim.includeMetadata ? { route } : {}),
+        ...(compactConversation ? { conversation: compactConversation } : {}),
+        ...(error ? { error: { code: error.code ?? 'JOB_ERROR', message: diagnostic(error.message, lim.errorLimit), ...(errDetails && lim.includeMetadata ? { details: errDetails } : {}) } } : {}),
+        ...(reviewPersistence !== undefined ? { reviewPersistence: lim.includeMetadata ? reviewPersistence : pick(reviewPersistence, ['state', 'decision', 'durable', 'accepted', 'pending']) } : {}),
+        ...(fbAcceptance ? { hostAcceptance: fbAcceptance } : {}),
         ...(fbPermission && Object.keys(fbPermission).length > 0 ? { permission: fbPermission } : {}),
-        ...(out.diff ? { diff: { fileCount: out.diff.fileCount ?? null,
-          ...(fbDiffFiles !== undefined ? { files: fbDiffFiles,
-            listsOmitted: out.diff.listsOmitted === true || fbDiffFiles.length < out.diff.files.length } : {}),
+        ...(out.diff ? { diff: {
+          fileCount: out.diff.fileCount ?? null,
+          ...(fbDiffFiles !== undefined ? { files: fbDiffFiles, listsOmitted: out.diff.listsOmitted === true || fbDiffFiles.length < out.diff.files.length } : {}),
           candidate: out.diff.candidate ?? null,
-          ...(out.diff.incremental ? { incremental: { fileCount: out.diff.incremental.fileCount ?? null,
-            status: out.diff.incremental.status ?? null } } : {}), patchOmitted: true } } : {}),
-        ...(out.execution ? { execution: { sessionId: sessionId ?? null, outcome: out.execution.outcome ?? null,
-          ...(limits.includeMetadata ? { usage: out.execution.usage ?? null } : {}),
+          ...(out.diff.incremental ? { incremental: pick(out.diff.incremental, ['fileCount', 'status']) } : {}),
+          patchOmitted: true,
+        } } : {}),
+        ...(out.execution ? { execution: {
+          sessionId: sessionId ?? null, outcome: out.execution.outcome ?? null,
+          ...(lim.includeMetadata ? { usage: out.execution.usage ?? null } : {}),
           ...(out.execution.textMode !== undefined ? { textMode: out.execution.textMode } : {}),
-          text: limits.textLimit > 0 ? (out.execution.text ?? '').slice(-limits.textLimit) : '',
-          ...(out.execution.verification ? { verification: compactVerification(out.execution.verification, limits) } : {}),
-          ...(Array.isArray(out.execution.observedFailures) && out.execution.observedFailures.length > 0
-            ? { observedFailures: compactObservedFailures(out.execution.observedFailures, limits) } : {}),
+          text: lim.textLimit > 0 ? (out.execution.text ?? '').slice(-lim.textLimit) : '',
+          ...(out.execution.verification ? { verification: compactVerification(out.execution.verification, lim) } : {}),
+          ...(Array.isArray(out.execution.observedFailures) && out.execution.observedFailures.length > 0 ? { observedFailures: compactObservedFailures(out.execution.observedFailures, lim) } : {}),
         } } : {}),
         ...(fbHandoff !== undefined ? { delivery: { handoff: fbHandoff } } : {}),
         detailsOmitted: true,
@@ -3752,17 +3517,14 @@ function compactResultTask(task, omitPatch = false) {
       excerptLimit: 140, includeText: true, summaryLimit: 600, handoffItemLimit: 180, handoffLegacyMax: 3,
       diffFilesLimit: 8, permissionDetails: true, includeMetadata: true };
     let fallback = buildFallback(limits);
-    // Remove duplicated/optional detail before shortening any core evidence. Recheck the actual
-    // serialized UTF-8 size after each reduction, including JSON escaping overhead.
-    const reductions = [
+    for (const reduction of [
       { diagnosticLimit: 0, cwdLimit: 0, permissionDetails: false, handoffLegacyMax: 0, textLimit: 200 },
       { excerptLimit: 60, errorLimit: 120, commandLimit: 90, includeMetadata: false },
       { summaryLimit: 240, handoffItemLimit: 120, excerptLimit: 30, textLimit: 100 },
       { summaryLimit: 160, handoffItemLimit: 80, excerptLimit: 0, commandLimit: 55 },
       { summaryLimit: 100, handoffItemLimit: 32, textLimit: 60, commandLimit: 32, errorLimit: 60, diffFilesLimit: 4 },
       { summaryLimit: 40, handoffItemLimit: 12, textLimit: 30, commandLimit: 12, errorLimit: 30, diffFilesLimit: 1, includeText: false },
-    ];
-    for (const reduction of reductions) {
+    ]) {
       if (Buffer.byteLength(JSON.stringify(fallback)) <= 6000) break;
       Object.assign(limits, reduction);
       fallback = buildFallback(limits);

@@ -4,11 +4,6 @@
 // These tests run the real engine. Only native services are faked, so a
 // regression in ordering (for example, creating an agent before consuming the
 // grant) fails here.
-//
-// The fakes are deliberately closed: no `allowLegacyProviderRoutes` escape hatch
-// is used, `providerRegistry` is a deterministic mapping, and the git fake answers
-// in the NUL-delimited format the audit module requires. A fixture that let a
-// missing service look like a working one would make these tests prove nothing.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,6 +18,7 @@ import { ExecutionControl } from '../src/jobs/execution-control.js';
 import { DEFAULT_MAX_TOKENS } from '../src/runtime/agent-runner.js';
 import {
   cleanup,
+  fakeRoutes,
   fakeAgents,
   fakeLlm,
   fakeSessionController,
@@ -36,17 +32,8 @@ import {
 /** The pinned commit the fake repository always reports. */
 const HEAD = 'a'.repeat(40);
 
-/**
- * Public provider profile id → native route id.
- *
- * The two ids are deliberately different: a job records the profile the operator
- * chose and hands the native route to the harness, so a test that conflates them
- * would hide a routing bug.
- */
-const NATIVE_ROUTES = Object.freeze({ relay: 'relay-native' });
-
 test('combined preflight refuses a checkout that became dirty before the locked baseline', async () => {
-  const git = engineGit();
+  const git = engineGit({ dirtyBaseline: true });
   let clean = true;
   const h = await harness({ executionControl: true, git: (path, args) => (
     clean && args[0] === 'status' ? { stdout: '', code: 0 } : git(path, args)
@@ -84,16 +71,20 @@ test('combined preflight refuses a checkout that became dirty before the locked 
  * must produce the real shape rather than a convenient one.
  * @returns {object} runner function with `calls` history.
  */
-function engineGit() {
+function engineGit(options = {}) {
   const calls = [];
+  const baselineProbed = new Set();
   const runner = async (cwd, args) => {
     calls.push({ cwd, args });
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
+    if (key === 'rev-parse --show-toplevel') { baselineProbed.add(cwd); return { stdout: `${cwd}\n`, code: 0 }; }
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
-    if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
+    if (args[0] === 'status') {
+      if (options.dirtyBaseline !== true && baselineProbed.delete(cwd)) return { stdout: '', code: 0 };
+      return { stdout: ' M src/a.js\u0000', code: 0 };
+    }
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
     if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+implementation\n', code: 0 };
     if (args[0] === 'ls-files') return { stdout: '', code: 0 };
@@ -103,53 +94,6 @@ function engineGit() {
   return runner;
 }
 
-/**
- * Build the provider registry the production entry point injects.
- *
- * `ensure(providers)` returns one deterministic profile → native-route mapping,
- * so a job can only route to a profile the registry actually mapped. That keeps
- * the engine's fail-closed check (`JOB_PROVIDER_REGISTRY_REQUIRED`) intact: the
- * fixture satisfies the contract instead of disabling the check.
- * @param {object} [options] - `fail`: error to reject with, `defer`: promise to await first.
- * @returns {object} registry with `calls` history.
- */
-export function fakeProviderRegistry(options = {}) {
-  const calls = [];
-  return {
-    calls,
-    async ensure(providers) {
-      calls.push(providers.map((provider) => provider.id));
-      if (options.defer !== undefined) await options.defer;
-      if (options.fail !== undefined) throw options.fail;
-      const routes = new Map();
-      for (const provider of providers) {
-        routes.set(provider.id, NATIVE_ROUTES[provider.id] ?? `${provider.id}-native`);
-      }
-      return { routes };
-    },
-  };
-}
-
-/**
- * Build the agent preset registry an agent needs before it can run.
- *
- * Mounting a preset is what installs an agent's tool composition, so this
- * fixture also answers the tool inventory from the mount: without it the
- * additional review has no inventory to restrict and would (correctly) refuse.
- * @param {string[]} [inventory] - tool names the mounted composition offers.
- * @returns {object} preset registry with `mounts` history.
- */
-function enginePresets(inventory = ['read', 'glob', 'grep', 'read_image']) {
-  const mounts = [];
-  return {
-    mounts,
-    async mount(ctx, id) {
-      mounts.push({ ctx, id });
-      ctx.tools.schemas = () => inventory.map((name) => ({ name, description: name, parameters: {} }));
-      return { id: id ?? 'default-preset' };
-    },
-  };
-}
 
 /**
  * Build an engine over temporary storage, a real workspace directory and faked
@@ -158,7 +102,7 @@ function enginePresets(inventory = ['read', 'glob', 'grep', 'read_image']) {
  * The workspace must exist because the engine resolves it before use; a
  * nonexistent path is itself a refusal and has its own test.
  * @param {object} [options] - `agents`, `git`, `settings`, `worktrees`,
- *   `providerRegistry`, `ensureRoutes`, `agentPresets`, `preflightTimeoutMs`,
+ *   `ensureRoutes`, `preflightTimeoutMs`,
  *   `sessionController`, `sessionStore`, `now`, `wait`, `observeSliceMs`.
  * @returns {Promise<object>} harness with engine, auth, workspace and cleanup.
  */
@@ -169,8 +113,6 @@ async function harness(options = {}) {
   await settings.replace(options.settings ?? validSettings());
   const locks = new WorkspaceLocks();
   const agents = options.agents ?? fakeAgents({ respond: { text: 'implemented the change' } });
-  const providerRegistry = options.providerRegistry ?? fakeProviderRegistry();
-  const presets = options.agentPresets ?? enginePresets();
   // The native policy services every delegated run verifies its policy through.
   // Built once per harness because they own no per-run state: the mode override
   // and the approval stance are folded out of each Session's own log.
@@ -192,7 +134,6 @@ async function harness(options = {}) {
   });
   const deps = {
     agents,
-    agentPresets: presets,
     sessions: { async flush() {} },
     workspaces,
     sessionController,
@@ -206,10 +147,7 @@ async function harness(options = {}) {
     settings,
     locks,
     runGit: options.git ?? engineGit(),
-    providerRegistry,
-    // The entry point's full-snapshot seam. Only injected when a test asks for it,
-    // so the registry fallback is exercised by default.
-    ...(options.ensureRoutes === undefined ? {} : { ensureRoutes: options.ensureRoutes }),
+    ensureRoutes: options.ensureRoutes ?? fakeRoutes,
     ...(options.worktrees === undefined ? {} : { worktrees: options.worktrees }),
     ...(options.preflightTimeoutMs === undefined ? {} : { preflightTimeoutMs: options.preflightTimeoutMs }),
     ...(options.sessionStore === undefined ? {} : { sessionStore: options.sessionStore }),
@@ -238,7 +176,6 @@ async function harness(options = {}) {
     settings,
     agents,
     deps,
-    providerRegistry,
     workspaces,
     sessionController,
     /**
@@ -606,15 +543,13 @@ test('a refusal after the slot is reserved releases it for the next job', async 
   // claim would make the second start refuse with JOB_CONCURRENCY_LIMIT even
   // though no native executor ever existed.
   let calls = 0;
-  const providerRegistry = {
-    async ensure(providers) {
+  const h = await harness({
+    async ensureRoutes(settings) {
       calls += 1;
       if (calls === 1) throw Object.assign(new Error('registry unavailable'), { code: 'REGISTRY_UNAVAILABLE' });
-      const routes = new Map(providers.map((provider) => [provider.id, NATIVE_ROUTES[provider.id] ?? `${provider.id}-native`]));
-      return { routes };
+      return fakeRoutes(settings);
     },
-  };
-  const h = await harness({ providerRegistry });
+  });
   try {
     const first = h.authorize();
     await assert.rejects(
@@ -738,9 +673,20 @@ function busySessionController() {
     const found = await resolveOriginal(sessionId);
     const agent = found.agent;
     if (agent !== undefined) {
+      let releaseIdle = null;
       agent.followup = (message) => { agent.followups.push(message); };
-      // Never idle: nothing but `cancel` (or the runner's timeout) can settle this.
-      agent.whenIdle = async () => { await new Promise(() => {}); };
+      // Never idle on its own: `cancel` settles the turn (per P0-01 stop confirmation).
+      agent.whenIdle = () => new Promise((resolvePromise) => {
+        if (agent.cancels.length > 0) { resolvePromise(); return; }
+        releaseIdle = resolvePromise;
+      });
+      const origCancel = agent.cancel.bind(agent);
+      agent.cancel = (...args) => {
+        const res = origCancel(...args);
+        releaseIdle?.();
+        releaseIdle = null;
+        return res;
+      };
     }
     return found;
   };
@@ -2160,8 +2106,8 @@ test('an observation started before execute() keeps receiving the run\'s events'
   }
 });
 
-test('a settled task with a stale permission block reports the outcome, not a decision', async () => {
-  // A run stopped while a request was outstanding keeps the block as history. It
+test('a settled task with a stale question block reports the outcome, not a decision', async () => {
+  // A run stopped while a question was outstanding keeps the block as history. It
   // must not be offered as a live decision forever.
   const h = await harness();
   try {
@@ -2175,12 +2121,12 @@ test('a settled task with a stale permission block reports the outcome, not a de
     const settled = await settle(h.engine, started.taskId);
     assert.equal(settled.state, 'awaiting-host-review');
     const task = h.engine.tasks.get(started.taskId);
-    // Simulate the stale block a stopped run leaves behind.
-    task.permission.pending = { requestId: 'permission-stale', state: 'pending' };
+    task.question.pending = { requestId: 'question-stale', state: 'pending' };
 
     const observation = await h.engine.observeTask(started.taskId, { connectionId, waitMs: 25_000 });
     assert.equal(observation.reason, OBSERVE_TASK_REASONS.ready, 'the outcome outranks the stale block');
-    assert.equal(observation.permission, null, 'no decision is offered for a call that no longer exists');
+    assert.equal(observation.permission, null, 'no permission decision is offered');
+    assert.equal(observation.question, null, 'no question decision is offered for a call that no longer exists');
   } finally {
     await h.close();
   }

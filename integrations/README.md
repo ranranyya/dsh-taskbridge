@@ -8,22 +8,24 @@ Permission events report the standing Worker sandbox and native request source. 
 
 | 层级 | 名称 | 源码位置 | 负责什么 | 给上层提供什么服务 |
 | --- | --- | --- | --- | --- |
-| **L4** | DSH 共享工作区执行与验证引擎 | `src/jobs/`、`src/runtime/`、`src/workspace/` | 底层模型路由、默认完全权限与三态门控、同仓串行互斥锁、宿主逐包审查、结构化交接与候选防漂移验证 | 受控代码执行车间：原地串行执行并交付结构化摘要与真实测试证据，遇审批/复验可挂起恢复 |
-| **L3** | MCP 协议与状态机契约层 | `bin/dsh-delegate-mcp.js`、`bin/dsh-delegate-wait.js`、`bin/dsh-delegate-control.js`、`src/mcp/server.js` | 权限开关检查、仓库预检、`delegate_wait` 阻塞事件归并、独立等待/运行控制 CLI、幂等回执与审查持久化 | 平台无关的 11 个标准 `delegate_*` MCP 原语、等待/控制 CLI 与阻塞事件流 |
-| **L2** | **跨平台共享派工指挥内核层** | **`integrations/core/`** | 统一触发边界、任务拆分、派工状态机、验收与托管预审规则 | 新宿主复用统一的派工和验收规则 |
-| **L1** | **顶层宿主平台适配层** | **`integrations/adapters/`** | Codex 主会话直等，Antigravity 主控直调、只读 CLI 后台等待与预审工作流 | 装配为各宿主的原生安装文件 |
+| **L4** | DSH 双工作区执行、停稳与验证引擎 | `src/jobs/`、`src/runtime/`、`src/workspace/`、`src/config/runtime-policy.js` | 统一模式解析（`shared` / `isolated`）、统一权限策略（`restricted` / `auto` / `full`）、子代理级联停稳确认与租约保护、共享独占与隔离 Store 封存/三方写回、五态验证结论 | 受控代码执行与交付引擎：按冻结模式执行并交付可核验的差异、停稳与验证证据 |
+| **L3** | MCP 协议与状态机契约层 | `bin/dsh-delegate-mcp.js`、`bin/dsh-delegate-wait.js`、`bin/dsh-delegate-control.js`、`src/mcp/server.js` | 权限开关检查、仓库预检与确认绑定（`expectedIsolation` / `sharedChangeConfirmation` / `checkoutConfirmation`）、`delegate_result({ view: "auto" })`、按动作校验的 `delegate_decision`、幂等回执与审查持久化 | 平台无关的 10 个标准 `delegate_*` MCP 原语、等待/控制 CLI 与阻塞事件流 |
+| **L2** | **跨平台共享派工指挥内核层** | **`integrations/core/`** | 统一触发边界、任务拆分、派工状态机、务实审查与双模式按需规则（`05-shared-mode.md` / `06-isolated-mode.md`） | 三宿主（Codex / Antigravity / Claude Code）复用单一真源业务规则 |
+| **L1** | **顶层宿主平台适配层** | **`integrations/adapters/`** | Codex 主会话直等，Antigravity 主控直调与只读 CLI 后台等待，Claude Code 技能入口与双模式附页 | 装配为三宿主的原生安装文件（12 份清单产物） |
 
 ## 目录结构
 
-- `integrations/core/` 包含 5 份共享规则。
+- `integrations/core/` 包含 6 份共享规则：
   1. `01-activation-and-redlines.md` — 触发边界、非代码普通问答直答、Git 仓库根目录与至少 1 次 Commit 硬前提、零本地越权接管。
-  2. `02-planning-philosophy.md` — 核心指挥哲学：大任务拆小包（`delegate_plan`）+ 指明方向、接口契约与范围红线（防跑偏），**禁止代写具体实现代码或逐行伪代码**。
-  3. `03-dispatch-state-machine.md` — 统一派工状态机：`preflight` → `submit`（`agentTeams` / `continueFromTaskId` / 回执核对）→ `wait`（`wait-limit` / `heartbeat` / `permission` / `question` / `attention` / `interrupted` / 3 次瞬时断线重试 / 单写者禁令）。
-  4. `04-pragmatic-review.md` — 务实审查标准：独立核查真实改动与测试；仅对违背需求/规范、真 Bug、测试失败/缺失、越界修改或遗留临时文件合并一轮打回；风格偏好与超纲假设记为非阻塞备注直接 `accepted`，并验证 `reviewPersistence.state === "saved"`。
-- `integrations/adapters/`（L1 极薄宿主适配壳）与 `integrations/targets/`（生成的随包宿主模板产物）：
-  - `codex-skill.adapter.md` 和 `codex-reference.adapter.md` → 组装生成 `integrations/targets/codex/skills/dsh-taskbridge/SKILL.md` 及同目录 `rules-reference-<sha256>.md`。入口提供常规流程，多阶段规划和低频事件按需读取同源附页。构建为 Codex 首读入口设置 16,000 UTF-8 字节预算、为按需附页设置 24,000 UTF-8 字节预算。
-  - `antigravity-skill.adapter.md` 和 `antigravity-reference.adapter.md` → 组装生成 `integrations/targets/antigravity/skills/dsh-taskbridge/SKILL.md`（入口预算 15,000 UTF-8 字节）及同目录按需参考手册 `rules-reference.md`（预算 24,000 UTF-8 字节）
-  - `antigravity-subagent.adapter.md` → 组装生成 `integrations/targets/antigravity/agents/dsh-taskbridge.md`
+  2. `02-planning-philosophy.md` — 核心指挥哲学：在宿主端拆小包并规划阶段顺序 + 指明方向、接口契约与范围红线（防跑偏），**禁止代写具体实现代码或逐行伪代码**。
+  3. `03-dispatch-state-machine.md` — 统一派工状态机：`status` → `preflight` → `submit`（`agentTeams` / `continueFromTaskId` / 回执核对）→ `wait`（`wait-limit` / `heartbeat` / `question` / `attention` / `interrupted` / 3 次瞬时断线重试 / 单写者禁令）。
+  4. `04-pragmatic-review.md` — 务实审查标准：固定验收清单、防返工吹毛求疵、`verificationConclusion` 五态核对、必过门禁保护与 `reviewPersistence` 确认。
+  5. `05-shared-mode.md` — `shared`（原地直改）按需规则：脏仓 `sharedChangeConfirmation` 确认、既有改动归属（`diff.attribution`）、原地核验与无自动回滚约定。
+  6. `06-isolated-mode.md` — `isolated`（隔离工作区）按需规则：同仓并行上限、不可变 Store 候选审阅、补丁按路径抽查/分页、三方写回与冲突续接（`promotion.applied === true`）。
+- `integrations/adapters/`（L1 极薄宿主适配壳）与 `integrations/targets/`（生成的随包宿主模板产物，共 12 份）：
+  - Codex：`SKILL.md` + `rules-reference-<sha256>.md` + `shared-<sha256>.md` + `isolated-<sha256>.md`。
+  - Antigravity：`skills/dsh-taskbridge/{SKILL.md, rules-reference.md, shared.md, isolated.md}` + `agents/dsh-taskbridge.md`。
+  - Claude Code：`skills/dsh-taskbridge/{SKILL.md, shared.md, isolated.md}`。
 
 ## 维护命令
 

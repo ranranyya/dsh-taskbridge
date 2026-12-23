@@ -10,7 +10,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { isInside } from '../locks.js';
 import { PLACEMENT_CODES, PlacementError, repoKeyBaseFor, assertSlotRootSeparated, withStoreAccess, runGitRaw, writeFileAtomic } from './store.js';
-import { confirmSlotCleanup } from './slots.js';
+import { classifySlotRecord, confirmSlotCleanup, resetSlotGeneration } from './slots.js';
 
 const LOCKFILE_EXACT_NAMES = new Set([
   'package-lock.json',
@@ -568,27 +568,22 @@ export async function deleteIsolatedSlot(slotPool, repoDir, slotId, options = {}
     throw new PlacementError('ISOLATION_CLEANUP_INVALID', 'invalid slotId', { slotId });
   }
   return maintainStore(slotPool, repoDir, slotId, async (doc) => {
-    const entry = doc.slots?.[slotId] ?? null;
-    if (entry && entry.state === 'leased') {
+    await options.beforeDelete?.(doc);
+    const entry = doc.slots?.[slotId];
+    if (entry !== undefined && classifySlotRecord(entry).kind !== 'free') {
       throw new PlacementError(
         'ISOLATION_SLOT_IN_USE',
-        `slot ${slotId} is currently leased by ${entry.leasedBy ?? 'an active task'}`,
-        { slotId, leasedBy: entry.leasedBy ?? null },
+        `slot ${slotId} is currently leased or unsettled (${entry?.leasedBy ?? entry?.state ?? 'corrupted'})`,
+        { slotId, leasedBy: entry?.leasedBy ?? null },
       );
     }
     const slotPath = join(repoDir, slotId);
     await confirmSlotCleanup(slotPath, options);
     await rm(slotPath, { recursive: true, force: true });
     if (entry) {
+      resetSlotGeneration(entry);
       entry.state = 'absent';
-      entry.leasedBy = null;
-      entry.slotGeneration = (Number.isSafeInteger(entry.slotGeneration) ? entry.slotGeneration : 0) + 1;
-      entry.lastSealedTaskId = null;
-      entry.lastCarriedPaths = [];
-      entry.envReady = false;
-      entry.lockDigests = null;
       entry.updatedAt = Date.now();
-      doc.slots[slotId] = entry;
       await slotPool.writeDocument(repoDir, doc);
     }
     return { deleted: true, slotId, repoDir };
@@ -605,12 +600,13 @@ export async function deleteIsolatedSlot(slotPool, repoDir, slotId, options = {}
  */
 export async function deleteIsolatedRepoStore(slotPool, repoDir, options = {}) {
   return maintainStore(slotPool, repoDir, null, async (doc) => {
+    await options.beforeDelete?.(doc);
     for (const [slotId, entry] of Object.entries(doc.slots ?? {})) {
-      if (entry?.state === 'leased') {
+      if (classifySlotRecord(entry).kind !== 'free') {
         throw new PlacementError(
           'ISOLATION_STORE_IN_USE',
-          `cannot delete Store while slot ${slotId} is leased by ${entry.leasedBy ?? 'an active task'}`,
-          { slotId, leasedBy: entry.leasedBy ?? null },
+          `cannot delete Store while slot ${slotId} is leased or unsettled (${entry?.leasedBy ?? entry?.state ?? 'corrupted'})`,
+          { slotId, leasedBy: entry?.leasedBy ?? null },
         );
       }
     }
@@ -678,7 +674,7 @@ export async function collectExpiredCandidates(pool, repoDir, rows, now = Date.n
   return maintainStore(pool, repoDir, null, async (doc) => {
     if (doc.sourceMissing) return 0;
     const slots = Object.values(doc.slots);
-    if (slots.some(slot => slot.state !== 'idle' && slot.state !== 'absent')) return 0;
+    if (slots.some(slot => classifySlotRecord(slot).kind !== 'free' || slot.state === 'broken')) return 0;
     const git = async (args, stdin) => {
       const result = await runGitRaw(['--git-dir', join(repoDir, 'store.git'), ...args], { stdin, timeoutMs: 120000 });
       if (result.code) throw new PlacementError('ISOLATION_GC_FAILED', 'Store maintenance failed', { operation: args[0] });

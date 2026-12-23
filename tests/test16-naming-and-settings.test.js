@@ -22,23 +22,20 @@ import {
   placeSession,
   rememberSession,
 } from '../src/runtime/session-placement.js';
-import {
-  cleanupEmptyDispatchedWorkspaces,
-  previewEmptyWorkspaces,
-} from '../src/jobs/record-cleanup.js';
+import * as recordCleanup from '../src/jobs/record-cleanup.js';
 import { repoKeyBaseFor } from '../src/workspace/placement/store.js';
 import {
   SettingsService,
   publicSettings,
   resolveEffectiveConfig,
 } from '../src/config/settings.js';
-import {
+import * as clientApi from '../src/client/api.js';
+const {
   createStore,
   documentFromDraft,
   draftFromSettings,
   previewEffective,
-  reconcileHostWorkspacesWithCleaned,
-} from '../src/client/api.js';
+} = clientApi;
 import {
   fakeSessionController,
   fakeWorkspaceController,
@@ -120,7 +117,7 @@ test('04: isolatedWorkspaceTitle sanitizes prefixes, duplicate project names, pa
   assert.equal(Array.from(truncated).every((ch) => ch.codePointAt(0) < 0xD800 || ch.codePointAt(0) > 0xDFFF), true);
 });
 
-test('01 & 02: create, reuse update, legacy credential update, delayed callback non-regression, rework preservation and restart', async (t) => {
+test('01 & 02: create, conflict disambiguation, reuse update, rework preservation and restart', async (t) => {
   const f = await createSlotFixture(t, 'MyWebsite', ['slot-1', 'slot-2']);
   const deps = {
     dataDir: f.dataDir,
@@ -138,7 +135,6 @@ test('01 & 02: create, reuse update, legacy credential update, delayed callback 
     title: '重构登录验证',
   });
   assert.equal(pA.workspaceTitle, '[TB] 重构登录验证 · MyWebsite');
-  assert.equal(pA.workspaceTitleConfirmed, true);
   assert.equal(pA.workspaceCreated, true);
   await rememberSession(f.sessionStore, pA, {
     taskId: 'task-A',
@@ -157,10 +153,9 @@ test('01 & 02: create, reuse update, legacy credential update, delayed callback 
     title: '重构登录验证',
   });
   assert.equal(pC.workspaceTitle, '[TB] 重构登录验证 · MyWebsite（重名 2）');
-  assert.equal(pC.workspaceTitleConfirmed, true);
   assert.doesNotMatch(pC.workspaceTitle, /slot-|task-/u);
 
-  // Task B safely reuses slot-1 -> updates title & expectedTitle via CAS
+  // Task B reuses slot-1 -> updates managed title to Task B
   const pB = await placeSession(deps, {
     path: f.slotPaths['slot-1'],
     sourcePath: f.sourcePath,
@@ -171,9 +166,6 @@ test('01 & 02: create, reuse update, legacy credential update, delayed callback 
   assert.equal(pB.workspaceId, pA.workspaceId);
   assert.equal(pB.workspaceCreated, false);
   assert.equal(pB.workspaceTitle, '[TB] 优化支付流程 · MyWebsite');
-  assert.equal(pB.workspaceTitleConfirmed, true);
-  assert.equal(pB.workspaceRenamedOnReuse, true);
-  assert.equal(pB.previousExpectedTitle, '[TB] 重构登录验证 · MyWebsite');
   await rememberSession(f.sessionStore, pB, {
     taskId: 'task-B',
     sourcePath: f.sourcePath,
@@ -181,39 +173,6 @@ test('01 & 02: create, reuse update, legacy credential update, delayed callback 
     isolation: 'isolated',
     slotId: 'slot-1',
   });
-  assert.equal((await f.sessionStore.getWorkspaceCredential(pA.workspaceId)).expectedTitle, '[TB] 优化支付流程 · MyWebsite');
-
-  // Delayed callback / terminal save from Task A CANNOT revert expectedTitle back to A
-  await rememberSession(f.sessionStore, {
-    ...pA,
-    workspaceCreated: false,
-    workspaceTitleConfirmed: false,
-    workspaceRenamedOnReuse: false,
-  }, {
-    taskId: 'task-A',
-    sourcePath: f.sourcePath,
-    executionPath: f.slotPaths['slot-1'],
-    isolation: 'isolated',
-    slotId: 'slot-1',
-  });
-  assert.equal((await f.sessionStore.getWorkspaceCredential(pA.workspaceId)).expectedTitle, '[TB] 优化支付流程 · MyWebsite');
-  // Even a stale CAS attempt with old previousExpectedTitle cannot revert
-  await rememberSession(f.sessionStore, {
-    workspaceId: pA.workspaceId,
-    sessionId: pA.sessionId,
-    workspaceCreated: false,
-    workspaceTitle: '[TB] 过期标题 · MyWebsite',
-    workspaceTitleConfirmed: true,
-    workspaceRenamedOnReuse: true,
-    previousExpectedTitle: '[TB] 重构登录验证 · MyWebsite',
-  }, {
-    taskId: 'task-A',
-    sourcePath: f.sourcePath,
-    executionPath: f.slotPaths['slot-1'],
-    isolation: 'isolated',
-    slotId: 'slot-1',
-  });
-  assert.equal((await f.sessionStore.getWorkspaceCredential(pA.workspaceId)).expectedTitle, '[TB] 优化支付流程 · MyWebsite');
 
   // Rework / continuation of Task B keeps B's workspace title untouched
   const renamesBefore = f.workspaces.renames.length;
@@ -229,15 +188,14 @@ test('01 & 02: create, reuse update, legacy credential update, delayed callback 
   assert.equal(pB2.workspaceTitle, '[TB] 优化支付流程 · MyWebsite');
   assert.equal(pB2.sessionId, pB.sessionId);
 
-  // Restart: both A and B sessions remain distinct and queryable, credential persists
+  // Restart: both A and B sessions remain distinct and queryable
   const restartedStore = new SessionStore(f.dataDir);
   assert.equal((await restartedStore.get('task-A')).sessionId, pA.sessionId);
   assert.equal((await restartedStore.get('task-B')).sessionId, pB.sessionId);
-  assert.equal((await restartedStore.getWorkspaceCredential(pA.workspaceId)).expectedTitle, '[TB] 优化支付流程 · MyWebsite');
 });
 
-test('03 & 04: manual rename (even with [TB]), mixed ordinary session, missing credential, and failed initial rename are all protected', async (t) => {
-  const f = await createSlotFixture(t, 'MyWebsite', ['slot-1', 'slot-2', 'slot-3', 'slot-4']);
+test('03 & 04: user custom rename is preserved, failed rename never blocks dispatch, retired workspace cleanup helpers stay absent', async (t) => {
+  const f = await createSlotFixture(t, 'MyWebsite', ['slot-1', 'slot-2']);
   const deps = {
     dataDir: f.dataDir,
     workspaces: f.workspaces,
@@ -245,7 +203,7 @@ test('03 & 04: manual rename (even with [TB]), mixed ordinary session, missing c
     sessionStore: f.sessionStore,
   };
 
-  // 1) User manually renames slot-1 while KEEPING `[TB]` prefix -> protected from reuse rename & both cleanup paths
+  // 1) User renames slot-1 to a non-TaskBridge custom title -> preserved on reuse
   const p1 = await placeSession(deps, {
     path: f.slotPaths['slot-1'],
     sourcePath: f.sourcePath,
@@ -253,14 +211,7 @@ test('03 & 04: manual rename (even with [TB]), mixed ordinary session, missing c
     slotId: 'slot-1',
     title: '初始任务',
   });
-  await rememberSession(f.sessionStore, p1, {
-    taskId: 't-1',
-    sourcePath: f.sourcePath,
-    executionPath: f.slotPaths['slot-1'],
-    isolation: 'isolated',
-    slotId: 'slot-1',
-  });
-  f.workspaces.workspaces.get(p1.workspaceId).title = '[TB] 我的自定义名字 · MyWebsite';
+  f.workspaces.workspaces.get(p1.workspaceId).title = '我的自定义工作区';
   const renamesBefore1 = f.workspaces.renames.length;
   const p1Reuse = await placeSession(deps, {
     path: f.slotPaths['slot-1'],
@@ -270,127 +221,22 @@ test('03 & 04: manual rename (even with [TB]), mixed ordinary session, missing c
     title: '新独立任务',
   });
   assert.equal(f.workspaces.renames.length, renamesBefore1);
-  assert.equal(p1Reuse.workspaceTitle, '[TB] 我的自定义名字 · MyWebsite');
-  assert.equal(p1Reuse.workspaceTitleConfirmed, false);
-  // Empty workspace cleanup & linked cleanup BOTH keep it untouched
-  f.workspaces.workspaces.get(p1.workspaceId).sessionIds = [];
-  const preview1 = await previewEmptyWorkspaces(deps);
-  assert.equal(preview1.removable.some((w) => w.workspaceId === p1.workspaceId), false);
-  assert.equal(preview1.retained.find((w) => w.workspaceId === p1.workspaceId)?.reason, 'user-renamed');
-  const linked1 = await cleanupEmptyDispatchedWorkspaces(deps, {
-    candidateWorkspaceIds: [p1.workspaceId],
-    sweepOwnedEmpty: true,
-  });
-  assert.deepEqual(linked1.removedWorkspaceIds, []);
-  // Client reconciliation also respects ownedWorkspaceExpectedTitles
-  let clientDeleted = [];
-  await reconcileHostWorkspacesWithCleaned({
-    list: { getSnapshot: () => ({ phase: 'ready', items: [...f.workspaces.workspaces.values()], archivedSessionIds: [] }) },
-    deleteWorkspace: async (id) => { clientDeleted.push(id); },
-  }, {
-    snapshotRead: false,
-    ownedWorkspaceIds: linked1.ownedWorkspaceIds,
-    ownedWorkspaceExpectedTitles: linked1.ownedWorkspaceExpectedTitles,
-    candidateWorkspaceIds: [p1.workspaceId],
-    sweepOwnedEmpty: true,
-  });
-  assert.deepEqual(clientDeleted, []);
+  assert.equal(p1Reuse.workspaceTitle, '我的自定义工作区');
+  assert.equal(typeof recordCleanup.previewEmptyWorkspaces, 'undefined');
+  assert.equal(typeof recordCleanup.cleanupEmptyDispatchedWorkspaces, 'undefined');
+  assert.equal(typeof clientApi.reconcileHostWorkspacesWithCleaned, 'undefined');
 
-  // 2) Mixed ordinary session on slot-2 -> skip auto-rename
+  // 2) Failed rename on slot-2 -> dispatch still succeeds with namingError diagnostic
+  f.workspaces.rename = async () => { throw new Error('native rename unavailable'); };
   const p2 = await placeSession(deps, {
     path: f.slotPaths['slot-2'],
     sourcePath: f.sourcePath,
     isolation: 'isolated',
     slotId: 'slot-2',
-    title: '任务二',
-  });
-  await rememberSession(f.sessionStore, p2, {
-    taskId: 't-2',
-    sourcePath: f.sourcePath,
-    executionPath: f.slotPaths['slot-2'],
-    isolation: 'isolated',
-    slotId: 'slot-2',
-  });
-  f.workspaces.workspaces.get(p2.workspaceId).sessionIds.push('ordinary-user-session');
-  const renamesBefore2 = f.workspaces.renames.length;
-  const p2Reuse = await placeSession(deps, {
-    path: f.slotPaths['slot-2'],
-    sourcePath: f.sourcePath,
-    isolation: 'isolated',
-    slotId: 'slot-2',
-    title: '任务二后续',
-  });
-  assert.equal(f.workspaces.renames.length, renamesBefore2);
-  assert.equal(p2Reuse.workspaceTitle, '[TB] 任务二 · MyWebsite');
-
-  // 3) Forged / legacy workspace without credential on slot-3 -> never adopted, never auto-renamed, never cleaned
-  f.workspaces.workspaces.set('ws-forged', {
-    workspaceId: 'ws-forged',
-    path: f.slotPaths['slot-3'],
-    title: '[TB] 伪造工作区 · MyWebsite',
-    sessionIds: [],
-  });
-  const renamesBefore3 = f.workspaces.renames.length;
-  const p3 = await placeSession(deps, {
-    path: f.slotPaths['slot-3'],
-    sourcePath: f.sourcePath,
-    isolation: 'isolated',
-    slotId: 'slot-3',
-    title: '任务三',
-  });
-  assert.equal(f.workspaces.renames.length, renamesBefore3);
-  assert.equal(p3.workspaceTitle, '[TB] 伪造工作区 · MyWebsite');
-  await rememberSession(f.sessionStore, p3, {
-    taskId: 't-3',
-    sourcePath: f.sourcePath,
-    executionPath: f.slotPaths['slot-3'],
-    isolation: 'isolated',
-    slotId: 'slot-3',
-  });
-  assert.equal(await f.sessionStore.getWorkspaceCredential('ws-forged'), null);
-  f.workspaces.workspaces.get('ws-forged').sessionIds = [];
-  const preview3 = await previewEmptyWorkspaces(deps);
-  assert.equal(preview3.removable.some((w) => w.workspaceId === 'ws-forged'), false);
-  assert.equal(preview3.retained.find((w) => w.workspaceId === 'ws-forged')?.reason, 'legacy-missing-credential');
-
-  // 4) Failed initial rename on slot-4 -> dispatch succeeds, expectedTitle is null, pauses future auto-rename & cleanup
-  const origRename = f.workspaces.rename;
-  f.workspaces.rename = async () => { throw new Error('native rename unavailable'); };
-  const p4 = await placeSession(deps, {
-    path: f.slotPaths['slot-4'],
-    sourcePath: f.sourcePath,
-    isolation: 'isolated',
-    slotId: 'slot-4',
     title: '首次改名失败任务',
   });
-  assert.equal(p4.workspaceCreated, true);
-  assert.equal(p4.workspaceTitleConfirmed, false);
-  assert.match(p4.namingError ?? '', /native rename unavailable/u);
-  await rememberSession(f.sessionStore, p4, {
-    taskId: 't-4',
-    sourcePath: f.sourcePath,
-    executionPath: f.slotPaths['slot-4'],
-    isolation: 'isolated',
-    slotId: 'slot-4',
-  });
-  const cred4 = await f.sessionStore.getWorkspaceCredential(p4.workspaceId);
-  assert.equal(cred4.expectedTitle, null);
-  f.workspaces.rename = origRename;
-  const renamesBefore4 = f.workspaces.renames.length;
-  await placeSession(deps, {
-    path: f.slotPaths['slot-4'],
-    sourcePath: f.sourcePath,
-    isolation: 'isolated',
-    slotId: 'slot-4',
-    title: '二次复用任务',
-  });
-  assert.equal(f.workspaces.renames.length, renamesBefore4, 'paused auto-rename when initial expectedTitle was unconfirmed');
-  f.workspaces.workspaces.get(p4.workspaceId).sessionIds = [];
-  const linked4 = await cleanupEmptyDispatchedWorkspaces(deps, {
-    candidateWorkspaceIds: [p4.workspaceId],
-    sweepOwnedEmpty: true,
-  });
-  assert.deepEqual(linked4.removedWorkspaceIds, []);
+  assert.equal(p2.workspaceCreated, true);
+  assert.match(p2.namingError ?? '', /native rename unavailable/u);
 });
 
 async function loadBuiltClient(doc = undefined) {

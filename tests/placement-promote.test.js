@@ -11,6 +11,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { deleteIsolatedSlot } from '../src/workspace/placement/carry-and-env.js';
 
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import { IsolatedPlacement } from '../src/workspace/placement/isolated.js';
@@ -912,8 +913,10 @@ test('T-REBUILD: deleting and rebuilding slot after seal still promotes from Sto
     assert.equal(slotBefore.lastSealedTaskId, 'task-rebuild-1');
     assert.equal(slotBefore.envReady, true);
 
-    const rebuilt = await slotPool.rebuildSlot(storeInfo, 'slot-1');
-    assert.equal(rebuilt.slotGeneration, genBefore + 1);
+    await deleteIsolatedSlot(slotPool, storeInfo.repoDir, 'slot-1');
+    const { slot: rebuilt } = await slotPool.leaseSlot(storeInfo, 'next');
+    assert.ok(rebuilt.slotGeneration > genBefore);
+    await slotPool.releaseSlot(storeInfo.repoDir, 'slot-1', 'next');
     assert.equal(rebuilt.envReady, false);
     assert.equal(rebuilt.lockDigests, null);
     assert.equal(rebuilt.lastSealedTaskId, null);

@@ -40,6 +40,7 @@ import { JobEngine, TASK_STATES } from '../src/jobs/engine.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgents,
   fakeLlm,
@@ -93,7 +94,6 @@ function fixture(options = {}) {
 const EXPECTED_TOOLS = [
   'delegate_cancel',
   'delegate_decision',
-  'delegate_plan',
   'delegate_preflight',
   // Answers an ordinary question a worker asked. It is not an approval and grants
   // nothing (see the dedicated assertions below).
@@ -109,9 +109,10 @@ const EXPECTED_TOOLS = [
 // 1. The exposed surface cannot authorize, configure or touch credentials
 // ---------------------------------------------------------------------------
 
-test('the MCP surface exposes exactly ten bounded tools and no control-plane tool', () => {
+test('the MCP surface exposes exactly nine bounded tools and no control-plane or retired plan tool', () => {
   assert.deepEqual(TOOLS.map((tool) => tool.name).sort(), EXPECTED_TOOLS);
-  assert.equal(TOOLS.length, 10);
+  assert.equal(TOOLS.length, 9);
+  assert.equal(TOOLS.find((tool) => tool.name === 'delegate_plan'), undefined);
   // Named explicitly so the reason is in the failure message, not only in a diff.
   for (const forbidden of ['connection', 'grant', 'settings', 'credential', 'secret', 'authorize']) {
     for (const tool of TOOLS) {
@@ -210,7 +211,6 @@ test('every tool carries accurate MCP annotations, and the long wait is not anno
       ['delegate_question_answer', false],
       ['delegate_decision', false],
       ['delegate_review', false],
-      ['delegate_plan', false],
       ['delegate_preflight', true],
     ],
   );
@@ -241,7 +241,6 @@ test('each tool reaches exactly its own execution-plane route', async () => {
       { action: 'resolve', taskId: 't1', decisionId: 'dec-1', revision: 1, resolution: 'record_decision', note: 'handled' }],
     ['delegate_review', { taskId: 't1', decision: 'accepted', note: 'reviewed' }, 'review',
       { taskId: 't1', decision: 'accepted', note: 'reviewed' }],
-    ['delegate_plan', { action: 'list' }, 'plan', { action: 'list' }],
     // The question answer reaches its own route and forwards only the answer body; the
     // MCP-only flag is stripped at this boundary.
     ['delegate_question_answer', {
@@ -1327,24 +1326,24 @@ async function executionPlaneFixture(options = {}) {
     llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
     settings,
     locks,
-    runGit: options.runGit ?? (async (_cwd, args) => {
-      const key = args.join(' ');
-      if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
-      if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-      if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
-      if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
-      if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
-      if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
-      if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+implementation\n', code: 0 };
-      return { stdout: '', code: 0 };
-    }),
-    providerRegistry: {
-      async ensure(providers) {
-        const routes = new Map();
-        for (const provider of providers) routes.set(provider.id, `${provider.id}-native`);
-        return { routes };
-      },
-    },
+    runGit: options.runGit ?? (() => {
+      const baselineProbed = new Set();
+      return async (_cwd, args) => {
+        const key = args.join(' ');
+        if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
+        if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
+        if (key === 'rev-parse --show-toplevel') { baselineProbed.add(_cwd); return { stdout: `${_cwd}\n`, code: 0 }; }
+        if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
+        if (args[0] === 'status') {
+          if (options.dirtyBaseline !== true && baselineProbed.delete(_cwd)) return { stdout: '', code: 0 };
+          return { stdout: ' M src/a.js\u0000', code: 0 };
+        }
+        if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
+        if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+implementation\n', code: 0 };
+        return { stdout: '', code: 0 };
+      };
+    })(),
+    ensureRoutes: fakeRoutes,
     logger: { info() {}, warn() {} },
     delegationEnabled: enabled,
   };
@@ -1416,7 +1415,7 @@ async function withPlane(plane, origin, body, config = {}) {
 }
 
 test('HTTP combined preflight returns dirty checkout facts without starting a task', async (t) => {
-  const plane = await executionPlaneFixture();
+  const plane = await executionPlaneFixture({ dirtyBaseline: true });
   t.after(() => plane.close());
   await withPlane(plane, 'http://127.0.0.1:3210', async (client) => {
     const request = { workspacePath: plane.workspace, prompt: 'Fix a file' };
@@ -1500,14 +1499,18 @@ test('a real task with an audit diff over the bound still reads back as parseabl
   // This drives the real engine, the real plane and the real client, and asserts
   // the answer parses, fits, and still says what task it describes.
   const bigDiff = `diff --git a/huge.txt b/huge.txt\n${'+generated line payload\n'.repeat(60_000)}`;
+  const hugeBaselineProbed = new Set();
   const plane = await executionPlaneFixture({
     runGit: async (_cwd, args) => {
       const key = args.join(' ');
       if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
       if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-      if (key === 'rev-parse --show-toplevel') return { stdout: `${_cwd}\n`, code: 0 };
+      if (key === 'rev-parse --show-toplevel') { hugeBaselineProbed.add(_cwd); return { stdout: `${_cwd}\n`, code: 0 }; }
       if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
-      if (args[0] === 'status') return { stdout: ' M huge.txt\u0000', code: 0 };
+      if (args[0] === 'status') {
+        if (hugeBaselineProbed.delete(_cwd)) return { stdout: '', code: 0 };
+        return { stdout: ' M huge.txt\u0000', code: 0 };
+      }
       if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '60000\t0\thuge.txt\u0000', code: 0 };
       if (args[0] === 'diff') return { stdout: bigDiff, code: 0 };
       // A bounded patch read asks for the file's content; give it the same bulk.

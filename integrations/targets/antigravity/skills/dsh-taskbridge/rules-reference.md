@@ -4,10 +4,10 @@
 
 仅在遇到以下低频场景时读取对应章节，常规单包派工无需加载本文件。
 
-### 多阶段拆包与 `delegate_plan` 细则
+### 多阶段拆包与逐包验收细则
 - 跨层易超载或跨仓并行时，指挥端须**先统一画好总图纸（首轮仅通读总架构、跨包共享契约并盘点完整缺口/受影响文件清单防漏改，各子模块详细规范在派发对应子包前按需读取，避免首轮一次性撑大上下文）**。
-- 调用 `delegate_plan`（`action: "create"`；批量传 `nodes` 时勿同传顶层 `title`/`goalDescription`，节点内 `parentKey` 与 `parentNodeId` 二选一）按“每个子包能独立跑通轻量定向验证闭环”的边界拆解（全量回归与端到端构建集中在最终收官包统一闭环），按依赖顺序用 `planNodeId`（或 `parentNodeId`）关联派发。
-- 上游签收已持久化且隔离任务已成功写回后，下游子包直接用同一授权 `workspacePath` 提交（不传 `continueFromTaskId`）以开启全新 DSH 会话承接前序改动；全部必选子任务通过后调用 `delegate_plan({ action: "review" })` 记录总目标结论。
+- 总目标、工作包依赖、原 `taskId` 与逐包回执由宿主自行维护（不调用插件计划树）。按“每个子包能独立跑通轻量定向验证闭环”的边界拆解（全量回归与端到端构建集中在最终收官包统一闭环），每包独立使用 `delegate_submit` 派发、静默等待并逐包 `delegate_review` 验收。
+- 上游签收已持久化且隔离任务已成功写回后，下游子包直接用同一授权 `workspacePath` 提交（不传 `continueFromTaskId`）以开启全新 DSH 会话承接前序改动；若某包需返工，冻结依赖下游并用 `continueFromTaskId` 续接修复。
 
 ### 纯 MCP 子智能体兜底路径（仅无终端权限或用户指定时）
 - 仅当当前会话无 `run_command` 权限、终端命令审批受限无法无人值守，或用户明确要求走后台子智能体时使用：
@@ -18,7 +18,7 @@
 - **共享模式脏仓确认**（仅 `isolation: "shared"` 出现 `PREFLIGHT_DIRTY_REPOSITORY`）：`autoPreflight: true` 返回 `submitted: false`；检查 `facts.changedPaths` / `facts.sensitivePaths`（必要时独立调 `delegate_preflight`），确认原地执行安全后省略 `autoPreflight` 与 `overrides` 直接提交并要求 Worker 保留无关改动；风险不明先问用户。
 - **linked worktree / `.git` 文件检出与未确认回执**：预检返回 `facts.gitFile` 时先向用户确认 `facts.writeTarget`，显式提交或启动 run 时将 `facts.checkoutConfirmation` 传入 `checkoutConfirmation` 并关闭 `autoPreflight`。`outcomeConfirmed=false` 时先按原 ID 对账再决定下一步。
 - **`agentTeams` 与 `verificationPlan`**：仅在用户明确指定开启或关闭团队时传 `agentTeams: true/false`；宿主不支持时显式传参会被直接拒绝，须原样回报切勿改值重试，默认关闭未生效时报 `applied: false`。仅在明确要求交付后机器门禁时附 `verificationPlan`（准确 `argv`、仓库相对 `cwd`、`minPassed`/`maxSkipped`）。若兼容路径手动传 `wait: true` 返回 `submitted: true` 伴 `waitError`，切勿重复提交，直接用 `submitReceipt.taskId` 续等。
-- **`question`（任务决策与离线待办）**：普通工具权限由 DSH 原生 Auto Review（`never` 终态拒绝）处理，问答绝不授予权限。Worker 因真实任务决策（需求澄清、关键方案变更、范围变化、用户选择、受阻替代方案）暂停时，核对任务归属、`decisionId`、`decisionRevision`、`liveDeadlineAt` 与 `questionAnswerable: true`（残缺/脱敏问题严禁作答；缺用户授权先问用户）：
+- **`question`（任务决策与离线待办）**：常规工具权限按冻结的 `reviewPolicy` 由执行端原生处理（隔离默认 `full`，共享默认 `auto` / 授信 `full`，均为 `never` 终态策略），问答绝不授予权限。Worker 因真实任务决策（需求澄清、关键方案变更、范围变化、用户选择、受阻替代方案）暂停时，核对任务归属、`decisionId`、`decisionRevision`、`liveDeadlineAt` 与 `questionAnswerable: true`（残缺/脱敏问题严禁作答；缺用户授权先问用户）：
   - **原计划内澄清**：调 `delegate_question_answer({ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers, waitAfterAnswer: false })`（纯 MCP 兜底可设 `waitAfterAnswer: true`），答完立即再挂后台 CLI wait；若 `answerReceipt.applied === true` 且附 `waitError`，切勿重发，直接继续等待；若 `confirmation === "unknown"` 先调 `delegate_result` 或 `delegate_decision({ action: "get", taskId })` 核实。
   - **扩圈、改方案或终止**：不得用实时回答放宽范围；先调 `delegate_decision({ action: "resolve", taskId, decisionId, revision, resolution: "stop_for_redispatch" | "terminate", note })` 停止旧轮并确认停止，再按新边界提交后续任务。
   - **离线/超时/交付待办**（`decisionRequired: true`、`answerable: false` 或重连后 `openDecisionCount > 0`）：用 `delegate_decision({ action: "list" | "get" | "resolve" })` 拉取并结案，绝不重放已过期实时调用。

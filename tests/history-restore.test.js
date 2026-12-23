@@ -20,6 +20,7 @@ import { createExecutionHandler } from '../src/http/execution-plane.js';
 import { userPlaneRoutes, USER_PLANE_PREFIX } from '../src/http/user-plane.js';
 import { mockRequest, mockResponse } from './helpers/node-http-mocks.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgents,
   fakeLlm,
@@ -40,13 +41,17 @@ let nextWorkspace = 0;
  * @returns {Function} runGit fake.
  */
 function reviewGit() {
+  const baselineProbed = new Set();
   return async (cwd, args) => {
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
+    if (key === 'rev-parse --show-toplevel') { baselineProbed.add(cwd); return { stdout: `${cwd}\n`, code: 0 }; }
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
-    if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
+    if (args[0] === 'status') {
+      if (baselineProbed.delete(cwd)) return { stdout: '', code: 0 };
+      return { stdout: ' M src/a.js\u0000', code: 0 };
+    }
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
     if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+implementation\n', code: 0 };
     return { stdout: '', code: 0 };
@@ -95,11 +100,7 @@ async function fixture() {
       settings,
       locks: new WorkspaceLocks(),
       runGit: reviewGit(),
-      providerRegistry: {
-        async ensure(providers) {
-          return { routes: new Map(providers.map((provider) => [provider.id, `${provider.id}-native`])) };
-        },
-      },
+      ensureRoutes: fakeRoutes,
       history: store,
       // No session identity store by default, exactly as before: a test that needs a real
       // `continueFromTaskId` opt-in supplies one. Nothing here changes the default.
@@ -661,15 +662,21 @@ test('a review of a restored task that times out is unconfirmed, not recorded', 
     const update = second.store.update.bind(second.store);
     second.store.update = async (...args) => { await gate; return await update(...args); };
     const row = await second.engine.storedTaskRow(taskId, 'local-mcp');
-    const entry = second.engine.beginHistoryReviewWrite(row, 'changes-requested', 'slow');
-    // Answer the request without waiting for the write: it is still running.
-    const timed = await second.engine.awaitHistoryReviewWrite(row, entry, 1);
+    assert.ok(row !== null);
+    // Answer the request with a short wait budget: the write is still running.
+    const timed = await second.engine.recordHistoricalReview(
+      { taskId, connectionId: 'local-mcp' },
+      'changes-requested',
+      'slow',
+      1,
+    );
     assert.equal(timed.reviewPersistence.state, 'timed-out');
     assert.equal(timed.hostAcceptance, null, 'a timed-out historical review is not a conclusion');
     // And a GET agrees with the request's own answer.
     const got = await callPlane(f.deps(second.engine), '/tasks/get', { taskId });
     assert.equal(got.body.task.hostAcceptance, null);
     assert.equal(got.body.task.reviewPersistence.state, 'timed-out');
+    const entry = second.engine.reviewState.get(taskId);
     release();
     await entry.done;
   } finally {
@@ -864,9 +871,12 @@ for (const fail of [false, true]) {
         }
       };
       await check('saving');
-      const entry = second.engine.reviewState.get(taskId);
-      const row = await second.engine.storedTaskRow(taskId, 'local-mcp');
-      const timed = await second.engine.awaitHistoryReviewWrite(row, entry, 1);
+      const timed = await second.engine.recordHistoricalReview(
+        { taskId, connectionId: 'local-mcp' },
+        'changes-requested',
+        note,
+        1,
+      );
       assert.equal(timed.reviewPersistence.state, 'timed-out');
       await check('timed-out');
       release();

@@ -281,6 +281,7 @@ test('B: observeTask returns the ack receipt on the review-settlement branch', a
     return { done, resolve };
   })();
   engineUnderTest = new EngineUnderTest({ task, monitor });
+  engineUnderTest.tasks.set(taskId, task);
   engineUnderTest.reviewState = new Map([
     [taskId, { state: 'saving', done: settleWriteResolve.done, startedAt: 1 }],
   ]);
@@ -293,7 +294,7 @@ test('B: observeTask returns the ack receipt on the review-settlement branch', a
   failingPair(monitor, 'r3');
   const parked = await monitor.observe({ waitMs: 1 });
   assert.ok(parked.failure, 'the fixture really delivered a reminder');
-  const observation = await engineUnderTest.observeTask(taskId, { ackFailureEventId: parked.failure.eventId });
+  const observation = await engineUnderTest.observeTask(taskId, { connectionId: 'conn-1', ackFailureEventId: parked.failure.eventId });
   assert.equal(observation.reason, 'ready');
   assert.deepEqual(
     observation.failureAck, { acknowledged: true, eventId: parked.failure.eventId, reason: null },
@@ -328,6 +329,7 @@ test('B2: three CONCURRENT observations on one settling task do not cross their 
     observationRoute() { return null; }
   }
   const engineUnderTest = new EngineUnderTest({ task, monitor });
+  engineUnderTest.tasks.set(taskId, task);
   // ONE deferred review write, shared by all three observations: all three enter
   // the settlement branch and wait on the SAME promise, which resolves only after
   // every caller has applied (or declined) its ack.
@@ -348,13 +350,13 @@ test('B2: three CONCURRENT observations on one settling task do not cross their 
   // Start three observations; only after all three have begun (and acked) does the
   // review write complete, so all three answers come from the settlement branch.
   const started = [];
-  const first = engineUnderTest.observeTask(taskId, { ackFailureEventId: realEventId })
+  const first = engineUnderTest.observeTask(taskId, { connectionId: 'conn-1', ackFailureEventId: realEventId })
     .then((observation) => { started.push('A'); return observation; });
   await new Promise((resolvePromise) => { setTimeout(resolvePromise, 20); });
-  const second = engineUnderTest.observeTask(taskId, {})
+  const second = engineUnderTest.observeTask(taskId, { connectionId: 'conn-1' })
     .then((observation) => { started.push('B'); return observation; });
   await new Promise((resolvePromise) => { setTimeout(resolvePromise, 20); });
-  const third = engineUnderTest.observeTask(taskId, { ackFailureEventId: 'wrongB'.padEnd(16, '0') })
+  const third = engineUnderTest.observeTask(taskId, { connectionId: 'conn-1', ackFailureEventId: 'wrongB'.padEnd(16, '0') })
     .then((observation) => { started.push('C'); return observation; });
   await new Promise((resolvePromise) => { setTimeout(resolvePromise, 20); });
   assert.deepEqual(started, [], 'all three observations are parked on the review write');
@@ -398,6 +400,7 @@ test('B3: an ordinary observation without an ack never inherits a stale receipt'
     observationRoute() { return null; }
   }
   const engineUnderTest = new EngineUnderTest({ task, monitor });
+  engineUnderTest.tasks.set(taskId, task);
   // A review write that settles BEFORE the observation (so the settlement branch
   // answers immediately), after a DIFFERENT observation on the same monitor acked.
   failingPair(monitor, 'p1');
@@ -409,7 +412,7 @@ test('B3: an ordinary observation without an ack never inherits a stale receipt'
   engineUnderTest.reviewState = new Map([
     [taskId, { state: 'saving', done: Promise.resolve(), startedAt: 1 }],
   ]);
-  const observation = await engineUnderTest.observeTask(taskId, {});
+  const observation = await engineUnderTest.observeTask(taskId, { connectionId: 'conn-1' });
   assert.equal(observation.reason, 'ready');
   assert.equal(
     'failureAck' in observation, false,

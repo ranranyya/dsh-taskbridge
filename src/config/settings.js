@@ -27,6 +27,7 @@ import {
   DEFAULT_ISOLATION,
   DEFAULT_ISOLATION_LIMITS,
   DEFAULT_WORKER_SANDBOX_MODE,
+  FULL_WORKER_SANDBOX_MODE,
   WORKSPACE_WRITE_SANDBOX_MODE,
   SETTINGS_FILE,
   SCHEMA_VERSION,
@@ -104,9 +105,20 @@ function projectOverrideIndex(projectOverrides) {
   return index;
 }
 
+function lookupProjectOverride(settings, projectPath) {
+  if (projectPath === null || projectPath === undefined || !settings?.projectOverrides) return null;
+  try {
+    return projectOverrideIndex(settings.projectOverrides).get(projectKey(projectPath).key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveWorkerSandboxMode(settings, projectPath) {
-  const project = projectPath == null ? null
-    : projectOverrideIndex(settings.projectOverrides).get(projectKey(projectPath).key);
+  if (settings === null || settings === undefined || typeof settings !== 'object') {
+    return DEFAULT_WORKER_SANDBOX_MODE;
+  }
+  const project = lookupProjectOverride(settings, projectPath);
   return project?.sandboxMode ?? settings.execution?.sandboxMode ?? DEFAULT_WORKER_SANDBOX_MODE;
 }
 
@@ -121,9 +133,41 @@ export function resolveWorkerIsolation(settings, projectPath) {
   if (settings === null || settings === undefined || typeof settings !== 'object') {
     return DEFAULT_ISOLATION;
   }
-  const project = projectPath == null ? null
-    : projectOverrideIndex(settings.projectOverrides).get(projectKey(projectPath).key);
+  const project = lookupProjectOverride(settings, projectPath);
   return isolationForProject(settings, project);
+}
+
+/**
+ * Single authoritative resolver for a project's effective workspace isolation mode
+ * and sandbox ceiling compatibility (used by both preflight and JobEngine admission).
+ * @param {object | null | undefined} settings - validated settings snapshot.
+ * @param {string | null | undefined} projectPath - source repository root.
+ * @param {object} [options] - optional explicit requestedIsolation override for preflight checks.
+ * @returns {{ isolation: 'isolated' | 'shared' | 'block', requestedIsolation: 'isolated' | 'shared', sandboxMode: string, blocked: boolean, blockCode: string | null, blockReason: string | null }}
+ */
+export function resolveProjectIsolationPolicy(settings, projectPath, options = {}) {
+  const requestedIsolation = options?.requestedIsolation === 'isolated' || options?.requestedIsolation === 'shared'
+    ? options.requestedIsolation
+    : resolveWorkerIsolation(settings, projectPath);
+  const sandboxMode = resolveWorkerSandboxMode(settings, projectPath);
+  if (requestedIsolation === 'isolated' && sandboxMode !== FULL_WORKER_SANDBOX_MODE) {
+    return {
+      isolation: 'block',
+      requestedIsolation,
+      sandboxMode,
+      blocked: true,
+      blockCode: 'JOB_ISOLATION_REQUIRES_FULL_ACCESS',
+      blockReason: 'isolated workspace mode requires danger-full-access; update sandbox settings or use shared mode for this repository',
+    };
+  }
+  return {
+    isolation: requestedIsolation,
+    requestedIsolation,
+    sandboxMode,
+    blocked: false,
+    blockCode: null,
+    blockReason: null,
+  };
 }
 
 function isolationForProject(settings, project) {
@@ -561,122 +605,6 @@ export class SettingsService {
   }
 
   /**
-   * Add or replace one provider profile.
-   * @param {unknown} candidate - candidate provider.
-   * @returns {Promise<object>} committed settings.
-   */
-  async upsertProvider(candidate) {
-    // Shape validation is pure, so it happens before the turn is queued; the
-    // read that depends on current state happens inside it.
-    const profile = validateProviderProfile(candidate);
-    return await this.serialize(async () => {
-      const previous = await this.snapshot();
-      const providers = previous.providers.filter((entry) => entry.id !== profile.id);
-      providers.push(profile);
-      return await this.persistWithinQueue({ ...previous, providers }, previous);
-    });
-  }
-
-  /**
-   * Remove one provider profile. Refuse a provider that the worker or a project override selects.
-   * @param {string} providerId - provider to remove.
-   * @returns {Promise<object>} committed settings.
-   */
-  async removeProvider(providerId) {
-    return await this.serialize(async () => {
-      const previous = await this.snapshot();
-      const providers = previous.providers.filter((entry) => entry.id !== providerId);
-      if (previous.worker.providerId === providerId) {
-        throw new ConfigError('PROVIDER_IN_USE', 'the worker settings select this provider', { providerId, role: 'worker' });
-      }
-      for (const [projectPath, block] of Object.entries(previous.projectOverrides)) {
-        if (block?.worker?.providerId === providerId) {
-          throw new ConfigError('PROVIDER_IN_USE', 'a project override selects this provider', { providerId, projectPath });
-        }
-      }
-      if (providers.length === 0) {
-        // No provider is left: keeping a selection or a project override would
-        // leave a document that cannot run. Presets are combinations of a
-        // provider triple, so they go with it.
-        return await this.persistWithinQueue({
-          ...previous,
-          providers,
-          worker: defaultSettings().worker,
-          projectOverrides: {},
-          presets: [],
-        }, previous);
-      }
-      return await this.persistWithinQueue({ ...previous, providers }, previous);
-    });
-  }
-
-  /**
-   * Replace the worker execution settings block.
-   * @param {unknown} candidate - candidate worker block.
-   * @returns {Promise<object>} committed settings.
-   */
-  async setWorker(candidate) {
-    return await this.serialize(async () => {
-      const previous = await this.snapshot();
-      const worker = validateWorkerSettings(candidate, previous.providers);
-      return await this.persistWithinQueue({ ...previous, worker }, previous);
-    });
-  }
-
-  /**
-   * Refuse to write a conversation block from a settings edit.
-   *
-   * The directory-level conversation mode has been removed, so there is no longer
-   * an operator control for it and no legitimate caller for this mutator. It is
-   * kept as a stated refusal rather than deleted so an older client that still
-   * posts the block gets an explanation instead of a silent no-op — the failure
-   * mode where a page believes it saved a mode that governs runs.
-   * @param {unknown} _candidate - ignored.
-   * @returns {Promise<never>} never resolves.
-   * @throws {ConfigError} always, with `code: CONVERSATION_MODE_REMOVED`.
-   */
-  async setConversation(_candidate) {
-    throw new ConfigError(
-      'CONVERSATION_MODE_REMOVED',
-      'the directory-level conversation mode has been removed; new submissions always start a new DSH conversation, '
-      + 'and a follow-up continues the thread named by continueFromTaskId',
-      { field: 'conversation.mode', replacement: 'continueFromTaskId' },
-    );
-  }
-
-  /**
-   * Replace or clear one project override.
-   *
-   * The path is canonicalized before use, and every stored key that canonicalizes
-   * to the same project is replaced or removed, so an override written under an
-   * older spelling is still reachable - and clearable - through any spelling.
-   * @param {string} projectPath - absolute project path.
-   * @param {unknown} block - project block, or null to clear.
-   * @returns {Promise<object>} committed settings.
-   */
-  async setProjectOverride(projectPath, block) {
-    const { key, display } = projectKey(projectPath);
-    return await this.serialize(async () => {
-      const previous = await this.snapshot();
-      const projectOverrides = {};
-      for (const [storedPath, storedBlock] of Object.entries(previous.projectOverrides)) {
-        let storedKey = storedPath;
-        try {
-          storedKey = projectKey(storedPath).key;
-        } catch {
-          // Unreachable for a validated document; keep the entry visible instead
-          // of failing an unrelated edit.
-        }
-        if (storedKey !== key) projectOverrides[storedPath] = storedBlock;
-      }
-      if (block !== null && block !== undefined) {
-        projectOverrides[display] = validateProjectOverride(block, previous.providers);
-      }
-      return await this.persistWithinQueue({ ...previous, projectOverrides }, previous);
-    });
-  }
-
-  /**
    * Set the single delegation switch through the same serialized write path as
    * every other setting mutation.
    * @param {boolean} enabled - whether the local MCP surface may submit work.
@@ -728,19 +656,6 @@ export class SettingsService {
       const previous = await this.snapshot();
       const execution = { ...previous.execution, ...patch };
       return await this.persistWithinQueue({ ...previous, execution }, previous);
-    });
-  }
-
-  /**
-   * Update isolated placement settings independently of the rest of the document.
-   * @param {unknown} candidate - isolation settings block.
-   * @returns {Promise<object>} committed settings.
-   */
-  async setIsolation(candidate) {
-    const isolation = validateIsolationSettings(candidate);
-    return await this.serialize(async () => {
-      const previous = await this.snapshot();
-      return await this.persistWithinQueue({ ...previous, isolation }, previous);
     });
   }
 
@@ -806,19 +721,6 @@ export class SettingsService {
       return await this.persistWithinQueue(next, previous);
     });
     return consumed ? ['isolation-default-switched'] : [];
-  }
-
-  /**
-   * Validate and commit a whole settings-shaped document.
-   *
-   * Unlike the block mutators this accepts an entire document, which is the path
-   * an import or an export round-trip uses. It queues like every other write; it
-   * exists as a named entry point rather than as a second write path.
-   * @param {object} candidate - settings-shaped object.
-   * @returns {Promise<object>} committed settings.
-   */
-  async replaceValidated(candidate) {
-    return await this.replace(candidate);
   }
 
   /**

@@ -24,7 +24,7 @@ import { join, resolve } from 'node:path';
 import { AUDIT_CODES, AUDIT_LIMITS, createGitRunner, probeRepository, readStatus } from './audit.js';
 import { LOCK_CODES, WorkspaceError, resolveWorkspacePath } from './locks.js';
 import { probeSourceRepoSupport } from './placement/store.js';
-import { resolveWorkerIsolation } from '../config/settings.js';
+import { resolveProjectIsolationPolicy } from '../config/settings.js';
 
 /** The preflight decisions this module can recommend (Spec §4.3 K3). */
 export const PREFLIGHT_ISOLATIONS = Object.freeze(['isolated', 'shared', 'block']);
@@ -45,6 +45,143 @@ export async function checkoutConfirmation(root, owner) {
   if (!dir.isDirectory()) throw new Error('Invalid Git directory');
   return createHash('sha256').update(JSON.stringify([owner, await realpath(root), target, contents,
     String(meta.ino), String(meta.mtimeNs), String(dir.dev), String(dir.ino)])).digest('hex');
+}
+
+const MAX_SHARED_CONFIRM_ENTRIES = 200;
+const MAX_SHARED_CONFIRM_FILE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Bind an explicit confirmation to the observed dirty state of a shared source checkout
+ * (host identity, canonical root, pinned HEAD, staged index blob hashes, and observable
+ * working-tree changes). Never reads sensitive file contents.
+ * @param {object} deps - `{ runGit }`.
+ * @param {string} root - canonical repository root path.
+ * @param {string | null | undefined} owner - verified host connection id.
+ * @param {object} status - status object from {@link readStatus}.
+ * @param {string | null} head - pinned HEAD commit hash.
+ * @returns {Promise<{ token: string | null, unconfirmable: boolean, reason?: string }>}
+ */
+function hashGitIndexEntries(buf) {
+  // Parse Git index v2/v3 ("DIRC") and hash only (mode, oid, stage, path), skipping
+  // volatile stat-cache fields (ctime/mtime/dev/ino/uid/gid/size) that `git status`
+  // may refresh without any staged content change.
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf.subarray(0, 4).toString('ascii') !== 'DIRC') return null;
+  const version = buf.readUInt32BE(4);
+  if (version !== 2 && version !== 3) return null;
+  const count = buf.readUInt32BE(8);
+  const hash = createHash('sha256');
+  hash.update(`DIRC:v${version}:${count}\0`);
+  let offset = 12;
+  for (let i = 0; i < count; i += 1) {
+    if (offset + 62 > buf.length) return null;
+    const entryStart = offset;
+    const mode = buf.readUInt32BE(offset + 24);
+    const oidHex = buf.subarray(offset + 40, offset + 60).toString('hex');
+    const flags = buf.readUInt16BE(offset + 60);
+    const stage = (flags >> 12) & 0x3;
+    const extended = version >= 3 && (flags & 0x4000) !== 0;
+    offset += extended ? 64 : 62;
+    const nul = buf.indexOf(0, offset);
+    if (nul < 0) return null;
+    const pathBytes = buf.subarray(offset, nul);
+    hash.update(`${mode}:${stage}:${oidHex}:`);
+    hash.update(pathBytes);
+    hash.update('\0');
+    const entryLen = (nul - entryStart) + 1;
+    const pad = (8 - (entryLen % 8)) % 8;
+    offset = nul + 1 + pad;
+  }
+  return hash.digest('hex');
+}
+
+async function resolveGitIndexDigest(root) {
+  const dotGit = join(root, '.git');
+  const meta = await lstat(dotGit).catch(() => null);
+  if (!meta) return null;
+  let gitDir = dotGit;
+  if (meta.isFile()) {
+    const text = await readFile(dotGit, 'utf8').catch(() => '');
+    const m = /^gitdir:\s*(.+)$/mu.exec(text.trim());
+    if (!m) return null;
+    gitDir = resolve(root, m[1].trim());
+  }
+  const indexPath = join(gitDir, 'index');
+  const indexMeta = await lstat(indexPath, { bigint: true }).catch(() => null);
+  if (!indexMeta || !indexMeta.isFile()) return null;
+  if (indexMeta.size <= 32n * 1024n * 1024n) {
+    const buf = await readFile(indexPath).catch(() => null);
+    if (buf) {
+      const parsed = hashGitIndexEntries(buf);
+      if (parsed !== null) return parsed;
+      return createHash('sha256').update(buf).digest('hex');
+    }
+  }
+  return `stat:${indexMeta.size}:${indexMeta.mtimeNs}:${indexMeta.ino}`;
+}
+
+export async function sharedChangeConfirmation(deps, root, owner, status, head) {
+  void deps;
+  if (!status || status.total === 0) {
+    return { token: null, unconfirmable: false };
+  }
+  if (status.truncated === true || status.total > MAX_SHARED_CONFIRM_ENTRIES || !Array.isArray(status.entries)) {
+    return { token: null, unconfirmable: true, reason: 'dirty-status-truncated' };
+  }
+  const realRoot = await realpath(root).catch(() => root);
+  // Fingerprint the Git index directly (captures staged blob hash changes without
+  // invoking `git diff` or reading any working-tree sensitive file contents).
+  const indexDigest = await resolveGitIndexDigest(root);
+
+  const entryFingerprints = [];
+  for (const entry of status.entries) {
+    const rel = String(entry.path ?? '');
+    const baseItem = {
+      path: rel,
+      index: entry.index ?? '',
+      worktree: entry.worktree ?? '',
+      sensitive: entry.sensitive === true,
+    };
+    const full = join(root, rel);
+    const meta = await lstat(full, { bigint: true }).catch((err) => (err.code === 'ENOENT' ? null : 'err'));
+    if (meta === 'err') {
+      return { token: null, unconfirmable: true, reason: 'entry-stat-failed' };
+    }
+    if (meta === null) {
+      entryFingerprints.push({ ...baseItem, exists: false });
+      continue;
+    }
+    const metaInfo = {
+      exists: true,
+      isFile: meta.isFile(),
+      isSymbolicLink: meta.isSymbolicLink(),
+      size: String(meta.size),
+      mtimeNs: String(meta.mtimeNs),
+      ino: String(meta.ino),
+    };
+    // Never read contents of sensitive files; bind non-sensitive working-tree file
+    // contents so same-path re-edits (even with matching size/mtime) invalidate confirmation.
+    if (!baseItem.sensitive && meta.isFile() && meta.size <= BigInt(MAX_SHARED_CONFIRM_FILE_BYTES)) {
+      try {
+        const content = await readFile(full);
+        metaInfo.contentSha256 = createHash('sha256').update(content).digest('hex');
+      } catch {
+        return { token: null, unconfirmable: true, reason: 'entry-read-failed' };
+      }
+    }
+    entryFingerprints.push({ ...baseItem, ...metaInfo });
+  }
+
+  const token = createHash('sha256').update(JSON.stringify([
+    'shared-change-v1',
+    owner ?? '',
+    realRoot,
+    head ?? '',
+    indexDigest ?? '',
+    entryFingerprints,
+  ])).digest('hex');
+
+  return { token, unconfirmable: false };
 }
 
 export function canAutoSubmit(preflight) {
@@ -82,6 +219,10 @@ export const PREFLIGHT_REASONS = Object.freeze({
   notDirectory: 'PREFLIGHT_NOT_A_DIRECTORY',
   /** The repository configuration (LFS, shallow clone, partial clone) is unsupported in isolated mode. */
   unsupportedRepository: 'PREFLIGHT_UNSUPPORTED_REPOSITORY',
+  /** TaskBridge settings could not be read, so effective isolation mode cannot be safely determined. */
+  settingsUnavailable: 'PREFLIGHT_SETTINGS_UNAVAILABLE',
+  /** Effective isolation is isolated, but the project/global sandbox ceiling is workspace-write. */
+  isolationRequiresFullAccess: 'PREFLIGHT_ISOLATION_REQUIRES_FULL_ACCESS',
 });
 
 /** Bounds on the facts this module reports. Paths are names, never content. */
@@ -274,15 +415,50 @@ export async function preflightWorkspace(deps = {}, request = {}) {
   let targetIsolation = request?.isolation === 'isolated' || request?.isolation === 'shared'
     ? request.isolation
     : 'shared';
-  if (request?.isolation === undefined && deps?.settings !== undefined && deps?.settings !== null) {
+  if (deps?.settings !== undefined && deps?.settings !== null) {
+    let snapshot;
     try {
-      const snapshot = typeof deps.settings.read === 'function'
+      snapshot = typeof deps.settings.read === 'function'
         ? await deps.settings.read()
         : deps.settings;
-      targetIsolation = resolveWorkerIsolation(snapshot, workspacePath);
     } catch {
-      targetIsolation = 'shared';
+      return blockFor(
+        workspacePath,
+        {
+          reason: PREFLIGHT_REASONS.settingsUnavailable,
+          message: 'TaskBridge settings could not be read; refusing to default to shared workspace execution',
+        },
+        now,
+        {
+          gitAvailable: true,
+          repository: true,
+          hasCommits: true,
+          head: facts.head,
+        },
+      );
     }
+    const policy = resolveProjectIsolationPolicy(snapshot, workspacePath, {
+      requestedIsolation: request?.isolation === 'isolated' || request?.isolation === 'shared'
+        ? request.isolation
+        : undefined,
+    });
+    if (policy.blocked) {
+      return blockFor(
+        workspacePath,
+        {
+          reason: PREFLIGHT_REASONS.isolationRequiresFullAccess,
+          message: policy.blockReason,
+        },
+        now,
+        {
+          gitAvailable: true,
+          repository: true,
+          hasCommits: true,
+          head: facts.head,
+        },
+      );
+    }
+    targetIsolation = policy.isolation;
   }
 
   // Pure-filesystem check BEFORE `git status` when targeting `isolated` so a Git LFS
@@ -321,6 +497,15 @@ export async function preflightWorkspace(deps = {}, request = {}) {
   }
 
   const result = checkoutPreflight(workspacePath, facts.head, status, now, targetIsolation);
+  if (targetIsolation === 'shared' && status.total > 0) {
+    const dirtyConfirm = await sharedChangeConfirmation({ runGit }, workspacePath, request?.connectionId ?? null, status, facts.head);
+    if (dirtyConfirm.token) {
+      result.facts.sharedChangeConfirmation = dirtyConfirm.token;
+    } else if (dirtyConfirm.unconfirmable) {
+      result.facts.sharedChangeUnconfirmable = true;
+      result.facts.sharedChangeUnconfirmableReason = dirtyConfirm.reason ?? 'unconfirmable';
+    }
+  }
   // A gitfile can be a linked worktree or a submodule. Never infer the
   // user's intended destination from its common Git directory.
   if ((await lstat(join(workspacePath, '.git')).catch(() => null))?.isFile()) {

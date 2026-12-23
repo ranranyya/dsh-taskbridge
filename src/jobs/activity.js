@@ -542,6 +542,42 @@ function identifier(value) {
 }
 
 /**
+ * Extract shared tool-event fields once per event for pytest stall tracking and
+ * verification observation (W6 / §6.1).
+ * @param {object} event - native session event.
+ * @returns {object | null} parsed tool event context, or null for non-tool events.
+ */
+function parseToolEventContext(event) {
+  if (event === null || typeof event !== 'object') return null;
+  const type = event.type;
+  if (type !== 'tool/call' && type !== 'job/settled' && type !== 'tool/result') return null;
+  const data = payloadOf(event);
+  if (type === 'tool/call') {
+    const toolName = typeof data.name === 'string' ? data.name.trim().toLowerCase() : '';
+    let parsedArgs = null;
+    if (SHELL_TOOL_NAMES.has(toolName)) {
+      if (typeof data.arguments === 'string') {
+        try { parsedArgs = JSON.parse(data.arguments); } catch { parsedArgs = null; }
+      } else if (data.arguments && typeof data.arguments === 'object') {
+        parsedArgs = data.arguments;
+      }
+    }
+    return { __parsedToolCtx: true, type, data, toolName, callId: identifier(data.callId), parsedArgs };
+  }
+  if (type === 'job/settled') {
+    const parsed = /^exit code: (-?\d+)(?:$|;)/u.exec(data.detail ?? '');
+    const settledExitCode = Number.isSafeInteger(data.exitCode)
+      ? data.exitCode
+      : (parsed ? Number(parsed[1]) : null);
+    return { __parsedToolCtx: true, type, data, settledCallId: data.toolCall?.callId, settledExitCode };
+  }
+  const resultText = Array.isArray(data.message?.content)
+    ? data.message.content.filter((block) => typeof block?.text === 'string').map((block) => block.text).join('\n')
+    : '';
+  return { __parsedToolCtx: true, type, data, resultCallId: data.message?.toolCallId ?? data.callId, resultText };
+}
+
+/**
  * Bounded activity state of one running task.
  *
  * Owned by the engine's per-task monitor. Every field is a scalar or a small
@@ -789,6 +825,18 @@ export { REPEATED_FAILURE_KIND };
 
 /** Bound on tracked calls and on retained failure episodes. */
 const MAX_TRACKED_FAILURES = 32;
+const MAX_COMPLETED_CALL_IDS = 512;
+
+function rememberBoundedId(set, id, limit = MAX_COMPLETED_CALL_IDS) {
+  if (typeof id !== 'string' || id === '') return;
+  if (set.has(id)) return;
+  set.add(id);
+  while (set.size > limit) {
+    const oldest = set.values().next();
+    if (oldest.done === true) break;
+    set.delete(oldest.value);
+  }
+}
 
 /**
  * Detects the same tool failing the same way over and over, and says so ONCE.
@@ -833,15 +881,29 @@ export class RepeatedFailureTracker {
     // than any plausible task count, and a smaller nonce would shrink it for no
     // benefit — the id is 16 hex chars of digest, not of entropy.
     this.nonce = randomHex16();
-    /** callId -> { name, operationDigest } for calls whose result has not arrived yet. */
     this.openCalls = new Map();
-    /**
-     * The episode being counted, or null:
-     * `{ identity, count, reported, code, tool, operationDigest, firstSeenAt, lastSeenAt }`.
-     */
+    this.settledCallIds = new Set();
+    /** Unified test-suite failure streaks (replaces separate pytestFailures map). */
+    this.testStreaks = new Map();
     this.episode = null;
-    /** Bounded evidence of reported episodes: hash and counts only. */
     this.reported = [];
+  }
+
+  recordTestFailure(suiteKey, failedCases) {
+    if (this.threshold === 0) return null;
+    const signature = this.digest(failedCases.join('\u0000'));
+    const previous = this.testStreaks.get(suiteKey);
+    const count = previous?.signature === signature ? previous.count + 1 : 1;
+    this.testStreaks.delete(suiteKey);
+    this.testStreaks.set(suiteKey, { signature, count });
+    if (this.testStreaks.size > MAX_TRACKED_FAILURES) {
+      this.testStreaks.delete(this.testStreaks.keys().next().value);
+    }
+    return count;
+  }
+
+  resetTestFailure(suiteKey) {
+    this.testStreaks.delete(suiteKey);
   }
 
   /**
@@ -854,7 +916,7 @@ export class RepeatedFailureTracker {
     const payload = payloadOf(event);
     const callId = identifier(payload.callId ?? payload.id);
     const name = identifier(payload.name);
-    if (callId === null || name === null) return;
+    if (callId === null || name === null || this.settledCallIds.has(callId)) return;
     // The raw arguments string exists only as hash input; it is never retained.
     const operation = typeof payload.arguments === 'string' ? payload.arguments : '';
     this.openCalls.set(callId, { name, operationDigest: this.digest(operation).slice(0, 16) });
@@ -882,8 +944,9 @@ export class RepeatedFailureTracker {
     // A result with no matching call cannot be attributed. A DUPLICATE result for the
     // same call is dropped here, because the call was consumed by the first one.
     const call = callId === null ? undefined : this.openCalls.get(callId);
-    if (callId === null || call === undefined) return null;
+    if (callId === null || call === undefined || this.settledCallIds.has(callId)) return null;
     this.openCalls.delete(callId);
+    rememberBoundedId(this.settledCallIds, callId);
 
     if (message?.isError !== true) {
       // A completed call ends the episode: whatever was failing is not failing now.
@@ -973,6 +1036,8 @@ export class RepeatedFailureTracker {
   /** Release the open-call map. The reported trail survives as bounded evidence. */
   dispose() {
     this.openCalls.clear();
+    this.settledCallIds.clear();
+    this.testStreaks.clear();
   }
 }
 
@@ -1111,11 +1176,8 @@ export const OBSERVE_REASONS = Object.freeze({
  * may still send it — and this monitor never emits it: there is no second duration to
  * report a shorter threshold under.
  */
-export const CHECKPOINTS = Object.freeze({
-  progress: 'progress',
-  stall: 'stall',
-  failure: 'failure',
-});
+import { CHECKPOINTS } from '../config/protocol-rules.js';
+export { CHECKPOINTS };
 
 /**
  * Reasons no caller may ever receive from {@link TaskMonitor#observe}.
@@ -1139,9 +1201,6 @@ const TERMINAL_REASON = Object.freeze({
   failed: OBSERVE_REASONS.failed,
   cancelled: OBSERVE_REASONS.cancelled,
 });
-
-/** The phase a running task reports while a permission request is outstanding. */
-const PHASE_AWAITING_PERMISSION = 'awaiting-permission';
 
 /**
  * One task's activity monitor.
@@ -1214,11 +1273,10 @@ export class TaskMonitor {
     this.onTestStall = typeof options.onTestStall === 'function' ? options.onTestStall : null;
     this.captureVerificationSnapshot = options.captureVerificationSnapshot ?? null;
     this.lastTestSnapshot = null;
-    this.pytestCalls = new Map();
-    this.pytestFailures = new Map();
     this.verifyCalls = new Map();
     this.shellCalls = new Map();
     this.editCalls = new Map();
+    this.completedCallIds = new Set();
     this.sandboxPreparationSeq = 0;
     this.sandboxSuccessSeq = 0;
     this.confirmedChecks = new Set();
@@ -1381,12 +1439,20 @@ export class TaskMonitor {
       // A malformed event is not a reason to disturb the run that produced it.
       return false;
     }
-    // The failure detector reads the same events but keeps its own, separate state.
-    // It never feeds the silence clock, and a modelled output delta never clears it.
+    // Parse tool-event context once per event and drop full replays of already-settled calls (V07/S4).
+    const toolCtx = parseToolEventContext(event);
+    const ctxCallId = toolCtx ? (toolCtx.callId ?? toolCtx.settledCallId ?? toolCtx.resultCallId ?? null) : null;
+    if (ctxCallId !== null && this.completedCallIds.has(ctxCallId)) {
+      return false;
+    }
     try {
       this.observeFailure(event, at);
-      this.observePytest(event);
-      this.observeVerification(event, at);
+      if (toolCtx !== null) {
+        this.observeVerification(toolCtx, at);
+        if (toolCtx.type === 'tool/result' && ctxCallId !== null) {
+          rememberBoundedId(this.completedCallIds, ctxCallId);
+        }
+      }
     } catch {
       // Same rule as above: bookkeeping must never disturb the run.
     }
@@ -1433,73 +1499,13 @@ export class TaskMonitor {
     }
   }
 
-  observePytest(event) {
-    if (this.onTestStall === null || this.failures.threshold === 0) return;
-    const data = payloadOf(event);
-    if (event.type === 'tool/call' && ['pwsh', 'powershell', 'bash', 'sh', 'shell'].includes(data.name)) {
-      const args = typeof data.arguments === 'string' ? JSON.parse(data.arguments) : data.arguments;
-      const command = typeof args?.command === 'string'
-        ? args.command.split(/\s+2>&1\s*\|\s*Select-(?:String|Object)\b/iu, 1)[0].trim()
-        : '';
-      if (!/^(?:&\s+)?(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s;&|]+)\s+-m\s+pytest(?:\s|$)|^pytest(?:\s|$)/iu.test(command)) return;
-      const id = identifier(data.callId);
-      if (id === null) return;
-      this.pytestCalls.set(id, { suite: sha256Hex(JSON.stringify([args.cwd ?? args.workdir ?? '', command])).slice(0, 16) });
-      if (this.pytestCalls.size > MAX_TRACKED_FAILURES) this.pytestCalls.delete(this.pytestCalls.keys().next().value);
-    } else if (event.type === 'job/settled') {
-      const call = this.pytestCalls.get(data.toolCall?.callId);
-      if (!call || data.status !== 'completed') return;
-      // Read the exit code from native job metadata rather than the formatted tool output.
-      const exitCode = /^exit code: (-?\d+)(?:$|;)/u.exec(data.detail ?? '');
-      call.exitCode = Number.isSafeInteger(data.exitCode) ? data.exitCode : (exitCode ? Number(exitCode[1]) : null);
-    } else if (event.type === 'tool/result') {
-      const callId = data.message?.toolCallId ?? data.callId;
-      const call = this.pytestCalls.get(callId);
-      if (!call) return;
-      this.pytestCalls.delete(callId);
-      if (call.exitCode === 0) {
-        this.pytestFailures.delete(call.suite);
-        return;
-      }
-      if (call.exitCode !== 1) return;
-      const output = (Array.isArray(data.message?.content) ? data.message.content : [])
-        .filter((block) => typeof block?.text === 'string')
-        .map((block) => block.text)
-        .join('\n');
-      const failures = [...new Set([...output.matchAll(/^\s*FAILED\s+([^\r\n]+?)(?= - |\r?$)/gmu)]
-        .map((match) => match[1].trim()))].sort();
-      const total = /(?:^|\n)[ \t=]*(\d+) failed(?:,\s*\d+ (?:passed|skipped|deselected|warnings?))*\s+in\s+\d+(?:\.\d+)?s/mu.exec(output);
-      if (!total || failures.length === 0 || Number(total[1]) !== failures.length) return;
-      const signature = sha256Hex(failures.join('\u0000'));
-      const previous = this.pytestFailures.get(call.suite);
-      const count = previous?.signature === signature ? previous.count + 1 : 1;
-      this.pytestFailures.delete(call.suite);
-      this.pytestFailures.set(call.suite, { signature, count });
-      if (this.pytestFailures.size > MAX_TRACKED_FAILURES) this.pytestFailures.delete(this.pytestFailures.keys().next().value);
-      if (count === this.failures.threshold || count === this.failures.threshold + 2) {
-        this.onTestStall(count === this.failures.threshold ? 'repeat' : 'stop', {
-          operationDigest: call.suite,
-          exitCode: call.exitCode,
-          failedCases: failures.length,
-          repeats: count,
-        });
-      }
-    }
-  }
-
-  /**
-   * Observe workspace edits and recognized test commands for the L3 pre-delivery
-   * verification gate. Never throws and never retains tool outputs.
-   * @param {object} event - native session event.
-   * @returns {void}
-   */
-  observeVerification(event, at = this.now()) {
-    if (event === null || typeof event !== 'object') return;
-    const data = payloadOf(event);
-    if (event.type === 'tool/call') {
-      const name = typeof data.name === 'string' ? data.name.trim().toLowerCase() : '';
+  observeVerification(ctx, at = this.now()) {
+    if (ctx === null || typeof ctx !== 'object' || ctx.__parsedToolCtx !== true) return;
+    const data = ctx.data;
+    if (ctx.type === 'tool/call') {
+      const name = ctx.toolName;
       if (EDIT_TOOL_NAMES.has(name)) {
-        const id = identifier(data.callId);
+        const id = ctx.callId;
         if (id === null || this.editCalls.has(id)) return;
         if (isTempScratchEdit(data.arguments, this.task.executionPath)) return;
         const target = workspaceEditTarget(data.arguments, this.task.executionPath);
@@ -1509,23 +1515,20 @@ export class TaskMonitor {
         return;
       }
       if (!SHELL_TOOL_NAMES.has(name)) return;
-      let args = data.arguments;
-      if (typeof args === 'string') {
-        try {
-          args = JSON.parse(args);
-        } catch {
-          return;
-        }
-      }
-      const id = identifier(data.callId);
+      const args = ctx.parsedArgs;
+      const id = ctx.callId;
       if (id === null || typeof args?.command !== 'string') return;
       const cwd = args.cwd ?? args.workdir ?? '';
       if (typeof cwd !== 'string') return;
+      const strippedCmd = args.command.split(/\s+2>&1\s*\|\s*Select-(?:String|Object)\b/iu, 1)[0].trim();
+      const pytestSuite = /^(?:&\s+)?(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s;&|]+)\s+-m\s+pytest(?:\s|$)|^pytest(?:\s|$)/iu.test(strippedCmd)
+        ? sha256Hex(JSON.stringify([cwd, strippedCmd])).slice(0, 16)
+        : null;
       const standingMode = this.task.effective?.worker?.sandboxMode ?? WORKSPACE_WRITE_SANDBOX_MODE;
       const workspaceSandbox = standingMode === WORKSPACE_WRITE_SANDBOX_MODE
         && (args.sandbox_permissions ?? standingMode) === standingMode
         && isWorkspaceCommandDirectory(this.task.executionPath, cwd);
-      const call = { exitCode: null, startedSeq: ++this.verifySeq, workspaceSandbox };
+      const call = { exitCode: null, startedSeq: ++this.verifySeq, workspaceSandbox, pytestSuite };
       const segments = verificationCommandSegments(args.command, cwd, this.task.executionPath);
       const tests = segments.filter((segment) => isTestSegment(segment, this.task.executionPath));
       if (tests.length === 0 || tests.some((test) => !test.cwd || !isWorkspaceCommandDirectory(this.task.executionPath, test.cwd))) {
@@ -1549,17 +1552,14 @@ export class TaskMonitor {
       }
       return;
     }
-    if (event.type === 'job/settled') {
-      const call = this.verifyCalls.get(data.toolCall?.callId) ?? this.shellCalls.get(data.toolCall?.callId);
+    if (ctx.type === 'job/settled') {
+      const call = this.verifyCalls.get(ctx.settledCallId) ?? this.shellCalls.get(ctx.settledCallId);
       if (!call || data.status !== 'completed') return;
-      const parsed = /^exit code: (-?\d+)(?:$|;)/u.exec(data.detail ?? '');
-      call.exitCode = Number.isSafeInteger(data.exitCode)
-        ? data.exitCode
-        : (parsed ? Number(parsed[1]) : null);
+      call.exitCode = ctx.settledExitCode;
       return;
     }
-    if (event.type === 'tool/result') {
-      const callId = data.message?.toolCallId ?? data.callId;
+    if (ctx.type === 'tool/result') {
+      const callId = ctx.resultCallId;
       const edit = this.editCalls.get(callId);
       if (edit) {
         this.editCalls.delete(callId);
@@ -1574,12 +1574,7 @@ export class TaskMonitor {
       if (call) this.verifyCalls.delete(callId);
       else this.shellCalls.delete(callId);
       const isError = data.isError === true || data.message?.isError === true;
-      const outputText = Array.isArray(data.message?.content)
-        ? data.message.content
-          .filter((block) => typeof block?.text === 'string')
-          .map((block) => block.text)
-          .join('\n')
-        : '';
+      const outputText = ctx.resultText;
       let exitCode = (call ?? shellCall).exitCode;
       if (exitCode === null) {
         if (Number.isSafeInteger(data.exitCode)) exitCode = data.exitCode;
@@ -1594,6 +1589,26 @@ export class TaskMonitor {
       const plain = outputText.replace(/\x1b\[[0-9;]*m/gu, '');
       const processFailed = isError || (exitCode !== null && exitCode !== 0);
       const shell = call ?? shellCall;
+      if (shell.pytestSuite && this.onTestStall !== null && this.failures.threshold > 0) {
+        if (exitCode === 0) {
+          this.failures.resetTestFailure(shell.pytestSuite);
+        } else if (exitCode === 1) {
+          const pytestFailed = [...new Set([...outputText.matchAll(/^\s*FAILED\s+([^\r\n]+?)(?= - |\r?$)/gmu)]
+            .map((match) => match[1].trim()))].sort();
+          const total = /(?:^|\n)[ \t=]*(\d+) failed(?:,\s*\d+ (?:passed|skipped|deselected|warnings?))*\s+in\s+\d+(?:\.\d+)?s/mu.exec(outputText);
+          if (total && pytestFailed.length > 0 && Number(total[1]) === pytestFailed.length) {
+            const count = this.failures.recordTestFailure(shell.pytestSuite, pytestFailed);
+            if (count === this.failures.threshold + 2) {
+              this.onTestStall('stop', {
+                operationDigest: shell.pytestSuite,
+                exitCode,
+                failedCases: pytestFailed.length,
+                repeats: count,
+              });
+            }
+          }
+        }
+      }
       if (shell.workspaceSandbox && exitCode === 0 && !processFailed) {
         this.noteSandboxRecovery(shell.startedSeq);
       }
@@ -1950,54 +1965,25 @@ export class TaskMonitor {
    * @returns {void}
    */
   armSelfCheckTimer(dueAt, episode = this.episode) {
-    const now = this.now();
-    // `setTimeout` cannot be trusted past its platform maximum (a delay beyond it fires
-    // at once, in a tight loop). A threshold that is further away than a timer can express
-    // therefore uses a SHORT poll: each one re-reads `now` and re-arms for the distance
-    // that is really left, so it fires exactly when the threshold is reached. This is the
-    // only case that repeats, and it still calls the same `runSelfCheck` with the same
-    // latch — it is a scheduler, never a second clock.
-    const remaining = dueAt - now;
-    // A clock that is already past the threshold gets one tick, never a negative delay.
-    const delay = remaining > MAX_TIMER_DELAY_MS
-      ? SELF_CHECK_POLL_MS
-      : Math.max(0, remaining);
+    const delay = Math.max(0, dueAt - this.now());
     const slot = { id: null, at: dueAt, episode };
-    // The epoch-domain instant this slot fires at, for a real platform timer: a timer armed
-    // with a small delay can fire LATE, but the check belongs at the instant the threshold
-    // was reached, so it is recorded there — bounded by this monitor's clock so an injected
-    // (non-epoch) time base can never record a check at an invented future instant.
-    const dueEpoch = Number.isFinite(dueAt) && Math.abs(dueAt - now) <= MAX_EPOCH_DOMAIN_MS ? dueAt : null;
     const handle = this.setTimer(() => {
-      // Consume THIS slot first, whoever owns it now. A stale timer (its slot was replaced
-      // or cleared) leaves the current slot alone.
       if (this.selfCheckTimer === slot) this.selfCheckTimer = null;
       else this.clearTimerOf(slot);
-      // A disposed monitor, or a finished run, owes nothing.
-      if (this.disposed) return;
-      if (terminalReason(this.task) !== null) return;
+      if (this.disposed || terminalReason(this.task) !== null) return;
       try {
-        // A pure read of what the engine already holds: no I/O, no model, no task change.
-        const checked = this.runSelfCheck(dueEpoch ?? this.now());
+        const checked = this.runSelfCheck(this.now());
         if (checked !== null) {
-          // Recorded on its own field: this is the one timer having fired, which is a
-          // different fact from "which diagnostic is the latest".
           this.scheduledSelfCheckAt = checked.checkedAt;
           return;
         }
       } catch {
         // A diagnostic must never disturb the run that produced it.
       }
-      // Not due yet by the clock's own reading (a timer that fired a moment early, or a
-      // clock that moved): the run still owes a check, so re-arm for the SAME instant —
-      // and only once this slot is already consumed.
-      if (this.disposed) return;
-      if (terminalReason(this.task) !== null) return;
+      if (this.disposed || terminalReason(this.task) !== null) return;
       if (!enabled(this.selfCheckMs) || this.checkedEpisode === this.episode) return;
       this.scheduleSelfCheck();
     }, delay);
-    // `unref` where the platform supports it: a pending self-check must not be a reason
-    // for the process to stay alive.
     if (handle !== null && typeof handle === 'object' && typeof handle.unref === 'function') handle.unref();
     slot.id = handle;
     this.selfCheckTimer = slot;
@@ -2053,18 +2039,14 @@ export class TaskMonitor {
    */
   inspect(at, episode) {
     const task = this.task ?? {};
-    const pending = task.permission?.pending ?? null;
     const span = this.activity.toolSpan(at);
     const nativeStarted = task.native?.started === true;
     const nativeSettled = task.native?.settled === true;
-    // Both origins are bounded instants (see `runOrigin` / `progressOrigin`), so neither
-    // can produce a nonsense duration from a host clock that disagrees with this one.
     const sinceStartMs = Math.max(0, at - this.runOrigin());
     const noDeliveryMs = Math.max(0, at - this.progressOrigin());
     let verdict;
     if (task.state === 'pending' || task.state === 'running') {
-      if (pending !== null) verdict = 'waiting-for-permission';
-      else if (span !== null) verdict = 'tool-running';
+      if (span !== null) verdict = 'tool-running';
       else if (nativeStarted && !nativeSettled) verdict = 'executor-alive-silent';
       else if (!nativeStarted) verdict = 'executor-not-started';
       else verdict = 'idle-between-steps';
@@ -2083,39 +2065,22 @@ export class TaskMonitor {
         phase: typeof task.phase === 'string' ? task.phase : null,
         nativeStarted,
         nativeSettled,
-        permissionPending: pending !== null,
-        permissionRequestId: pending !== null && typeof pending.requestId === 'string' ? pending.requestId : null,
-        phaseIsPermissionWait: task.phase === PHASE_AWAITING_PERMISSION,
         currentTool: span === null ? null : { name: span.name, callId: span.callId, elapsedMs: span.elapsedMs },
         lastActivityAt: this.activity.lastActivityAt,
         activityEvents: this.activity.activityEvents(),
         events: this.activity.totalEvents(),
-        // The independent "what is DSH doing" field. A closed vocabulary plus the open
-        // tool name, so it cannot become a transcript.
         activity: this.runActivity(at),
-        // The independent "how long has nothing been returned" field, restated here so
-        // the diagnostic can be read on its own.
         noDeliveryForMs: noDeliveryMs,
       },
     };
   }
 
-  /**
-   * What the run is currently doing, in a closed vocabulary.
-   *
-   * It describes the EXECUTOR, not the delivery: a run can be `model-working` while the
-   * commander has heard nothing for an hour. Nothing here reads output, arguments or
-   * files.
-   * @param {number} [at] - reference time.
-   * @returns {{ kind: string, currentTool: object | null }} bounded activity description.
-   */
   runActivity(at = this.now()) {
     const task = this.task ?? {};
     const span = this.activity.toolSpan(at);
     let kind;
     if (task.state === 'pending') kind = 'queued';
     else if (task.state !== 'running') kind = 'settled';
-    else if (task.permission?.pending !== null && task.permission?.pending !== undefined) kind = 'waiting-for-permission';
     else if (task.question?.pending !== null && task.question?.pending !== undefined) kind = 'waiting-for-answer';
     else if (span !== null) kind = 'tool-running';
     else if (this.activity.lastActivityAt !== null) kind = 'model-working';
@@ -2239,7 +2204,7 @@ export class TaskMonitor {
     const now = this.now();
     for (const candidate of [this.task?.runStartedAt, this.task?.startedAt]) {
       if (!Number.isFinite(candidate) || candidate <= 0) continue;
-      if (candidate > now || now - candidate > MAX_PLAUSIBLE_IDLE_MS) return null;
+      if (candidate > now) return null;
       return candidate;
     }
     return null;
@@ -2618,17 +2583,8 @@ export class TaskMonitor {
           return this.outcome(OBSERVE_REASONS.interrupted, activitySinceWait, at - startedAt, selfCheck);
         }
 
-        // A permission or question wait is NOT a delivery of progress: the commander is
-        // being asked something, and the 40-minute interval must keep running so a task
-        // that is blocked on a human is still reported as "not returned for X minutes".
-        if (this.task?.permission?.pending !== null && this.task?.permission?.pending !== undefined) {
-          return this.outcome(OBSERVE_REASONS.permission, activitySinceWait, at - startedAt, selfCheck);
-        }
+        // A question wait pauses for a host business decision without resetting the progress clock.
         if (this.task?.question?.pending !== null && this.task?.question?.pending !== undefined) {
-          // A question is checked with the same precedence as a permission (and AFTER it, so
-          // the one wait that can grant is reported first): the worker is paused on a human
-          // and the host must act now. The self-check above still runs, but it can never
-          // turn this into `attention`.
           return this.outcome(OBSERVE_REASONS.question, activitySinceWait, at - startedAt, selfCheck);
         }
         // (3b) Repeated failures. Same reason as the progress check — it needs the
@@ -2793,10 +2749,10 @@ export class TaskMonitor {
     // Open calls can never produce a result for a run that has ended; the reported
     // trail stays as bounded evidence. The undelivered reminder is dropped with it.
     this.failures.dispose();
-    this.pytestCalls.clear();
-    this.pytestFailures.clear();
     this.verifyCalls.clear();
+    this.shellCalls.clear();
     this.editCalls.clear();
+    this.completedCallIds.clear();
     this.pendingFailure = null;
     this.ackedEventId = null;
     this.releaseWaiters();
@@ -2856,41 +2812,6 @@ function thresholdToMs(value, fallbackSeconds) {
 function enabled(ms) {
   return Number.isFinite(ms) && ms > 0;
 }
-
-/**
- * The longest delay a `setTimeout` honours on both Node and the browser (~24.8 days).
- *
- * A longer delay is a platform-dependent overflow (Node clamps it to 1 ms), so it is never
- * passed to the timer: see the poll in {@link TaskMonitor#scheduleSelfCheck}.
- */
-const MAX_TIMER_DELAY_MS = 2_147_483_647;
-
-/** Short poll used only when the threshold is further away than a timer can express. */
-const SELF_CHECK_POLL_MS = 60_000;
-
-/**
- * How close an armed instant must be to the monitor's own clock to be treated as an epoch
- * instant a real platform timer can be given.
- *
- * A production monitor reads `Date.now()`, so its due instant is an epoch millisecond and is
- * handed to `setTimeout` verbatim: a timer that fires late still records the check at the
- * instant the threshold was reached. A monitor built over an injected (arbitrary) clock has
- * an instant that means nothing to the platform timer, so it is not handed over at all and
- * the check is recorded at that clock's own reading instead.
- */
-const MAX_EPOCH_DOMAIN_MS = 24 * 60 * 60 * 1000;
-
-/**
- * The oldest recorded run start this monitor will measure silence from, relative to its
- * own clock.
- *
- * A task record carries its start from the HOST wall clock while the monitor reads its
- * injected clock. A difference beyond this is not a real elapsed time but two clocks that
- * disagree (a test's frozen clock, or a clock that moved); measuring from it would make a
- * fresh run look long silent. Past this bound the monitor measures from its own `now`,
- * which is the only instant it can honestly compare against.
- */
-const MAX_PLAUSIBLE_IDLE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Default wait seam: a real, unref'd timeout that honours an abort signal.

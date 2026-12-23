@@ -1,4 +1,5 @@
 import { FULL_WORKER_SANDBOX_MODE, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
+import { effectiveReviewPolicyOf } from './sandbox.js';
 
 /**
  * Build the delegation prompt for one task.
@@ -11,6 +12,7 @@ import { FULL_WORKER_SANDBOX_MODE, WORKSPACE_WRITE_SANDBOX_MODE } from '../confi
 export function buildWorkerPrompt(input) {
   const isContinuation = input.continuation === true;
   const sandboxMode = input.sandboxMode ?? WORKSPACE_WRITE_SANDBOX_MODE;
+  const reviewPolicy = effectiveReviewPolicyOf({ reviewPolicy: input.reviewPolicy, sandboxMode });
   const continueFromTaskId = typeof input.continueFromTaskId === 'string' && input.continueFromTaskId.trim() !== ''
     ? input.continueFromTaskId.trim()
     : null;
@@ -54,7 +56,7 @@ export function buildWorkerPrompt(input) {
     lines.push('');
   }
   lines.push('## Working rules');
-  lines.push('Worker sandbox for this task: ' + sandboxMode + '.');
+  lines.push(`Worker sandbox for this task: ${sandboxMode} (reviewPolicy: ${reviewPolicy}).`);
   if (input.isolation === 'isolated' && typeof input.workspacePath === 'string' && input.workspacePath !== '') {
     const sourceHint = typeof input.sourcePath === 'string' && input.sourcePath !== ''
       ? ` Never read, modify, or run commands inside the source repository \`${input.sourcePath}\` or its git store.`
@@ -103,7 +105,11 @@ export function buildWorkerPrompt(input) {
   lines.push('- Run the complete project-native tests, builds, or type checks required. Use targeted checks or scratch probes for failures. Never skip required tests or weaken assertions.');
   lines.push('- Preserve the original test command, output and process exit code. Run final verification as one standalone shell call (no `|`, `;`, `&&`, `Select-Object`, `Write-Output`, or trailing `git status`). Report actual checks, exit codes, counts, errors, and any leftover scratch files.');
   lines.push('- Fix failures within the task scope. Report verified baseline or dependency problems, environment blocks, and native refusals. Avoid unproductive retries.');
-  if (sandboxMode === FULL_WORKER_SANDBOX_MODE) {
+  if (reviewPolicy === 'full') {
+    lines.push(input.isolation === 'shared'
+      ? '- Run checks directly under trusted shared full-access policy; stay strictly within the authorized repository and task scope, and preserve unrelated user changes.'
+      : '- Run checks directly under isolated full-access policy; stay strictly within the isolated slot boundary and task scope.');
+  } else if (sandboxMode === FULL_WORKER_SANDBOX_MODE) {
     lines.push('- Run checks directly under native DSH review; on denial use an authorized alternative or report the blocker.');
   } else {
     lines.push('- Stay in the workspace-write sandbox (`never` stance; escalations reject). Try single-process mode for pipe/IPC limits or report the blocker.');

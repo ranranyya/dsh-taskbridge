@@ -23,7 +23,7 @@ import assert from 'node:assert/strict';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative as relativePath, resolve } from 'node:path';
-import { readCodexRuleFiles } from './helpers/codex-rule-files.js';
+import { readCodexAllRuleFiles, readCodexRuleFiles } from './helpers/codex-rule-files.js';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -44,10 +44,20 @@ const TEMPLATE_PATH = join(ROOT, 'integrations', 'targets', 'codex', 'skills', '
 const FIXTURES = join(ROOT, 'tests', 'fixtures');
 const FIXTURE_SKILL_1_9_2 = join(FIXTURES, 'skill-1.9.2.md');
 
+function codexCompanionFiles() {
+  const { reference, referencePath, shared, sharedPath, isolated, isolatedPath } = readCodexAllRuleFiles();
+  return [
+    { path: referencePath, text: reference },
+    ...(sharedPath ? [{ path: sharedPath, text: shared }] : []),
+    ...(isolatedPath ? [{ path: isolatedPath, text: isolated }] : []),
+  ];
+}
+
 function writeCurrentSkill(path, entry) {
-  const { reference, referencePath } = readCodexRuleFiles();
   writeFileSync(path, entry, 'utf8');
-  writeFileSync(join(dirname(path), basename(referencePath)), reference, 'utf8');
+  for (const companion of codexCompanionFiles()) {
+    writeFileSync(join(dirname(path), basename(companion.path)), companion.text, 'utf8');
+  }
 }
 
 // The boundary proof asks the platform whether `$CODEX_HOME` and `$CODEX_HOME/agents` are real
@@ -597,8 +607,9 @@ function productLayout() {
     'src/codex/toml.js',
     'src/codex/agent-ownership.js',
     'src/config/store.js',
+    'src/config/host-paths.js',
     'integrations/targets/codex/skills/dsh-taskbridge/SKILL.md',
-    relativePath(ROOT, readCodexRuleFiles().referencePath),
+    ...codexCompanionFiles().map((entry) => relativePath(ROOT, entry.path)),
     'package.json',
   ]) {
     const target = join(root, relative);

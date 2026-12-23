@@ -65,19 +65,13 @@ export type ExecutionRoute =
   | 'cancel'
   | 'pauseRun'
   | 'resumeRun'
-  | 'observeRun'
-  | 'runMaterial'
-  | 'runPrereview'
-  | 'runHostPrereview'
-  | 'runReviewerReady'
-  | 'runReviewerHeartbeat'
-  | 'runReviewerRevoke'
   | 'reverify'
   | 'reconcile'
-  | 'permission'
   | 'question'
+  | 'decisionsList'
+  | 'decisionsGet'
+  | 'decisionsResolve'
   | 'review'
-  | 'plan'
   | 'preflight';
 
 /**

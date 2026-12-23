@@ -1,58 +1,32 @@
-// Native agent execution: one job, one agent, one session, no ambience.
-//
-// The runner is deliberately a thin, observable wrapper around the native
-// lifecycle rather than a reimplementation of it. It adds exactly six things
-// the native layer does not provide on its own:
-//   1. an abort latch, so cancel/timeout that lands while creation is still in
-//      flight still prevents the prompt from being delivered, and any handle
-//      acquired afterwards is disposed instead of driven;
-//   2. the agent-preset mount, because an Agent that joins no preset has no tools
-//      at all and would report a model it cannot exercise. The identity is the
-//      caller's choice: omitted uses the registry's configured default. An
-//      explicit `presetId` names a composition the caller owns and has verified;
-//   3. bounded prompt sizes, so a huge request cannot be smuggled into a turn;
-//   4. an explicit, bounded request budget for the model call (never
-//      `maxTokens: 1`, which makes a working provider look broken, and never an
-//      unbounded request: a native worker needs room for a reasoning effort and
-//      a real answer, so the default is the model-level allowance);
-//   5. a bounded, duplicate-aware text collector and redacted diagnostics, so a
-//      streamed-then-final answer is reported once and a provider error cannot
-//      leak a credential into job history;
-//   6. a caller-generated session identity when the request omits one, because
-//      `CreateAgentOptions.sessionId` is REQUIRED and the native factory mints
-//      the session under exactly that id. It does not mint an agent identity:
-//      `AgentRegistry.enter()` refuses any agent whose `id` differs from its
-//      session's, so a default create that omits the id fails with
-//      `agent id "undefined" does not match session id "session-N"`.
-//
-// Model selection is the seventh concern and the one with two native shapes: a
-// harness that exposes the conversation's own `agent.model.select`/`.current`
-// records the route durably and can read it back, while an older one has only the
-// legacy `installModelSelection(agentCtx, { current })` coupling. The runner picks
-// by CAPABILITY ({@link SELECTION_MODES}) and, on the modern shape, refuses the run
-// unless the route it asked for is the route the conversation reports — before any
-// prompt is delivered. A model surface that is PRESENT but not fully selectable and
-// readable is refused rather than treated as the old shape: only an absent
-// `agent.model` means "old release", and the legacy coupling on a modern harness
-// carries no selection at all.
+// Desktop execution uses the Agent owned by the DSH workspace Session.
+// TaskBridge drives one turn, tracks descendants and verifies quiescence
+// across the final session flush. DSH retains the Session for explicit follow-ups.
+// Model selection uses the conversation's native `agent.model.select`/`.current`
+// API and refuses the run unless the route it asked for matches the readback
+// before any prompt is delivered.
 
-import { randomUUID } from 'node:crypto';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { installModelSelection } from '@deepseek-ai/dsh-agent';
 import { diagnostic, redactText } from '../config/redact.js';
 import { FULL_WORKER_SANDBOX_MODE, LIMITS, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
 import { placeSession, SessionPlacementError as SessionPlacementRefusal } from './session-placement.js';
 import {
   NATIVE_RESUME_CODES,
+  collectDescendantAgents,
+  countAgentPendingInbox,
+  evaluateNativeQuiescenceProof,
   inspectWorkspaceNativeActivity,
   isLiveAgentBusy,
+  sameDescendantIdentity,
 } from './native-resume-guard.js';
 import { isolateRecursiveTaskBridgeTools } from './self-mcp-guard.js';
+import { resolveAccessor } from './accessor.js';
 import { readHostWorkspaceSnapshot } from './workspace-snapshot.js';
 import {
   configureDelegatedSession,
   armDelegatedPolicyGuard,
   policyServicesOf,
+  FULL_ACCESS_PRESET,
+  REVIEW_POLICIES,
   SandboxPolicyError,
   SANDBOX_CODES,
 } from './sandbox.js';
@@ -84,18 +58,6 @@ export const RUN_CODES = Object.freeze({
   timeout: 'RUN_TIMEOUT',
   promptTooLarge: 'RUN_PROMPT_TOO_LARGE',
   agentsUnavailable: 'RUN_AGENTS_UNAVAILABLE',
-  // A native agent that joins no preset composition has no default tool set;
-  // driving it would report a model the run cannot actually exercise.
-  agentPresetsUnavailable: 'RUN_AGENT_PRESETS_UNAVAILABLE',
-  presetMountFailed: 'RUN_PRESET_MOUNT_FAILED',
-  // A caller named a preset id that this dependency set refuses to mount. The
-  // runner only mounts ids its caller marked as owned (`presetOwnership.owns`),
-  // so an arbitrary id can never re-point a run at a composition the caller does
-  // not control.
-  presetNotOwned: 'RUN_PRESET_NOT_OWNED',
-  // A caller-supplied session identity the native registry would refuse before
-  // any agent existed (not a string, blank, or already live in this process).
-  sessionIdUnusable: 'RUN_SESSION_ID_UNUSABLE',
   createFailed: 'RUN_CREATE_FAILED',
   turnFailed: 'RUN_TURN_FAILED',
   noText: 'RUN_NO_TEXT',
@@ -106,6 +68,7 @@ export const RUN_CODES = Object.freeze({
   maxTokensUnusable: 'RUN_MAX_TOKENS_UNUSABLE',
   sandboxPolicyUnavailable: SANDBOX_CODES.unavailable,
   autoReviewUnavailable: SANDBOX_CODES.autoReviewUnavailable,
+  fullAccessUnverifiable: SANDBOX_CODES.fullAccessUnverifiable,
   autoReviewDrift: SANDBOX_CODES.autoReviewDrift,
   autoReviewFailed: SANDBOX_CODES.autoReviewFailed,
   ptcUnsupported: SANDBOX_CODES.ptcUnsupported,
@@ -156,62 +119,22 @@ export const SELECTION_REASONS = Object.freeze({
   modelSurfaceIncomplete: 'agent model API is present but incomplete',
 });
 
-/**
- * What one conversation can do with its own model route.
- *
- * The native API moved between supported DSH releases, and the two shapes are not
- * interchangeable:
- *
- *  * `agent.model.select({ provider, model, reasoningEffort? })` with
- *    `agent.model.current()` (the modern shape) records the choice in the
- *    conversation's durable `modelSelection` projection, which every later step
- *    reads. `installModelSelection(agentCtx)` on such a release only installs the
- *    pre-step model-switch NOTICE listener: it carries no selection, so calling
- *    it with a selection changes nothing about the route a turn runs on.
- *  * `installModelSelection(agentCtx, { current, assembled })` (the legacy shape)
- *    is what applies a route on a release that has no `agent.model` at all: its
- *    `agent/request` listener rewrites the request, and its
- *    `system-prompt/assemble` listener publishes the route to the prompt.
- *
- * `mode` is therefore decided by CAPABILITY, per run, and never by a version
- * string: a harness that exposes the modern API uses ONLY it (so a selection is
- * verified instead of assumed), one with NO model surface keeps the legacy
- * coupling it needs, and a present-but-incomplete surface is `unavailable` — a
- * refusal, because neither route can prove what it applied.
- */
 export const SELECTION_MODES = Object.freeze({
   modern: 'modern',
-  legacy: 'legacy',
   unavailable: 'unavailable',
 });
 
 /**
  * Which model-selection capability one agent exposes.
- *
- * Capability presence, not a version, decided in this order:
- *  * a completely callable `model.select`/`model.current` pair is
- *    {@link SELECTION_MODES.modern};
- *  * NO model surface at all (`agent.model` null/undefined) is the only state
- *    that may take the legacy coupling, because that is what a release without
- *    the conversation's own model API looks like;
- *  * anything else — a model surface that is present but malformed, or that
- *    lacks either callable member — is {@link SELECTION_MODES.unavailable}. It is
- *    deliberately NOT legacy: on a modern harness the legacy installer only
- *    installs the model-switch NOTICE, so falling back would report a selection
- *    that was never applied. Failing closed is the only honest answer.
  * @param {object} agent - native (or fake) Agent.
  * @returns {string} one of {@link SELECTION_MODES}.
  */
 export function selectionModeOf(agent) {
-  // Anything that is not an observable object offers no model surface at all.
-  if (agent === null || typeof agent !== 'object') return SELECTION_MODES.legacy;
-  const model = agent.model;
-  // `null`/`undefined` is the ONLY absence: an old release has no `agent.model`.
-  if (model === undefined || model === null) return SELECTION_MODES.legacy;
-  if (typeof model !== 'object') return SELECTION_MODES.unavailable;
-  const selectable = typeof model.select === 'function';
-  const readable = typeof model.current === 'function';
-  return selectable && readable ? SELECTION_MODES.modern : SELECTION_MODES.unavailable;
+  const model = agent?.model;
+  if (model === null || model === undefined || typeof model !== 'object') return SELECTION_MODES.unavailable;
+  return typeof model.select === 'function' && typeof model.current === 'function'
+    ? SELECTION_MODES.modern
+    : SELECTION_MODES.unavailable;
 }
 
 /**
@@ -252,7 +175,6 @@ export const DEFAULT_MAX_TOKENS = 32768;
  * `32768` as confirmed on `sessionController`-resolved sessions or inferring limits from usage.
  */
 export const OUTPUT_BUDGET_SOURCES = Object.freeze({
-  agentOptions: 'agent-options',
   requestHeaderInitial: 'request-header-initial',
   requestHeaderResume: 'request-header-resume',
   requestHeaderOverride: 'request-header-override',
@@ -325,23 +247,6 @@ export class RunError extends Error {
  */
 export function userMessage(text) {
   return createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } });
-}
-
-/**
- * The production message factory a bridge should be handed.
- *
- * Exported so the plugin's own composition can pass the REAL `createUserMessage` to a
- * bridge instead of relying on that bridge's local fallback: the native helper normalises
- * ids, roles and content, and a hand-built object is only ever a stand-in. The source kind
- * (`'user-approval'`) is the one the native approval service already uses for its policy
- * notices, so the message is a recognised, natively-supported shape rather than an
- * invented one.
- * @param {string} text - message body.
- * @param {object} [source] - a `MessageSourceMap` entry; defaults to `{ kind: 'user-approval' }`.
- * @returns {object} frozen user message.
- */
-export function approvalFeedbackMessage(text, source = { kind: 'user-approval' }) {
-  return createUserMessage({ content: [{ type: 'text', text }], source });
 }
 
 /**
@@ -478,141 +383,9 @@ export class ExecutionDeadline {
   }
 }
 
-/**
- * Drive one native agent to completion under a timeout and a cancellation latch.
- *
- * Two ways a run can obtain its agent, and both produce the same evidence:
- *
- *  * a Workspace PLACEMENT (`request.placement`, or one resolved from the native
- *    controllers when the caller did not supply it): the DSH Session already exists
- *    in its Workspace, so the run drives the live Agent resolved for it. A continued
- *    task thread arrives this way, and so does a freshly created Session —
- *    resolving it is what attaches the native Agent to the Workspace the Session
- *    was created in.
- *  * no placement: the historical path, which creates a Session (and Agent) through
- *    `agents.create` under a caller-supplied or generated identity. Retained for a
- *    caller that owns its own conversation identity.
- *
- * The runner never disposes an agent it resolved. Disposal would end a conversation
- * a later follow-up must be able to continue, so {@link driveAgent} accepts an
- * inherited `disposeOwned` and this entry point sets it only for agents it created.
- *
- * Cancellation is decided before anything is created: a run whose signal is
- * already aborted takes the unplaced path and returns `cancelled` without creating
- * a Workspace, a Session or an Agent, so an operator never finds an empty group
- * left behind by a run that never started.
- * @param {object} deps - `agents` (native agent registry), `agentPresets`, optional
- *   `workspaces`/`sessionController` for workspace-grouped placement, the native
- *   `sessions` persistence service (flush only), the optional `policyServices`
- *   accessor for the two native policy services, and `logger`.
- * @param {object} request - `prompt`, `cwd`, `selection`, `timeoutMs`, `signal`,
- *   `onEvent`, the optional preset selection (`presetId`, `presetOwnership`), and the
- *   optional `placement` / `continueFromTaskId` / `allowUnplaced`, and
- *   `delegated` for a worker session that must receive the DSH sandbox policy.
- * @returns {Promise<object>} run result with text, usage facts, the `conversation`
- *   placement fact and lifecycle evidence.
- */
+/** DSH owns creation, preset composition, identity and disposal. */
 export async function runAgent(deps, request) {
-  const agents = deps?.agents;
-  if (agents === undefined || agents === null || typeof agents.create !== 'function') {
-    throw new RunError(RUN_CODES.agentsUnavailable, 'the native agent registry is not available', {});
-  }
-  // A run whose cancellation is already known must not place anything: creating a
-  // Workspace (and then a Session inside it) for a run that will never deliver a
-  // prompt leaves the operator an empty group and an empty conversation. The
-  // latch below re-checks at the exact step that creates anything; this check
-  // exists so the placement call is never even entered.
-  if (request?.signal?.aborted === true) {
-    return await driveAgent(deps, {
-      ...request,
-      placement: request?.placement ?? null,
-      // Nothing was created by this run, so there is nothing to dispose — and even
-      // a later-arriving resolved Agent is not ours to end.
-      disposeOwned: false,
-    });
-  }
-  // A caller that brings its own conversation identity decides its own placement.
-  // One that does not is placed through the native controllers, and an unavailable
-  // controller is a refusal — never an ungrouped run.
-  const placement = request?.placement !== undefined
-    ? request.placement
-    : await resolvePlacement(deps, request);
-  const owned = request?.placement !== undefined || request?.allowUnplaced === true;
-  return await driveAgent(deps, {
-    ...request,
-    placement,
-    // Only an Agent this run created is owned by it. Both placement paths drive a
-    // RESOLVED Agent (a new Session is resolved to its Agent too), and a resolved
-    // Agent belongs to its Session: disposing it would end a conversation that a
-    // later `continueFromTaskId` follow-up must be able to resume.
-    disposeOwned: owned ? (placement === null || placement.reused !== true) : false,
-  });
-}
-
-/**
- * Resolve the Workspace and Session one run drives, or `null` for the
- * unnamed-session path.
- *
- * `null` (the value `placeSession` never returns) happens only when the caller
- * explicitly asked for an unnamed conversation, which the review does: it must not
- * appear in the operator's Workspace history. Every worker run gets a placement
- * or a refusal; there is no third outcome.
- * @param {object} deps - dependency object.
- * @param {object} request - run request.
- * @returns {Promise<object | null>} placement fact, or null.
- * @throws {SessionPlacementError} when the harness cannot place the run.
- */
-async function resolvePlacement(deps, request) {
-  // `allowUnplaced: true` is the review's own composition, which creates its
-  // agent under a caller-owned preset and identity and is not a conversation the
-  // operator navigates. It is never reachable from a job submission.
-  if (request?.allowUnplaced === true) return null;
-  // A caller-owned identity means the caller owns placement too. This is the
-  // review's session id and the historical unplaced path a lifecycle test drives;
-  // it is not reachable from `JobEngine.execute`, which never supplies one.
-  if (request?.sessionId !== undefined && request?.sessionId !== null) return null;
-  const placement = await placeSession(deps, {
-    path: request?.cwd,
-    // The only thing that can continue an existing conversation, and it is the
-    // caller's explicit statement that this submission is a follow-up to THAT task.
-    // Omitted means a new conversation, always.
-    continueFromTaskId: request?.continueFromTaskId,
-    // Task/connection facts the continuation identity must match. The engine passes
-    // them because it is the only component that knows which task and connection
-    // this run belongs to.
-    taskId: request?.taskId,
-    title: request?.title,
-    prompt: request?.prompt,
-    connectionId: request?.connectionId,
-    sourcePath: request?.sourcePath,
-    isolation: request?.isolation,
-    slotId: request?.slotId,
-    presetId: request?.placementPresetId,
-  });
-  return placement;
-}
-
-/**
- * Drive one native agent to completion under a timeout and a cancellation latch.
- *
- * @param {object} deps - `agents`, optional `sessions` (flush) and `logger`.
- * @param {object} request - `prompt`, `cwd`, `selection`, `timeoutMs`, `signal`,
- *   `onEvent`, `presetId`, `placement`, `disposeOwned`.
- * @returns {Promise<object>} run result with text, usage facts and lifecycle evidence.
- */
-export async function driveAgent(deps, request) {
-  const agents = deps?.agents;
-  if (agents === undefined || agents === null || typeof agents.create !== 'function') {
-    throw new RunError(RUN_CODES.agentsUnavailable, 'the native agent registry is not available', {});
-  }
-  const presets = presetRegistryOf(deps);
-  if (presets === null) {
-    throw new RunError(
-      RUN_CODES.agentPresetsUnavailable,
-      'the native agent preset registry is not available, so no default tool composition can be installed',
-      {},
-    );
-  }
+  if (!deps?.agents) throw new RunError(RUN_CODES.agentsUnavailable, 'the native agent registry is not available', {});
   const prompt = typeof request?.prompt === 'string' ? request.prompt : '';
   if (prompt === '') {
     throw new RunError(RUN_CODES.turnFailed, 'the delegation prompt is empty', {});
@@ -623,64 +396,30 @@ export async function driveAgent(deps, request) {
       limit: LIMITS.promptChars,
     });
   }
+  const maxTokens = maxTokensFor(request.maxTokens);
+  const placement = request.signal?.aborted ? null : await placeSession(deps, {
+    path: request.cwd,
+    continueFromTaskId: request.continueFromTaskId,
+    taskId: request.taskId,
+    title: request.title,
+    prompt: request.prompt,
+    connectionId: request.connectionId,
+    sourcePath: request.sourcePath,
+    isolation: request.isolation,
+    slotId: request.slotId,
+  });
+  return driveAgent(deps, { ...request, placement }, maxTokens);
+}
+
+/** Drive a resolved conversation. A pre-cancelled request has no Session. */
+export async function driveAgent(deps, request, maxTokens = maxTokensFor(request.maxTokens)) {
+  const { prompt } = request;
   const selection = request.selection ?? {};
   const timeoutMs = Number.isInteger(request.timeoutMs) && request.timeoutMs > 0 ? request.timeoutMs : null;
   const placement = request?.placement ?? null;
   const resolvedAgent = placement?.agent ?? null;
-  // A resolved agent carries its own session and preset composition; the run must
-  // not mount a second composition onto it. An agent created here still does.
-  //
-  // This holds on BOTH placement paths: a freshly created Session is also driven
-  // through the Agent the session controller resolved for it, because the Session
-  // already exists in the Workspace and `agents.create` would create a second one.
-  // The preset is installed by whoever created that Agent (the session controller's
-  // own composition, or — on the unplaced review path — this run's setup).
-  const mountsPreset = resolvedAgent === null;
-  const disposeOwned = request?.disposeOwned !== false;
-
-  // Preset selection. `undefined` means "whatever the registry configures as its
-  // default", which is what every worker run asks for. A named id is only
-  // mounted when the caller declares ownership of it: without that check any
-  // caller could re-point a run at a composition it does not own (including a
-  // user preset with a shell), and the run would silently lose the tool surface
-  // the caller intended to restrict.
-  const presetId = request.presetId;
-  if (mountsPreset && presetId !== undefined && presetId !== null) {
-    const ownership = request.presetOwnership;
-    const owned = typeof ownership?.owns === 'function' && ownership.owns(presetId) === true;
-    if (!owned) {
-      throw new RunError(
-        RUN_CODES.presetNotOwned,
-        'the requested agent preset is not owned by the caller, so it will not be mounted',
-        {},
-      );
-    }
-  }
-
-  // The native create contract takes the identity from the CALLER: `sessionId`
-  // is required and the factory creates the session and the agent under it.
-  // Nothing in the default creation path mints one, and `AgentRegistry.enter()`
-  // refuses an agent whose `id` does not equal its session's — which is exactly
-  // how a call that omitted the id used to fail. So an absent identity is
-  // generated here, once per run, and travels on the create call.
-  //
-  // A placed run does not mint anything: its identity is the Session the
-  // Workspace controller created or the one a previous run recorded.
-  const sessionId = resolveSessionIdentity(placement?.sessionId ?? request?.sessionId);
-  // A caller-supplied identity that the native registry would reject (blank, not
-  // a string, or already live in this process) is refused before an agent
-  // exists, instead of surfacing later as an opaque creation failure. A resolved
-  // agent is already live under exactly this identity, so the check is skipped.
-  if (sessionId.generated === false && resolvedAgent === null) {
-    const unusable = sessionIdUnusable(agents, sessionId.value);
-    if (unusable !== null) {
-      throw new RunError(RUN_CODES.sessionIdUnusable, 'the requested session identity cannot be created', {
-        // Fixed text chosen by this module, never the caller's value.
-        reason: unusable,
-        // Never the raw identity: a caller-supplied value may carry anything.
-        requestedType: typeof sessionId.value,
-      });
-    }
+  if (!request.signal?.aborted && (!resolvedAgent || !placement.sessionId)) {
+    throw new RunError(RUN_CODES.createFailed, 'a resolved DSH session is required', {});
   }
 
   const state = {
@@ -690,16 +429,7 @@ export async function driveAgent(deps, request) {
     // pass a real AbortSignal to the native service and honour the run's deadline/cancel.
     signal: request?.signal ?? null,
     handle: null,
-    handleDisposed: false,
-    // A resolved Agent is driven through the same handle shape a created one
-    // arrives in, so every step below (idle wait, prompt delivery, flush,
-    // cancellation) has exactly one implementation.
-    //
-    // `createdOwnAgent` is the lifecycle fact that decides disposal: only an Agent
-    // this run created may be disposed by it. Disposing a resolved Agent would end
-    // the Session it belongs to and make a later follow-up unable to continue it.
-    createdOwnAgent: resolvedAgent === null,
-    disposeOwned,
+    flushPromise: null,
     // Bounded and deduplicating: the native loop streams `text-delta` events and
     // then emits the finished assistant message carrying the same text, so a
     // naive append would report every answer twice and hold an unbounded string.
@@ -709,7 +439,7 @@ export async function driveAgent(deps, request) {
     reasoningSeen: false,
     // The model request this run will actually make, known before creation so a
     // refusal happens before an agent exists.
-    maxTokens: maxTokensFor(request.maxTokens),
+    maxTokens,
     observedRequestHeaders: [],
     usage: null,
     usageMessageIds: new Set(),
@@ -720,15 +450,9 @@ export async function driveAgent(deps, request) {
     error: null,
     providerFailure: null,
     agentId: null,
-    // The model selection this run actually installed on the Agent it drove, and
-    // the request budget it asked for. Reported so a placed run — which never goes
-    // through `agents.create` — can still be audited for "ran on the selected
-    // provider/model/effort with a usable budget".
+    // Only report the model selection confirmed on this conversation.
     selection: null,
-    // The identity this run will own, known before creation settles so a run
-    // that never produces a handle still reports the id it asked for instead of
-    // `null`.
-    sessionId: sessionId.value,
+    sessionId: placement?.sessionId ?? null,
     // The approval stance this run actually installed and read back, and whether
     // an armed permission bridge is why the Session asks instead of rejecting.
     // Reported as a verified fact, never as a configuration value.
@@ -750,32 +474,200 @@ export async function driveAgent(deps, request) {
     // The execution deadline this run owns. It is PAUSED around every permission
     // wait, so the wait is not charged to the operator's execution budget.
     deadline: null,
+    // P0-01 execution stop / drain tracking for root + descendant subagents.
+    draining: false,
+    rootCancelled: false,
+    activitySeq: 0,
+    nativeStopped: null,
+    nativeStopPromise: null,
+    recheckNativeStop: null,
+    releaseStopFence: null,
+    stopConfirmedAt: null,
+    stopEvidence: null,
+    trackedChildren: new Set(),
+    drainDisposers: [],
+    deferGuardCleanup: false,
   };
-  if (state.maxTokens.refused !== null) {
-    throw new RunError(
-      RUN_CODES.maxTokensUnusable,
-      'the requested output token budget is not a bounded positive integer',
-      state.maxTokens.refused,
-    );
-  }
-  const requestBudget = state.maxTokens.value;
-
   let resolveAbort;
   const aborted = new Promise((resolvePromise) => { resolveAbort = resolvePromise; });
+
+  const clearAgentInbox = (agent) => {
+    if (!agent || typeof agent !== 'object') return;
+    try {
+      if (typeof agent.inbox?.clear === 'function') {
+        agent.inbox.clear();
+        return;
+      }
+      if (typeof agent.inbox?.splice === 'function') {
+        agent.inbox.splice(0);
+        return;
+      }
+      if (Array.isArray(agent.inbox?.nextTurn)) agent.inbox.nextTurn.length = 0;
+      if (Array.isArray(agent.inbox?.nextStep)) agent.inbox.nextStep.length = 0;
+    } catch {
+      // Best-effort inbox drain.
+    }
+  };
+
+  const bumpActivity = () => {
+    state.activitySeq += 1;
+  };
+
+  const installDrainHooksOnAgent = (targetAgent) => {
+    const targetCtx = targetAgent?.ctx;
+    if (!targetCtx || typeof targetCtx.on !== 'function') return;
+    try {
+      const offPreStep = targetCtx.on('agent/pre-step', (payload, next) => {
+        bumpActivity();
+        if (!state.draining) return typeof next === 'function' ? next() : undefined;
+        clearAgentInbox(targetAgent);
+        return { kind: 'reject' };
+      }, { prepend: true });
+      if (typeof offPreStep === 'function') state.drainDisposers.push(offPreStep);
+    } catch {
+      // Optional native hook.
+    }
+    try {
+      const offInbox = targetCtx.on('agent/inbox/inserted', () => {
+        bumpActivity();
+        if (!state.draining) return;
+        clearAgentInbox(targetAgent);
+        try {
+          targetAgent.cancel?.({ kind: 'user' }, { keepInbox: false });
+        } catch {
+          // Best-effort cancel on late inbox insertion.
+        }
+      });
+      if (typeof offInbox === 'function') state.drainDisposers.push(offInbox);
+    } catch {
+      // Optional native hook.
+    }
+  };
+
+  const trackDescendantAgent = (child) => {
+    if (!child || typeof child !== 'object') return;
+    if (child === state.handle?.agent || state.trackedChildren.has(child)) return;
+    bumpActivity();
+    state.trackedChildren.add(child);
+    state.policyGuard?.trackChildAgent?.(child);
+    installDrainHooksOnAgent(child);
+    if (state.draining) {
+      clearAgentInbox(child);
+      try {
+        child.cancel?.({ kind: 'user' }, { keepInbox: false });
+      } catch {
+        // Best-effort immediate cancellation of late-spawned child.
+      }
+    }
+  };
+
+  const discoverDescendants = (rootAgent) => {
+    const rootIds = [];
+    if (typeof state.sessionId === 'string' && state.sessionId !== '') rootIds.push(state.sessionId);
+    const rootSid = rootAgent?.session?.id ?? rootAgent?.id ?? null;
+    if (typeof rootSid === 'string' && rootSid !== '' && !rootIds.includes(rootSid)) rootIds.push(rootSid);
+    const found = collectDescendantAgents(deps?.agents, {
+      rootSessionIds: rootIds,
+      rootAgents: rootAgent ? [rootAgent] : [],
+    });
+    for (const child of found) trackDescendantAgent(child);
+    return [...state.trackedChildren];
+  };
+
+  const installLifecycleTrackers = (agentCtx, rootAgent) => {
+    installDrainHooksOnAgent(rootAgent);
+    const registerOn = (emitter, event, fn) => {
+      if (!emitter || typeof emitter.on !== 'function') return;
+      try {
+        const off = emitter.on(event, fn);
+        if (typeof off === 'function') state.drainDisposers.push(off);
+      } catch {
+        // Optional hook.
+      }
+    };
+    const handleAgentCreated = (payload) => {
+      const child = payload?.agent ?? payload;
+      if (!child || child === rootAgent || state.trackedChildren.has(child)) return;
+      const rootSid = rootAgent?.session?.id ?? rootAgent?.id ?? state.sessionId;
+      const knownIds = new Set([rootSid, state.sessionId].filter((v) => typeof v === 'string' && v !== ''));
+      for (const existing of state.trackedChildren) {
+        const eid = existing?.session?.id ?? existing?.id;
+        if (typeof eid === 'string' && eid !== '') knownIds.add(eid);
+      }
+      const parentAgent = payload?.parent ?? child?.parent ?? null;
+      const parentIds = [
+        payload?.parentSessionId,
+        child?.session?.header?.parentSession,
+        child?.session?.header?.parentSessionId,
+        child?.parentSessionId,
+        parentAgent?.session?.id,
+        parentAgent?.id,
+      ];
+      let owned = parentAgent === rootAgent || (parentAgent !== null && state.trackedChildren.has(parentAgent));
+      if (!owned) owned = parentIds.some((pid) => typeof pid === 'string' && knownIds.has(pid));
+      if (!owned && typeof deps?.agents?.isOwnedBy === 'function') {
+        const cid = child?.session?.id ?? child?.id ?? null;
+        if (typeof cid === 'string' && cid !== '') {
+          try {
+            if (deps.agents.isOwnedBy(cid, rootAgent) === true) owned = true;
+            if (!owned) {
+              for (const existing of state.trackedChildren) {
+                if (deps.agents.isOwnedBy(cid, existing) === true) {
+                  owned = true;
+                  break;
+                }
+              }
+            }
+          } catch {
+            // Best-effort ownership check.
+          }
+        }
+      }
+      if (owned) trackDescendantAgent(child);
+    };
+    registerOn(agentCtx, 'subagent/start', (info) => {
+      const child = info?.agent ?? (typeof info?.id === 'string' ? deps?.agents?.get?.(info.id) : null);
+      if (child) trackDescendantAgent(child);
+    });
+    registerOn(agentCtx, 'agent/created', handleAgentCreated);
+    const hostCtx = typeof deps?.policyServices === 'function' ? deps.policyServices()?.ctx : null;
+    if (hostCtx && hostCtx !== agentCtx) {
+      registerOn(hostCtx, 'agent/created', handleAgentCreated);
+    }
+  };
+
+  const cancelAgentTree = (rootAgent, { forceRoot = false } = {}) => {
+    if (!rootAgent) return;
+    const descendants = discoverDescendants(rootAgent);
+    // Cancel descendants first so no child posts a late completion into root inbox.
+    for (const child of descendants) {
+      clearAgentInbox(child);
+      try {
+        child.cancel?.({ kind: 'user' }, { keepInbox: false });
+      } catch {
+        // Cancellation of an already-idle child is non-fatal.
+      }
+    }
+    clearAgentInbox(rootAgent);
+    if (!state.rootCancelled || forceRoot) {
+      state.rootCancelled = true;
+      try {
+        rootAgent.cancel?.({ kind: 'user' }, { keepInbox: false });
+      } catch {
+        // Cancellation of an already-idle root is non-fatal.
+      }
+    }
+  };
 
   const latch = (cause) => {
     if (state.abortRequested) return;
     state.abortRequested = true;
     state.abortCause = cause;
+    state.draining = true;
+    state.policyGuard?.freezeForStop?.();
     resolveAbort(cause);
-    // A live agent is cancelled immediately; a handle that arrives later is
-    // disposed by the creation path below.
     if (state.handle !== null) {
-      try {
-        state.handle.agent.cancel({ kind: 'user' }, { keepInbox: false });
-      } catch {
-        // Cancellation of an already-idle agent is not an error we can act on.
-      }
+      cancelAgentTree(state.handle.agent);
     }
   };
 
@@ -791,11 +683,13 @@ export async function driveAgent(deps, request) {
   const onEvent = (sessionOrEvent, maybeEvent) => {
     const event = maybeEvent === undefined ? sessionOrEvent : maybeEvent;
     if (event === null || typeof event !== 'object') return;
+    bumpActivity();
     if (state.abortRequested && event.type !== 'turn/end') return;
     collectEvent(event, state);
     request.onEvent?.(event);
   };
   const onAgentError = (payload) => {
+    bumpActivity();
     state.providerFailure = providerFailureOf(payload?.error, selection);
     state.error = errorText(payload?.error);
   };
@@ -848,117 +742,30 @@ export async function driveAgent(deps, request) {
       }
     }
   };
+  const abortBeforePrompt = async () => {
+    if (state.handle) {
+      await confirmAndReleaseHandle(state, state.handle, { forceCancel: true });
+    } else {
+      state.nativeStopped = true;
+      state.stopEvidence = { confirmed: true, reason: 'never-started', trackedSubagents: 0, lateToolBlockedCount: 0 };
+    }
+    return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
+  };
+
   try {
-    // A cancellation that arrived before the factory was ever called must not
-    // create an agent at all — creating one only to dispose it would still run
-    // setup, install a composition and pay for a session that nobody asked for.
-    if (state.abortRequested) {
-      return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
-    }
+    if (state.abortRequested) return await abortBeforePrompt();
+    state.deadline = timeoutMs === null ? null : new ExecutionDeadline(timeoutMs, () => latch('timeout'));
+    state.deadline?.arm();
 
-    const handlePromise = resolvedAgent === null
-      ? agents.create({
-        // Always a string: the native contract requires it, and the factory mints
-        // both the session and (through `enter()`) the agent id from it.
-        sessionId: state.sessionId,
-        meta: { cwd: request.cwd },
-        agentOptions: agentOptionsFor(selection, requestBudget),
-        setup: async (agentCtx, agent) => {
-          // Join the default native preset *before* the model selection is
-          // installed. The preset is what mounts the Agent's tool composition and
-          // its scoped services; a run that skipped it would report a model the
-          // agent cannot actually exercise because it has no tools at all. Failing
-          // here fails the run closed, inside `agents.create`, which the caller
-          // already observes as a refusal.
-          try {
-            await (presetId === undefined || presetId === null
-              ? presets.mount(agentCtx)
-              : presets.mount(agentCtx, presetId));
-          } catch (error) {
-            throw new RunError(RUN_CODES.presetMountFailed, 'the native agent preset could not be mounted', {
-              cause: diagnostic(error?.message ?? error),
-            });
-          }
-          // Optional caller policy, installed after the composition exists (so the
-          // inventory it may inspect is the real one) and before the prompt is
-          // delivered (so no turn can run without it). A hook that throws fails
-          // creation closed, which is what a caller that needs a tool restriction
-          // wants: a refused restriction must never degrade into an unrestricted
-          // run. The agent is passed as the second argument because an agent's
-          // tools live on its own scope plane, and `tools.schemas()`/`restrict()`
-          // are scoped calls.
-          if (typeof request.setup === 'function') {
-            await request.setup(agentCtx, agent);
-          }
-          if (request.delegated === true) {
-            await assertPreExecutionWorkspaceSafety(agent, 'before-policy-create');
-            await installSelfMcpIsolation(agentCtx, agent);
-            applyDelegatedPolicy(agent, deps, request);
-          }
-          // The created path takes the same capability-based adapter as the
-          // resolved one: on a modern harness the route is selected through the
-          // conversation's own model API and read back BEFORE the prompt, and on a
-          // legacy harness it travels through `installModelSelection`. Nothing is
-          // reported as applied that was not read back.
-          state.selection = applySelection(agentCtx, agent, selection);
-          selectionContext = agentCtx;
-          agentCtx.on('session/event', onEvent);
-          agentCtx.on('agent/error', onAgentError);
-        },
-      })
-      // A resolved Agent already carries its session, its preset composition and
-      // its listeners. What it must still receive is THIS run's model selection:
-      // the operator's provider/model/effort is per task, while the conversation
-      // it continues is shared, so re-applying the selection here is the whole
-      // point of driving the resolved agent instead of its logged header.
-      : adoptResolvedAgent(resolvedAgent, request, selection);
-
-    // The execution deadline is not a single `setTimeout`. A worker that is waiting
-    // for a permission decision is paused, not running, so the wait must not consume
-    // the operator's execution budget. {@link ExecutionDeadline} holds the remaining
-    // budget and re-arms only what is left, for any number of waits.
-    const deadline = timeoutMs === null ? null : new ExecutionDeadline(timeoutMs, () => latch('timeout'));
-    if (deadline !== null) deadline.arm();
-    state.deadline = deadline;
-
-    const raced = await Promise.race([
-      handlePromise.then((handle) => ({ kind: 'handle', handle })),
-      aborted.then((cause) => ({ kind: 'aborted', cause })),
-    ]);
-
-    if (raced.kind === 'aborted') {
-      // The handle may still arrive after the latch. Disposing it as soon as it
-      // does is the only way no agent outlives a run that is already terminal;
-      // the prompt is never delivered on this path.
-      handlePromise.then(
-        (handle) => { void releaseHandle(state, handle); },
-        () => {},
-      );
-      return finish(state, raced.cause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
-    }
-
-    const handle = raced.handle;
+    // DSH has already resolved the session. Check ownership before changing policy or cancelling it.
+    const handle = placement;
+    await adoptResolvedAgent(resolvedAgent, request, selection);
+    if (state.abortRequested) return await abortBeforePrompt();
     state.handle = handle;
-    // Both ids are read from the ONE live agent the factory returned, so the
-    // reported identity is what was actually created rather than what was asked
-    // for. A factory that honoured the identity request reports the same ids the
-    // run requested; `sessionId` falls back to the requested identity only for a
-    // handle that exposes no session object at all.
-    state.agentId = handle?.agent?.id ?? null;
-    state.sessionId = handle?.agent?.session?.id ?? state.sessionId;
-
-    if (state.abortRequested) {
-      await releaseHandle(state, handle);
-      return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
-    }
-
-    // Wait for the agent's own initial quiescence before prompting, so the
-    // prompt is not queued behind setup work that is still composing.
-    await Promise.race([handle.agent.whenIdle(), aborted]);
-    if (state.abortRequested) {
-      await releaseHandle(state, handle);
-      return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
-    }
+    state.agentId = resolvedAgent.id ?? null;
+    state.sessionId = resolvedAgent.session?.id ?? state.sessionId;
+    await Promise.race([resolvedAgent.whenIdle(), aborted]);
+    if (state.abortRequested) return await abortBeforePrompt();
 
     // Agent Teams selection, applied to THIS run's own Session before any model step.
     //
@@ -980,17 +787,14 @@ export async function driveAgent(deps, request) {
       // Session's old mode while the commander believes teams are on. The failure is
       // stated on the run so the task record explains WHY nothing executed. A run that
       // was cancelled or timed out while waiting ends as cancelled/timedOut instead.
-      if (state.team.refuseReason === 'agent-teams-aborted') {
-        await releaseHandle(state, handle);
-        return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
-      }
+      if (state.team.refuseReason === 'agent-teams-aborted') return await abortBeforePrompt();
       state.error = {
         code: 'RUN_AGENT_TEAMS_UNAVAILABLE',
         message: `Agent Teams could not be applied before the prompt (${state.team.refuseReason}); `
           + 'the worker was not started under the Session\u2019s previous mode',
         details: { team: state.team },
       };
-      await releaseHandle(state, handle);
+      await confirmAndReleaseHandle(state, handle, { forceCancel: true });
       return finish(state, RUN_OUTCOMES.failed);
     }
 
@@ -1018,18 +822,10 @@ export async function driveAgent(deps, request) {
         deps?.logger?.warn?.('dsh-delegate: submit_delivery_report mount skipped', diagnostic(error?.message ?? error, 200));
       }
     }
-    if (placement && typeof request.onBeforePrompt === 'function') {
-      await request.onBeforePrompt(placement);
-      if (state.abortRequested) {
-        await releaseHandle(state, handle);
-        return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
-      }
-    }
+    await request.onBeforePrompt?.(placement);
+    if (state.abortRequested) return await abortBeforePrompt();
     await assertPreExecutionWorkspaceSafety(handle.agent, 'before-prompt');
-    if (state.abortRequested) {
-      await releaseHandle(state, handle);
-      return finish(state, state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled);
-    }
+    if (state.abortRequested) return await abortBeforePrompt();
     handle.agent.followup(userMessage(prompt));
     await Promise.race([handle.agent.whenIdle(), aborted]);
 
@@ -1111,41 +907,67 @@ export async function driveAgent(deps, request) {
       }
       finalOutcome = state.abortRequested
         ? (state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled)
-        : state.verification.status === 'passed' || state.verification.hostVerification
+        : state.verification.status === 'passed'
+          || state.verification.hostVerification
+          || state.verification.optionalOnlyFailure === true
           ? deriveOutcome(state) : RUN_OUTCOMES.failed;
     }
 
-    if (state.abortRequested && request.confirmNativeStop === true && !state.createdOwnAgent) {
-      try {
-        await handle.agent.whenIdle();
-      } catch (error) {
-        throw new RunError('RUN_NATIVE_STOP_UNCONFIRMED', 'native agent idle state could not be confirmed', {
-          nativeStopped: false, cause: diagnostic(error?.message ?? error, 180),
-        });
-      }
+    // P0-01: Unified stop & quiescence proof across normal completion, provider abort,
+    // cancellation, timeout, policy failure, and subagent/team execution.
+    const needsForceCancel = state.abortRequested
+      || finalOutcome !== RUN_OUTCOMES.completed
+      || state.error !== null
+      || state.policyAbort !== null
+      || state.turnEnd?.reason === 'aborted'
+      || state.turnEnd?.reason === 'error';
+    const stopOk = await confirmAndReleaseHandle(state, handle, {
+      forceCancel: needsForceCancel,
+    });
+    if (!stopOk && state.abortRequested && request.confirmNativeStop === true && state.stopEvidence?.reason?.startsWith('when-idle-failed:')) {
+      throw new RunError('RUN_NATIVE_STOP_UNCONFIRMED', 'native agent idle state could not be confirmed', {
+        nativeStopped: false,
+        stopEvidence: state.stopEvidence,
+      });
     }
-
-    await releaseHandle(state, handle);
     return finish(state, finalOutcome);
   } catch (error) {
-    if (state.handle !== null) await releaseHandle(state, state.handle);
-    if (error instanceof RunError) throw error;
-    throw new RunError(RUN_CODES.createFailed, 'the delegated agent could not be created or driven', {
+    if (state.handle !== null) {
+      await confirmAndReleaseHandle(state, state.handle, { forceCancel: true }).catch(() => {});
+    }
+    if (error instanceof RunError) {
+      if (state.nativeStopPromise && error.nativeStopPromise === undefined) {
+        Object.defineProperty(error, 'nativeStopPromise', { value: state.nativeStopPromise, enumerable: false });
+      }
+      throw error;
+    }
+    const wrapped = new RunError(RUN_CODES.createFailed, 'the delegated agent could not be created or driven', {
       cause: diagnostic(error?.message ?? error),
+      ...(state.nativeStopped === false ? { nativeStopped: false, stopEvidence: state.stopEvidence } : {}),
     });
+    if (state.nativeStopPromise) {
+      Object.defineProperty(wrapped, 'nativeStopPromise', { value: state.nativeStopPromise, enumerable: false });
+    }
+    throw wrapped;
   } finally {
+    for (const remove of [releaseDeliveryTool, releaseEffort, state.askUserRestriction, state.questionAnswerer]) {
+      try { remove?.(); } catch { /* DSH may have already detached the listener. */ }
+    }
+    state.deadline?.dispose();
+    request.signal?.removeEventListener('abort', onAbortSignal);
+    // Keep the write guards until the session and its children have stopped.
+    if (!state.deferGuardCleanup) {
+      cleanupDeferredGuards();
+    }
+  }
+
+  function cleanupDeferredGuards() {
+    for (const off of state.drainDisposers.splice(0)) {
+      try { off(); } catch { /* best effort */ }
+    }
     if (resetWorkerPolicy !== null) {
       resetWorkerPolicyOnExit();
-      await flushSession(policySession);
-    }
-    if (releaseDeliveryTool !== null) {
-      const removeTool = releaseDeliveryTool;
-      releaseDeliveryTool = null;
-      try {
-        removeTool();
-      } catch {
-        // Best effort; the agent scope cleans up on disposal.
-      }
+      void flushSession(policySession);
     }
     if (releaseToolIsolation !== null) {
       const removeIsolation = releaseToolIsolation;
@@ -1156,13 +978,6 @@ export async function driveAgent(deps, request) {
         // Best effort; the agent scope cleans up on disposal.
       }
     }
-    releaseEffort?.();
-    // The deadline is disarmed on every exit path, which also clears a paused span
-    // so a run that ends during a wait leaves no armed timer behind.
-    if (state.deadline !== null) state.deadline.dispose();
-    if (request.signal !== undefined && request.signal !== null) {
-      request.signal.removeEventListener?.('abort', onAbortSignal);
-    }
     if (state.policyGuard !== null) {
       const guard = state.policyGuard;
       state.policyGuard = null;
@@ -1172,40 +987,307 @@ export async function driveAgent(deps, request) {
         // Best effort; the owning fiber disposes listeners on unload.
       }
     }
-    if (state.askUserRestriction !== null) {
-      const releaseAskRestriction = state.askUserRestriction;
-      state.askUserRestriction = null;
-      try {
-        releaseAskRestriction();
-      } catch {
-        // Best effort.
-      }
-    }
-    if (state.questionAnswerer !== null) {
-      const remove = state.questionAnswerer;
-      state.questionAnswerer = null;
-      try {
-        remove();
-      } catch {
-        // Best effort, exactly like the approval answerer above.
-      }
-    }
   }
 
   /**
-   * Attach one resolved Agent to this run: listeners, this run's model selection,
-   * and the handle shape the drive path expects.
-   *
-   * The selection is installed on the agent's own context — the same coupling
-   * `agents.create`'s setup callback uses — so a continued conversation still runs
-   * on the provider/model/effort the operator selected for THIS task instead of
-   * whatever the previous turn happened to use. A failure here is a create
-   * failure like any other, and it happens before the prompt is delivered.
-   * @param {object} agent - live native Agent returned by the session controller.
-   * @param {object} runRequest - the run request (for the optional setup hook).
-   * @param {object} runSelection - provider route, model and effort for this run.
-   * @returns {Promise<object>} handle for the drive path.
+   * Delegate to the single unified quiescence proof evaluator in `native-resume-guard.js` (W3).
    */
+  async function evaluateStopProof(target, handle) {
+    return await evaluateNativeQuiescenceProof({
+      rootSessionId: target.sessionId,
+      rootAgent: handle?.agent ?? null,
+      agents: deps?.agents ?? null,
+      sessionController: deps?.sessionController ?? null,
+      sessionAutoResume: deps?.sessionAutoResume ?? null,
+      discoverDescendants,
+      getActivitySeq: () => target.activitySeq,
+    });
+  }
+
+  /**
+   * Re-arm a lightweight, round-scoped stop fence whenever a run needs re-verification
+   * or resurges after `policyGuard` was already disposed (C02/F3).
+   * Strictly scoped to THIS run's root agent, tracked/discovered descendants, and their
+   * session IDs so new tasks on the same host event bus pass through untouched; disposed
+   * again by `cleanupDeferredGuards()` only once quiescence is confirmed and no recheck
+   * remains in flight.
+   */
+  function ensureRoundStopFence(target, handle) {
+    target.draining = true;
+    target.deferGuardCleanup = true;
+    if (target.policyGuard !== null) {
+      target.policyGuard.freezeForStop?.();
+      return;
+    }
+    if (target.resurgentFenceArmed === true) return;
+    target.resurgentFenceArmed = true;
+    const rootAgent = handle?.agent ?? null;
+    const descendants = discoverDescendants(rootAgent);
+    const ownedAgents = new Set([rootAgent, ...descendants].filter(Boolean));
+    const ownedSessionIds = new Set(
+      [
+        target.sessionId,
+        rootAgent?.session?.id,
+        rootAgent?.id,
+        ...descendants.flatMap((c) => [c?.session?.id, c?.id]),
+      ].filter((id) => typeof id === 'string' && id !== ''),
+    );
+    const matchesOldRound = (payload) => {
+      const a = payload?.agent ?? null;
+      if (a && (ownedAgents.has(a) || target.trackedChildren.has(a))) return true;
+      const sid = a?.session?.id ?? a?.id ?? payload?.session?.id ?? payload?.sessionId ?? null;
+      if (typeof sid === 'string' && ownedSessionIds.has(sid)) return true;
+      const parentId = a?.session?.header?.parentSession
+        ?? a?.session?.header?.parentSessionId
+        ?? payload?.session?.header?.parentSession
+        ?? payload?.session?.header?.parentSessionId
+        ?? a?.parentSessionId
+        ?? a?.parent?.session?.id
+        ?? a?.parent?.id
+        ?? null;
+      if (typeof parentId === 'string' && ownedSessionIds.has(parentId)) {
+        if (a) ownedAgents.add(a);
+        if (typeof sid === 'string' && sid !== '') ownedSessionIds.add(sid);
+        return true;
+      }
+      return false;
+    };
+    const servicesCtx = typeof deps?.policyServices === 'function' ? deps.policyServices()?.ctx : null;
+    const contexts = new Set([servicesCtx, rootAgent?.ctx, ...descendants.map((c) => c?.ctx)].filter((c) => c && typeof c.on === 'function'));
+    for (const ctx of contexts) {
+      try {
+        const off = ctx.on('tools/pre-execute', async (payload, next) => {
+          if (matchesOldRound(payload)) {
+            return {
+              kind: 'deny',
+              info: {
+                code: 'TASK_STOPPING',
+                reason: 'task-stopping-resurgent-round',
+                message: 'TaskBridge run is verifying stop or resurged after confirmation; late tool execution is denied',
+              },
+            };
+          }
+          return typeof next === 'function' ? await next() : { kind: 'allow' };
+        }, { prepend: true });
+        if (typeof off === 'function') target.drainDisposers.push(off);
+      } catch {
+        // Optional native hook.
+      }
+    }
+    for (const agent of ownedAgents) installDrainHooksOnAgent(agent);
+    target.drainDisposers.push(() => { target.resurgentFenceArmed = false; });
+  }
+
+  // Recheck native activity after the session flush, before releasing the write guards.
+  async function verifyPostFlushAndFinalizeGuards(target, handle, preProof) {
+    const postProof = await evaluateStopProof(target, handle);
+    const postSeqChanged = target.activitySeq !== preProof.seqAfter;
+    const postDescendantsChanged = !sameDescendantIdentity(preProof.descendantSnapshot, postProof.descendantSnapshot);
+    const postDirty = !postProof.ok || postSeqChanged || postDescendantsChanged;
+
+    if (!postDirty) {
+      if (request.deferStopFenceRelease === true) {
+        target.deferGuardCleanup = true;
+      } else if ((target.activeRechecks ?? 0) <= 1) {
+        cleanupDeferredGuards();
+        target.deferGuardCleanup = false;
+      }
+      return { ...postProof, confirmed: true, reason: 'quiescent' };
+    }
+
+    ensureRoundStopFence(target, handle);
+    const reason = postProof.ok ? 'stop-proof-invalidated-during-flush' : postProof.reason;
+    return { ...postProof, confirmed: false, reason };
+  }
+
+  async function confirmAndReleaseHandle(target, handle, options = {}) {
+    const rootAgent = handle.agent;
+    target.draining = true;
+    if (request.deferStopFenceRelease === true) {
+      ensureRoundStopFence(target, handle);
+    } else {
+      target.policyGuard?.freezeForStop?.();
+    }
+
+    const forceCancel = options.forceCancel === true;
+    const explicitTimeout = Number.isInteger(request.stopConfirmTimeoutMs) && request.stopConfirmTimeoutMs > 0
+      ? request.stopConfirmTimeoutMs
+      : null;
+    // Always bound in-runner stop confirmation so terminal failure/cancellation can be
+    // reported promptly while unconfirmed runs carry `nativeStopped: false` + `nativeStopPromise`
+    // so JobEngine holds leases until true quiescence settles.
+    const waitTimeoutMs = explicitTimeout !== null
+      ? explicitTimeout
+      : (target.abortRequested ? 250 : 1_500);
+
+    const boundedWait = async (promises, deadlineMs) => {
+      if (promises.length === 0) return { timedOut: false, error: null };
+      const all = Promise.all(promises).then(
+        () => ({ timedOut: false, error: null }),
+        (error) => ({ timedOut: false, error }),
+      );
+      if (deadlineMs === null) return await all;
+      const remaining = Math.max(0, deadlineMs - Date.now());
+      if (remaining === 0) return { timedOut: true, error: null };
+      let timer = null;
+      const timeout = new Promise((r) => {
+        timer = setTimeout(() => r({ timedOut: true, error: null }), remaining);
+        timer.unref?.();
+      });
+      try {
+        return await Promise.race([all, timeout]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    };
+
+    const deadlineAt = waitTimeoutMs === null ? null : Date.now() + waitTimeoutMs;
+    let stopError = null;
+    let timedOut = false;
+    let lastIdlePromises = [];
+    let proof = null;
+
+    for (let pass = 0; pass < 6; pass += 1) {
+      const descendants = discoverDescendants(rootAgent);
+      const anyBusy = isLiveAgentBusy(rootAgent) || descendants.some((c) => isLiveAgentBusy(c));
+      if (forceCancel || anyBusy || pass > 0) {
+        cancelAgentTree(rootAgent, { forceRoot: pass > 0 && isLiveAgentBusy(rootAgent) });
+      }
+      const idlePromises = [];
+      const shouldWaitRoot = forceCancel || isLiveAgentBusy(rootAgent) || (pass === 0 && descendants.length > 0);
+      if (shouldWaitRoot && typeof rootAgent?.whenIdle === 'function') {
+        idlePromises.push(Promise.resolve().then(() => rootAgent.whenIdle()));
+      }
+      for (const child of descendants) {
+        if (typeof child?.whenIdle === 'function' && (forceCancel || isLiveAgentBusy(child))) {
+          idlePromises.push(Promise.resolve().then(() => child.whenIdle()));
+        }
+      }
+      lastIdlePromises = idlePromises;
+      if (idlePromises.length > 0) {
+        const waited = await boundedWait(idlePromises, deadlineAt);
+        if (waited.timedOut) {
+          timedOut = true;
+          break;
+        }
+        if (waited.error !== null) {
+          stopError = waited.error;
+          break;
+        }
+      }
+
+      proof = await evaluateStopProof(target, handle);
+      if (proof.ok) {
+        break;
+      }
+      // Persistent passive-probe block (e.g. controller running/throwing or auto-resume
+      // queue pending without local invalidation) will not clear by looping here.
+      if (!proof.invalidated && proof.passiveBlockReason !== null
+        && !proof.activeRoot && proof.activeSubagentIds.length === 0 && proof.pendingInboxCount === 0) {
+        break;
+      }
+      const remaining = deadlineAt === null ? 10 : Math.max(0, deadlineAt - Date.now());
+      if (remaining === 0 || pass === 5) {
+        break;
+      }
+      await new Promise((r) => {
+        const t = setTimeout(r, Math.min(10, remaining));
+        t.unref?.();
+      });
+    }
+
+    if (proof === null) {
+      proof = await evaluateStopProof(target, handle);
+    }
+
+    const confirmedBeforeFlush = !timedOut && stopError === null && proof.ok;
+    let confirmed = false;
+    let postCheck = null;
+
+    if (confirmedBeforeFlush) {
+      await flushHandle(target, handle);
+      postCheck = await verifyPostFlushAndFinalizeGuards(target, handle, proof);
+      confirmed = postCheck.confirmed;
+    }
+
+    const reason = confirmed
+      ? 'quiescent'
+      : (stopError !== null
+        ? `when-idle-failed:${diagnostic(stopError?.message ?? stopError, 120) ?? 'error'}`
+        : timedOut
+          ? 'stop-confirm-timeout'
+          : (!proof.ok
+            ? proof.reason
+            : (postCheck?.reason ?? 'stop-proof-invalidated-during-flush')));
+
+    const buildStopEvidence = (isConfirmed, stopReason, source) => ({
+      confirmed: isConfirmed,
+      reason: stopReason,
+      activeRoot: isConfirmed ? false : source.activeRoot,
+      activeSubagentIds: isConfirmed ? [] : source.activeSubagentIds.slice(0, 16),
+      pendingInboxCount: isConfirmed ? 0 : source.pendingInboxCount,
+      trackedSubagents: source.finalDescendants.length,
+      lateToolBlockedCount: target.policyGuard?.snapshot?.().lateToolBlockedCount ?? 0,
+    });
+
+    target.nativeStopped = confirmed;
+    if (confirmed && target.stopConfirmedAt === null) {
+      target.stopConfirmedAt = Date.now();
+    }
+    target.stopEvidence = buildStopEvidence(confirmed, reason, postCheck ?? proof);
+
+    const recheck = async () => {
+      // W3/F3: Synchronously arm the round-scoped stop fence BEFORE the first await
+      // so old-run tools cannot write during an in-flight async re-verification window.
+      // New unrelated tasks on the same bus remain unaffected.
+      target.activeRechecks = (target.activeRechecks ?? 0) + 1;
+      ensureRoundStopFence(target, handle);
+      try {
+        const lateProof = await evaluateStopProof(target, handle);
+        if (!lateProof.ok) {
+          target.nativeStopped = false;
+          cancelAgentTree(rootAgent, { forceRoot: true });
+          target.stopEvidence = buildStopEvidence(false, lateProof.reason, lateProof);
+          return { confirmed: false, stopConfirmedAt: target.stopConfirmedAt, stopEvidence: target.stopEvidence };
+        }
+        await flushHandle(target, handle);
+        const checked = await verifyPostFlushAndFinalizeGuards(target, handle, lateProof);
+        target.nativeStopped = checked.confirmed;
+        if (checked.confirmed) target.stopConfirmedAt ??= Date.now();
+        target.stopEvidence = buildStopEvidence(checked.confirmed, checked.confirmed ? 'quiescent' : checked.reason, checked);
+        return { confirmed: checked.confirmed, stopConfirmedAt: target.stopConfirmedAt, stopEvidence: target.stopEvidence };
+      } finally {
+        target.activeRechecks = Math.max(0, (target.activeRechecks ?? 1) - 1);
+      }
+    };
+    target.recheckNativeStop = recheck;
+    target.releaseStopFence = () => {
+      target.deferGuardCleanup = false;
+      cleanupDeferredGuards();
+    };
+
+    if (!confirmed) {
+      target.deferGuardCleanup = true;
+      // Keep guards armed until all live agents AND passive controller/auto-resume checks
+      // confirm quiescence through the unified `recheck` path.
+      const pendingIdle = lastIdlePromises.length > 0 ? [...lastIdlePromises] : [];
+      if (pendingIdle.length === 0) {
+        if (typeof rootAgent?.whenIdle === 'function') pendingIdle.push(Promise.resolve().then(() => rootAgent.whenIdle()));
+        for (const child of proof.finalDescendants) {
+          if (typeof child?.whenIdle === 'function') pendingIdle.push(Promise.resolve().then(() => child.whenIdle()));
+        }
+      }
+      if (pendingIdle.length > 0 && stopError === null) {
+        target.nativeStopPromise = Promise.all(pendingIdle).then(
+          async () => await recheck(),
+          () => ({ confirmed: false }),
+        );
+      }
+    }
+    return confirmed;
+  }
+
+  // Apply the current route and policy before delivering any prompt, including on continuation.
   async function adoptResolvedAgent(agent, runRequest, runSelection) {
     const agentCtx = agent?.ctx ?? null;
     if (agentCtx === null || typeof agentCtx?.on !== 'function') {
@@ -1215,31 +1297,20 @@ export async function driveAgent(deps, request) {
         { cause: 'SESSION_AGENT_CONTEXT_UNAVAILABLE' },
       );
     }
-    if (typeof runRequest.setup === 'function') {
-      await runRequest.setup(agentCtx, agent);
-    }
     if (runRequest.delegated === true) {
-      await assertPreExecutionWorkspaceSafety(agent, 'before-policy-adopt');
+      await Promise.race([assertPreExecutionWorkspaceSafety(agent, 'before-policy-adopt'), aborted]);
+      if (state.abortRequested) return;
       await installSelfMcpIsolation(agentCtx, agent);
+      if (state.abortRequested) return;
       applyDelegatedPolicy(agent, deps, runRequest);
     }
-    // Recorded as a fact of the run, not inferred from the request: an operator
-    // asking "which model did this continued conversation actually run on" gets
-    // the triple that was applied AND read back from the conversation itself. On a
-    // modern harness a mismatch or a throwing readback refuses the run here —
-    // before the prompt — instead of driving the previous turn's route under this
-    // task's name. `maxTokens` is not part of the selection: the native selection
-    // carries only the provider route, model and effort.
-    state.selection = applySelection(agentCtx, agent, runSelection);
+    state.selection = applySelection(agent, runSelection);
     selectionContext = agentCtx;
-    agentCtx.on('session/event', onEvent);
-    agentCtx.on('agent/error', onAgentError);
-    return {
-      agent,
-      // Stated, not inferred: this handle owns nothing a dispose could legally end.
-      owned: false,
-      async dispose() {},
-    };
+    installLifecycleTrackers(agentCtx, agent);
+    for (const [event, handler] of [['session/event', onEvent], ['agent/error', onAgentError]]) {
+      const off = agentCtx.on(event, handler);
+      if (typeof off === 'function') state.drainDisposers.push(off);
+    }
   }
 
   /**
@@ -1280,32 +1351,46 @@ export async function driveAgent(deps, request) {
         }
         resetWorkerPolicy = null;
       };
+      const expectedReviewPolicy = runRequest.reviewPolicy
+        ?? (runRequest.sandboxMode === FULL_WORKER_SANDBOX_MODE ? REVIEW_POLICIES.auto : REVIEW_POLICIES.restricted);
       const configured = configure(agent, services, {
         ...(runRequest.sandboxMode === undefined ? {} : { sandboxMode: runRequest.sandboxMode }),
         ...(runRequest.placementMode === undefined ? {} : { placementMode: runRequest.placementMode }),
+        ...(runRequest.reviewPolicy === undefined ? {} : { reviewPolicy: runRequest.reviewPolicy }),
       });
-      if (runRequest.sandboxMode === FULL_WORKER_SANDBOX_MODE
-        && (configured?.autoReview !== true || configured?.preset !== 'auto'
-          || configured.mode !== FULL_WORKER_SANDBOX_MODE || configured.approvalPolicy !== 'never')) {
-        throw new RunError(
-          RUN_CODES.autoReviewUnavailable,
-          'full access requires verified DSH Auto Review ("auto") with "never" approval policy; bare full access is refused',
-        );
+      if (runRequest.sandboxMode === FULL_WORKER_SANDBOX_MODE) {
+        if (expectedReviewPolicy === REVIEW_POLICIES.full) {
+          if (configured?.preset !== FULL_ACCESS_PRESET || configured?.autoReview === true
+            || configured.mode !== FULL_WORKER_SANDBOX_MODE || configured.approvalPolicy !== 'never') {
+            throw new RunError(
+              RUN_CODES.fullAccessUnverifiable,
+              'trusted full access requires verified DSH "danger-full-access" preset (non-auto) with "never" approval policy',
+            );
+          }
+        } else if (configured?.autoReview !== true || configured?.preset !== 'auto'
+          || configured.mode !== FULL_WORKER_SANDBOX_MODE || configured.approvalPolicy !== 'never') {
+          throw new RunError(
+            RUN_CODES.autoReviewUnavailable,
+            'full access requires verified DSH Auto Review ("auto") with "never" approval policy; bare full access is refused',
+          );
+        }
       }
-      if (runRequest.agentTeams === true && configured?.autoReview === true
+      if (runRequest.agentTeams === true && (configured?.autoReview === true || expectedReviewPolicy === REVIEW_POLICIES.full)
         && (!services?.permissionPresets || typeof services.permissionPresets.current !== 'function')) {
         throw new RunError(
           RUN_CODES.autoReviewUnavailable,
-          'Agent Teams with Auto Review requires native permissionPresets inheritance; disable Agent Teams to use single-worker execution',
-          { reason: 'team-auto-inheritance-unverifiable' },
+          'Agent Teams requires native permissionPresets inheritance; disable Agent Teams to use single-worker execution',
+          { reason: 'team-preset-inheritance-unverifiable' },
         );
       }
       state.policyGuard = armDelegatedPolicyGuard({
         agent,
         session: agent?.session ?? null,
         services,
-        configured,
+        configured: { ...configured, reviewPolicy: configured?.reviewPolicy ?? expectedReviewPolicy },
         ctx: services?.ctx ?? agent?.ctx ?? null,
+        agents: deps?.agents ?? null,
+        isAuthStillValid: typeof runRequest.isAuthStillValid === 'function' ? runRequest.isAuthStillValid : null,
         onDrift: (info) => {
           state.policyAbort = {
             code: info?.code ?? RUN_CODES.autoReviewDrift,
@@ -1316,10 +1401,16 @@ export async function driveAgent(deps, request) {
           latch('policy-drift');
         },
         onReviewFailure: (info) => {
+          const detailSuffix = typeof info?.reason === 'string' && info.reason !== ''
+            ? ` (${redactText(info.reason)})`
+            : '';
           state.policyAbort = {
             code: info?.code ?? RUN_CODES.autoReviewFailed,
-            message: `DSH Auto Review failed while reviewing tool "${info?.toolName ?? 'unknown'}"; execution halted instead of falling back to unprotected full access`,
-            reason: 'auto-review-failed',
+            message: `DSH Auto Review failed while reviewing tool "${info?.toolName ?? 'unknown'}"${detailSuffix}; execution halted instead of falling back to unprotected full access`,
+            reason: info?.reason ? redactText(info.reason) : 'auto-review-failed',
+            category: info?.category ?? 'auto-review-failed',
+            toolName: info?.toolName ?? null,
+            toolExecuted: info?.toolExecuted ?? false,
           };
           state.error = state.policyAbort.message;
           latch('auto-review-failed');
@@ -1328,6 +1419,7 @@ export async function driveAgent(deps, request) {
       state.approval = {
         policy: configured?.approvalPolicy ?? null,
         preset: configured?.preset ?? null,
+        reviewPolicy: configured?.reviewPolicy ?? expectedReviewPolicy,
         autoReview: configured?.autoReview === true,
         bridged: false,
       };
@@ -1413,7 +1505,7 @@ export async function driveAgent(deps, request) {
    * waiting out the run.
    * @param {object} agentCtx - the agent's scoped context (listener target).
    * @param {object} bridge - the armed question bridge.
-   * @returns {() => void} disposer removing the listener.
+   * @returns {void} The run releases the listener on exit.
    * @throws {RunError} when the context cannot register a question answerer.
    */
   function installQuestionAnswerer(agentCtx, bridge) {
@@ -1467,48 +1559,11 @@ export async function driveAgent(deps, request) {
       );
     }
     state.questionAnswerer = disposer;
-    return () => {
-      const remove = state.questionAnswerer;
-      state.questionAnswerer = null;
-      try {
-        remove?.();
-      } catch {
-        // Best effort: the owning fiber disposes it on unload.
-      }
-    };
   }
 
-  /**
-   * Release one handle at the end of a run.
-   *
-   * Disposal is skipped for an Agent this run did not create, and for any handle
-   * the caller marked as not owned. A Session that is disposed cannot be
-   * continued, so disposing a resolved Agent would silently break a later
-   * `continueFromTaskId` follow-up — exactly the failure this feature must not
-   * have.
-   * @param {object} target - run state.
-   * @param {object} handle - handle to release.
-   * @returns {Promise<void>} resolves after the attempt.
-   */
-  async function releaseHandle(target, handle) {
-    if (handle === null || handle === undefined) return;
-    if (target.handle === handle) {
-      if (target.handleDisposed) return;
-      target.handleDisposed = true;
-    }
-    resetWorkerPolicyOnExit();
-    if (releaseToolIsolation !== null) {
-      const removeIsolation = releaseToolIsolation;
-      releaseToolIsolation = null;
-      try {
-        removeIsolation();
-      } catch {
-        // Best effort cleanup before releasing handle.
-      }
-    }
-    await flushSession(handle?.agent?.session);
-    if (target.createdOwnAgent !== true || target.disposeOwned !== true) return;
-    await disposeQuietly(handle);
+  async function flushHandle(target, handle) {
+    target.flushPromise ??= flushSession(handle.agent.session);
+    await target.flushPromise;
   }
 
   async function flushSession(session) {
@@ -1680,12 +1735,27 @@ export async function driveAgent(deps, request) {
       },
       cancelCause: target.abortCause,
       error: target.policyAbort?.message ?? target.error,
-      ...(target.policyAbort ? { policyErrorCode: target.policyAbort.code } : {}),
+      ...(target.policyAbort ? {
+        policyErrorCode: target.policyAbort.code,
+        policyFailure: {
+          code: target.policyAbort.code,
+          category: target.policyAbort.category ?? target.policyAbort.reason ?? 'policy-error',
+          ...(target.policyAbort.toolName ? { toolName: target.policyAbort.toolName } : {}),
+          ...(target.policyAbort.reason ? { reason: target.policyAbort.reason } : {}),
+          ...(typeof target.policyAbort.toolExecuted === 'boolean' ? { toolExecuted: target.policyAbort.toolExecuted } : {}),
+        },
+      } : {}),
       ...(nativeReview ? { nativeReview } : {}),
       ...(target.blockedInfo ? { blockedInfo: target.blockedInfo } : {}),
       ...(target.verification === undefined ? {} : { verification: target.verification }),
       ...(target.providerFailure === null ? {} : { providerFailure: target.providerFailure }),
       aborted: target.abortRequested,
+      ...(typeof target.nativeStopped === 'boolean' ? { nativeStopped: target.nativeStopped } : {}),
+      ...(target.nativeStopPromise ? { nativeStopPromise: target.nativeStopPromise } : {}),
+      ...(typeof target.recheckNativeStop === 'function' ? { recheckNativeStop: target.recheckNativeStop } : {}),
+      ...(typeof target.releaseStopFence === 'function' ? { releaseStopFence: target.releaseStopFence } : {}),
+      ...(typeof target.stopConfirmedAt === 'number' ? { stopConfirmedAt: target.stopConfirmedAt } : {}),
+      ...(target.stopEvidence ? { stopEvidence: target.stopEvidence } : {}),
       // The approval stance this run installed and read back, plus whether an
       // armed bridge is the answerer behind it. `null` for a run that never had a
       // delegated policy installed (the review, an ordinary session).
@@ -1744,6 +1814,20 @@ export async function driveAgent(deps, request) {
    * @returns {Promise<object>} `{ requested, implicit, supported, applied, enabled, reason, refuseReason }`
    *   where `refuseReason` is non-null exactly when the run must NOT proceed.
    */
+  function inspectTeamStopCapabilities(depsArg, agentArg, servicesArg) {
+    if (depsArg?.teamStopCapable === false || servicesArg?.agentTeams?.stopCapable === false) {
+      return { ok: false, reason: 'agent-teams-stop-unverifiable' };
+    }
+    const hasAgentLookup = typeof depsArg?.agents?.list === 'function' || typeof depsArg?.agents?.get === 'function';
+    const hasEventHooks = typeof agentArg?.ctx?.on === 'function' || typeof servicesArg?.ctx?.on === 'function';
+    const hasCancel = typeof agentArg?.cancel === 'function';
+    const hasWhenIdle = typeof agentArg?.whenIdle === 'function';
+    if (!hasAgentLookup || !hasEventHooks || !hasCancel || !hasWhenIdle) {
+      return { ok: false, reason: 'agent-teams-stop-unverifiable' };
+    }
+    return { ok: true, reason: null };
+  }
+
   async function applyTeamSelection(deps, agent, requested, state, hooks = {}, implicit = false) {
     const base = {
       requested: requested === true ? true : requested === false ? false : null,
@@ -1756,9 +1840,6 @@ export async function driveAgent(deps, request) {
       reason: null,
       refuseReason: null,
     };
-    // An ABSENT choice is fully compatible: nothing is written and the run proceeds with
-    // the Session's own selection.
-    if (base.requested === null) return { ...base, reason: 'not-requested' };
     const refuse = (reason, extra = {}) => ({
       ...base,
       ...extra,
@@ -1768,12 +1849,74 @@ export async function driveAgent(deps, request) {
       reason,
       refuseReason: reason,
     });
+    let services = null;
     let service = null;
     try {
-      const services = typeof deps?.policyServices === 'function' ? deps.policyServices() : null;
+      services = typeof deps?.policyServices === 'function' ? deps.policyServices() : null;
       service = services?.agentTeams ?? null;
     } catch {
+      services = null;
       service = null;
+    }
+    // An ABSENT choice keeps the Session's own selection, EXCEPT when the session
+    // already has Agent Teams enabled and this host cannot verify team stop/auto-review
+    // guarantees (P0-01).
+    if (base.requested === null) {
+      let existingEnabled = null;
+      try {
+        if (typeof service?.isEnabled === 'function') {
+          const reported = service.isEnabled(agent);
+          existingEnabled = reported === true ? true : reported === false ? false : null;
+        }
+      } catch {
+        existingEnabled = null;
+      }
+      if (existingEnabled === true) {
+        const stopCap = inspectTeamStopCapabilities(deps, agent, services);
+        if (!stopCap.ok) {
+          return refuse(stopCap.reason, { supported: true, enabled: true });
+        }
+        if (state.approval?.autoReview === true
+          && (!services?.permissionPresets || typeof services.permissionPresets.current !== 'function')) {
+          return refuse('team-auto-inheritance-unverifiable', { supported: true, enabled: true });
+        }
+      }
+      return { ...base, reason: 'not-requested' };
+    }
+    if (base.requested === true) {
+      const stopCap = inspectTeamStopCapabilities(deps, agent, services);
+      if (!stopCap.ok) {
+        if (base.implicit) {
+          // Operator default cannot force teams when stop guarantees are unverifiable;
+          // explicitly turn off AND verify readback, refusing if disable fails or stays enabled.
+          if (service === null || typeof service.setEnabled !== 'function') {
+            let stillOn = false;
+            try { stillOn = service?.isEnabled?.(agent) === true; } catch { stillOn = true; }
+            if (stillOn) {
+              return refuse('team-disable-unverified', { supported: service !== null, enabled: true });
+            }
+            return { ...base, supported: service !== null, applied: false, enabled: false, reason: 'team-stop-unverifiable-default-off' };
+          }
+          try {
+            await service.setEnabled(agent, false);
+          } catch {
+            return refuse('team-disable-failed', { supported: true, enabled: null });
+          }
+          if (typeof service.isEnabled === 'function') {
+            let readback;
+            try {
+              readback = service.isEnabled(agent);
+            } catch {
+              return refuse('team-disable-unverified', { supported: true, enabled: null });
+            }
+            if (readback === true) {
+              return refuse('team-disable-unverified', { supported: true, enabled: true });
+            }
+          }
+          return { ...base, supported: true, applied: true, enabled: false, reason: 'team-stop-unverifiable-default-off' };
+        }
+        return refuse(stopCap.reason, { supported: service !== null });
+      }
     }
     if (service === null || typeof service.setEnabled !== 'function') {
       // No agent-teams service on this host.
@@ -1905,114 +2048,32 @@ export async function driveAgent(deps, request) {
 }
 
 /**
- * Build the native agent options for one run's model request.
- *
- * `maxTokens` is always explicit: large enough that a reasoning model is not
- * starved into an apparent timeout, bounded so one request cannot ask for more
- * than a model serves. The caller's budget was validated before this point and is
- * forwarded unchanged.
- * @param {object} selection - provider route, model, optional effort.
- * @param {number} budget - validated output-token budget.
- * @returns {object} agent options for `agents.create`.
- */
-function agentOptionsFor(selection, budget) {
-  return {
-    provider: selection.providerRoute,
-    model: selection.model,
-    ...(selection.reasoningEffort === null || selection.reasoningEffort === undefined
-      ? {}
-      : { reasoningEffort: selection.reasoningEffort }),
-    maxTokens: budget,
-  };
-}
-
-/**
  * Make one run's provider/model/effort the route the conversation will actually
- * run on, and prove it was applied before the prompt can be delivered.
- *
- * This is the capability-based adapter between the two supported native shapes
- * (see {@link SELECTION_MODES}), and it is used by BOTH paths — a freshly created
- * Agent and a resolved/continued one — so a follow-up cannot be reported on a
- * route that only the previous turn used.
- *
- * Rules, and why each one exists:
- *  * when the Agent exposes `model.select`/`model.current`, ONLY that API is used:
- *    the route is recorded through `select()`, read back through `current()`, and
- *    compared — provider, model, and the optional effort — before the caller may
- *    prompt. A throw, an empty answer, or any disagreement is a
- *    {@link RunError} refusal. There is deliberately no legacy fallback after a
- *    present modern API fails: on such a release the legacy installer carries no
- *    selection at all (it installs the model-switch notice), so falling back would
- *    "succeed" without selecting anything, which is the defect this adapter
- *    removes;
- *  * when the Agent exposes no model surface at all (`agent.model` null/undefined
- *    — an old release), the legacy `installModelSelection` coupling is used
- *    exactly as before — it is the only way a route reaches a turn there (its
- *    `agent/request` listener rewrites the request);
- *  * when the Agent's model surface is PRESENT but incomplete/malformed, the run
- *    is refused with {@link SELECTION_REASONS.modelSurfaceIncomplete}. Such a
- *    surface is not an old release, so the legacy coupling is not a substitute:
- *    on a modern harness it installs only the notice listener and would let the
- *    run claim a route nothing applied;
- *  * when no surface exists and the legacy installer is unavailable too, the run
- *    is refused UNLESS it named no route at all (the review composition, which
- *    inherits the conversation's configured route). A run that named a route and
- *    cannot apply it is never driven.
- *
- * Nothing is reported as `applied` that was not applied: the modern path reports
- * the READ-BACK route, and the legacy path is only reachable where no readback API
- * exists.
- * @param {object} agentCtx - the agent's scoped context (legacy listener target).
+/**
+ * Apply and verify the requested model route through the Agent's native `model` API.
  * @param {object} agent - the live Agent the run will drive.
  * @param {object} selection - provider route, model, optional effort.
  * @returns {{ provider: string|null, model: string|null, reasoningEffort: string|null, applied: boolean }} reported fact.
  * @throws {RunError} when the selection cannot be applied and verified.
  */
-function applySelection(agentCtx, agent, selection) {
+function applySelection(agent, selection) {
   const wanted = {
     provider: selection?.providerRoute ?? null,
     model: selection?.model ?? null,
-    // An unsupported/omitted effort must stay ABSENT rather than travel as `null`:
-    // the native selection types it as optional, and "absent" is a value of its
-    // own when the readback is compared.
     reasoningEffort: selection?.reasoningEffort ?? undefined,
   };
-  const mode = selectionModeOf(agent);
-  if (mode === SELECTION_MODES.modern) {
+  if (selectionModeOf(agent) === SELECTION_MODES.modern) {
     return selectThroughAgentModel(agent, wanted);
   }
-  if (mode === SELECTION_MODES.unavailable) {
-    // Present but not selectable-and-readable. Refused before the prompt on both
-    // the created and the resolved path, and no legacy listener is installed.
+  if (agent?.model !== undefined && agent?.model !== null) {
     throw new RunError(
       RUN_CODES.selectionUnavailable,
       'the conversation exposes a model API this run cannot select and verify through, so the worker was not started',
       {
         reason: SELECTION_REASONS.modelSurfaceIncomplete,
-        // Only the capability facts: never the surface object itself.
-        surface: describeModelSurface(agent?.model),
+        surface: describeModelSurface(agent.model),
       },
     );
-  }
-  if (wanted.provider !== null && wanted.model !== null && typeof installModelSelection === 'function') {
-    // The legacy coupling: the mutable `current` ref is what its `agent/request`
-    // listener reads to rewrite the request, and its `system-prompt/assemble`
-    // listener to publish the route to the prompt. No notice listener is installed
-    // separately on this path, because this installer already owns one.
-    installModelSelection(agentCtx, {
-      current: {
-        provider: wanted.provider,
-        model: wanted.model,
-        reasoningEffort: wanted.reasoningEffort,
-      },
-      assembled: undefined,
-    });
-    return {
-      provider: wanted.provider,
-      model: wanted.model,
-      reasoningEffort: wanted.reasoningEffort ?? null,
-      applied: true,
-    };
   }
   if (wanted.provider !== null || wanted.model !== null) {
     throw new RunError(
@@ -2021,9 +2082,6 @@ function applySelection(agentCtx, agent, selection) {
       { reason: SELECTION_REASONS.noCapability },
     );
   }
-  // No route was requested and the Agent exposes no model surface to verify: the
-  // conversation runs on whatever its composition configured. Reported as an
-  // omission, not as an applied route.
   return { provider: null, model: null, reasoningEffort: null, applied: false };
 }
 
@@ -2146,35 +2204,28 @@ function selectThroughAgentModel(agent, wanted) {
 
 /** Keep the delegated worker's concrete effort after step schedulers run. */
 function preserveWorkerEffort(agentCtx, agent, { provider, model, reasoningEffort }) {
-  const removers = [];
   let active = true;
-  const sameRoute = (selection) => selection?.provider === provider && selection?.model === model;
-  const shouldKeep = (payload, selection) => active && payload.agent === agent
-    && payload.signal?.aborted !== true && sameRoute(selection) && selection.reasoningEffort !== reasoningEffort;
+  let remove = null;
   const release = () => {
     active = false;
-    for (const remove of removers) {
-      if (typeof remove !== 'function') continue;
-      try { remove(); } catch { /* Agent disposal can remove the listener first. */ }
-    }
+    if (typeof remove !== 'function') return;
+    try { remove(); } catch { /* Agent disposal can remove the listener first. */ }
+    remove = null;
   };
   try {
-    // DSH 0.2.2 binds the model from this step selection before it validates
-    // agent/request. Prepending makes this listener unwind after the scheduler.
-    removers.push(agentCtx.on('agent/pre-step', async (payload, next) => {
+    // DSH binds the model from `agent/pre-step` selection before validating `agent/request`.
+    // Prepending makes this listener unwind after the scheduler.
+    remove = agentCtx.on('agent/pre-step', async (payload, next) => {
       const decision = await next();
       const selection = payload.modelSelection;
-      if (decision?.kind !== 'reject' && shouldKeep(payload, selection)) {
+      if (decision?.kind !== 'reject' && active && payload.agent === agent
+        && payload.signal?.aborted !== true
+        && selection?.provider === provider && selection?.model === model
+        && selection.reasoningEffort !== reasoningEffort) {
         selection.reasoningEffort = reasoningEffort;
       }
       return decision;
-    }, { prepend: true }));
-    // Earlier hosts let the scheduler rewrite the request directly. On 0.2.2
-    // the step already carries the selected effort, so the request passes through.
-    removers.push(agentCtx.on('agent/request', async (payload, next) => {
-      const request = await next();
-      return shouldKeep(payload, request) ? { ...request, reasoningEffort } : request;
-    }, { prepend: true }));
+    }, { prepend: true });
   } catch (error) {
     release();
     throw error;
@@ -2182,52 +2233,21 @@ function preserveWorkerEffort(agentCtx, agent, { provider, model, reasoningEffor
   return release;
 }
 
-/**
- * Resolve the output-token budget one model request is made with.
- *
- * The rule, and why each clause exists:
- *  - an ABSENT budget (`undefined`/`null`) is not "no budget": it resolves to
- *    {@link DEFAULT_MAX_TOKENS}, because a native request with no explicit
- *    allowance is what made an installed worker stop mid-answer;
- *  - a supplied budget is PRESERVED verbatim, so an explicit caller decision is
- *    never silently replaced by the default;
- *  - a supplied budget that is not an integer inside
- *    {@link MAX_TOKENS_BOUNDS} is REFUSED (`refused` non-null) rather than
- *    clamped or dropped, so a request can never travel as unbounded.
- *
- * Note the bounds are checked by value, not reparsed: `0`, `NaN`, `1.5`, `'8192'`
- * and an out-of-range integer are all refusals.
- * @param {unknown} requested - the caller's `maxTokens`.
- * @returns {{ value: number, refused: { reason: string, min: number, max: number } | null }} resolution.
- */
+// This is the requested budget. Only DSH request headers establish the effective limit.
 function maxTokensFor(requested) {
-  const bounds = { min: MAX_TOKENS_BOUNDS.min, max: MAX_TOKENS_BOUNDS.max };
-  if (requested === undefined || requested === null) {
-    return { value: DEFAULT_MAX_TOKENS, explicit: false, refused: null };
+  if (requested == null) return { value: DEFAULT_MAX_TOKENS, explicit: false };
+  const { min, max } = MAX_TOKENS_BOUNDS;
+  if (!Number.isInteger(requested) || requested < min || requested > max) {
+    throw new RunError(RUN_CODES.maxTokensUnusable, 'the requested output token budget is not a bounded positive integer', {
+      min, max, requestedType: typeof requested,
+      reason: Number.isInteger(requested) ? 'maxTokens is outside the supported range' : 'maxTokens must be an integer',
+    });
   }
-  if (typeof requested !== 'number' || !Number.isInteger(requested)) {
-    // The type is reported, never the raw value: a bad budget may carry anything.
-    return {
-      value: DEFAULT_MAX_TOKENS,
-      explicit: true,
-      refused: { ...bounds, reason: 'maxTokens must be an integer', requestedType: typeof requested },
-    };
-  }
-  if (requested < bounds.min || requested > bounds.max) {
-    return {
-      value: DEFAULT_MAX_TOKENS,
-      explicit: true,
-      refused: { ...bounds, reason: 'maxTokens is outside the supported range' },
-    };
-  }
-  return { value: requested, explicit: true, refused: null };
+  return { value: requested, explicit: true };
 }
 
 /**
- * Derive honest output-token budget evidence from actual observed request headers or
- * direct `agents.create` options. Never infers limits from token usage, never mutates
- * persisted session headers, and reports `unknown` when a resolved Desktop session did
- * not expose request-header evidence.
+ * Use observed request headers for output limits. Token usage alone cannot prove a limit.
  * @param {object} target - run state.
  * @param {object | null} placement - placement metadata.
  * @returns {object} structured budget provenance.
@@ -2305,102 +2325,12 @@ function resolveOutputBudget(target, placement) {
     }
   }
 
-  if (target.createdOwnAgent === true && requestedMaxTokens !== null) {
-    return make({
-      effectiveMaxTokens: requestedMaxTokens,
-      confirmed: true,
-      source: OUTPUT_BUDGET_SOURCES.agentOptions,
-      requestReason: null,
-    });
-  }
-
   return make({
     effectiveMaxTokens: null,
     confirmed: false,
     source: OUTPUT_BUDGET_SOURCES.unknown,
     requestReason: null,
   });
-}
-
-/**
- * Narrow a dependency object to the preset registry, or `null` when it cannot
- * install a composition.
- *
- * `agentPresets.mount(ctx, id?)` is the native entry point that joins an Agent
- * to a preset revision and mounts its plugin subtree (tools, scoped services).
- * Its absence is not a degraded mode to paper over: an Agent with no preset has
- * no tools, so the run is refused before any agent is created.
- * @param {object} deps - dependency object.
- * @returns {{ mount: (agentCtx: object, id?: string) => Promise<unknown> } | null} registry facade or null.
- */
-function presetRegistryOf(deps) {
-  const presets = deps?.agentPresets;
-  if (presets === undefined || presets === null || typeof presets.mount !== 'function') return null;
-  return {
-    // The id is forwarded verbatim: `undefined` makes the registry apply its
-    // configured default rather than this plugin inventing one, and a named id is
-    // one the run already proved its caller owns.
-    mount: (agentCtx, id) => (id === undefined ? presets.mount(agentCtx) : presets.mount(agentCtx, id)),
-  };
-}
-
-/**
- * Resolve the agent/session identity a run will own.
- *
- * `CreateAgentOptions.sessionId` is required and the native factory creates the
- * session — and, through `AgentRegistry.enter()`, the agent — under exactly that
- * id. The default creation path mints nothing, so a caller that omits the id
- * used to pass `undefined` and the registry refused the freshly built agent with
- * `agent id "undefined" does not match session id "session-N"`.
- *
- * Rule: an identity the caller supplied is preserved verbatim (it is the
- * caller's ownership decision: a fork, an ACP id, a resumed session); only an
- * ABSENT one (`undefined`/`null`) is generated, once per run. The shape mirrors
- * the sibling one-shot runner in `dsh-headless`, which does
- * `config.sessionId ?? \`session-${randomUUID()}\`` before `agents.create`, so
- * ids stay recognisable and unrelated to this plugin's own naming.
- * @param {unknown} requested - the caller's `sessionId`, possibly absent.
- * @returns {{ value: string, generated: boolean }} the identity to create under.
- */
-export function resolveSessionIdentity(requested) {
-  if (typeof requested === 'string') return { value: requested, generated: false };
-  // `undefined`/`null` mean "the caller has no identity to impose". Any other
-  // type is a caller bug, not an omission: it is passed through so the
-  // pre-create admission check below refuses it with a stated reason instead of
-  // this helper silently inventing a different identity.
-  if (requested === undefined || requested === null) {
-    return { value: `session-${randomUUID()}`, generated: true };
-  }
-  return { value: requested, generated: false };
-}
-
-/**
- * Why the native registry would refuse a caller-supplied identity, or `null`.
- *
- * These are the checks `AgentRegistry`/`SessionStore.prepare` apply to an id, so
- * a run that would fail them is refused here — before an agent or a session
- * exists — instead of failing later as an opaque `RUN_CREATE_FAILED` whose cause
- * an operator cannot separate from a provider problem.
- * @param {object} agents - native agent registry (only `get` is used).
- * @param {string|unknown} id - identity the caller asked for.
- * @returns {string|null} reason text, or `null` when the id is admissible.
- */
-function sessionIdUnusable(agents, id) {
-  if (typeof id !== 'string') return 'sessionId must be a string';
-  // `SessionStore.prepare` brands whatever string it is handed as a session id,
-  // so an empty one would become a real (and unusable) session identity.
-  if (id.trim() === '') return 'sessionId must not be blank';
-  // `SessionStore.prepare` throws when the id already has a session; a live
-  // agent is the process-local form of that collision.
-  if (typeof agents.get === 'function') {
-    try {
-      if (agents.get(id) !== undefined) return 'a live agent already owns this session id in this process';
-    } catch {
-      // An unreadable registry cannot answer the question; creation itself is
-      // the next authority and will refuse an id it cannot admit.
-    }
-  }
-  return null;
 }
 
 /**
@@ -2493,13 +2423,4 @@ function normalizeUsage(usage) {
     if (Number.isSafeInteger(usage[key]) && usage[key] >= 0) counters[key] = usage[key];
   }
   return Object.keys(counters).length ? counters : null;
-}
-
-async function disposeQuietly(handle) {
-  try {
-    await handle.dispose();
-  } catch {
-    // Disposal failure must not mask the run outcome; the handle is unowned
-    // either way and the native layer performs its own cleanup.
-  }
 }

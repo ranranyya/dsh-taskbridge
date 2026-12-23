@@ -23,6 +23,8 @@
 
 import { QUESTION_CALL_BINDING } from './question-call.js';
 import { redactDeep } from '../config/redact.js';
+import { QUESTION_BOUNDS } from '../config/protocol-rules.js';
+export { QUESTION_BOUNDS };
 
 /** What one question answerer may do, as a closed vocabulary. */
 export const QUESTION_CODES = Object.freeze({
@@ -47,11 +49,6 @@ export const QUESTION_CODES = Object.freeze({
   callGone: 'QUESTION_CALL_GONE',
   // Durable persistence of the decision failed before publication.
   persistFailed: 'QUESTION_PERSIST_FAILED',
-});
-
-/** Where a pending question set puts the task. */
-export const QUESTION_PHASE = Object.freeze({
-  pending: 'awaiting-question',
 });
 
 /** Fixed refusal reasons, stable machine strings the commander sees verbatim. */
@@ -93,43 +90,6 @@ export const QUESTION_REASONS = Object.freeze({
 export const QUESTION_DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 /** Ceiling on a configured question life. */
 export const QUESTION_MAX_TIMEOUT_MS = 30 * 60 * 1000;
-
-/**
- * Bounds on one question set and one answer.
- *
- * `wireChars` is the important one: it is a budget on the EXACT JSON the commander will
- * be sent, escapes included. It is set well below the MCP tool-text bound (20 000) so the
- * question block, the receiving answer's other fields and a decision receipt can always
- * travel together. A set that does not fit is refused, never published shortened.
- */
-export const QUESTION_BOUNDS = Object.freeze({
-  /** Maximum questions in one request. */
-  questions: 24,
-  /** Maximum options offered by one question. */
-  options: 24,
-  /** Maximum characters for a question's own text. */
-  questionChars: 2_000,
-  /** Maximum characters for a question's detail. */
-  detailChars: 8_000,
-  /** Maximum characters for a header. */
-  headerChars: 200,
-  /** Maximum characters for one option label. */
-  optionLabelChars: 400,
-  /** Maximum characters for one option description. */
-  optionDescriptionChars: 1_000,
-  /** Maximum characters accepted as a custom answer. */
-  customChars: 4_000,
-  /** Maximum characters for a question id. */
-  idChars: 200,
-  /**
-   * Maximum characters of the exact serialised question block.
-   *
-   * Deliberately conservative: a wait answer also carries the task summary, routing and
-   * metrics, and an answer receipt must fit beside a live question. 12 000 leaves that
-   * room and is still far above any question a worker should ask.
-   */
-  wireChars: 12_000,
-});
 
 export const QUESTION_STATES = Object.freeze({
   pending: 'pending',

@@ -267,11 +267,18 @@ test('M01: saving unrelated UI overrides preserves hidden legacy per-project wor
     'hidden legacy workspace-write must survive ordinary UI saves');
   assert.equal(afterOrdinarySave.projectOverrides[normalizedKey].worker.model, 'deepseek-reasoner');
 
-  // Explicit migration sets sandboxMode to danger-full-access.
-  await settings.setProjectOverride(projectKey, {
-    isolation: 'isolated',
-    sandboxMode: 'danger-full-access',
-    worker: { providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+  // Explicit migration sets sandboxMode to danger-full-access through the real save path.
+  const beforeMigration = await settings.read();
+  await settings.replaceConfiguration({
+    ...beforeMigration,
+    projectOverrides: {
+      ...beforeMigration.projectOverrides,
+      [normalizedKey]: {
+        isolation: 'isolated',
+        sandboxMode: 'danger-full-access',
+        worker: { providerId: 'relay', model: 'deepseek-reasoner', reasoningEffort: 'high' },
+      },
+    },
   });
   const afterMigration = await settings.read();
   assert.equal(afterMigration.projectOverrides[normalizedKey].sandboxMode, 'danger-full-access');

@@ -51,6 +51,7 @@ import { JobEngine } from '../src/jobs/engine.js';
 import { SettingsService } from '../src/config/settings.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgents,
   fakeLlm,
@@ -477,14 +478,18 @@ const HEAD = 'a'.repeat(40);
  */
 function auditGit() {
   const calls = [];
+  const baselineProbed = new Set();
   const runner = async (cwd, args) => {
     calls.push({ cwd, args });
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
+    if (key === 'rev-parse --show-toplevel') { baselineProbed.add(cwd); return { stdout: `${cwd}\n`, code: 0 }; }
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
-    if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
+    if (args[0] === 'status') {
+      if (baselineProbed.delete(cwd)) return { stdout: '', code: 0 };
+      return { stdout: ' M src/a.js\u0000', code: 0 };
+    }
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
     if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+work\n', code: 0 };
     if (args[0] === 'ls-files') return { stdout: '', code: 0 };
@@ -566,13 +571,7 @@ async function realEngineFixture(options = {}) {
     settings,
     locks,
     runGit: auditGit(),
-    providerRegistry: {
-      async ensure(providers) {
-        const routes = new Map();
-        for (const provider of providers) routes.set(provider.id, `${provider.id}-native`);
-        return { routes };
-      },
-    },
+    ensureRoutes: fakeRoutes,
     logger: { info() {}, warn() {} },
     // The local-call switch is the authorization mode this channel serves, so the plane
     // answers observe/cancel with the single `local-mcp` identity and no token.

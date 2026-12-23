@@ -33,17 +33,15 @@ import { USER_PLANE_PREFIX, wrapUserPlaneRoutes, assertUserPlaneRoutes } from '.
 import { SettingsService } from '../src/config/settings.js';
 import { HistoryStore, HISTORY_CODES } from '../src/jobs/history.js';
 import { JobEngine } from '../src/jobs/engine.js';
-import { PlanStore } from '../src/jobs/plan-store.js';
+import { LegacyPlanReader } from '../src/jobs/plan-store.js';
 import {
   CLEANUP_CODES,
   MAX_CLEANUP_CHAINS,
   cleanupOverview,
   runCleanup,
-  runOrphanCleanup,
   validateCleanupRequest,
-  validateOrphanCleanupRequest,
 } from '../src/jobs/record-cleanup.js';
-import { buildTaskTree } from '../src/jobs/task-tree.js';
+import { groupContinuationChains } from '../src/jobs/task-tree.js';
 import { SessionStore } from '../src/runtime/session-placement.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import { fakeAgents, fakeGit, fakeLlm, fakeToolRegistry, validSettings } from './helpers/fakes.js';
@@ -107,6 +105,8 @@ function record(taskId, overrides = {}) {
     error: null,
     cancelledBy: null,
     hostAcceptance: null,
+    nativeStopped: true,
+    cleanupSettled: true,
     ...overrides,
   };
 }
@@ -124,7 +124,7 @@ async function buildDeps(dir) {
   const settings = new SettingsService(dir);
   await settings.replace(validSettings());
   const history = new HistoryStore(dir);
-  const plans = new PlanStore(dir);
+  const plans = new LegacyPlanReader(dir);
   const locks = new WorkspaceLocks();
   const counters = { agentCalls: 0, toolCalls: 0 };
 
@@ -152,8 +152,7 @@ async function buildDeps(dir) {
     worktrees: null,
     history,
     plans,
-    providerRegistry: null,
-    allowLegacyProviderRoutes: true,
+    ensureRoutes: ({ providers }) => new Map(providers.map(({ id }) => [id, id])),
   });
   const deps = {
     settings,
@@ -213,15 +212,8 @@ async function historyBytes(dir) {
 }
 
 /** The chain ids and rounds a `/tasks` answer publishes, by chain id. */
-function chainsOfTree(tree) {
-  const out = new Map();
-  const walk = (node) => {
-    const chains = node?.kind === 'plan' ? (node.executions ?? []) : (node?.chain ? [node.chain] : []);
-    for (const chain of chains) out.set(chain.chainId, chain);
-    for (const child of Array.isArray(node?.children) ? node.children : []) walk(child);
-  };
-  for (const root of tree.roots) walk(root);
-  return out;
+function chainsOfResponse(body) {
+  return new Map((Array.isArray(body?.chains) ? body.chains : []).map((chain) => [chain.chainId, chain]));
 }
 
 /** Put one LIVE record into an engine under a chosen id (bypassing admission). */
@@ -346,8 +338,8 @@ test('the overview describes every chain of the unfiltered tree, and only finish
     // The same facts are published on the task list, per chain.
     const listed = await call(built.deps, 'GET', `${USER_PLANE_PREFIX}/tasks`);
     assert.equal(listed.status, 200);
-    assert.equal(listed.body.tree.cleanupAvailable, true);
-    const chains = chainsOfTree(listed.body.tree);
+    assert.equal(listed.body.cleanupAvailable, true);
+    const chains = chainsOfResponse(listed.body);
     assert.equal(chains.get('task-finished').cleanup.eligible, true);
     assert.deepEqual(chains.get('task-live').cleanup.blockers, [CLEANUP_CODES.live]);
     await teardown(built);
@@ -406,7 +398,7 @@ test('a confirmed batch removes the selected chains and a restart no longer show
     await built.history.save(record('task-keep', { createdAt: 1_700_000_400_000 }));
 
     const list = await call(built.deps, 'GET', `${USER_PLANE_PREFIX}/tasks`);
-    const chain = chainsOfTree(list.body.tree).get('task-round-1');
+    const chain = chainsOfResponse(list.body).get('task-round-1');
     assert.deepEqual(chain.taskIds, ['task-round-1', 'task-round-2'], 'the chain names both rounds in order');
 
     const response = await call(built.deps, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
@@ -563,17 +555,10 @@ test('cleanup preserves the plan and refuses a chain with a child that depends o
   const dir = await dataDir();
   try {
     const built = await buildDeps(dir);
-    await built.plans.create({
-      connectionId: 'local-mcp',
-      nodes: [
-        { key: 'goal', title: '总目标', sourcePath: WORKSPACE },
-        { key: 'step-a', parentKey: 'goal', title: '子步骤 A' },
-      ],
-    });
+    const goal = { nodeId: 'plan-goal-1', parentNodeId: null, title: '总目标', sourcePath: WORKSPACE, connectionId: 'local-mcp' };
+    const step = { nodeId: 'plan-step-a', parentNodeId: 'plan-goal-1', title: '子步骤 A', sourcePath: WORKSPACE, connectionId: 'local-mcp' };
+    await writeFile(join(dir, 'plan.json'), JSON.stringify({ schemaVersion: 1, nodes: [goal, step] }), 'utf8');
     const nodes = await built.plans.load({});
-    const goal = nodes.find((node) => node.title === '总目标');
-    const step = nodes.find((node) => node.title === '子步骤 A');
-    assert.ok(goal && step);
 
     await built.history.save(record('task-goal-run', { planNodeId: goal.nodeId }));
     await built.history.save(record('task-step-run', { planNodeId: step.nodeId, connectionId: 'local-mcp' }));
@@ -582,13 +567,10 @@ test('cleanup preserves the plan and refuses a chain with a child that depends o
       chains: [{ chainId: 'task-goal-run', taskIds: ['task-goal-run'] }],
     });
     assert.equal(planned.status, 200, JSON.stringify(planned.body));
-    assert.deepEqual(await built.plans.load({}), nodes, 'the plan remains after its execution is removed');
+    assert.deepEqual(await built.plans.load({}), nodes, 'the legacy plan remains after its execution is removed');
 
-    await built.plans.create({
-      connectionId: 'local-mcp',
-      parentNodeId: 'task-step-run',
-      title: '挂在任务下的步骤',
-    }, { resolveExternalParent: (...args) => built.engine.resolveHierarchyParentFacts(...args) });
+    const childNode = { nodeId: 'plan-child-of-task', parentNodeId: 'task-step-run', title: '挂在任务下的步骤', connectionId: 'local-mcp' };
+    await writeFile(join(dir, 'plan.json'), JSON.stringify({ schemaVersion: 1, nodes: [goal, step, childNode] }), 'utf8');
     const before = await historyBytes(dir);
     const childBlocked = await call(built.deps, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
       confirm: true,
@@ -611,10 +593,10 @@ test('cleanup removes only history: plans, settings, session map and worktrees k
   const dir = await dataDir();
   try {
     const built = await buildDeps(dir);
-    await built.plans.create({
-      connectionId: 'local-mcp',
-      nodes: [{ key: 'goal', title: '保持不变的规划' }],
-    });
+    await writeFile(join(dir, 'plan.json'), JSON.stringify({
+      schemaVersion: 1,
+      nodes: [{ nodeId: 'plan-keep-1', parentNodeId: null, title: '保持不变的规划', connectionId: 'local-mcp' }],
+    }), 'utf8');
     await built.history.save(record('task-solo', { createdAt: 1_700_000_100_000 }));
     const settingsBefore = await readFile(join(dir, 'settings.json'), 'utf8');
     const plansBefore = await readFile(join(dir, 'plan.json'), 'utf8');
@@ -627,11 +609,9 @@ test('cleanup removes only history: plans, settings, session map and worktrees k
 
     assert.equal(await readFile(join(dir, 'settings.json'), 'utf8'), settingsBefore, 'settings must not change');
     assert.equal(await readFile(join(dir, 'plan.json'), 'utf8'), plansBefore, 'the plan document must not change');
-    // The plan is still readable and still names its node.
     const plans = await built.plans.load({});
     assert.equal(plans.length, 1);
     assert.equal(plans[0].title, '保持不变的规划');
-    // Only history.json changed, and only by losing the record.
     const rows = await built.history.load();
     assert.deepEqual(rows, []);
     await teardown(built);
@@ -762,12 +742,11 @@ test('the eligibility of a chain is computed from the same projection the list s
     const built = await buildDeps(dir);
     await built.history.save(record('task-a', { createdAt: 1_700_000_100_000 }));
     const listed = await call(built.deps, 'GET', `${USER_PLANE_PREFIX}/tasks`);
-    const listedTree = listed.body.tree;
     const rows = await built.history.load();
-    const direct = buildTaskTree({ planNodes: [], tasks: rows });
+    const direct = groupContinuationChains(rows);
     const fromOverview = await cleanupOverview(built.deps);
-    const listedChains = chainsOfTree(listedTree);
-    assert.equal(fromOverview.chains.length, direct.counts.taskChains);
+    const listedChains = chainsOfResponse(listed.body);
+    assert.equal(fromOverview.chains.length, direct.length);
     for (const entry of fromOverview.chains) {
       assert.deepEqual(listedChains.get(entry.chainId).taskIds, entry.taskIds);
       assert.equal(listedChains.get(entry.chainId).cleanup.eligible, entry.eligible);
@@ -815,16 +794,10 @@ test('a finished record in the live engine cannot be reviewed or continued while
     await assert.rejects(built.engine.start({
       prompt: 'continue while deletion writes', workspacePath: WORKSPACE, continueFromTaskId: taskId, connectionId: CONN,
     }), { code: 'JOB_TASK_NOT_FOUND' });
-    const newPlan = built.plans.create({ connectionId: CONN, parentNodeId: taskId, title: 'Concurrent plan child' }, {
-      resolveExternalParent: (...args) => built.engine.resolveHierarchyParentFacts(...args),
-    });
-    const planRefused = assert.rejects(newPlan, { code: 'PLAN_NODE_NOT_FOUND' });
     finishWrite.resolve();
     assert.deepEqual((await deletion).deletedTaskIds, [taskId]);
-    await planRefused;
     assert.throws(() => built.engine.get(taskId), { code: 'JOB_TASK_NOT_FOUND' });
     assert.deepEqual(await new HistoryStore(dir).load(), []);
-    assert.deepEqual(await built.plans.load(), []);
     assert.equal(built.counters.agentCalls, 0);
   } finally {
     finishWrite.resolve();
@@ -860,415 +833,69 @@ test('a continuation recorded ahead of a waiting delete invalidates the confirme
 });
 
 // ---------------------------------------------------------------------------
-// 10. Linked cleanup: sessions and plans, while shared workspaces are never touched
+// ---------------------------------------------------------------------------
+// 10. S3 retirement: coupled cleanup flags refused whole, orphan route returns 410
 // ---------------------------------------------------------------------------
 
-/** Whether a path exists at all. */
-async function exists(target) {
-  try {
-    await access(target);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Ensure a directory exists without touching what is already in it.
- * @param {string} target - directory path.
- * @returns {Promise<string>} the same path.
- */
-async function directory(target) {
-  await mkdir(target, { recursive: true });
-  return target;
-}
-
-/**
- * The task facts the linked cleanup reads, for one stored round.
- * @param {string} taskId - task id.
- * @param {object} overrides - fields to replace.
- * @returns {object} view.
- */
-function isolated(taskId, overrides = {}) {
-  const { isolation = 'shared', executionPath = WORKSPACE, session, workspace, ...rest } = overrides;
-  return record(taskId, {
-    isolation,
-    executionWorkspacePath: executionPath,
-    execution: { workspacePath: executionPath, outcome: 'completed', text: 'done', usage: null, error: null },
-    ...(session === undefined ? {} : { sessionId: session }),
-    ...(workspace === undefined ? {} : { workspaceId: workspace }),
-    ...rest,
-  });
-}
-
-/** The archived session ids a host controller recorded, in call order. */
-function archiveRecorder() {
-  const archived = [];
-  return {
-    archived,
-    archiveSession: async (sessionId) => {
-      archived.push(typeof sessionId === 'string' ? sessionId : sessionId?.sessionId ?? '');
-    },
-  };
-}
-
-/**
- * A host `workspaces` controller double.
- * @returns {{ removed: string[], archiveSession: Function, delete: Function }} double.
- */
-function workspaceRecorder() {
-  const removed = [];
-  return {
-    removed,
-    archiveSession: async () => {},
-    delete: async (target) => {
-      removed.push(typeof target === 'string' ? target : target?.workspaceId ?? '');
-    },
-  };
-}
-
-test('linked cleanup archives sessions and removes empty plans while never touching shared workspaces', { timeout: 30000 }, async () => {
+test('S3: coupled cleanup flags with true are refused before any write, while explicit false keeps pure record deletion', async () => {
   const dir = await dataDir();
   const built = await buildDeps(dir);
   try {
-    const sharedPathA = await directory(join(dir, 'shared-project-a'));
-    const sharedPathB = await directory(join(dir, 'shared-project-b'));
-    const keepFile = join(sharedPathA, 'source.txt');
-    await writeFile(keepFile, 'still here', 'utf8');
-
-    const sessions = new SessionStore(dir);
-    await sessions.put({
-      taskId: 'task-shared-1',
-      sourcePath: sharedPathA,
-      executionPath: sharedPathA,
-      workspaceId: 'ws-shared-a',
-      sessionId: 'sess-shared-1',
-      isolation: 'shared',
-    });
-    await sessions.put({
-      taskId: 'task-shared-2',
-      sourcePath: sharedPathB,
-      executionPath: sharedPathB,
-      workspaceId: 'ws-shared-b',
-      sessionId: 'sess-shared-2',
-      isolation: 'shared',
-    });
-    await sessions.put({
-      taskId: 'task-keep',
-      sourcePath: sharedPathA,
-      executionPath: sharedPathA,
-      workspaceId: 'ws-shared-a',
-      sessionId: 'sess-keep',
-      isolation: 'shared',
-    });
-
-    await built.plans.create({
-      connectionId: 'local-mcp',
-      nodes: [
-        { key: 'parent-plan', title: '父级规划' },
-        { key: 'empty-plan', parentKey: 'parent-plan', title: '只剩空规划' },
-      ],
-    });
-    const planNodes = await built.plans.load();
-    const parentPlan = planNodes.find((entry) => entry.title === '父级规划');
-    const emptyPlan = planNodes.find((entry) => entry.title === '只剩空规划');
-    assert.ok(parentPlan && emptyPlan, 'both planning nodes were created');
-    await built.plans.create({ connectionId: 'local-mcp', title: '无关规划' });
-    const unrelatedPlan = (await built.plans.load()).find((entry) => entry.title === '无关规划');
-    assert.ok(unrelatedPlan);
-    assert.equal((await built.plans.load()).length, 3);
-
-    await built.history.save(isolated('task-shared-1', {
-      executionPath: sharedPathA, isolation: 'shared', session: 'sess-shared-1', workspace: 'ws-shared-a',
-      planNodeId: emptyPlan.nodeId, createdAt: 1_700_000_100_000,
-    }));
-    await built.history.save(isolated('task-shared-2', {
-      executionPath: sharedPathB, isolation: 'shared', session: 'sess-shared-2', workspace: 'ws-shared-b',
-      createdAt: 1_700_000_200_000,
-    }));
-    await built.history.save(isolated('task-keep', {
-      executionPath: sharedPathA, isolation: 'shared', session: 'sess-keep', workspace: 'ws-shared-a',
-      createdAt: 1_700_000_300_000,
-    }));
-
-    const host = archiveRecorder();
-    const workspaces = workspaceRecorder();
-    const linked = {
+    await built.history.save(record('task-s3-flag', { createdAt: 1_700_000_100_000 }));
+    const before = await historyBytes(dir);
+    let archiveCalls = 0;
+    let deleteCalls = 0;
+    const deps = {
       ...built.deps,
-      sessionStore: sessions,
-      workspaces: host,
-      sessionController: null,
-    };
-
-    const response = await call(linked, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
-      confirm: true,
-      chains: [
-        { chainId: 'task-shared-1', taskIds: ['task-shared-1'] },
-        { chainId: 'task-shared-2', taskIds: ['task-shared-2'] },
-      ],
-      archiveSessions: true,
-      cleanPlans: true,
-    });
-    assert.equal(response.status, 200, JSON.stringify(response.body));
-    assert.equal(response.body.ok, true);
-    assert.equal(response.body.chains, 2);
-    assert.equal(response.body.tasks, 2);
-
-    // 1. Sessions: both dispatched conversations are archived and forgotten.
-    assert.deepEqual([...response.body.cleaned.archivedSessionIds].sort(), ['sess-shared-1', 'sess-shared-2']);
-    assert.deepEqual([...host.archived].sort(), ['sess-shared-1', 'sess-shared-2']);
-    assert.deepEqual((await sessions.list()).map((row) => row.taskId), ['task-keep']);
-    assert.equal(await sessions.get('task-shared-1'), null);
-    assert.equal(await sessions.get('task-shared-2'), null);
-
-    // 2. Shared directories and source files are never touched.
-    assert.equal(await exists(sharedPathA), true);
-    assert.equal(await exists(sharedPathB), true);
-    assert.equal(await readFile(keepFile, 'utf8'), 'still here');
-    assert.deepEqual(workspaces.removed, []);
-    assert.equal(response.body.retained.sourceFiles, true);
-    assert.equal(response.body.retained.sessions, false);
-    assert.equal(response.body.retained.workspaces, true);
-    assert.equal(response.body.retained.plans, false);
-
-    // 3. Plans: the cleaned task's now-empty node (and empty ancestor) go; unrelated stays.
-    assert.deepEqual([...response.body.cleaned.removedPlanNodeIds].sort(), [emptyPlan.nodeId, parentPlan.nodeId].sort());
-    const remainingPlans = (await built.plans.load()).map((entry) => entry.nodeId);
-    assert.deepEqual(remainingPlans, [unrelatedPlan.nodeId]);
-
-    // 4. Only the retained record is left behind.
-    assert.deepEqual((await built.history.load()).map((row) => row.taskId), ['task-keep']);
-    await sessions.dispose();
-  } finally {
-    await teardown(built);
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('the cleanup flags are optional booleans and an absent flag keeps the old behaviour', () => {
-  const chain = [{ chainId: 'task-a', taskIds: ['task-a'] }];
-  const bare = validateCleanupRequest({ confirm: true, chains: chain });
-  assert.deepEqual(bare.options, { archiveSessions: false, cleanPlans: false, cleanSlots: false });
-  const all = validateCleanupRequest({
-    confirm: true, chains: chain, archiveSessions: true, cleanPlans: true, cleanSlots: true,
-  });
-  assert.deepEqual(all.options, { archiveSessions: true, cleanPlans: true, cleanSlots: true });
-  for (const flag of ['archiveSessions', 'cleanPlans', 'cleanSlots']) {
-    for (const value of ['true', 1, null, {}, []]) {
-      assert.throws(
-        () => validateCleanupRequest({ confirm: true, chains: chain, [flag]: value }),
-        { code: CLEANUP_CODES.invalid },
-        `${flag}=${JSON.stringify(value)}`,
-      );
-    }
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 11. Orphan sweep: sessions whose task record was already deleted
-// ---------------------------------------------------------------------------
-
-test('the orphan sweep archives only sessions whose task record is gone, and never touches shared checkouts', { timeout: 30000 }, async () => {
-  const dir = await dataDir();
-  const built = await buildDeps(dir);
-  try {
-    const sharedPath = await directory(join(dir, 'shared-project'));
-    await writeFile(join(sharedPath, 'source.txt'), 'keep me', 'utf8');
-
-    await built.history.save(isolated('task-shared-keep', {
-      executionPath: sharedPath, isolation: 'shared', session: 'sess-shared-keep', workspace: 'ws-shared-project',
-      createdAt: 1_700_000_200_000,
-    }));
-
-    const sessions = new SessionStore(dir);
-    await sessions.put({
-      taskId: 'task-orphan-1',
-      sourcePath: sharedPath,
-      executionPath: sharedPath,
-      workspaceId: 'ws-shared-project',
-      sessionId: 'sess-orphan-1',
-      isolation: 'shared',
-    });
-    await sessions.put({
-      taskId: 'task-orphan-2',
-      sourcePath: sharedPath,
-      executionPath: sharedPath,
-      workspaceId: 'ws-shared-project',
-      sessionId: 'sess-orphan-2',
-      isolation: 'shared',
-    });
-    await sessions.put({
-      taskId: 'task-shared-keep',
-      sourcePath: sharedPath,
-      executionPath: sharedPath,
-      workspaceId: 'ws-shared-project',
-      sessionId: 'sess-shared-keep',
-      isolation: 'shared',
-    });
-
-    const host = archiveRecorder();
-    const workspaces = workspaceRecorder();
-    const linked = { ...built.deps, sessionStore: sessions, workspaces: host, sessionController: null };
-
-    const routes = wrapUserPlaneRoutes(linked);
-    const orphanRoute = routes.filter((route) => route.path === `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`);
-    assert.equal(orphanRoute.length, 1);
-    assert.deepEqual(orphanRoute[0].methods, ['POST']);
-    assert.equal(orphanRoute[0].requestBody, 'buffered');
-    assert.throws(() => validateOrphanCleanupRequest({ confirm: false }), { code: CLEANUP_CODES.invalid });
-    assert.throws(() => validateOrphanCleanupRequest({ confirm: true, cleanPlans: true }), { code: CLEANUP_CODES.invalid });
-    const unconfirmed = await call(linked, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`, { confirm: false });
-    assert.ok(unconfirmed.status >= 400 && unconfirmed.status < 500, JSON.stringify(unconfirmed.body));
-
-    const response = await call(linked, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`, { confirm: true });
-    assert.equal(response.status, 200, JSON.stringify(response.body));
-    assert.equal(response.body.ok, true);
-    assert.equal(response.body.orphanSessionsForgotten, 2);
-
-    assert.deepEqual([...response.body.cleaned.archivedSessionIds].sort(), ['sess-orphan-1', 'sess-orphan-2']);
-    assert.deepEqual((await sessions.list()).map((row) => row.taskId), ['task-shared-keep']);
-    assert.deepEqual(workspaces.removed, []);
-    assert.equal(await exists(sharedPath), true);
-    assert.equal(await readFile(join(sharedPath, 'source.txt'), 'utf8'), 'keep me');
-    assert.deepEqual((await built.history.load()).map((row) => row.taskId), ['task-shared-keep']);
-    assert.deepEqual([...host.archived].sort(), ['sess-orphan-1', 'sess-orphan-2']);
-    assert.equal(response.body.retained.sourceFiles, true);
-
-    const again = await runOrphanCleanup(linked, { confirm: true });
-    assert.equal(again.orphanSessionsForgotten, 0);
-    assert.deepEqual(again.cleaned.archivedSessionIds, []);
-    await sessions.dispose();
-  } finally {
-    await teardown(built);
-    await rm(dir, { recursive: true, force: true });
-  }
-});
-
-test('linked cleanup and orphan sweep remove only empty TaskBridge-managed DSH Workspace groups and never touch user workspaces or disk files', { timeout: 30000 }, async () => {
-  const dir = await dataDir();
-  const built = await buildDeps(dir);
-  try {
-    const repoManagedEmpty = await directory(join(dir, 'smoke-empty'));
-    const repoManagedManual = await directory(join(dir, 'smoke-manual'));
-    const repoUserOwned = await directory(join(dir, 'user-project'));
-    const repoRetained = await directory(join(dir, 'retained-project'));
-    await writeFile(join(repoManagedEmpty, 'keep.txt'), 'disk untouched', 'utf8');
-
-    const sessions = new SessionStore(dir);
-    for (const [taskId, executionPath, workspaceId, sessionId] of [
-      ['task-del-empty', repoManagedEmpty, 'ws-tb-empty', 'sess-del-empty'],
-      ['task-del-manual', repoManagedManual, 'ws-tb-manual', 'sess-del-manual'],
-      ['task-del-user', repoUserOwned, 'ws-user-owned', 'sess-del-user'],
-      ['task-keep-active', repoRetained, 'ws-tb-retained', 'sess-keep-active'],
-    ]) {
-      await sessions.put({
-        taskId,
-        sourcePath: executionPath,
-        executionPath,
-        workspaceId,
-        workspaceCreated: workspaceId !== 'ws-user-owned',
-        sessionId,
-        isolation: 'shared',
-      });
-      await built.history.save(isolated(taskId, {
-        executionPath, isolation: 'shared', session: sessionId, workspace: workspaceId, createdAt: 1_700_000_100_000,
-      }));
-    }
-
-    const archivedSet = new Set(['sess-already-archived']);
-    await sessions.rememberOwnedWorkspaces(['ws-tb-orphan-empty', 'ws-tb-orphan-busy']);
-    const deletedWorkspaces = [];
-    const liveItems = [
-      { workspaceId: 'ws-tb-empty', title: 'TaskBridge · smoke-empty', sessionIds: ['sess-del-empty'] },
-      { workspaceId: 'ws-tb-manual', title: 'TaskBridge · smoke-manual', sessionIds: ['sess-del-manual', 'sess-user-chat'] },
-      { workspaceId: 'ws-user-owned', title: 'user-project', sessionIds: ['sess-del-user'] },
-      { workspaceId: 'ws-tb-retained', title: 'TaskBridge · retained-project', sessionIds: ['sess-keep-active'] },
-      { workspaceId: 'ws-tb-orphan-empty', title: 'TaskBridge · already-archived-smoke', sessionIds: ['sess-already-archived'] },
-      { workspaceId: 'ws-tb-orphan-busy', title: 'TaskBridge · busy-orphan', sessionIds: ['sess-still-open'] },
-      { workspaceId: 'ws-user-spoofed-prefix', title: 'TaskBridge · user-hand-made', sessionIds: [] },
-      { workspaceId: 'ws-user-empty', title: 'My Normal Workspace', sessionIds: [] },
-    ];
-    let followAborted = 0;
-    const hostController = {
-      async archiveSession(arg) {
-        const sid = typeof arg === 'string' ? arg : arg?.sessionId;
-        archivedSet.add(sid);
-      },
-      async *follow(signal) {
-        signal?.addEventListener?.('abort', () => { followAborted += 1; });
-        yield {
-          type: 'baseline',
-          value: {
-            items: liveItems.filter((item) => !deletedWorkspaces.includes(item.workspaceId)),
-            archivedSessionIds: [...archivedSet],
-            pinnedSessionIds: [],
-          },
-        };
-        await new Promise((resolve) => { signal?.addEventListener?.('abort', resolve); });
-      },
-      async delete(request) {
-        if (!request || typeof request.workspaceId !== 'string') throw new Error('expected { workspaceId }');
-        deletedWorkspaces.push(request.workspaceId);
-        return { deleted: true };
+      workspaces: {
+        async archiveSession() { archiveCalls += 1; },
+        async delete() { deleteCalls += 1; },
       },
     };
-    const linked = { ...built.deps, sessionStore: sessions, workspaces: hostController, sessionController: null };
 
-    const cleanupRes = await call(linked, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
-      confirm: true,
-      chains: [
-        { chainId: 'task-del-empty', taskIds: ['task-del-empty'] },
-        { chainId: 'task-del-manual', taskIds: ['task-del-manual'] },
-        { chainId: 'task-del-user', taskIds: ['task-del-user'] },
-      ],
-      archiveSessions: true,
-    });
-    assert.equal(cleanupRes.status, 200, JSON.stringify(cleanupRes.body));
-    assert.deepEqual(cleanupRes.body.cleaned.removedWorkspaceIds, ['ws-tb-empty']);
-    assert.deepEqual(deletedWorkspaces, ['ws-tb-empty']);
-    assert.equal(await readFile(join(repoManagedEmpty, 'keep.txt'), 'utf8'), 'disk untouched');
-    assert.ok(followAborted >= 1, 'follow stream must be aborted after reading baseline frame');
-
-    // Now run orphan sweep: removes already-empty owned TaskBridge workspace while preserving
-    // busy TaskBridge workspace, retained-task workspace, user-created spoofed-prefix workspace,
-    // and user-owned empty workspace.
-    const orphanRes = await call(linked, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`, { confirm: true });
-    assert.equal(orphanRes.status, 200, JSON.stringify(orphanRes.body));
-    assert.deepEqual(orphanRes.body.cleaned.removedWorkspaceIds, ['ws-tb-orphan-empty']);
-    assert.deepEqual(deletedWorkspaces, ['ws-tb-empty', 'ws-tb-orphan-empty']);
-
-    // Fail-closed: if archiveSession refuses, workspace is not removed, archivedSessionIds
-    // stays honest (empty), failure is reported, and session mapping is retained for retry.
-    const refusingHost = {
-      async archiveSession() { throw Object.assign(new Error('workspace/session-active'), { code: 'workspace/session-active' }); },
-      async list() {
-        return {
-          items: [{ workspaceId: 'ws-tb-retained', title: 'TaskBridge · retained-project', sessionIds: ['sess-keep-active'] }],
-          archivedSessionIds: [],
-        };
-      },
-      async delete(req) { deletedWorkspaces.push(`BAD:${req?.workspaceId ?? req}`); },
-    };
-    const refusedRes = await call(
-      { ...built.deps, sessionStore: sessions, workspaces: refusingHost, sessionController: null },
-      'POST',
-      `${USER_PLANE_PREFIX}/tasks/cleanup`,
-      {
+    for (const flag of ['archiveSessions', 'cleanPlans', 'cleanSlots']) {
+      const refused = await call(deps, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
         confirm: true,
-        chains: [{ chainId: 'task-keep-active', taskIds: ['task-keep-active'] }],
-        archiveSessions: true,
-      },
-    );
-    assert.equal(refusedRes.status, 200, JSON.stringify(refusedRes.body));
-    assert.deepEqual(refusedRes.body.cleaned.archivedSessionIds, []);
-    assert.equal(refusedRes.body.cleaned.failedArchiveSessions.length, 1);
-    assert.equal(refusedRes.body.cleaned.failedArchiveSessions[0].sessionId, 'sess-keep-active');
-    assert.equal(refusedRes.body.cleaned.failedArchiveSessions[0].reason, 'session-active');
-    assert.ok(await sessions.get('task-keep-active'), 'failed archive must preserve session mapping for orphan retry');
-    assert.deepEqual(refusedRes.body.cleaned.removedWorkspaceIds, []);
-    assert.deepEqual(deletedWorkspaces, ['ws-tb-empty', 'ws-tb-orphan-empty']);
+        chains: [{ chainId: 'task-s3-flag', taskIds: ['task-s3-flag'] }],
+        [flag]: true,
+      });
+      assert.equal(refused.status, 410, `${flag}: true must return 410`);
+      assert.equal(refused.body.error.code, CLEANUP_CODES.retiredOption);
+      assert.equal(refused.body.error.details.deleted, 0);
+      assert.equal(await historyBytes(dir), before, `${flag}: true must leave history byte-identical`);
+    }
 
-    await sessions.dispose();
+    // Explicit false from older clients remains accepted and deletes only the task record.
+    const ok = await call(deps, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
+      confirm: true,
+      chains: [{ chainId: 'task-s3-flag', taskIds: ['task-s3-flag'] }],
+      archiveSessions: false,
+      cleanPlans: false,
+      cleanSlots: false,
+    });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.deepEqual(ok.body.deletedTaskIds, ['task-s3-flag']);
+    assert.equal(archiveCalls, 0);
+    assert.equal(deleteCalls, 0);
+    assert.equal(built.counters.agentCalls, 0);
+    assert.equal(built.counters.toolCalls, 0);
+  } finally {
+    await teardown(built);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('S3: POST /tasks/cleanup-orphans returns 410 and never touches sessions or workspaces', async () => {
+  const dir = await dataDir();
+  const built = await buildDeps(dir);
+  try {
+    const resp = await call(built.deps, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`, {
+      confirm: true,
+      archiveSessions: true,
+    });
+    assert.equal(resp.status, 410);
+    assert.equal(resp.body.ok, false);
+    assert.equal(resp.body.error.code, 'ORPHAN_CLEANUP_RETIRED');
   } finally {
     await teardown(built);
     await rm(dir, { recursive: true, force: true });

@@ -30,6 +30,8 @@
 
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { publicSettings, resolveEffectiveConfig } from '../config/settings.js';
+import { RUNTIME_POLICY_CODES } from '../config/runtime-policy.js';
+import { isTrustedFullAccessGateOpen } from '../runtime/sandbox.js';
 import { redactDeep } from '../config/redact.js';
 import { describeCatalog } from '../model/routing.js';
 import { listNativeProviderCatalog } from '../model/native-catalog.js';
@@ -37,15 +39,12 @@ import { CODEX_ACTIONS, publicCodexStatus, runCodexAction } from '../codex/insta
 import { ANTIGRAVITY_ACTIONS, publicAntigravityStatus } from '../antigravity/installer.js';
 import { classifyError, HttpError, jsonResponse, readJsonRequest } from '../http/respond.js';
 import { recordedPathIsMasked, sameRecordedDirectory } from '../jobs/continuation-identity.js';
-import { buildTaskTree } from '../jobs/task-tree.js';
-import { findDisplayNode } from '../jobs/task-display.js';
-import { MAX_PLAN_BATCH, PLAN_CODES } from '../jobs/plan-store.js';
+import { indexTaskRelations } from '../jobs/task-tree.js';
+import { PLAN_CODES, readLegacyPlans } from '../jobs/plan-store.js';
 import {
+  assertIsolatedStorageDeletable,
   cleanupOverview,
-  previewEmptyWorkspaces,
   runCleanup,
-  runEmptyWorkspaceCleanup,
-  runOrphanCleanup,
 } from '../jobs/record-cleanup.js';
 import {
   SlotPool,
@@ -60,15 +59,6 @@ import { fallbackSlotRoot, windowsDriveSlotRoot } from '../workspace/placement/s
  * validates that prefix itself. A full URL is therefore `/api/dsh-delegate/...`.
  */
 export const USER_PLANE_PREFIX = '/api/dsh-delegate';
-
-import { localHostOwner } from '../runtime/host-transport.js';
-
-// Only the authenticated settings surface can choose a target integration.
-function operatorHost(body) {
-  const owner = localHostOwner(body.hostType);
-  if (!owner) throw new HttpError(400, 'MCP_HOST_INVALID', 'Unknown host integration.');
-  return owner;
-}
 
 // Task operations resolve the owner from server state, never from request JSON.
 export const USER_PLANE_PLAN_CONNECTION_ID = 'local-mcp';
@@ -227,6 +217,10 @@ export function userPlaneRoutes(deps) {
       fetch: async (request) => {
         const body = await readJsonRequest(request);
         const settings = await deps.settings.read();
+        const effective = settings.providers.length === 0
+          ? null
+          : resolveEffectiveConfig(settings, { projectPath: body.projectPath ?? null });
+        if (body.effectiveOnly === true) return jsonResponse(200, { ok: true, effective });
         // Every row must name the route the harness actually serves. A catalog
         // built from public profile ids alone would describe routes that were
         // never registered — and would silently agree with an *ambient* route of
@@ -236,9 +230,6 @@ export function userPlaneRoutes(deps) {
           signal: body.signal,
           routes: resolved.routes,
         });
-        const effective = settings.providers.length === 0
-          ? null
-          : resolveEffectiveConfig(settings, { projectPath: body.projectPath ?? null });
         return jsonResponse(200, {
           ok: true,
           catalog,
@@ -296,15 +287,16 @@ export function userPlaneRoutes(deps) {
       fetch: async (request) => {
         const url = new URL(request.url, 'http://localhost');
         const connectionId = url.searchParams.get('connectionId') ?? undefined;
-        const { tasks, history, plans, tree } = await readTaskRecords(deps, { connectionId });
+        const { tasks, chains, legacyPlans, cleanupAvailable, cleanupError, history, plans } = await readTaskRecords(deps, { connectionId });
         return jsonResponse(200, {
           ok: true,
           tasks: await restoreSidebarSessionIds(tasks, deps.sessionStore),
-          // Stated, not implied: a client must be able to tell a complete list
-          // from one whose archive section could not be read.
+          chains,
+          legacyPlans,
+          cleanupAvailable,
+          cleanupError,
           history,
           plans,
-          tree,
         });
       },
     },
@@ -349,51 +341,29 @@ export function userPlaneRoutes(deps) {
         return jsonResponse(200, { ok: true, sessions: projectSessionMap(rows) });
       },
     },
-    // Strictly read-only preview of verified-empty isolated DSH Workspaces eligible
-    // for registration removal, plus explicit reasons for every retained workspace.
+    // Retired S3 native workspace cleanup & S1 display archive routes: fail explicitly with 410, zero writes.
     {
       path: `${USER_PLANE_PREFIX}/workspaces/empty-preview`,
       methods: ['GET'],
       requestBody: BODY_MODE,
       fetch: async () => {
-        const preview = await previewEmptyWorkspaces(deps);
-        return jsonResponse(200, { ok: true, ...preview });
+        throw new HttpError(410, 'WORKSPACE_CLEANUP_RETIRED', 'empty DSH workspace cleanup is retired; manage native workspaces directly in DSH', { retired: true });
       },
     },
-    // Explicit confirmation write to unregister selected verified-empty isolated
-    // DSH Workspaces. Re-checks every condition under per-path lock and never
-    // deletes disk files, source repos, slot caches, task records, or chats.
     {
       path: `${USER_PLANE_PREFIX}/workspaces/cleanup-empty`,
       methods: ['POST'],
       requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        const outcome = await runEmptyWorkspaceCleanup(deps, body);
-        return jsonResponse(200, { ok: true, ...outcome });
+      fetch: async () => {
+        throw new HttpError(410, 'WORKSPACE_CLEANUP_RETIRED', 'empty DSH workspace cleanup is retired; manage native workspaces directly in DSH', { retired: true });
       },
     },
     {
       path: `${USER_PLANE_PREFIX}/tasks/display-archive`,
       methods: ['POST'],
       requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        if (typeof body.nodeId !== 'string' || !body.nodeId.trim() || body.nodeId.length > 256 || typeof body.archived !== 'boolean') {
-          throw new HttpError(400, 'TASK_DISPLAY_INVALID', 'a task node id and an archive flag are required');
-        }
-        if (!deps.taskDisplay) throw new HttpError(503, 'TASK_DISPLAY_UNAVAILABLE', 'display archives are unavailable');
-        const { tree } = await readTaskRecords(deps);
-        const node = findDisplayNode(tree.roots, body.nodeId.trim());
-        if (node === null) throw new HttpError(404, 'TASK_DISPLAY_NOT_FOUND', 'this node is no longer in the task history');
-        let outcome;
-        try {
-          outcome = await deps.taskDisplay.setArchived(node, body.archived, new Set(tree.flatNodes.map((item) => item.nodeId)));
-        } catch {
-          throw new HttpError(503, 'TASK_DISPLAY_UNAVAILABLE', 'display archives could not be saved');
-        }
-        if (outcome.conflict) throw new HttpError(409, outcome.conflict, 'this task could not be archived');
-        return jsonResponse(200, { ok: true, archived: outcome.archived });
+      fetch: async () => {
+        throw new HttpError(410, 'TASK_DISPLAY_ARCHIVE_RETIRED', 'task tree display archiving is retired in TaskBridge 2.0', { retired: true });
       },
     },
     {
@@ -432,87 +402,26 @@ export function userPlaneRoutes(deps) {
         });
       },
     },
-    // ---- planning nodes (create only) ---------------------------------------
-    // One narrow write: a batch of planning nodes, created through the SAME
-    // `PlanStore.create` the MCP `delegate_plan create` action uses. Nothing is
-    // re-implemented here, so every rule that makes a plan document trustworthy is
-    // the store's own — atomic all-or-nothing batch validation, `parentKey`
-    // resolution inside the batch, depth and document bounds, redaction — and a
-    // refused batch writes no bytes at all.
-    //
-    // Three boundaries this route deliberately keeps:
-    //
-    //   * The server maps a known host to its owner. A body that names a
-    //     `connectionId` is refused with `PLAN_CONNECTION_UNTRUSTED` rather than
-    //     silently rewritten, so a caller can never believe it addressed another
-    //     connection.
-    //   * The body is a closed field set. Only `hostType`, `workspacePath`, `parentNodeId` and a
-    //     `nodes` batch of `{ key, parentKey, parentNodeId, title, goalDescription,
-    //     workspacePath }` entries are accepted; anything else — a `connectionId`, a
-    //     pre-minted `nodeId`, a `hostAcceptance` — is a 400, never dropped.
-    //   * Creating a plan NEVER dispatches, authorizes or approves execution. No
-    //     engine, agent, workspace-lease or grant call is reachable from this block;
-    //     the response is the stored nodes plus the switch posture it did not change.
-    //
-    // The parent of a child is the CALLER-NAMED id (`parentNodeId`) or a batch key
-    // (`parentKey`), both resolved by the store against records that already exist
-    // there. Nothing here infers ancestry from a title.
+    // S1: active plan writes are retired (POST -> 410); on-demand read-only legacy plans stay inspectable via GET.
     {
       path: `${USER_PLANE_PREFIX}/plans`,
-      methods: ['POST'],
+      methods: ['GET', 'POST'],
       requestBody: BODY_MODE,
       fetch: async (request) => {
-        const method = String(request.method ?? 'POST').toUpperCase();
-        if (method !== 'POST') return methodRefusal(request, ['POST']);
-        const body = await readJsonRequest(request);
-        const planRequest = projectPlanCreateRequest(body);
-        const store = requirePlanStore(deps);
-        let outcome;
-        try {
-          outcome = await store.create(
-            { ...planRequest, connectionId: operatorHost(body) },
-            { resolveExternalParent: externalPlanParentResolver(deps) },
-          );
-        } catch (error) {
-          throw planCreateRefusal(error);
+        const method = String(request.method ?? 'GET').toUpperCase();
+        if (method === 'POST') {
+          throw new HttpError(410, PLAN_CODES.retired, 'active plan management is retired in TaskBridge 2.0; manage plans in the host', { retired: true });
         }
-        const nodes = Array.isArray(outcome?.nodes) ? outcome.nodes : [];
-        deps.logger?.info?.('dsh-delegate: planning nodes created from the settings page', {
-          count: nodes.length,
-          rootCount: nodes.filter((node) => node.parentNodeId === null).length,
-        });
-        // The answer carries the STORED records. `plan.json` is the durable copy, so
-        // this is what a later `/tasks` read (and therefore the tree view) will show.
-        return jsonResponse(201, {
+        if (method !== 'GET') return methodRefusal(request, ['GET', 'POST']);
+        const planState = await loadPlans(deps);
+        return jsonResponse(200, {
           ok: true,
-          nodes,
-          // Stated, not implied: this route created data and nothing else.
-          executed: false,
-          switch: {
-            authorized: deps.engine?.posture?.()?.authorized === true,
-            changedByThisAction: false,
-          },
+          readOnly: true,
+          nodes: planState.nodes,
+          count: planState.nodes.length,
         });
       },
     },
-    // ---- task record cleanup (one narrow, explicit write) --------------------
-    // The operator selected finished execution chains in the task tree and confirmed.
-    // The body names those chains and their exact rounds and nothing else:
-    //
-    //     { confirm: true, chains: [{ chainId, taskIds: [...] }] }
-    //
-    // There is no time window, no path, no "delete all" flag and no per-node id: a
-    // caller cannot express "remove whatever finished last week", which is what makes
-    // the batch reviewable before it is sent. `runCleanup` re-reads the UNFILTERED
-    // current records and refuses the batch whole when any named chain is unknown,
-    // changed, live, undurable, still being reviewed, or still depended on by a
-    // continuation or a planning node — so a refusal writes nothing at all.
-    //
-    // What it removes is the durable record (and with it the review conclusion).
-    // It creates nothing else: no native Session, Workspace, worktree or source file
-    // is touched, no plan node is deleted or orphaned, and no other data file is
-    // written. It is a user-plane route only — the execution plane, the MCP surface
-    // and the native fence pick up no new capability from it.
     {
       path: `${USER_PLANE_PREFIX}/tasks/cleanup`,
       methods: ['POST'],
@@ -527,10 +436,8 @@ export function userPlaneRoutes(deps) {
       path: `${USER_PLANE_PREFIX}/tasks/cleanup-orphans`,
       methods: ['POST'],
       requestBody: BODY_MODE,
-      fetch: async (request) => {
-        const body = await readJsonRequest(request);
-        const outcome = await runOrphanCleanup(deps, body);
-        return jsonResponse(200, { ok: true, ...outcome });
+      fetch: async () => {
+        throw new HttpError(410, 'ORPHAN_CLEANUP_RETIRED', 'orphan DSH session cleanup is retired; manage native sessions directly in DSH', { retired: true });
       },
     },
     // ---- isolated workspace storage & D7 migration controls (Spec §5.7, §10.4) --
@@ -557,7 +464,9 @@ export function userPlaneRoutes(deps) {
         }
         const verifiedRepoDir = await resolveKnownIsolatedRepoDir(deps, repoDir);
         const pool = deps.engine?.slotPool ?? deps.slotPool ?? new SlotPool();
-        const outcome = await deleteIsolatedSlot(pool, verifiedRepoDir, slotId);
+        const outcome = await deleteIsolatedSlot(pool, verifiedRepoDir, slotId, {
+          beforeDelete: () => assertIsolatedStorageDeletable(deps, { repoDir: verifiedRepoDir, slotId }),
+        });
         return jsonResponse(200, { ok: true, ...outcome });
       },
     },
@@ -577,7 +486,9 @@ export function userPlaneRoutes(deps) {
         }
         const verifiedRepoDir = await resolveKnownIsolatedRepoDir(deps, repoDir);
         const pool = deps.engine?.slotPool ?? deps.slotPool ?? new SlotPool();
-        const outcome = await deleteIsolatedRepoStore(pool, verifiedRepoDir);
+        const outcome = await deleteIsolatedRepoStore(pool, verifiedRepoDir, {
+          beforeDelete: () => assertIsolatedStorageDeletable(deps, { repoDir: verifiedRepoDir, slotId: null }),
+        });
         return jsonResponse(200, { ok: true, ...outcome });
       },
     },
@@ -744,6 +655,99 @@ export function userPlaneRoutes(deps) {
           refused: outcome.refused.map((entry) => entry.code),
         });
         return jsonResponse(200, { ok: true, ...outcome });
+      },
+    },
+    // Trusted shared full-access policy (local machine-private `runtime-policy.json`).
+    // Authenticated operator user-plane only; MCP/execution plane is strictly read-only.
+    {
+      path: `${USER_PLANE_PREFIX}/runtime-policy`,
+      methods: ['GET'],
+      requestBody: BODY_MODE,
+      fetch: async () => {
+        const store = deps.runtimePolicy ?? deps.engine?.runtimePolicy ?? null;
+        const runtime = deps.describeRuntime?.() ?? {};
+        const gateOpen = runtime.trustedFullAccessGateOpen === true || isTrustedFullAccessGateOpen(deps);
+        const fullPresetAvailable = runtime.fullPresetAvailable === true;
+        if (!store) {
+          return jsonResponse(200, {
+            ok: true,
+            available: false,
+            trustedFullAccessGateOpen: gateOpen,
+            fullPresetAvailable,
+            trustedFullAccessAvailable: false,
+            revision: 0,
+            projects: [],
+          });
+        }
+        const snap = await store.snapshot({ tolerateCorrupted: true });
+        return jsonResponse(200, {
+          ok: true,
+          available: true,
+          trustedFullAccessGateOpen: gateOpen,
+          fullPresetAvailable,
+          trustedFullAccessAvailable: gateOpen && fullPresetAvailable,
+          ...snap,
+        });
+      },
+    },
+    {
+      path: `${USER_PLANE_PREFIX}/runtime-policy/grant`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const store = deps.runtimePolicy ?? deps.engine?.runtimePolicy ?? null;
+        if (!store) {
+          throw new HttpError(503, 'RUNTIME_POLICY_UNAVAILABLE', 'trusted project policy storage is unavailable');
+        }
+        const runtime = deps.describeRuntime?.() ?? {};
+        const gateOpen = runtime.trustedFullAccessGateOpen === true || isTrustedFullAccessGateOpen(deps);
+        if (!gateOpen) {
+          throw new HttpError(
+            409,
+            RUNTIME_POLICY_CODES.gateDisabled,
+            'shared trusted full-access is disabled while the full-access gate is closed',
+            { gateOpen: false },
+          );
+        }
+        const body = await readJsonRequest(request);
+        const sourcePath = typeof body.sourcePath === 'string' ? body.sourcePath.trim() : '';
+        if (sourcePath === '' || !isAbsolute(sourcePath)) {
+          throw new HttpError(400, 'RUNTIME_POLICY_PATH_INVALID', 'sourcePath must be an absolute path to a Git checkout root');
+        }
+        if (body.confirmedRisk !== true) {
+          throw new HttpError(400, 'RUNTIME_POLICY_CONFIRMATION_REQUIRED', 'explicit risk confirmation (confirmedRisk: true) is required');
+        }
+        const expectedRevision = Number.isSafeInteger(body.expectedRevision) ? body.expectedRevision : undefined;
+        const result = await store.grantProject(sourcePath, { expectedRevision, runGit: deps.runGit });
+        deps.logger?.info?.('dsh-delegate: granted trusted shared full-access', { sourcePath: result.grant.sourcePath, authRevision: result.grant.authRevision });
+        return jsonResponse(200, result);
+      },
+    },
+    {
+      path: `${USER_PLANE_PREFIX}/runtime-policy/revoke`,
+      methods: ['POST'],
+      requestBody: BODY_MODE,
+      fetch: async (request) => {
+        const store = deps.runtimePolicy ?? deps.engine?.runtimePolicy ?? null;
+        if (!store) {
+          throw new HttpError(503, 'RUNTIME_POLICY_UNAVAILABLE', 'trusted project policy storage is unavailable');
+        }
+        const body = await readJsonRequest(request);
+        const sourcePath = typeof body.sourcePath === 'string' ? body.sourcePath.trim() : '';
+        if (sourcePath === '' || !isAbsolute(sourcePath)) {
+          throw new HttpError(400, 'RUNTIME_POLICY_PATH_INVALID', 'sourcePath must be an absolute path');
+        }
+        const expectedRevision = Number.isSafeInteger(body.expectedRevision) ? body.expectedRevision : undefined;
+        const reason = typeof body.reason === 'string' ? body.reason : 'operator-revoked';
+        const outcome = typeof deps.engine?.revokeProjectFullAccess === 'function'
+          ? await deps.engine.revokeProjectFullAccess(sourcePath, { reason, expectedRevision })
+          : await store.revokeProject(sourcePath, { reason, expectedRevision });
+        deps.logger?.info?.('dsh-delegate: revoked trusted shared full-access', {
+          sourcePath: outcome.sourcePath,
+          revokedCount: outcome.revokedCount,
+          abortedTaskIds: outcome.abortedTaskIds ?? [],
+        });
+        return jsonResponse(200, outcome);
       },
     },
 
@@ -979,7 +983,6 @@ async function readTaskRecords(deps, options = {}) {
 
   const merged = [];
   for (const task of live) {
-    // Live wins: an in-process record is the newer truth for its own id.
     merged.push({ ...task, archived: false, live: true });
   }
   for (const job of archive.jobs) {
@@ -988,40 +991,50 @@ async function readTaskRecords(deps, options = {}) {
     merged.push(archivedRecord(deps, job));
   }
   merged.sort(compareNewestFirst);
-  const tree = buildTaskTree({ planNodes: planState.nodes, tasks: merged });
-  // Every chain of the projection carries its own cleanup facts, computed from the
-  // SAME unfiltered records above. The page draws a checkbox from this block and the
-  // delete route re-checks the very same rules before writing, so a row the operator
-  // can tick is a row whose server-side check will pass. A chain the projection could
-  // not describe (no facts) is left untouched and is therefore not selectable.
+  const { chains, legacyPlanMap } = indexTaskRelations(merged, planState.nodes);
+
+  // Attach read-only legacy plan metadata (title/conclusion) where a historical task references one.
+  for (const chain of chains) {
+    const legacyPlan = chain.planNodeId ? legacyPlanMap.get(chain.planNodeId) ?? null : null;
+    if (legacyPlan) {
+      chain.legacyPlan = {
+        nodeId: legacyPlan.nodeId,
+        title: legacyPlan.title ?? null,
+        goalDescription: legacyPlan.goalDescription ?? null,
+        hostAcceptance: legacyPlan.hostAcceptance ?? null,
+      };
+    }
+  }
+
+  let cleanupAvailable = false;
+  let cleanupError = 'CLEANUP_UNAVAILABLE';
   if (deps.history !== null && deps.history !== undefined && typeof deps.history.deleteMany === 'function') {
     try {
       const overview = await cleanupOverview(deps);
-      attachCleanupFacts(tree, overview.chains);
+      const byId = new Map((Array.isArray(overview.chains) ? overview.chains : []).map((entry) => [entry.chainId, entry]));
+      for (const chain of chains) {
+        const fact = byId.get(chain.chainId) ?? null;
+        if (fact === null) continue;
+        chain.cleanup = {
+          eligible: fact.eligible === true,
+          blockers: Array.isArray(fact.blockers) ? [...fact.blockers] : [],
+        };
+      }
+      cleanupAvailable = true;
+      cleanupError = null;
     } catch (error) {
-      // A tree that cannot describe removal is still a readable tree; the page then
-      // shows the chains without the cleanup action instead of a broken list.
       deps.logger?.warn?.('dsh-delegate: record cleanup facts could not be computed', error?.code ?? 'CLEANUP_UNAVAILABLE');
-      tree.cleanupAvailable = false;
-      tree.cleanupError = typeof error?.code === 'string' ? error.code : 'CLEANUP_UNAVAILABLE';
-    }
-  } else {
-    tree.cleanupAvailable = false;
-    tree.cleanupError = 'CLEANUP_UNAVAILABLE';
-  }
-  if (deps.taskDisplay) {
-    try {
-      await deps.taskDisplay.project(tree);
-      tree.displayArchiveAvailable = true;
-    } catch (error) {
-      tree.displayArchiveAvailable = false;
-      tree.displayArchiveError = 'TASK_DISPLAY_UNAVAILABLE';
-      deps.logger?.warn?.('dsh-delegate: display archives could not be read', error?.code ?? 'STORE_UNREADABLE');
+      cleanupAvailable = false;
+      cleanupError = typeof error?.code === 'string' ? error.code : 'CLEANUP_UNAVAILABLE';
     }
   }
 
   return {
     tasks: merged,
+    chains,
+    legacyPlans: planState.nodes,
+    cleanupAvailable,
+    cleanupError,
     history: {
       available: archive.available,
       archived: archive.available ? archive.jobs.length : 0,
@@ -1032,41 +1045,10 @@ async function readTaskRecords(deps, options = {}) {
       available: planState.available,
       count: planState.available ? planState.nodes.length : 0,
       unreadable: false,
+      readOnly: true,
       ...(planState.available ? {} : { reason: planState.code }),
     },
-    tree,
   };
-}
-
-/**
- * Attach the cleanup facts of one chain to every chain object of a projected tree.
- *
- * The chains inside `roots` are the projection's own objects, so this writes the
- * block onto them in place instead of rebuilding the tree: `flatNodes` deliberately
- * carries no chain detail and must not be widened (it is the transport shape an
- * execution-plane reader sees).
- * @param {object} tree - `buildTaskTree` result.
- * @param {object[]} facts - `cleanupOverview(...).chains`.
- * @returns {void}
- */
-function attachCleanupFacts(tree, facts) {
-  const byId = new Map((Array.isArray(facts) ? facts : []).map((entry) => [entry.chainId, entry]));
-  const walk = (node) => {
-    const chains = node?.kind === 'plan' ? (node.executions ?? []) : (node?.chain ? [node.chain] : []);
-    for (const chain of chains) {
-      const fact = byId.get(chain.chainId) ?? null;
-      // No facts means "this host cannot say", which the page reads as not selectable.
-      if (fact === null) continue;
-      chain.cleanup = {
-        eligible: fact.eligible === true,
-        blockers: Array.isArray(fact.blockers) ? [...fact.blockers] : [],
-      };
-    }
-    for (const child of Array.isArray(node?.children) ? node.children : []) walk(child);
-  };
-  for (const root of Array.isArray(tree?.roots) ? tree.roots : []) walk(root);
-  tree.cleanupAvailable = true;
-  tree.cleanupError = null;
 }
 
 // The identity fields the grouped sidebar needs, and nothing else. This is the
@@ -1132,207 +1114,6 @@ async function restoreSidebarSessionIds(tasks, sessionStore) {
   });
 }
 
-// ---- planning-node creation (narrow operator write) ------------------------
-
-/**
- * Fields a planning-node create request may carry.
- *
- * A closed list, not a preference: the store would accept several more shapes
- * (a pre-minted `nodeId`, an acceptance record) and an operator page must not be
- * able to write any of them. `connectionId` is *checked* separately so that a
- * request which tries to name one is refused with its own code instead of a
- * generic "unknown field", which would hide that the attempt was about identity.
- */
-const PLAN_CREATE_FIELDS = Object.freeze(['hostType', 'workspacePath', 'parentNodeId', 'nodes']);
-const PLAN_CREATE_ITEM_FIELDS = Object.freeze([
-  'key',
-  'parentKey',
-  'parentNodeId',
-  'title',
-  'goalDescription',
-  'workspacePath',
-]);
-
-/**
- * Validate one browser create request and project it onto the store's shape.
- *
- * Every check here is a *shape* check whose refusal names the field; the meaning
- * of the values (title length, batch cycles, depth, source-repository agreement)
- * stays with `PlanStore.create`, which is the single authority the MCP surface
- * uses too. Nothing is coerced: a numeric title is a 400, never `String(...)`.
- * @param {object} body - parsed request body.
- * @returns {{ workspacePath?: string, parentNodeId?: string, nodes: object[] }} store request.
- * @throws {HttpError} 400 with `PLAN_CONNECTION_UNTRUSTED` or `PLAN_INVALID`.
- */
-function projectPlanCreateRequest(body) {
-  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-    throw new HttpError(400, PLAN_CODES.invalid, 'the plan create body must be a JSON object');
-  }
-  if (Object.prototype.hasOwnProperty.call(body, 'connectionId')) {
-    throw new HttpError(
-      403,
-      'PLAN_CONNECTION_UNTRUSTED',
-      'the settings page always writes planning nodes for the local caller; a body cannot name a connection',
-      { field: 'connectionId', connectionId: USER_PLANE_PLAN_CONNECTION_ID },
-    );
-  }
-  for (const key of Object.keys(body)) {
-    if (!PLAN_CREATE_FIELDS.includes(key)) {
-      throw new HttpError(400, PLAN_CODES.invalid, `plan create does not accept field ${JSON.stringify(key)}`, { field: key });
-    }
-  }
-  const request = {};
-  if (body.workspacePath !== undefined && body.workspacePath !== null) {
-    if (typeof body.workspacePath !== 'string' || body.workspacePath.trim() === '') {
-      throw new HttpError(400, PLAN_CODES.invalid, 'workspacePath must be a non-empty string when provided', {
-        field: 'workspacePath',
-      });
-    }
-    request.workspacePath = body.workspacePath;
-  }
-  if (body.parentNodeId !== undefined && body.parentNodeId !== null) {
-    if (typeof body.parentNodeId !== 'string' || body.parentNodeId.trim() === '') {
-      throw new HttpError(400, PLAN_CODES.invalid, 'parentNodeId must be a non-empty string when provided', {
-        field: 'parentNodeId',
-      });
-    }
-    request.parentNodeId = body.parentNodeId;
-  }
-  if (!Array.isArray(body.nodes) || body.nodes.length === 0) {
-    throw new HttpError(400, PLAN_CODES.invalid, 'nodes must be a non-empty batch of planning nodes', {
-      field: 'nodes',
-      limit: MAX_PLAN_BATCH,
-    });
-  }
-  if (body.nodes.length > MAX_PLAN_BATCH) {
-    throw new HttpError(400, PLAN_CODES.invalid, `nodes may contain at most ${MAX_PLAN_BATCH} entries`, {
-      field: 'nodes',
-      limit: MAX_PLAN_BATCH,
-      count: body.nodes.length,
-    });
-  }
-  request.nodes = body.nodes.map((item, index) => projectPlanCreateItem(item, index));
-  return request;
-}
-
-/**
- * Validate one batch entry, keeping only the fields the operator form can set.
- * @param {unknown} item - caller-supplied entry.
- * @param {number} index - position in the batch, for the refusal detail.
- * @returns {object} projected entry.
- * @throws {HttpError} 400 `PLAN_INVALID`.
- */
-function projectPlanCreateItem(item, index) {
-  if (item === null || typeof item !== 'object' || Array.isArray(item)) {
-    throw new HttpError(400, PLAN_CODES.invalid, `nodes[${index}] must be an object`, { index });
-  }
-  for (const key of Object.keys(item)) {
-    if (!PLAN_CREATE_ITEM_FIELDS.includes(key)) {
-      throw new HttpError(400, PLAN_CODES.invalid, `nodes[${index}] does not accept field ${JSON.stringify(key)}`, {
-        index,
-        field: key,
-      });
-    }
-  }
-  // `title` is the one field the store refuses late (it mints ids while iterating);
-  // refusing it here keeps "the form's mistake" a 400 that names the field, while
-  // every other rule stays the store's own.
-  if (typeof item.title !== 'string' || item.title.trim() === '') {
-    throw new HttpError(400, PLAN_CODES.titleInvalid, `nodes[${index}].title must be a non-empty string`, {
-      index,
-      field: 'title',
-    });
-  }
-  const projected = { title: item.title };
-  for (const key of ['key', 'parentKey', 'parentNodeId', 'goalDescription', 'workspacePath']) {
-    if (item[key] !== undefined) projected[key] = item[key];
-  }
-  return projected;
-}
-
-/**
- * The plan store this route writes through, or a refusal.
- *
- * It is the same instance the MCP surface and the read projection use, so a node
- * created here is immediately visible to `/tasks` and to `delegate_plan list`.
- * @param {object} deps - dependency object with `plans` (or an engine exposing it).
- * @returns {object} the store.
- * @throws {HttpError} 503 `JOB_PLAN_STORE_UNAVAILABLE`.
- */
-function requirePlanStore(deps) {
-  const store = deps.plans ?? deps.engine?.plans ?? null;
-  if (store === null || store === undefined || typeof store.create !== 'function') {
-    throw new HttpError(
-      503,
-      'JOB_PLAN_STORE_UNAVAILABLE',
-      'the plan store is unavailable in this deployment',
-    );
-  }
-  return store;
-}
-
-/**
- * Resolve a parent id that names an execution record (rather than a plan node).
- *
- * Without this the store could only parent a node under another planning node, so
- * "add a step under this running task" would be refused as unknown parent. It
- * forwards the engine's own resolver when the host has one and otherwise reports
- * "not found", which keeps every refusal the store already knows.
- * @param {object} deps - dependency object with an optional engine.
- * @returns {Function | undefined} resolver passed to `PlanStore.create`.
- */
-function externalPlanParentResolver(deps) {
-  const engine = deps.engine;
-  if (engine === null || engine === undefined || typeof engine.resolveHierarchyParentFacts !== 'function') {
-    return undefined;
-  }
-  return (parentId, connectionId, existingPlanMap) => engine.resolveHierarchyParentFacts(
-    parentId,
-    connectionId,
-    existingPlanMap,
-  );
-}
-
-/**
- * Translate a plan-store refusal into an HTTP refusal that keeps its identity.
- *
- * `classifyError` already knows every `PLAN_*` code, so the mapping is mostly a
- * pass-through; a depth overflow or a `parentKey` cycle is unambiguously the
- * caller's batch shape and would otherwise be reported as a conflict, so those two
- * are answered as 400 while keeping the store's own code and details.
- * @param {unknown} error - thrown by the store.
- * @returns {HttpError} refusal to throw.
- */
-function planCreateRefusal(error) {
-  if (error instanceof HttpError) return error;
-  const code = typeof error?.code === 'string' && error.code !== '' ? error.code : PLAN_CODES.invalid;
-  const details = error?.details !== null && typeof error.details === 'object' && error.details !== undefined
-    ? redactDeep(error.details)
-    : {};
-  const message = typeof error?.message === 'string' && error.message !== ''
-    ? error.message
-    : 'the planning nodes could not be created';
-  const status = code === PLAN_CODES.depthExceeded || code === PLAN_CODES.cycleDetected ? 400 : statusForPlanCode(code);
-  return new HttpError(status, code, message, details);
-}
-
-/**
- * The status this plane answers for one plan-store code, computed by the shared
- * translator rather than copied, so the two can never drift apart.
- * @param {string} code - plan-store code.
- * @returns {number} HTTP status.
- */
-function statusForPlanCode(code) {
-  const mapped = classifyError({ code, message: '', details: {} });
-  return mapped.status;
-}
-
-/**
- * Newest first by creation time, then by id.
- * @param {object} a - first record.
- * @param {object} b - second record.
- * @returns {number} sort order.
- */
 function compareNewestFirst(a, b) {
   const left = Number.isFinite(a?.createdAt) ? a.createdAt : -Infinity;
   const right = Number.isFinite(b?.createdAt) ? b.createdAt : -Infinity;

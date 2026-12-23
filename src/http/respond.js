@@ -178,7 +178,7 @@ function statusForCode(code) {
   if (code.startsWith('GRANT_')) return 409;
   if (code === 'WORKSPACE_BUSY') return 409;
   if (code.startsWith('ROUTING_')) return 409;
-  if (code.startsWith('AUDIT_')) return 409;
+  if (code.startsWith('AUDIT_') || code.startsWith('PREFLIGHT_')) return 409;
   // An archived task is not a request error: the task exists, but only as a
   // durable record, so the action conflicts with the task's real state.
   if (code === 'JOB_ARCHIVED_TASK') return 409;
@@ -186,6 +186,7 @@ function statusForCode(code) {
   // upstream failure; "this task cannot be reviewed (now)" conflicts with its state.
   if (code === 'JOB_REVIEW_INVALID' || code === 'JOB_DESCRIPTION_INVALID'
     || code === 'JOB_PLAN_REF_INVALID' || code === 'JOB_PLAN_REF_CONFLICT'
+    || code === 'JOB_SHARED_CHANGE_CONFIRMATION_INVALID'
     || code === 'JOB_RUN_INVALID' || code === 'JOB_RUN_PLAN_INVALID'
     || code === 'JOB_RUN_PREREVIEW_INVALID' || code === 'JOB_RUN_VERIFICATION_POLICY_REJECTED'
     || code === 'DECISION_INVALID' || code === 'TASK_SCOPE_INVALID') {
@@ -194,7 +195,13 @@ function statusForCode(code) {
   if (code === 'DECISION_PERSIST_FAILED' || code === 'JOB_REVIEW_NOT_PERSISTED' || code === 'PLAN_WRITE_FAILED') return 502;
   if (code === 'DECISION_STORE_CORRUPTED' || code === 'DECISION_SCHEMA_UNSUPPORTED' || code === 'DECISION_STORE_DISPOSED') return 503;
   if (code.startsWith('DECISION_') || code.startsWith('TASK_SCOPE_')) return 409;
-  if (code === 'PERMISSION_CHANNEL_RETIRED') return 410;
+  if (code === 'PERMISSION_CHANNEL_RETIRED'
+    || code === 'PLAN_MANAGEMENT_RETIRED'
+    || code === 'JOB_PLAN_RETIRED'
+    || code === 'TASK_DISPLAY_ARCHIVE_RETIRED'
+    || code === 'WORKSPACE_CLEANUP_RETIRED'
+    || code === 'ORPHAN_CLEANUP_RETIRED'
+    || code === 'CLEANUP_OPTION_RETIRED') return 410;
   if (code === 'JOB_PLAN_STORE_UNAVAILABLE' || code === 'PLAN_UNREADABLE' || code === 'PLAN_FILE_TOO_LARGE'
     || code === 'PLAN_MALFORMED' || code === 'PLAN_SCHEMA_UNSUPPORTED' || code === 'PLAN_DISPOSED') {
     return 503;
@@ -216,6 +223,10 @@ function statusForCode(code) {
   if (code === 'CLEANUP_UNAVAILABLE') return 503;
   if (code === 'CLEANUP_FAILED') return 502;
   if (code.startsWith('CLEANUP_')) return 409;
+  if (code === 'RUNTIME_POLICY_PERSIST_FAILED') return 502;
+  if (code === 'RUNTIME_POLICY_CORRUPTED' || code === 'RUNTIME_POLICY_SCHEMA_UNSUPPORTED' || code === 'RUNTIME_POLICY_UNAVAILABLE') return 503;
+  if (code === 'RUNTIME_POLICY_PATH_INVALID' || code === 'RUNTIME_POLICY_CONFIRMATION_REQUIRED' || code === 'RUNTIME_POLICY_IDENTITY_UNVERIFIABLE') return 400;
+  if (code.startsWith('RUNTIME_POLICY_')) return 409;
   if (code.startsWith('JOB_')) return 409;
   // The credential seam is a separate service. "It is not installed here" is a
   // capability gap (503), "the backend refused the write" is an upstream failure

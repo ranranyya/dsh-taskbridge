@@ -1,16 +1,15 @@
 // Personal Claude Code integration. Never run claude, write project settings,
 // return a config document, or adopt a server merely because its name matches.
-import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { lstat, readFile, unlink } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { writeFileAtomic } from '../config/store.js';
-import { resolveMcpScript, resolveNodeExecutable } from '../codex/installer.js';
+import { digest as hash, resolveMcpScript, resolveNodeExecutable } from '../config/host-paths.js';
 
-const template = fileURLToPath(new URL('../../integrations/targets/claude-code/skills/dsh-taskbridge/SKILL.md', import.meta.url));
+const TEMPLATE_DIR = fileURLToPath(new URL('../../integrations/targets/claude-code/skills/dsh-taskbridge', import.meta.url));
+const SKILL_FILES = Object.freeze(['SKILL.md', 'shared.md', 'isolated.md']);
 const key = 'dsh-delegate';
-const hash = value => createHash('sha256').update(value).digest('hex');
 const object = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const queues = new Map();
 const refuse = code => Object.assign(new Error(code), { code });
@@ -49,6 +48,13 @@ function stateOf(actual, desired, previous) {
   return actual === desired ? 'current' : 'managed-outdated';
 }
 
+function aggregateSkillState(fileEntries) {
+  if (fileEntries.some((f) => f.state === 'custom')) return 'custom';
+  if (fileEntries.every((f) => f.state === 'current')) return 'current';
+  if (fileEntries.every((f) => f.state === 'missing')) return 'missing';
+  return 'managed-outdated';
+}
+
 export function createClaudeCodeIntegration({ discoveryFile, env = process.env, home = homedir(), write = writeFileAtomic }) {
   const root = env.CLAUDE_CONFIG_DIR?.trim() || join(home, '.claude');
   const dir = join(root, 'skills', 'dsh-taskbridge');
@@ -67,8 +73,6 @@ export function createClaudeCodeIntegration({ discoveryFile, env = process.env, 
     const doc = parse(raw);
     if (Object.hasOwn(doc, 'mcpServers') && !object(doc.mcpServers)) throw refuse('CLAUDE_CONFIG_INVALID');
     const entry = doc.mcpServers?.[key];
-    const bytes = await load(skill);
-    const desired = await readFile(template, 'utf8');
     const script = await resolveMcpScript();
     if (!script.exists) throw refuse('CLAUDE_ENTRY_MISSING');
     const server = {
@@ -77,20 +81,37 @@ export function createClaudeCodeIntegration({ discoveryFile, env = process.env, 
     };
     const ledgerBytes = await load(ledger);
     const owned = parse(ledgerBytes);
-    const actual = bytes === null ? null : hash(bytes.replaceAll('\r\n', '\n'));
-    const target = hash(desired.replaceAll('\r\n', '\n'));
-    const skillState = stateOf(actual, target, owned.skill);
+    const ownedFiles = object(owned.files) ? owned.files : {};
+
+    const skillFiles = [];
+    for (const name of SKILL_FILES) {
+      const filePath = join(dir, name);
+      const bytes = await load(filePath);
+      const desired = await readFile(join(TEMPLATE_DIR, name), 'utf8');
+      const actual = bytes === null ? null : hash(bytes.replaceAll('\r\n', '\n'));
+      const target = hash(desired.replaceAll('\r\n', '\n'));
+      // Backward-compatible fallback: legacy ledgers stored scalar `owned.skill` for SKILL.md.
+      const previous = ownedFiles[name] ?? (name === 'SKILL.md' ? owned.skill : null) ?? null;
+      const state = stateOf(actual, target, previous);
+      skillFiles.push({ name, path: filePath, bytes, desired, target, state });
+    }
+
+    const skillState = aggregateSkillState(skillFiles);
     const mcpState = stateOf(digest(entry), digest(server), owned.config === config ? owned.mcp : null);
     const status = {
-      config, skill, skillState, mcpState,
+      config,
+      skill,
+      skillFiles: Object.fromEntries(skillFiles.map((f) => [f.name, f.state])),
+      skillState,
+      mcpState,
       ready: skillState === 'current' && mcpState === 'current',
     };
-    return { raw, bytes, desired, target, server, doc, config, ledgerBytes, owned, status };
+    return { raw, skillFiles, server, doc, config, ledgerBytes, owned, status };
   }
 
   async function apply(action) {
     if (!['status', 'install', 'repair', 'remove'].includes(action)) throw refuse('CLAUDE_ACTION_INVALID');
-    const { raw, bytes, desired, target, server, doc, config, ledgerBytes, owned, status } = await inspect();
+    const { raw, skillFiles, server, doc, config, ledgerBytes, owned, status } = await inspect();
     const changed = [];
     const refused = [];
     const edits = [];
@@ -98,23 +119,38 @@ export function createClaudeCodeIntegration({ discoveryFile, env = process.env, 
       const remove = action === 'remove';
       for (const part of action === 'repair' ? ['mcp'] : ['skill', 'mcp']) {
         const state = status[part + 'State'];
-        if (state === 'custom') {
-          refused.push({ target: part, code: 'CLAUDE_CUSTOM_PRESERVED' });
-          continue;
-        }
-        if (remove ? state === 'missing' : state === 'current') continue;
         if (part === 'skill') {
-          edits.push([skill, bytes, remove ? null : desired]);
-          owned.skill = remove ? null : target;
+          if (state === 'custom') {
+            refused.push({ target: 'skill', code: 'CLAUDE_CUSTOM_PRESERVED' });
+            continue;
+          }
+          let skillChanged = false;
+          const nextOwnedFiles = object(owned.files) ? { ...owned.files } : {};
+          for (const file of skillFiles) {
+            if (remove ? file.state === 'missing' : file.state === 'current') continue;
+            edits.push([file.path, file.bytes, remove ? null : file.desired]);
+            nextOwnedFiles[file.name] = remove ? null : file.target;
+            if (file.name === 'SKILL.md') owned.skill = remove ? null : file.target;
+            skillChanged = true;
+          }
+          if (skillChanged) {
+            owned.files = nextOwnedFiles;
+            changed.push('skill');
+          }
         } else {
+          if (state === 'custom') {
+            refused.push({ target: part, code: 'CLAUDE_CUSTOM_PRESERVED' });
+            continue;
+          }
+          if (remove ? state === 'missing' : state === 'current') continue;
           doc.mcpServers ??= {};
           if (remove) delete doc.mcpServers[key];
           else doc.mcpServers[key] = server;
           edits.push([config, raw, JSON.stringify(doc, null, 2) + '\n']);
           owned.config = config;
           owned.mcp = remove ? null : digest(server);
+          changed.push(part);
         }
-        changed.push(part);
       }
       if (edits.length) edits.push([ledger, ledgerBytes, JSON.stringify(owned) + '\n']);
       const applied = [];

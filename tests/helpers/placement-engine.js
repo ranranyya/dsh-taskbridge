@@ -12,6 +12,7 @@ import { SessionStore } from '../../src/runtime/session-placement.js';
 import { WorkspaceLocks } from '../../src/workspace/locks.js';
 import { createGitRunner } from '../../src/workspace/audit.js';
 import {
+  fakeRoutes,
   fakeAgents,
   fakeLlm,
   fakeSession,
@@ -21,29 +22,6 @@ import {
   validSettings,
 } from './fakes.js';
 import { cleanupDirs, initRealRepo, makeTempDir } from './placement-git.js';
-
-const NATIVE_ROUTES = Object.freeze({ relay: 'relay-native' });
-
-function engineProviderRegistry() {
-  return {
-    async ensure(providers) {
-      const routes = new Map();
-      for (const provider of providers) {
-        routes.set(provider.id, NATIVE_ROUTES[provider.id] ?? `${provider.id}-native`);
-      }
-      return { routes };
-    },
-  };
-}
-
-function enginePresets(inventory = ['read', 'glob', 'grep', 'read_image']) {
-  return {
-    async mount(ctx, id) {
-      ctx.tools.schemas = () => inventory.map((name) => ({ name, description: name, parameters: {} }));
-      return { id: id ?? 'default-preset' };
-    },
-  };
-}
 
 /**
  * Scriptable native session controller that executes an optional async `onFollowup`
@@ -103,10 +81,15 @@ export function scriptedSessionController(options = {}) {
         }
       };
 
+      let selectedModel = null;
       const agent = {
         id: record.sessionId,
         session,
         listeners,
+        model: {
+          select(sel) { selectedModel = sel ? { ...sel } : null; },
+          current() { return selectedModel ? { ...selectedModel } : null; },
+        },
         ctx: {
           on(event, listener) {
             listeners.push({ event, listener });
@@ -233,12 +216,11 @@ export async function createRealEngineHarness(options = {}) {
     defaultText: options.defaultText,
     ignoreCancelIdle: options.ignoreCancelIdle,
   });
-  const policyServices = await nativePolicyServices();
+  const policyServices = options.policyServices ?? await nativePolicyServices();
   const runGit = options.runGit ?? createGitRunner();
 
   const deps = {
     agents: fakeAgents(),
-    agentPresets: enginePresets(),
     sessions: { async flush() {} },
     workspaces,
     sessionController,
@@ -250,7 +232,7 @@ export async function createRealEngineHarness(options = {}) {
     history,
     sessionStore,
     dataDir,
-    providerRegistry: engineProviderRegistry(),
+    ensureRoutes: fakeRoutes,
     delegationEnabled: options.delegationEnabled ?? true,
     ...(options.executionControl === true
       ? { executionControl: new ExecutionControl(dataDir) }

@@ -7,7 +7,7 @@
 ## 从 1.9.8 或旧 2.0 测试版升级到 2.0 原生审批版
 
 日常设置已取消全局和项目级「完全权限 / 工作区写入」下拉框与单次自动提权开关，改为仅选择执行模型与工作区放置：
-- 新任务默认走隔离工作区，由 DSH 原生实验组件 Auto Review（`auto + never`）在执行端逐次审查工具调用，普通权限不再唤醒宿主或触发 Desktop 弹窗。需注意：执行端审查会增加模型请求和延迟，并可能误拒绝普通操作。
+- 新任务默认走隔离工作区并启用完全权限（`danger-full-access + never`，由独立槽位、越界哨兵与三方并入审查保护源仓）；共享模式（原地直改）默认由 DSH 原生实验组件 Auto Review（`auto + never`）逐次审查工具调用，也可在「项目设置（高级）」对完全信任的共享项目按需显式开启完全权限并随时撤销。普通权限不再唤醒宿主或触发 Desktop 弹窗。
 - 已配置 `workspace-write` 限制的老项目默认保留该受限沙箱（保存模型、工作区模式、初始化命令或携带文件等设置不会静默放开），且取消了旧版单次自动提权，部分构建命令可能无法继续；如需解除单个项目的旧限制，可在「执行设置 → 项目设置（高级）」选中该项目并通过独立确认入口显式迁移，或使用「恢复全局设置」确认恢复。
 - 历史任务记录仍以只读方式展示旧版审批明细；`delegate_permission_decide` 已从常用 MCP 工具目录移除（兼容期内调用返回 `PERMISSION_CHANNEL_RETIRED`，绝不授权），新增低频 `delegate_decision` 用于离线决策待办查询与结案。
 - 回退前须先停止新派工、处理或导出 `<DSH_HOME>/data/dsh-delegate/decisions/` 中的未结待办并备份配置，禁止用旧版绕过未结任务继续并入。
@@ -37,7 +37,7 @@
 
 - 数据与端点：`<DSH_HOME>/data/dsh-delegate`、`runtime-endpoint.json`。
 - 环境变量：`DSH_DELEGATE_*`。
-- MCP 工具（全套 10 个）：`delegate_status`、`delegate_preflight`、`delegate_plan`、`delegate_submit`、`delegate_wait`、`delegate_question_answer`、`delegate_decision`、`delegate_result`、`delegate_review`、`delegate_cancel`（旧 `delegate_permission_decide` 已退役）。
+- MCP 工具（全套 9 个）：`delegate_status`、`delegate_preflight`、`delegate_submit`、`delegate_wait`、`delegate_question_answer`、`delegate_decision`、`delegate_result`、`delegate_review`、`delegate_cancel`（旧 `delegate_plan` 与 `delegate_permission_decide` 已退役）。
 - Codex MCP 条目：`mcp_servers.dsh-delegate`。1.9.0 起 Codex 托管规则改为原生技能 `skills/dsh-taskbridge/SKILL.md` 及同目录附页 `rules-reference-<sha256>.md`（并自动安全退役未修改的旧版 `agents/dsh-taskbridge.toml` / `agents/dsh-delegate.toml`）。
 - MCP / 等待 / 控制程序：`bin/dsh-delegate-mcp.js`、`bin/dsh-delegate-wait.js`、`bin/dsh-delegate-control.js`（同时提供 `dsh-taskbridge-*` 同义 bin 入口）。
 

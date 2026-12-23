@@ -39,6 +39,7 @@ import { SettingsService } from '../src/config/settings.js';
 import { SessionStore } from '../src/runtime/session-placement.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgents,
   fakeLlm,
@@ -53,9 +54,6 @@ import {
 /** The pinned commit every fake tree reports. */
 const HEAD = 'a'.repeat(40);
 
-/** Public provider profile id → native route id (the two ids must differ). */
-const NATIVE_ROUTES = Object.freeze({ relay: 'relay-native' });
-
 /** Terminal task states. */
 const TERMINAL = new Set([TASK_STATES.awaitingHostReview, TASK_STATES.failed, TASK_STATES.cancelled]);
 
@@ -65,14 +63,18 @@ const TERMINAL = new Set([TASK_STATES.awaitingHostReview, TASK_STATES.failed, TA
  */
 function auditGit() {
   const calls = [];
+  const baselineProbed = new Set();
   const runner = async (cwd, args) => {
     calls.push({ cwd, args });
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.54.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
-    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
-    if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
+    if (key === 'rev-parse --show-toplevel') { baselineProbed.add(cwd); return { stdout: `${cwd}\n`, code: 0 }; }
+    if (args[0] === 'status') {
+      if (baselineProbed.delete(cwd)) return { stdout: '', code: 0 };
+      return { stdout: ' M src/a.js\u0000', code: 0 };
+    }
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
     if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+implementation\n', code: 0 };
     if (args[0] === 'ls-files') return { stdout: '', code: 0 };
@@ -285,13 +287,7 @@ async function harness(options = {}) {
     settings,
     locks,
     runGit: options.git ?? auditGit(),
-    providerRegistry: {
-      async ensure(providers) {
-        const routes = new Map();
-        for (const provider of providers) routes.set(provider.id, NATIVE_ROUTES[provider.id] ?? `${provider.id}-native`);
-        return { routes };
-      },
-    },
+    ensureRoutes: fakeRoutes,
     ...(options.worktrees === undefined ? {} : { worktrees: options.worktrees }),
     ...(options.preflightTimeoutMs === undefined ? {} : { preflightTimeoutMs: options.preflightTimeoutMs }),
     sessionStore,

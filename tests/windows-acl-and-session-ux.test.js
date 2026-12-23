@@ -15,7 +15,7 @@ import {
 } from '../src/workspace/windows-acl.js';
 import { buildWorkerPrompt } from '../src/runtime/worker-prompt.js';
 import { ensureWorkspace, isolatedWorkspaceTitle, placeSession } from '../src/runtime/session-placement.js';
-import { fakeSessionController, fakeWorkspaceController } from './helpers/fakes.js';
+import { fakeRoutes, fakeSessionController, fakeWorkspaceController } from './helpers/fakes.js';
 import { JobEngine } from '../src/jobs/engine.js';
 import { normalizeObservedFailures } from '../src/jobs/delivery-report.js';
 import { WorkspaceLocks } from '../src/workspace/locks.js';
@@ -259,7 +259,7 @@ test('shared workspaces keep native DSH names untouched while isolated workspace
   assert.equal(workspaces.renames.length, 2);
 });
 
-test('JobEngine.writeReview never auto-archives sessions on accepted or changes-requested', async () => {
+test('JobEngine.recordHostReview never auto-archives sessions on accepted or changes-requested', async () => {
   const archived = [];
   const saved = [];
   const engine = new JobEngine({
@@ -285,6 +285,7 @@ test('JobEngine.writeReview never auto-archives sessions on accepted or changes-
     execution: { sessionId, outcome: 'completed', text: 'done' },
     diff: { fileCount: 0, candidate: { digest: 'abc' } },
     native: { started: true, settled: true },
+    cleanupSettled: true,
     hostAcceptance: null,
     runId: null,
   });
@@ -476,14 +477,14 @@ test('TaskMonitor reports the latest policy refusal and preserves real failure s
   assert.equal(isVerificationTestCommand('pnpm run ci'), true);
 
   const monitor = new TaskMonitor({ taskId: 'task-preserve', executionPath: 'E:\\repo' });
-  monitor.observeVerification({ type: 'tool/call', data: { name: 'edit_file', callId: 'e1', arguments: '{}' } });
+  monitor.onEvent({ type: 'tool/call', data: { name: 'edit_file', callId: 'e1', arguments: '{}' } });
 
   // First run: real assertion failure.
-  monitor.observeVerification({
+  monitor.onEvent({
     type: 'tool/call',
     data: { name: 'pwsh', callId: 't1', arguments: JSON.stringify({ command: 'npm run pre-commit' }) },
   });
-  monitor.observeVerification({
+  monitor.onEvent({
     type: 'tool/result',
     data: {
       message: {
@@ -496,11 +497,11 @@ test('TaskMonitor reports the latest policy refusal and preserves real failure s
   assert.equal(monitor.verificationSummary().status, 'failed');
 
   // A policy refusal is the current test blocker.
-  monitor.observeVerification({
+  monitor.onEvent({
     type: 'tool/call',
     data: { name: 'pwsh', callId: 't2', arguments: JSON.stringify({ command: 'npm run pre-commit' }) },
   });
-  monitor.observeVerification({
+  monitor.onEvent({
     type: 'tool/result',
     data: {
       message: {
@@ -522,11 +523,11 @@ test('TaskMonitor reports the latest policy refusal and preserves real failure s
   assert.match(recorded[0].excerpt, /rejected escalating/u);
   assert.deepEqual(normalizeObservedFailures(recorded), recorded);
 
-  monitor.observeVerification({
+  monitor.onEvent({
     type: 'tool/call',
     data: { name: 'pwsh', callId: 't-nested', arguments: { command: 'npm run pre-commit' } },
   });
-  monitor.observeVerification({
+  monitor.onEvent({
     type: 'tool/result',
     data: { message: { toolCallId: 't-nested', content: [{
       type: 'text', text: 'Inner check complete\n[exit code: 0]\nAssertionError: outer check failed\n[exit code: 1]',
@@ -535,11 +536,11 @@ test('TaskMonitor reports the latest policy refusal and preserves real failure s
   assert.equal(monitor.verificationSummary().status, 'failed');
 
   // A passing rerun clears the real failure.
-  monitor.observeVerification({
+  monitor.onEvent({
     type: 'tool/call',
     data: { name: 'pwsh', callId: 't3', arguments: JSON.stringify({ command: 'npm run pre-commit' }) },
   });
-  monitor.observeVerification({
+  monitor.onEvent({
     type: 'tool/result',
     data: { message: { toolCallId: 't3', isError: false, content: [{ type: 'text', text: 'ℹ pass 10\nℹ fail 0\n[exit code: 0]' }] } },
   });
@@ -776,7 +777,7 @@ test('JobEngine.admit guards ensureWorkspaceAcl under guardPreflight, propagates
         if (key === 'rev-parse --verify HEAD') return { stdout: `${'a'.repeat(40)}\n`, code: 0 };
         return { stdout: '', code: 0 };
       },
-      providerRegistry: { async ensure(providers) { return { routes: new Map(providers.map((p) => [p.id, `${p.id}-native`])) }; } },
+      ensureRoutes: fakeRoutes,
       llm: { async listModels() { return [{ id: 'deepseek-chat' }]; } },
       ensureWorkspaceAcl: async (_path, opts) => {
         observedSignal = opts?.signal ?? null;

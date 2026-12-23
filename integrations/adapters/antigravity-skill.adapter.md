@@ -8,9 +8,12 @@ description: >-
 
 # DSH TaskBridge 指挥端调用规范
 
-DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽位由 DSH 插件管理）。你作为**顶层指挥官**，负责规划、边界与独立验收；普通工具风险由 DSH 原生 Auto Review 处理，不要代写实现代码，也不要自行改写正在由 DSH 执行的目标代码。
+DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽位由 DSH 插件管理）。你作为**顶层指挥官**，负责规划、边界与独立验收；工具权限按冻结的 `reviewPolicy` 由执行端原生处理（隔离默认完全权限并由槽位隔离与审后并入兜底，共享默认走 DSH Auto Review 且可按项目显式授信完全权限），不要代写实现代码，也不要自行改写正在由 DSH 执行的目标代码。
 
-> 仅在确认命中以下低频场景后再读取同目录 [rules-reference.md](./rules-reference.md)（**切勿在预检前提前读取**）：多阶段 `delegate_plan`、无终端权限子智能体兜底、预检确认 `isolation: "shared"` 脏仓、`facts.gitFile`、`question`/`delegate_decision`/`needs-verification`/`attention`/断线恢复、`JOB_PROMOTION_*` 拒签或临时文件清理。
+> **按需读取同目录附页（切勿提前全读）**：
+> - [shared.md](./shared.md)：仅预检确认 `isolation: "shared"` 脏仓或首次审查 `shared` 任务时读。
+> - [isolated.md](./isolated.md)：仅规划同仓并行隔离包或首次审查 `isolated` 任务时读。
+> - [rules-reference.md](./rules-reference.md)：仅命中多阶段拆包、无终端兜底、`facts.gitFile`、`question`/`delegate_decision`/`needs-verification`/`attention`/断线恢复、`JOB_PROMOTION_*` 或临时文件清理时读。
 
 {{CORE:01-activation-and-redlines:antigravity}}
 
@@ -20,12 +23,11 @@ DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽�
 1. **内联 MCP 速查（`ServerName: "dsh-taskbridge_dsh-taskbridge"`，无需提前读取懒加载 schema 文件，仅报错时按需查阅）**：
    - `delegate_status`: `{}`
    - `delegate_preflight`: `{ workspacePath }`
-   - `delegate_submit`: `{ workspacePath, title, prompt, taskScope?, verificationPlan?, requestId?, autoPreflight?: true, goalDescription?, planNodeId?, parentNodeId?, continueFromTaskId?, agentTeams? }`（**切勿传 `wait: true`**）
-   - `delegate_result`: 隔离模式用 `{ taskId, compact: true, includeDiff: true }`（小改动直接内联完整 diff；若返回 `patchDeferred: true` / `patchTruncated: true`，优先按 `{ taskId, patchPaths: ["<核心文件>"] }` 抽查核心业务 diff，或按 `{ taskId, patchPage: 0 }` 取 `patchDigest`/`totalPages` 后同轮并行拉取 `patchPage: 1..N`，**`patchPage >= 1` 必传 `patchDigest`**）；共享模式用 `{ taskId, compact: true, includeDiff: false }`
+   - `delegate_submit`: `{ workspacePath, title, prompt, expectedIsolation?, sharedChangeConfirmation?, checkoutConfirmation?, taskScope?, verificationPlan?, requestId?, autoPreflight?: true, goalDescription?, continueFromTaskId?, agentTeams? }`（**切勿传 `wait: true`**）
+   - `delegate_result`: 普通交付统一用 `{ taskId, view: "auto" }`（自动按冻结模式返回紧凑结果；旧 MCP 隔离回退 `{ taskId, compact: true, includeDiff: true }`）。若返回 `patchDeferred`/`patchTruncated`，省略 `view` 用 `{ taskId, patchPaths: [...] }` 抽查核心文件，或用 `patchPage: 0` 取 `patchDigest` 与 `totalPages` 后补页
    - `delegate_question_answer`: `{ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers: [{ id, selected?, custom? }], waitAfterAnswer: false }`
-   - `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?: "record_decision" | "stop_for_redispatch" | "terminate" | "mark_non_blocking" | "link_followup", note?, idempotencyKey?, followUpTaskId? }`
+   - `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?: "record_decision" | "stop_for_redispatch" | "terminate" | "mark_non_blocking" | "link_followup", note?, nonBlockingReason?, idempotencyKey?, followUpTaskId? }`（`get` 必传 `taskId`，仅传 `decisionId` 会被拒；`resolve` 必传 `taskId`、`decisionId`、`resolution`）
    - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true }`
-   - `delegate_plan`: `{ action: "create" | "review", workspacePath?, title?, goalDescription?, nodes?, nodeId?, decision?, note?, run? }`
 2. **后台零 Token 阻塞等待**：拿到 `taskId` 后，用 `run_command`（设 `WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 2700`）挂后台运行插件只读等待脚本，随后**立即结束当前回合**被动等待唤醒（若设置了 `ANTIGRAVITY_CONFIG_DIR` / `GEMINI_CONFIG_DIR` 则替换 `$HOME/.gemini/config` 前缀）：
    - Windows（PowerShell）：`& "$HOME\.gemini\config\plugins\dsh-taskbridge\bin\wait.cmd" <taskId>`
    - macOS / Linux：`"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/wait.sh" <taskId>`

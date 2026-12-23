@@ -24,8 +24,7 @@ import { createHash } from 'node:crypto';
 import { basename, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { isOwnedEntryScript } from '../codex/installer.js';
-import { EXECUTION_PREFIX } from '../http/execution-plane.js';
+import { EXECUTION_PREFIX, isOwnedEntryScript } from '../config/host-paths.js';
 
 export const SELF_MCP_EXPOSED_CODE = 'JOB_RECURSIVE_MCP_EXPOSED';
 

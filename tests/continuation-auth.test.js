@@ -40,6 +40,7 @@ import { isPathDigest, pathDigest, recordedPathIsMasked } from '../src/jobs/cont
 import { WorkspaceLocks } from '../src/workspace/locks.js';
 import { createGitRunner } from '../src/workspace/audit.js';
 import {
+  fakeRoutes,
   cleanup,
   fakeAgents,
   fakeLlm,
@@ -74,14 +75,18 @@ function recordedIsMasked(value) {
  */
 function auditGit() {
   const calls = [];
+  const baselineProbed = new Set();
   const runner = async (cwd, args) => {
     calls.push({ cwd, args });
     const key = args.join(' ');
     if (key === '--version') return { stdout: 'git version 2.0.0\n', code: 0 };
     if (key === 'rev-parse --is-inside-work-tree') return { stdout: 'true\n', code: 0 };
-    if (key === 'rev-parse --show-toplevel') return { stdout: `${cwd}\n`, code: 0 };
+    if (key === 'rev-parse --show-toplevel') { baselineProbed.add(cwd); return { stdout: `${cwd}\n`, code: 0 }; }
     if (key === 'rev-parse --verify HEAD') return { stdout: `${HEAD}\n`, code: 0 };
-    if (args[0] === 'status') return { stdout: ' M src/a.js\u0000', code: 0 };
+    if (args[0] === 'status') {
+      if (baselineProbed.delete(cwd)) return { stdout: '', code: 0 };
+      return { stdout: ' M src/a.js\u0000', code: 0 };
+    }
     if (args[0] === 'diff' && args[1] === '--numstat') return { stdout: '2\t0\tsrc/a.js\u0000', code: 0 };
     if (args[0] === 'diff') return { stdout: 'diff --git a/src/a.js b/src/a.js\n+work\n', code: 0 };
     if (args[0] === 'ls-files') return { stdout: '', code: 0 };
@@ -89,33 +94,6 @@ function auditGit() {
   };
   runner.calls = calls;
   return runner;
-}
-
-/**
- * The provider registry the production entry point injects.
- * @returns {object} registry answering one deterministic profile→route map.
- */
-function providerRegistry() {
-  return {
-    async ensure(providers) {
-      const routes = new Map();
-      for (const provider of providers) routes.set(provider.id, `${provider.id}-native`);
-      return { routes };
-    },
-  };
-}
-
-/**
- * A preset registry that can mount and that advertises a tool inventory.
- * @returns {object} preset registry.
- */
-function presets() {
-  return {
-    async mount(ctx) {
-      ctx.tools.schemas = () => [{ name: 'read', description: 'read', parameters: {} }];
-      return { id: 'default-preset' };
-    },
-  };
 }
 
 /** The plugin-owned review composition stand-in (see `tests/engine.test.js`). */
@@ -151,7 +129,6 @@ async function bootProcess(options) {
   const sessionStore = new SessionStore(options.dir);
   const engine = new JobEngine({
     agents,
-    agentPresets: presets(),
     reviewPresets: reviewPreset(),
     sessions: { async flush() {} },
     workspaces,
@@ -163,7 +140,7 @@ async function bootProcess(options) {
     settings,
     locks: new WorkspaceLocks(),
     runGit: options.runGit ?? auditGit(),
-    providerRegistry: providerRegistry(),
+    ensureRoutes: fakeRoutes,
     history,
     sessionStore,
     delegationEnabled: true,
@@ -619,7 +596,6 @@ test('restart: the local switch continues its own task under its fixed identity'
       await settings.replace(validSettings());
       return new JobEngine({
         agents,
-        agentPresets: presets(),
         reviewPresets: reviewPreset(),
         sessions: { async flush() {} },
         workspaces,
@@ -629,7 +605,7 @@ test('restart: the local switch continues its own task under its fixed identity'
         settings,
         locks: new WorkspaceLocks(),
         runGit: auditGit(),
-        providerRegistry: providerRegistry(),
+        ensureRoutes: fakeRoutes,
         // Fresh stores, exactly as a reloaded plugin reads them again.
         history: new HistoryStore(h.dir),
         sessionStore: new SessionStore(h.dir),

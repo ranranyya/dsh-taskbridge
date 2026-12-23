@@ -148,67 +148,44 @@ export function isPathDigest(value) {
 export function readPathIdentity(value, storedDigest = null) {
   const masked = recordedPathIsMasked(value);
   const canonical = masked ? null : canonicalPath(value);
-  const digest = isPathDigest(storedDigest)
+  const digestFromRecord = isPathDigest(storedDigest);
+  const digest = digestFromRecord
     ? storedDigest
     : (canonical === null ? null : pathDigest(canonical));
-  return { canonical, digest, masked };
+  return { canonical, digest, masked, digestFromRecord };
 }
 
-/**
- * Whether two stored path fields prove they name the SAME directory.
- *
- * The rule is an EQUALITY OF USABLE EVIDENCE, and every kind of evidence a record
- * carries must agree before it proves anything:
- *
- *  1. A record that states both a readable path and a digest must have them name the
- *     same directory. A digest that contradicts its own path is a record that was
- *     edited, and NOTHING it says is used — not the path and not the digest. An
- *     earlier version let the readable path win such a case, which admitted
- *     `'E:/repo'` recorded with `pathDigest('E:/other')`.
- *  2. Then the two records are compared. Two readable paths are compared exactly; a
- *     masked side contributes only its digest, so a shortened path is never matched
- *     against a string.
- *  3. A side with no readable path AND no digest proves nothing, so the answer is
- *     `false` — an empty or masked value without a digest is a refusal, never a
- *     wildcard.
- * @param {{ path?: unknown, digest?: unknown }} left - first record.
- * @param {{ path?: unknown, digest?: unknown }} right - second record.
- * @returns {boolean} true only when both sides prove the same directory.
- */
+function readSideForComparison(side) {
+  const masked = recordedPathIsMasked(side?.path);
+  const canonical = masked ? null : canonicalPath(side?.path);
+  const digestFromRecord = isPathDigest(side?.digest);
+  return { canonical, digest: digestFromRecord ? side.digest : null, masked, digestFromRecord };
+}
+
 export function sameRecordedDirectory(left, right) {
-  const a = readPathIdentity(left?.path, left?.digest);
-  const b = readPathIdentity(right?.path, right?.digest);
-  // (1) Each side must be internally consistent before it may prove anything.
-  if (!identityIsConsistent(a) || !identityIsConsistent(b)) return false;
-  // (2) Both readable: an exact comparison of the canonical spellings.
+  const a = readSideForComparison(left);
+  const b = readSideForComparison(right);
+  // (1) Each side carrying BOTH a readable path and a stored digest must be consistent.
+  // Compute each side's digest at most once and cache it for any fallback comparison.
+  if (a.canonical !== null && a.digestFromRecord) {
+    const computed = pathDigest(a.canonical);
+    if (a.digest !== computed) return false;
+  }
+  if (b.canonical !== null && b.digestFromRecord) {
+    const computed = pathDigest(b.canonical);
+    if (b.digest !== computed) return false;
+  }
+  // (2) Both readable: exact comparison of canonical spellings (zero extra hashing).
   if (a.canonical !== null && b.canonical !== null) return a.canonical === b.canonical;
-  // (3) At least one side is masked; both must then offer a digest, and those must match.
-  if (a.digest !== null && b.digest !== null) return a.digest === b.digest;
+  // (3) At least one side is masked; lazily derive digest at most once per side.
+  const digestA = a.digest ?? (a.canonical === null ? null : pathDigest(a.canonical));
+  const digestB = b.digest ?? (b.canonical === null ? null : pathDigest(b.canonical));
+  if (digestA !== null && digestB !== null) return digestA === digestB;
   return false;
 }
 
-/**
- * Whether one record's own two proofs agree.
- *
- * A digest is derived from the readable path, so a well-formed digest beside a
- * readable path has exactly one permissible value. Anything else means the record is
- * inconsistent and must not be used as evidence at all.
- * @param {{ canonical: string | null, digest: string | null }} reading - one record.
- * @returns {boolean} true when the record is consistent (or states only one proof).
- */
-function identityIsConsistent(reading) {
-  if (reading.canonical === null || reading.digest === null) return true;
-  return reading.digest === pathDigest(reading.canonical);
-}
-
-/**
- * Whether a stored path field names THIS directory, from either kind of evidence.
- * @param {{ path?: unknown, digest?: unknown }} recorded - stored record facts.
- * @param {string} directory - the directory a submission resolved.
- * @returns {boolean} true only when the record proves it.
- */
 export function recordedDirectoryIs(recorded, directory) {
-  return sameRecordedDirectory(recorded, { path: directory, digest: pathDigest(directory) });
+  return sameRecordedDirectory(recorded, { path: directory });
 }
 
 /**
@@ -238,6 +215,12 @@ export function continuationIdentityOf(task, placement, isolation) {
   if (taskId === '') return null;
   const sourcePath = storedSpelling(task.sourcePath);
   const executionPath = storedSpelling(task.executionPath);
+  const reviewPolicy = task?.effective?.worker?.reviewPolicy ?? task?.reviewPolicy ?? null;
+  const validReviewPolicy = reviewPolicy === 'restricted' || reviewPolicy === 'auto' || reviewPolicy === 'full'
+    ? reviewPolicy
+    : null;
+  const rawAuthRev = task?.effective?.worker?.trustedAuthRevision ?? task?.trustedAuthRevision ?? null;
+  const trustedAuthRevision = Number.isSafeInteger(rawAuthRev) && rawAuthRev >= 0 ? rawAuthRev : null;
   return {
     taskId,
     sourcePath,
@@ -251,6 +234,8 @@ export function continuationIdentityOf(task, placement, isolation) {
     // with unless the dispatcher states a new one explicitly. `null` = no decision was
     // recorded for the parent (the Session keeps its own mode).
     agentTeams: typeof task?.agentTeams === 'boolean' ? task.agentTeams : null,
+    ...(validReviewPolicy !== null ? { reviewPolicy: validReviewPolicy } : {}),
+    ...(trustedAuthRevision !== null ? { trustedAuthRevision } : {}),
   };
 }
 
@@ -268,16 +253,3 @@ function storedSpelling(value) {
   if (trimmed === '' || recordedPathIsMasked(trimmed)) return null;
   return trimmed;
 }
-
-/**
- * The identity fields a durable history row carries.
- *
- * Kept as one list (rather than written out at the save site) so the history
- * projection, the engine and the tests name the same fields.
- */
-export const CONTINUATION_IDENTITY_FIELDS = Object.freeze([
-  'sourcePathDigest',
-  'executionPathDigest',
-  'workspaceId',
-  'sessionId',
-]);

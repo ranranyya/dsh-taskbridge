@@ -15,22 +15,14 @@ import { createExecutionHandler, EXECUTION_PREFIX } from '../src/http/execution-
 import { createRealEngineHarness } from './helpers/placement-engine.js';
 import { cleanup, makeTempDir } from './helpers/fakes.js';
 
-test('M02: engine.decidePermission and POST /tasks/permission return 410 PERMISSION_CHANNEL_RETIRED without granting access', async (t) => {
+test('M02: retired decidePermission is removed and POST /tasks/permission returns 410 PERMISSION_CHANNEL_RETIRED without granting access', async (t) => {
   const h = await createRealEngineHarness({
     files: { 'src/a.js': 'export const a = 1;\n' },
     onFollowup: async () => 'done',
   });
   t.after(() => h.close());
 
-  assert.throws(
-    () => h.engine.decidePermission({
-      taskId: 'task-any',
-      connectionId: 'local-mcp',
-      requestId: 'permission-legacy-1',
-      decision: 'allow-once',
-    }),
-    (err) => err?.code === 'PERMISSION_CHANNEL_RETIRED' && /retired/iu.test(err.message),
-  );
+  assert.equal('decidePermission' in h.engine, false, 'retired decidePermission must be removed from JobEngine');
 
   const server = createServer(createExecutionHandler({ engine: h.engine }));
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
