@@ -48,13 +48,17 @@ nextPage is null. Missing or withheld evidence requires independent review.
    `compact: true and includeDiff: true` for isolated, `compact: true and includeDiff: false` for shared).
    - For `shared`: inspect the live source checkout, verify `diff.attribution` so preexisting user
      edits are never credited to the worker, check `verificationConclusion`, and record
-     `delegate_review` requiring `reviewPersistence.state === "saved"` and
-     `reviewPersistence.durable === true` (no `promotion` required).
+     `delegate_review` (`receiptOnly: true`; omit `candidate` unless passing the 64-hex
+     `diff.candidate.digest` string after explicit reverify) requiring
+     `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` (no `promotion`
+     required).
    - For `isolated`: inspect the sealed Store diff (on `patchDeferred`/`patchTruncated`, omit
      `view` and sample core source/test files with `patchPaths` or paginate with `patchPage` +
      `patchDigest`; never inspect a reused slot), verify `verificationConclusion`, and record
-     `delegate_review` requiring `reviewPersistence.state === "saved"`,
-     `reviewPersistence.durable === true`, AND `promotion.applied === true`.
+     `delegate_review` (`receiptOnly: true`; omit `candidate` unless passing the 64-hex
+     `diff.candidate.digest` string after explicit reverify) requiring
+     `reviewPersistence.state === "saved"`, `reviewPersistence.durable === true`, AND
+     `promotion.applied === true`.
    - Record concrete blockers with `changes-requested` (never on a `failed` task) and consolidate
      rework via `continueFromTaskId`. Resume only conflicts with `resumable: true`. Report task
      ID, verification conclusion/exceptions, changed paths, and limitations. Do not commit or push

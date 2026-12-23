@@ -164,7 +164,7 @@ test('ensureWindowsWorkspaceWriteOwner fails open when icacls returns Access Den
   assert.match(warnings[0], /could not auto-grant Windows \(WO\)/u);
 });
 
-test('buildWorkerPrompt puts [TaskBridge] title on line 1 for new tasks while keeping continuation prefix', () => {
+test('buildWorkerPrompt puts unified [TB] title on line 1 for both shared and isolated new tasks while keeping continuation prefix', () => {
   const withTitle = buildWorkerPrompt({
     taskId: 'task-1',
     title: '修复 Croner 跨周范围\n并补充单测',
@@ -173,7 +173,7 @@ test('buildWorkerPrompt puts [TaskBridge] title on line 1 for new tasks while ke
     isolation: 'shared',
   });
   const firstLines = withTitle.split('\n');
-  assert.equal(firstLines[0], '[TaskBridge] 修复 Croner 跨周范围 并补充单测');
+  assert.equal(firstLines[0], '[TB] 修复 Croner 跨周范围 并补充单测');
   assert.equal(firstLines[1], 'You are a delegated worker.');
 
   const withoutTitle = buildWorkerPrompt({
@@ -193,8 +193,17 @@ test('buildWorkerPrompt puts [TaskBridge] title on line 1 for new tasks while ke
     isolation: 'isolated',
   });
   const isoLines = isolatedWithTitle.split('\n');
-  assert.equal(isoLines[0], '修复 Croner 跨周范围 并补充单测');
+  assert.equal(isoLines[0], '[TB] 修复 Croner 跨周范围 并补充单测');
   assert.equal(isoLines[1], 'You are a delegated worker.');
+
+  const deduped = buildWorkerPrompt({
+    taskId: 'task-dedup',
+    title: '[TaskBridge] [TB] 修复重复前缀',
+    prompt: 'Fix prefix',
+    workspacePath: 'E:\\repo',
+    isolation: 'shared',
+  });
+  assert.equal(deduped.split('\n')[0], '[TB] 修复重复前缀');
 
   const cont = buildWorkerPrompt({
     taskId: 'task-3',
@@ -209,11 +218,10 @@ test('buildWorkerPrompt puts [TaskBridge] title on line 1 for new tasks while ke
   assert.match(cont, /^Task: 修复测试断言$/mu);
 });
 
-test('shared workspaces keep native DSH names untouched while isolated workspaces use [TB] task · project with conflict disambiguation', async () => {
-  assert.equal(isolatedWorkspaceTitle('E:\\TaskBridge-Bench\\fixture\\croner-s1', '修复跨周日期计算'), '[TB] 修复跨周日期计算 · croner-s1');
-  assert.equal(isolatedWorkspaceTitle('/tmp/MyWebsite/', '[TB] 优化支付流程 · MyWebsite'), '[TB] 优化支付流程 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('/tmp/MyWebsite/', ''), '[TB] 委派任务 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('E:\\', '修复测试'), null);
+test('shared workspaces keep native DSH names untouched while isolated workspaces use [TB] <repoName> with conflict disambiguation', async () => {
+  assert.equal(isolatedWorkspaceTitle('E:\\TaskBridge-Bench\\fixture\\croner-s1'), '[TB] croner-s1');
+  assert.equal(isolatedWorkspaceTitle('/tmp/MyWebsite/'), '[TB] MyWebsite');
+  assert.equal(isolatedWorkspaceTitle('E:\\'), null);
 
   // Shared mode NEVER calls workspaces.rename (on create or reuse).
   const sharedRenames = [];
@@ -233,13 +241,13 @@ test('shared workspaces keep native DSH names untouched while isolated workspace
   assert.equal(sharedCreated.workspaceTitle, 'croner-s1');
   assert.equal(sharedRenames.length, 0);
 
-  // Isolated mode names newly created workspace after session binding & cwd verification,
+  // Isolated mode names newly created workspace `[TB] <repoName>`,
   // using `（重名 2）` on explicit workspace/name-conflict (never slot/task/hash suffix).
   const workspaces = fakeWorkspaceController();
   workspaces.workspaces.set('ws-other', {
     workspaceId: 'ws-other',
     path: 'C:\\.dsh-taskbridge\\slots\\other\\slot-1',
-    title: '[TB] 修复登录验证 · MyWebsite',
+    title: '[TB] MyWebsite',
     sessionIds: [],
   });
   workspaces.getSnapshot = () => ({ items: [...workspaces.workspaces.values()], archivedSessionIds: [] });
@@ -254,8 +262,7 @@ test('shared workspaces keep native DSH names untouched while isolated workspace
       title: '修复登录验证',
     },
   );
-  assert.equal(placed.workspaceTitle, '[TB] 修复登录验证 · MyWebsite（重名 2）');
-  assert.equal(placed.workspaceTitleConfirmed, true);
+  assert.equal(placed.workspaceTitle, '[TB] MyWebsite（重名 2）');
   assert.equal(workspaces.renames.length, 2);
 });
 

@@ -27,7 +27,7 @@ DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽�
    - `delegate_result`: 普通交付统一用 `{ taskId, view: "auto" }`（自动按冻结模式返回紧凑结果；旧 MCP 隔离回退 `{ taskId, compact: true, includeDiff: true }`）。若返回 `patchDeferred`/`patchTruncated`，省略 `view` 用 `{ taskId, patchPaths: [...] }` 抽查核心文件，或用 `patchPage: 0` 取 `patchDigest` 与 `totalPages` 后补页
    - `delegate_question_answer`: `{ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers: [{ id, selected?, custom? }], waitAfterAnswer: false }`
    - `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?: "record_decision" | "stop_for_redispatch" | "terminate" | "mark_non_blocking" | "link_followup", note?, nonBlockingReason?, idempotencyKey?, followUpTaskId? }`（`get` 必传 `taskId`，仅传 `decisionId` 会被拒；`resolve` 必传 `taskId`、`decisionId`、`resolution`）
-   - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true }`
+   - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?: "<仅显式 reverify 后传 64 位 diff.candidate.digest 字符串，普通签收省略>", receiptOnly: true }`
 2. **后台零 Token 阻塞等待**：拿到 `taskId` 后，用 `run_command`（设 `WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 2700`）挂后台运行插件只读等待脚本，随后**立即结束当前回合**被动等待唤醒（若设置了 `ANTIGRAVITY_CONFIG_DIR` / `GEMINI_CONFIG_DIR` 则替换 `$HOME/.gemini/config` 前缀）：
    - Windows（PowerShell）：`& "$HOME\.gemini\config\plugins\dsh-taskbridge\bin\wait.cmd" <taskId>`
    - macOS / Linux：`"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/wait.sh" <taskId>`

@@ -36,7 +36,7 @@ DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽�
    - `delegate_result`: 普通交付统一用 `{ taskId, view: "auto" }`（自动按冻结模式返回紧凑结果；旧 MCP 隔离回退 `{ taskId, compact: true, includeDiff: true }`）。若返回 `patchDeferred`/`patchTruncated`，省略 `view` 用 `{ taskId, patchPaths: [...] }` 抽查核心文件，或用 `patchPage: 0` 取 `patchDigest` 与 `totalPages` 后补页
    - `delegate_question_answer`: `{ taskId, requestId, decisionId?, revision?, idempotencyKey?, answers: [{ id, selected?, custom? }], waitAfterAnswer: false }`
    - `delegate_decision`: `{ action: "list" | "get" | "resolve", taskId?, decisionId?, revision?, resolution?: "record_decision" | "stop_for_redispatch" | "terminate" | "mark_non_blocking" | "link_followup", note?, nonBlockingReason?, idempotencyKey?, followUpTaskId? }`（`get` 必传 `taskId`，仅传 `decisionId` 会被拒；`resolve` 必传 `taskId`、`decisionId`、`resolution`）
-   - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?, receiptOnly: true }`
+   - `delegate_review`: `{ taskId, decision: "accepted" | "changes-requested", note, completionSummary?, candidate?: "<仅显式 reverify 后传 64 位 diff.candidate.digest 字符串，普通签收省略>", receiptOnly: true }`
 2. **后台零 Token 阻塞等待**：拿到 `taskId` 后，用 `run_command`（设 `WaitMsBeforeAsync: 5000, NotificationTimeoutSeconds: 2700`）挂后台运行插件只读等待脚本，随后**立即结束当前回合**被动等待唤醒（若设置了 `ANTIGRAVITY_CONFIG_DIR` / `GEMINI_CONFIG_DIR` 则替换 `$HOME/.gemini/config` 前缀）：
    - Windows（PowerShell）：`& "$HOME\.gemini\config\plugins\dsh-taskbridge\bin\wait.cmd" <taskId>`
    - macOS / Linux：`"$HOME/.gemini/config/plugins/dsh-taskbridge/bin/wait.sh" <taskId>`
@@ -53,5 +53,5 @@ DSH TaskBridge 是黑盒代码执行服务（模型、思考强度与会话槽�
 2. **务实验收标准与落盘**：
    - 核对 `delivery.handoff`、`execution.observedFailures`、`verificationConclusion`（通过须 0 失败且**无异常跳过用例**；未结 `decisions` 经 `delegate_decision` 裁决，`get` 必传 `taskId`）。
    - 仅当有具体证据指向某条已约定的验收条件时判 `changes-requested`；指定检查全绿时**停止编写临时脚本或探针去探索清单外的新状态组合**；**锁定返工范围**，清单外组合记为非阻塞备注直接 `accepted`；**条款外重大风险按角色区分处理**（仅限既有 diff/测试直接证实的重大缺陷）。
-   - 调用 `delegate_review({ taskId, decision, note, completionSummary?, candidate?, receiptOnly: true })` 落盘，确认 `reviewPersistence.state === "saved"` 且 `reviewPersistence.durable === true`（隔离模式同时确认 `promotion.applied === true`）。
+   - 调用 `delegate_review({ taskId, decision, note, completionSummary?, candidate?, receiptOnly: true })` 落盘（普通签收省略 `candidate`；仅显式 `reverify` 后传 64 位 `diff.candidate.digest` 字符串，切勿传对象），确认 `reviewPersistence.state === "saved"` 且 `reviewPersistence.durable === true`（隔离模式同时确认 `promotion.applied === true`）。
    - 返工须冻结依赖下游并以 `continueFromTaskId` + 原 `workspacePath` 合并派发，**严禁主智能体在自身高上下文会话中连续运行 `python -c` / `node -e` 调试**；遇写回异常或清理读 [rules-reference.md](./rules-reference.md)。

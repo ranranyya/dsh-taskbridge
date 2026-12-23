@@ -1,4 +1,4 @@
-import { MASK, redactText } from '../config/redact.js';
+import { redactText } from '../config/redact.js';
 
 const GOAL = /^(?:目标|任务目标|工作内容|任务|goal|objective|task)(?:\s*[:：]\s*|$)(.*)$/iu;
 const ROLE = /^(?:you are\b|you're\b|you will\b|you must\b|act as\b|your (?:role|task|job|objective)\b|as an?\b|你是|您是一名|你负责|你需要|你的(?:角色|任务|职责)|请作为|作为一)/iu;
@@ -131,89 +131,4 @@ export function taskTitle(title, prompt = '') {
 function boundedTitle(title) {
   const chars = Array.from(title);
   return chars.length > 48 ? chars.slice(0, 47).join('') + '…' : title;
-}
-
-const LEADING_TB_TAG_RE = /^(?:\[(?:tb|taskbridge)\]\s*(?:[:：·\-–—]\s*)?|taskbridge\s*·\s*)+/iu;
-const TRAILING_CONFLICT_RE = /\s*(?:（重名\s*[1-9]\d*）|\(重名\s*[1-9]\d*\))\s*$/u;
-const INLINE_ROOTED_PATH_RE = /(?:^|\s)(?:[a-z]:[\\/][^\s]*|\\\\[^\s]+|\/(?:users|home|tmp|var|etc|opt|mnt|root|private|volumes|srv|usr)[\\/][^\s]*|~\/[^\s]*)/giu;
-const INLINE_TECH_ID_RE = /\b(?:task-[0-9a-z][0-9a-z-]{5,}|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}|sha256:[\da-f]{16,}|ws-[0-9a-z-]{4,}|slot-[1-9]\d*)\b/giu;
-const SECRET_ASSIGNMENT_MASK_RE = /\b[A-Za-z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*\s*=\s*••••••••/giu;
-
-function escapeRegex(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}
-
-function stripLeadingPathFromWorkLine(line) {
-  if (!ROOTED_PATH.test(line) || !describesWorkAfterPath(line)) return line;
-  const slash = Math.max(line.lastIndexOf('/'), line.lastIndexOf('\\'));
-  const segment = slash >= 0 ? line.slice(slash + 1) : line;
-  for (let index = 1; index < segment.length; index += 1) {
-    if (!/\s/u.test(segment[index]) || /\s/u.test(segment[index - 1])) continue;
-    const rest = segment.slice(index).trim();
-    if (rest === '') continue;
-    const cjk = CJK_ACTION.exec(rest);
-    if (cjk !== null && actionObject(rest.slice(cjk[0].length)) !== '') return rest;
-    const latin = LATIN_ACTION.exec(rest);
-    if (latin !== null && /^[\s:：]/u.test(rest.slice(latin[0].length)) && actionObject(rest.slice(latin[0].length)) !== '') {
-      return rest;
-    }
-  }
-  return '';
-}
-
-function stripDisplayAffixes(text, repoName) {
-  let cleaned = typeof text === 'string' ? text.trim() : '';
-  let previous = null;
-  while (cleaned !== '' && cleaned !== previous) {
-    previous = cleaned;
-    cleaned = cleaned.replace(LEADING_TB_TAG_RE, '').trim();
-    cleaned = cleaned.replace(TRAILING_CONFLICT_RE, '').trim();
-    if (typeof repoName === 'string' && repoName.trim() !== '') {
-      const escaped = escapeRegex(repoName.trim());
-      cleaned = cleaned.replace(new RegExp(`\\s*[·\\-–—]\\s*${escaped}\\s*$`, 'iu'), '').trim();
-    }
-  }
-  return cleaned;
-}
-
-function sanitizeWorkspaceSummaryText(raw, repoName) {
-  let cleaned = stripDisplayAffixes(raw, repoName);
-  if (cleaned === '') return '';
-  cleaned = stripLeadingPathFromWorkLine(cleaned);
-  if (cleaned === '') return '';
-  cleaned = redactText(cleaned);
-  cleaned = cleaned.replace(SECRET_ASSIGNMENT_MASK_RE, ' ');
-  cleaned = cleaned.replaceAll(MASK, ' ');
-  cleaned = cleaned.replace(INLINE_ROOTED_PATH_RE, ' ');
-  cleaned = cleaned.replace(INLINE_TECH_ID_RE, ' ');
-  cleaned = cleaned.replace(/[\u0000-\u001f\u007f]/gu, ' ');
-  cleaned = cleaned.replace(/\s+/gu, ' ').trim();
-  cleaned = cleaned.replace(/^[\s:：·\-–—|/,;]+|[\s:：·\-–—|/,;]+$/gu, '').trim();
-  cleaned = stripDisplayAffixes(cleaned, repoName);
-  if (cleaned === '' || ROOTED_PATH.test(cleaned) || IDENTIFIER.test(cleaned)) return '';
-  return cleaned;
-}
-
-/**
- * Derive a display-only short task summary for an isolated Workspace title.
- * Reuses {@link taskTitle} goal extraction & redaction, deduplicates `[TB]` /
- * `[TaskBridge]` and trailing project suffixes, strips rooted paths, masks and
- * technical IDs, and falls back to `委派任务` when nothing safe remains.
- * @param {unknown} title - optional caller-provided title.
- * @param {string} [prompt] - optional prompt fallback.
- * @param {string | null} [repoName] - authorized source repository name.
- * @returns {string} safe short display summary.
- */
-export function workspaceTaskSummary(title, prompt = '', repoName = null) {
-  const preCleanedTitle = typeof title === 'string'
-    ? title.split(/\r\n?|\n/u).map((line) => stripDisplayAffixes(line, repoName)).join('\n')
-    : title;
-  const extracted = taskTitle(preCleanedTitle, prompt);
-  const sanitized = sanitizeWorkspaceSummaryText(extracted, repoName);
-  if (sanitized !== '') return sanitized;
-  if (typeof prompt === 'string' && prompt.trim() !== '') {
-    const fromPrompt = sanitizeWorkspaceSummaryText(taskTitle(null, prompt), repoName);
-    if (fromPrompt !== '') return fromPrompt;
-  }
-  return '委派任务';
 }

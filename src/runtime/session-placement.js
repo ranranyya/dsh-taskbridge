@@ -52,7 +52,6 @@ import { basename, join } from 'node:path';
 import { LEGACY_ISOLATION_MODES, SESSIONS_FILE } from '../config/defaults.js';
 import { diagnostic } from '../config/redact.js';
 import { continuationIdentityOf, pathDigest, isPathDigest, sameRecordedDirectory } from '../jobs/continuation-identity.js';
-import { workspaceTaskSummary } from '../jobs/title.js';
 import { readHostWorkspaceSnapshot } from './workspace-snapshot.js';
 
 /** Fields one stored row may carry. Anything else is dropped on the way in. */
@@ -381,33 +380,17 @@ export function deriveRepoName(sourcePath) {
 }
 
 /**
- * Format the display title for an isolated Workspace: `[TB] 任务简述 · 项目名`.
+ * Format the display title for an isolated Workspace: `[TB] <repoName>`.
  * Project name comes strictly from the authorized source repository directory name
  * (preserving original case), never from the execution directory (`slot-N`).
- * Reserves Unicode code-point budget for the project name and conflict suffix.
+ * Task titles live on each Session (`[TB] <title>`), matching shared-mode hierarchy.
  * @param {string} sourcePath - authorized source repository path.
- * @param {string | { title?: string, prompt?: string } | null} [taskTitleInput] - task short title or options.
- * @param {{ prompt?: string }} [options] - optional fallback prompt.
  * @returns {string | null}
  */
-export function isolatedWorkspaceTitle(sourcePath, taskTitleInput = null, options = {}) {
+export function isolatedWorkspaceTitle(sourcePath) {
   const repoName = deriveRepoName(sourcePath);
   if (repoName === null) return null;
-  const rawTitle = taskTitleInput !== null && typeof taskTitleInput === 'object'
-    ? taskTitleInput.title
-    : taskTitleInput;
-  const prompt = taskTitleInput !== null && typeof taskTitleInput === 'object'
-    ? (typeof taskTitleInput.prompt === 'string' ? taskTitleInput.prompt : '')
-    : (typeof options?.prompt === 'string' ? options.prompt : '');
-  const rawSummary = workspaceTaskSummary(rawTitle, prompt, repoName);
-  const totalBaseBudget = 60;
-  const fixedChars = Array.from(TB_WORKSPACE_TITLE_PREFIX).length + 3 + Array.from(repoName).length;
-  const maxSummaryChars = Math.max(12, Math.min(36, totalBaseBudget - fixedChars));
-  const summaryChars = Array.from(rawSummary);
-  const summary = summaryChars.length > maxSummaryChars
-    ? `${summaryChars.slice(0, maxSummaryChars - 1).join('').trimEnd()}…`
-    : rawSummary;
-  return `${TB_WORKSPACE_TITLE_PREFIX}${summary} · ${repoName}`;
+  return `${TB_WORKSPACE_TITLE_PREFIX}${repoName}`;
 }
 
 /**
@@ -599,7 +582,7 @@ export async function placeSession(deps, request) {
   let namingError = null;
   if (isolated) {
     const preferredTitle = typeof sourcePath === 'string' && sourcePath.trim() !== ''
-      ? isolatedWorkspaceTitle(sourcePath, request?.title ?? deps?.title ?? null, { prompt: request?.prompt ?? '' })
+      ? isolatedWorkspaceTitle(sourcePath)
       : null;
     const canRename = preferredTitle !== null
       && (workspace.created === true || !workspaceTitle || isTaskBridgeDisplayTitle(workspaceTitle))

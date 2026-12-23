@@ -15,7 +15,7 @@ description: >-
 
 Load companion docs ONLY when triggered:
 - [Shared mode rules](shared-81e15c95c12c09102d14c4d8aa4579c7356139cf430c335d3acb557d14618943.md): when `preflight.isolation === "shared"` with uncommitted changes, or on first review of a `shared` task.
-- [Isolated mode rules](isolated-e3270d6c1e4dab584c4cdbf1a365620586bddbae13b5c6c9ff4bb29d7c388636.md): when planning same-repo parallel isolated packets, or on first review of an `isolated` task.
+- [Isolated mode rules](isolated-2894e9ff90ccb09a0821925e3392ffa1f789998e347b49530f28c51901583473.md): when planning same-repo parallel isolated packets, or on first review of an `isolated` task.
 - [Event & recovery reference](rules-reference-c1bef854e75d7c5a3f8fc8913da6f6cb2436ede89831a2e09bdd4224b823efe2.md): BEFORE acting on multi-stage planning, explicit teams choice, task continuation, scratch-file cleanup, `question`, `decisionRequired`, `attention`, `failed`, `cancelled`, `interrupted`, client timeout, or receipt recovery (`waitError` / `confirmation: "unknown"`).
 
 ## ACTIVATION (check this before anything else)

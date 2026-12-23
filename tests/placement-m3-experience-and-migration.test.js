@@ -413,9 +413,9 @@ test('Dual-slot parallelism: two concurrent tasks on one source repo run in slot
     assert.deepEqual([rA.placement.slotId, rB.placement.slotId].sort(), ['slot-1', 'slot-2']);
     assert.notEqual(rA.executionWorkspacePath, rB.executionWorkspacePath);
 
-    // Distinct task-based workspace titles (`[TB] A · repo`, `[TB] B · repo`), no slot numbers.
+    // Project-based workspace titles (`[TB] repo` + `（重名 2）`), no slot numbers.
     const titles = [...h.workspaces.workspaces.values()].map((ws) => ws.title).sort();
-    assert.deepEqual(titles, ['[TB] A · repo', '[TB] B · repo']);
+    assert.deepEqual(titles, ['[TB] repo', '[TB] repo（重名 2）']);
 
     // Independent promotions onto S both succeed.
     const revA = await h.engine.recordHostReview({

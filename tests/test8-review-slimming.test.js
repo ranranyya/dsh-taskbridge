@@ -570,3 +570,27 @@ test('Antigravity installer manages rules-reference.md across install, upgrade b
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('delegate_review rejects object candidate with self-explanatory diff.candidate.digest hint', async () => {
+  const server = createMcpServer({ callExecution: async () => ({ ok: true }) });
+  await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  const reply = await server.handle({
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'delegate_review',
+      arguments: {
+        taskId: 'task-1',
+        decision: 'accepted',
+        note: 'looks good',
+        candidate: { digest: 'a'.repeat(64) },
+      },
+    },
+  });
+  assert.equal(reply.result.isError, true);
+  const body = JSON.parse(reply.result.content[0].text);
+  assert.equal(body.error.code, 'MCP_ARGUMENT_TYPE');
+  assert.match(body.error.message, /delegate_review\.candidate must be a string/u);
+  assert.match(body.error.message, /diff\.candidate\.digest/u);
+});

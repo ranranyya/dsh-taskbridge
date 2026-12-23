@@ -847,7 +847,12 @@ function validateArgs(tool, args) {
     const declared = tool.inputSchema.properties[key];
     const field = value[key];
     if (declared.type === 'string') {
-      if (typeof field !== 'string') throw new McpError('MCP_ARGUMENT_TYPE', `${tool.name}.${key} must be a string`);
+      if (typeof field !== 'string') {
+        const hint = tool.name === 'delegate_review' && key === 'candidate'
+          ? ' (pass the 64-hex diff.candidate.digest string after explicit reverify, or omit for ordinary review)'
+          : '';
+        throw new McpError('MCP_ARGUMENT_TYPE', `${tool.name}.${key} must be a string${hint}`);
+      }
       // A declared bound is enforced, not merely advertised: a note over the limit is
       // refused with the field named instead of reaching the plane and being cut there.
       // A `maxLength` is a code-point bound (the shared review-note rule), so it is

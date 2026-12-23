@@ -75,6 +75,9 @@ test('both Codex and Antigravity skills enforce shared Layer-2 philosophy: decom
   assert.match(agy, /snapshot === diff\.candidate\.digest.+覆盖指定检查/u);
   assert.match(agy, /禁止用执行目录读取或测试旧候选/u);
   assert.match(agy, /promotion\.applied === true/u);
+  assert.match(agy, /diff\.candidate\.digest/u);
+  assert.match(agy, /sourceChangedSinceSnapshot === false/u);
+  assert.match(codex, /sourceChangedSinceSnapshot === false/u);
   assert.match(agy, /仅共享模式缺少有效凭证时，在核实归属的执行工作区补跑/u);
 
   // Security & persistence redlines (R1, R2, R3)

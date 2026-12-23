@@ -24,7 +24,8 @@ export function buildWorkerPrompt(input) {
     lines.push('Continue as the delegated worker in this session.');
   } else {
     if (title !== '') {
-      lines.push(input.isolation === 'isolated' ? title : `[TaskBridge] ${title}`);
+      const cleanTitle = title.replace(/^(?:\[(?:tb|taskbridge)\]\s*)+/iu, '').trim() || title;
+      lines.push(`[TB] ${cleanTitle}`);
     }
     lines.push('You are a delegated worker.');
   }

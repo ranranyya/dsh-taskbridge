@@ -15,7 +15,6 @@ import { createContext, runInContext } from 'node:vm';
 import { tmpdir } from 'node:os';
 import { JSDOM } from 'jsdom';
 
-import { workspaceTaskSummary } from '../src/jobs/title.js';
 import {
   SessionStore,
   isolatedWorkspaceTitle,
@@ -82,42 +81,15 @@ async function createSlotFixture(t, repoFolderName = 'MyWebsite', slotIds = ['sl
   return { dir, dataDir, sourcePath, slotRoot, repoStoreDir, slotPaths, workspaces, sessionController, sessionStore };
 }
 
-test('04: isolatedWorkspaceTitle sanitizes prefixes, duplicate project names, paths, secrets, IDs, emoji and long strings', () => {
-  // Missing / blank / role-only fallback
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', ''), '[TB] 委派任务 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', null), '[TB] 委派任务 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', null, { prompt: '目标：修复跨周日期计算' }), '[TB] 修复跨周日期计算 · MyWebsite');
-
-  // Deduplicates [TB], [TaskBridge], and repeated project suffix (preserving original repo case)
-  assert.equal(
-    isolatedWorkspaceTitle('E:\\work\\MyWebsite', '[TB] [TaskBridge] 重构登录验证 · MyWebsite · MyWebsite（重名 2）'),
-    '[TB] 重构登录验证 · MyWebsite',
-  );
-
-  // English & emoji stay readable without breaking surrogate pairs
-  const emojiTitle = isolatedWorkspaceTitle('/repos/CronerApp', '🚀 Fix login validation 🐛');
-  assert.equal(emojiTitle, '[TB] 🚀 Fix login validation 🐛 · CronerApp');
-
-  // Paths, secrets, and technical IDs never leak into workspace title
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', 'C:\\Users\\alice\\secret\\repo'), '[TB] 委派任务 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', 'E:/repo 修复API显示'), '[TB] 修复API显示 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', 'sk-1234567890abcdef1234567890abcdef'), '[TB] 委派任务 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', 'API_KEY=supersecretvalue123456'), '[TB] 委派任务 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', 'task-abc123456789'), '[TB] 委派任务 · MyWebsite');
-  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite', '123e4567-e89b-12d3-a456-426614174000'), '[TB] 委派任务 · MyWebsite');
-  assert.equal(workspaceTaskSummary('使用 sk-1234567890abcdef1234567890abcdef 修复登录', '', 'MyWebsite').includes('sk-'), false);
-
-  // Overlong title with emoji truncates cleanly by Unicode code points and keeps project suffix
-  const longEmoji = '修复' + '🚀'.repeat(50) + '超长任务描述';
-  const truncated = isolatedWorkspaceTitle('E:\\work\\MyWebsite', longEmoji);
-  assert.ok(truncated.startsWith('[TB] 修复'));
-  assert.ok(truncated.endsWith('… · MyWebsite'));
-  assert.equal(truncated.includes('\uFFFD'), false);
-  // Ensure no broken lone surrogates
-  assert.equal(Array.from(truncated).every((ch) => ch.codePointAt(0) < 0xD800 || ch.codePointAt(0) > 0xDFFF), true);
+test('04: isolatedWorkspaceTitle formats project-level [TB] <repoName> titles and rejects invalid roots', () => {
+  assert.equal(isolatedWorkspaceTitle('E:\\work\\MyWebsite'), '[TB] MyWebsite');
+  assert.equal(isolatedWorkspaceTitle('/repos/CronerApp/'), '[TB] CronerApp');
+  assert.equal(isolatedWorkspaceTitle('E:\\'), null);
+  assert.equal(isolatedWorkspaceTitle(''), null);
+  assert.equal(isolatedWorkspaceTitle(null), null);
 });
 
-test('01 & 02: create, conflict disambiguation, reuse update, rework preservation and restart', async (t) => {
+test('01 & 02: create, conflict disambiguation, reuse preservation, legacy normalization, rework preservation and restart', async (t) => {
   const f = await createSlotFixture(t, 'MyWebsite', ['slot-1', 'slot-2']);
   const deps = {
     dataDir: f.dataDir,
@@ -126,7 +98,7 @@ test('01 & 02: create, conflict disambiguation, reuse update, rework preservatio
     sessionStore: f.sessionStore,
   };
 
-  // Task A creates slot-1 workspace
+  // Task A creates slot-1 workspace (`[TB] MyWebsite`)
   const pA = await placeSession(deps, {
     path: f.slotPaths['slot-1'],
     sourcePath: f.sourcePath,
@@ -134,7 +106,7 @@ test('01 & 02: create, conflict disambiguation, reuse update, rework preservatio
     slotId: 'slot-1',
     title: '重构登录验证',
   });
-  assert.equal(pA.workspaceTitle, '[TB] 重构登录验证 · MyWebsite');
+  assert.equal(pA.workspaceTitle, '[TB] MyWebsite');
   assert.equal(pA.workspaceCreated, true);
   await rememberSession(f.sessionStore, pA, {
     taskId: 'task-A',
@@ -144,7 +116,7 @@ test('01 & 02: create, conflict disambiguation, reuse update, rework preservatio
     slotId: 'slot-1',
   });
 
-  // Concurrent Task C on slot-2 with IDENTICAL title gets `（重名 2）` (never slot/task/hash)
+  // Concurrent Task C on slot-2 for the same repo gets `（重名 2）` (never slot/task/hash)
   const pC = await placeSession(deps, {
     path: f.slotPaths['slot-2'],
     sourcePath: f.sourcePath,
@@ -152,10 +124,11 @@ test('01 & 02: create, conflict disambiguation, reuse update, rework preservatio
     slotId: 'slot-2',
     title: '重构登录验证',
   });
-  assert.equal(pC.workspaceTitle, '[TB] 重构登录验证 · MyWebsite（重名 2）');
+  assert.equal(pC.workspaceTitle, '[TB] MyWebsite（重名 2）');
   assert.doesNotMatch(pC.workspaceTitle, /slot-|task-/u);
 
-  // Task B reuses slot-1 -> updates managed title to Task B
+  // Task B reuses slot-1 -> already `[TB] MyWebsite`, no redundant rename needed
+  const renamesBeforeReuse = f.workspaces.renames.length;
   const pB = await placeSession(deps, {
     path: f.slotPaths['slot-1'],
     sourcePath: f.sourcePath,
@@ -165,7 +138,8 @@ test('01 & 02: create, conflict disambiguation, reuse update, rework preservatio
   });
   assert.equal(pB.workspaceId, pA.workspaceId);
   assert.equal(pB.workspaceCreated, false);
-  assert.equal(pB.workspaceTitle, '[TB] 优化支付流程 · MyWebsite');
+  assert.equal(pB.workspaceTitle, '[TB] MyWebsite');
+  assert.equal(f.workspaces.renames.length, renamesBeforeReuse);
   await rememberSession(f.sessionStore, pB, {
     taskId: 'task-B',
     sourcePath: f.sourcePath,
@@ -174,7 +148,7 @@ test('01 & 02: create, conflict disambiguation, reuse update, rework preservatio
     slotId: 'slot-1',
   });
 
-  // Rework / continuation of Task B keeps B's workspace title untouched
+  // Rework / continuation of Task B keeps workspace title untouched
   const renamesBefore = f.workspaces.renames.length;
   const pB2 = await placeSession(deps, {
     path: f.slotPaths['slot-1'],
@@ -185,8 +159,19 @@ test('01 & 02: create, conflict disambiguation, reuse update, rework preservatio
     continueFromTaskId: 'task-B',
   });
   assert.equal(f.workspaces.renames.length, renamesBefore);
-  assert.equal(pB2.workspaceTitle, '[TB] 优化支付流程 · MyWebsite');
+  assert.equal(pB2.workspaceTitle, '[TB] MyWebsite');
   assert.equal(pB2.sessionId, pB.sessionId);
+
+  // Legacy `[TB] 旧任务 · MyWebsite` title normalizes cleanly to `[TB] MyWebsite` on next new task
+  f.workspaces.workspaces.get(pA.workspaceId).title = '[TB] 旧任务 · MyWebsite';
+  const pD = await placeSession(deps, {
+    path: f.slotPaths['slot-1'],
+    sourcePath: f.sourcePath,
+    isolation: 'isolated',
+    slotId: 'slot-1',
+    title: '后续任务',
+  });
+  assert.equal(pD.workspaceTitle, '[TB] MyWebsite');
 
   // Restart: both A and B sessions remain distinct and queryable
   const restartedStore = new SessionStore(f.dataDir);

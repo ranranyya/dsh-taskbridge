@@ -24,5 +24,6 @@
   1. `reviewPersistence.state === "saved"`
   2. `reviewPersistence.durable === true`
   3. `promotion.applied === true`（`B..T` 三方并入源仓 `O` 成功且保持源仓索引与用户并发编辑完整）。
+- **并入后免重复全量重跑**：若 `verificationConclusion` 已在当前候选通过（`snapshot === diff.candidate.digest`），且 `promotion.applied === true`、`sourceChangedSinceSnapshot === false`、`conflictingPaths` 为空，并入源仓后仅核对 `git status`（脏仓另核对关键草稿），**无需在源仓重复重跑耗时的全量测试套件**；仅当源仓发生漂移、经过冲突合并或验证证据不完整时才在源仓复测。
 - **已写回未落盘恢复**：若写回已发生而 `reviewPersistence` 失败或超时，只补记同一 `delegate_review` 决定，绝不二次应用合并。
 - **冲突与异常恢复**：仅当 `resumable === true` 时才按原链 `continueFromTaskId` 续接解决冲突；`needs-attention` 须保留备份与用户文件。任务失败或 `stopUnconfirmed: true` 时严禁退回或另起重复替代任务，须先确认 `nativeStopped === true` 并严格按 `recovery.recoveryAction` 处理。

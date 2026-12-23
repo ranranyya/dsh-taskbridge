@@ -23,6 +23,7 @@ Read this companion file ONLY when planning same-repo parallel isolated packets,
   1. `reviewPersistence.state === "saved"`
   2. `reviewPersistence.durable === true`
   3. `promotion.applied === true` (three-way merge of `B..T` into current source `O` succeeded, preserving source index and concurrent user edits).
+- **Post-promotion check (no redundant full rerun)**: when `verificationConclusion` already passed on the sealed candidate (`snapshot === diff.candidate.digest`) and promotion returned `applied === true`, `sourceChangedSinceSnapshot === false`, and empty `conflictingPaths`, only verify `git status` (and key preexisting drafts if dirty) in source — do NOT redundantly re-run slow full test suites; re-run in source only when source drifted, a conflict was merged, or verification evidence was incomplete.
 - **Partial promotion recovery**: if `promotion.applied === true` already landed on disk but `reviewPersistence` failed/timed out, retry the SAME `delegate_review` decision to persist the record without applying the merge a second time.
 - **Conflicts & errors (`JOB_PROMOTION_*`)**:
   - Only resume a merge conflict via `continueFromTaskId` when `resumable === true`.
@@ -54,6 +55,7 @@ Read this companion file ONLY when planning same-repo parallel isolated packets,
   1. `reviewPersistence.state === "saved"`
   2. `reviewPersistence.durable === true`
   3. `promotion.applied === true`（`B..T` 三方并入源仓 `O` 成功且保持源仓索引与用户并发编辑完整）。
+- **并入后免重复全量重跑**：若 `verificationConclusion` 已在当前候选通过（`snapshot === diff.candidate.digest`），且 `promotion.applied === true`、`sourceChangedSinceSnapshot === false`、`conflictingPaths` 为空，并入源仓后仅核对 `git status`（脏仓另核对关键草稿），**无需在源仓重复重跑耗时的全量测试套件**；仅当源仓发生漂移、经过冲突合并或验证证据不完整时才在源仓复测。
 - **已写回未落盘恢复**：若写回已发生而 `reviewPersistence` 失败或超时，只补记同一 `delegate_review` 决定，绝不二次应用合并。
 - **冲突与异常恢复**：仅当 `resumable === true` 时才按原链 `continueFromTaskId` 续接解决冲突；`needs-attention` 须保留备份与用户文件。任务失败或 `stopUnconfirmed: true` 时严禁退回或另起重复替代任务，须先确认 `nativeStopped === true` 并严格按 `recovery.recoveryAction` 处理。
 <!-- @endblock -->
