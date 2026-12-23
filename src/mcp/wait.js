@@ -466,6 +466,9 @@ export function classifyInterruption(task) {
 export function resolveInterruption(observation) {
   const task = compactTask(observation?.task);
   const reported = typeof task.state === 'string' && task.state !== '' ? task.state : null;
+  if (observation?.task?.recovery?.reason === 'task-finalizing' && observation?.task?.cleanupSettled === false) {
+    return { reason: 'interrupted', terminal: false, state: reported, kind: INTERRUPTION_KINDS.observation };
+  }
   const kind = classifyInterruption(task);
   if (kind === INTERRUPTION_KINDS.unknown) {
     // Neither end nor "still running" is claimed; `state` stays whatever was reported
@@ -686,6 +689,21 @@ export async function waitForTask(options) {
         ackFailureResult = observation.failureAck;
       }
       const reason = reasonOf(observation);
+      // Defense-in-depth: a task still finalizing its terminal persistence/cleanup masks
+      // its live state as `running` with `recovery.reason === "task-finalizing"`. Keep
+      // waiting instead of returning `terminal: true` before the task is reviewable.
+      if (TERMINAL_REASONS.has(reason)
+        && observation?.task?.state === 'running'
+        && observation?.task?.recovery?.reason === 'task-finalizing') {
+        heartbeats += 1;
+        const elapsed = now() - startedAt;
+        const nextDueOffset = observationRequests * EARLY_HEARTBEAT_INTERVAL_MS;
+        if (elapsed < nextDueOffset) {
+          const pause = Math.min(nextDueOffset - elapsed, remaining);
+          if (pause > 0) await sleep(pause);
+        }
+        continue;
+      }
       // Rollover for a question this call just answered. Only the request that
       // was actually answered is skipped; a new id falls through and is returned at once.
       if (reason === 'question' && skipQuestion !== null && skipQuestion(observation) === true) {

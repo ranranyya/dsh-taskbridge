@@ -1895,9 +1895,9 @@ export class TaskMonitor {
     if (this.disposed) return null;
     if (!enabled(this.selfCheckMs)) return null;
     if (!this.selfCheckDue(at)) return null;
+    if (this.checkedEpisode !== null) return null;
+    if (hasRawTerminalState(this.task) || this.task?.finishing === true) return null;
     const episode = this.episode;
-    if (this.checkedEpisode === episode) return null;
-    if (terminalReason(this.task) !== null) return null;
     this.checkedEpisode = episode;
     this.selfCheck = this.inspect(at, episode);
     // This run's inspection is done, so its timer has nothing left to do.
@@ -1937,8 +1937,8 @@ export class TaskMonitor {
   scheduleSelfCheck() {
     if (this.disposed) return this.clearSelfCheckTimer();
     // Off, already inspected for this run, or over: nothing may be scheduled.
-    if (!enabled(this.selfCheckMs) || this.checkedEpisode === this.episode) return this.clearSelfCheckTimer();
-    if (terminalReason(this.task) !== null) return this.clearSelfCheckTimer();
+    if (!enabled(this.selfCheckMs) || this.checkedEpisode !== null) return this.clearSelfCheckTimer();
+    if (hasRawTerminalState(this.task) || this.task?.finishing === true) return this.clearSelfCheckTimer();
     const origin = this.runOrigin();
     // The run never really started (queueing, an unacknowledged request): no instant to
     // arm for. The next evidence of execution re-arms it, because the engine calls this
@@ -1946,7 +1946,7 @@ export class TaskMonitor {
     if (origin === null) return this.clearSelfCheckTimer();
     const dueAt = origin + this.selfCheckMs;
     const armed = this.selfCheckTimer;
-    if (armed !== null && armed.at === dueAt && armed.episode === this.episode) return undefined;
+    if (armed !== null && armed.at === dueAt) return undefined;
     this.clearSelfCheckTimer();
     this.armSelfCheckTimer(dueAt, this.episode);
     return undefined;
@@ -1970,7 +1970,7 @@ export class TaskMonitor {
     const handle = this.setTimer(() => {
       if (this.selfCheckTimer === slot) this.selfCheckTimer = null;
       else this.clearTimerOf(slot);
-      if (this.disposed || terminalReason(this.task) !== null) return;
+      if (this.disposed || hasRawTerminalState(this.task) || this.task?.finishing === true) return;
       try {
         const checked = this.runSelfCheck(this.now());
         if (checked !== null) {
@@ -1980,8 +1980,8 @@ export class TaskMonitor {
       } catch {
         // A diagnostic must never disturb the run that produced it.
       }
-      if (this.disposed || terminalReason(this.task) !== null) return;
-      if (!enabled(this.selfCheckMs) || this.checkedEpisode === this.episode) return;
+      if (this.disposed || hasRawTerminalState(this.task) || this.task?.finishing === true) return;
+      if (!enabled(this.selfCheckMs) || this.checkedEpisode !== null) return;
       this.scheduleSelfCheck();
     }, delay);
     if (handle !== null && typeof handle === 'object' && typeof handle.unref === 'function') handle.unref();
@@ -2229,7 +2229,7 @@ export class TaskMonitor {
     // A terminal run cannot deliver anything more, so its interval is frozen at the recorded
     // end. This is read from the RECORD rather than only from `dispose`, so the values are
     // frozen the moment the run ends — before any persist, view or wait reads them.
-    if (terminalReason(this.task) !== null) {
+    if (hasRawTerminalState(this.task) || this.task?.finishing === true) {
       const endedAt = this.task?.endedAt;
       if (Number.isFinite(endedAt)) {
         this.freezeDelivery(endedAt);
@@ -2563,9 +2563,11 @@ export class TaskMonitor {
       for (;;) {
         const at = this.now();
         const activitySinceWait = this.activity.sequence !== startingSequence;
+        const finalizing = isSettlingTask(this.task)
+          && (this.task?.finishing === true || hasRawTerminalState(this.task));
         // A pure read of local facts, run BEFORE any reason is returned so every
         // report carries the diagnostic that explains the run's state.
-        const checked = this.runSelfCheck(at);
+        const checked = finalizing ? null : this.runSelfCheck(at);
         if (checked !== null) selfCheck = checked;
 
         // (2) The run's own outcome outranks a wake-up: a task that ended must be
@@ -2583,43 +2585,45 @@ export class TaskMonitor {
           return this.outcome(OBSERVE_REASONS.interrupted, activitySinceWait, at - startedAt, selfCheck);
         }
 
-        // A question wait pauses for a host business decision without resetting the progress clock.
-        if (this.task?.question?.pending !== null && this.task?.question?.pending !== undefined) {
-          return this.outcome(OBSERVE_REASONS.question, activitySinceWait, at - startedAt, selfCheck);
-        }
-        // (3b) Repeated failures. Same reason as the progress check — it needs the
-        // commander — but it carries its own typed diagnostic and is NOT gated on the
-        // delivery clock: a busy run that keeps failing the same operation must still
-        // reach the host. Permission and a terminal state above outrank it. It is not a
-        // delivery of progress either: a reminder is not a new result.
-        const failure = this.claimFailureReport();
-        if (failure !== null) {
-          return this.outcome(OBSERVE_REASONS.attention, activitySinceWait, at - startedAt, selfCheck, failure, CHECKPOINTS.failure);
-        }
-        // (4) The run progress check, measured on the DELIVERY clock (see
-        // `progressOrigin`): it fires at most once per delivery interval and asks the
-        // commander to check the run — it never cancels, restarts or resubmits anything,
-        // and reporting it does NOT advance the clock.
-        //
-        // It is CLAIMED at the instant it became due (bounded by this reading), because a
-        // single bounded wait routinely spans that instant: a caller must be told as soon as
-        // the wait ends instead of keeping quiet. The diagnostic is still reported at THIS
-        // reading, so the span it states is the time that has really passed.
-        const dueAt = nextAttention();
-        if (Number.isFinite(dueAt) && dueAt <= at && (progressAware || this.claimAttention(dueAt))) {
-          if (progressAware) {
-            const origin = Math.max(this.progressOrigin(), this.confirmedProgress.at ?? 0);
-            this.confirmedProgressReported = `${origin}:${this.confirmedProgress.sequence}`;
+        if (!finalizing) {
+          // A question wait pauses for a host business decision without resetting the progress clock.
+          if (this.task?.question?.pending !== null && this.task?.question?.pending !== undefined) {
+            return this.outcome(OBSERVE_REASONS.question, activitySinceWait, at - startedAt, selfCheck);
           }
-          return this.outcome(
-            OBSERVE_REASONS.attention,
-            activitySinceWait,
-            at - startedAt,
-            selfCheck,
-            null,
-            CHECKPOINTS.progress,
-            this.progressCheckpoint(at),
-          );
+          // (3b) Repeated failures. Same reason as the progress check — it needs the
+          // commander — but it carries its own typed diagnostic and is NOT gated on the
+          // delivery clock: a busy run that keeps failing the same operation must still
+          // reach the host. Permission and a terminal state above outrank it. It is not a
+          // delivery of progress either: a reminder is not a new result.
+          const failure = this.claimFailureReport();
+          if (failure !== null) {
+            return this.outcome(OBSERVE_REASONS.attention, activitySinceWait, at - startedAt, selfCheck, failure, CHECKPOINTS.failure);
+          }
+          // (4) The run progress check, measured on the DELIVERY clock (see
+          // `progressOrigin`): it fires at most once per delivery interval and asks the
+          // commander to check the run — it never cancels, restarts or resubmits anything,
+          // and reporting it does NOT advance the clock.
+          //
+          // It is CLAIMED at the instant it became due (bounded by this reading), because a
+          // single bounded wait routinely spans that instant: a caller must be told as soon as
+          // the wait ends instead of keeping quiet. The diagnostic is still reported at THIS
+          // reading, so the span it states is the time that has really passed.
+          const dueAt = nextAttention();
+          if (Number.isFinite(dueAt) && dueAt <= at && (progressAware || this.claimAttention(dueAt))) {
+            if (progressAware) {
+              const origin = Math.max(this.progressOrigin(), this.confirmedProgress.at ?? 0);
+              this.confirmedProgressReported = `${origin}:${this.confirmedProgress.sequence}`;
+            }
+            return this.outcome(
+              OBSERVE_REASONS.attention,
+              activitySinceWait,
+              at - startedAt,
+              selfCheck,
+              null,
+              CHECKPOINTS.progress,
+              this.progressCheckpoint(at),
+            );
+          }
         }
         const elapsed = at - startedAt;
         if (elapsed >= waitMs) {
@@ -2633,11 +2637,15 @@ export class TaskMonitor {
         // The slice is a TIME TO WAIT, so it is floored at 1 ms even when the next reminder
         // is already due: waking in the same millisecond would spin on a due instant the loop
         // is about to handle, which is how an interval could be claimed between two readings.
-        const untilNext = Math.max(1, nextAttention() - at);
+        const untilNext = finalizing ? 50 : Math.max(1, nextAttention() - at);
         const slice = Math.max(1, Math.min(this.waitSliceMs, waitMs - elapsed, untilNext));
         try {
           await this.wait(slice, { signal: waiter.controller.signal });
         } catch {
+          const settledOnWake = terminalReason(this.task);
+          if (settledOnWake !== null && signal?.aborted !== true) {
+            return this.outcome(settledOnWake, activitySinceWait, this.now() - startedAt, selfCheck);
+          }
           // A wait seam that rejects ends THIS observation only. The worker and
           // every other observer are untouched.
           return this.outcome(OBSERVE_REASONS.interrupted, activitySinceWait, this.now() - startedAt, selfCheck);
@@ -2768,12 +2776,22 @@ export function isPublicReason(reason) {
   return typeof reason === 'string' && Object.values(OBSERVE_REASONS).includes(reason) && !INTERNAL_REASONS.has(reason);
 }
 
+function isSettlingTask(task) {
+  return task?.finishing === true || task?.settling === true || task?.settlementAttempt != null;
+}
+
+function hasRawTerminalState(task) {
+  const state = task?.state;
+  return typeof state === 'string' && TERMINAL_REASON[state] !== undefined;
+}
+
 /**
- * The reason a task's current state implies, or null while it is still running.
+ * The reason a task's current state implies, or null while it is still running or finalizing.
  * @param {object} task - engine task record.
  * @returns {string | null} reason.
  */
 export function terminalReason(task) {
+  if (isSettlingTask(task)) return null;
   const state = task?.state;
   if (typeof state !== 'string') return null;
   return TERMINAL_REASON[state] ?? null;

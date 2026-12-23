@@ -39,6 +39,7 @@ import {
   classifyInterruption,
   compactTask,
   resolveInterruption,
+  waitForTask,
 } from '../src/mcp/wait.js';
 
 // ---------------------------------------------------------------------------
@@ -1632,6 +1633,138 @@ test('R06: compactTask preserves stop/recovery fields on terminal receipts, reco
       globalThis.fetch = origFetch;
     }
   } finally {
+    await h.close();
+  }
+});
+
+test('P1 regression: waitForTask, resolveInterruption, and real JobEngine never report ready while finishing/settling', async () => {
+  // 1. resolveInterruption refuses to promote a finalizing interrupted observation to terminal ready.
+  const finalizingResolved = resolveInterruption({
+    task: {
+      taskId: 't-fin-1',
+      state: 'awaiting-host-review',
+      cleanupSettled: false,
+      recovery: { recoveryAction: 'wait-or-stop-original-task', resumable: false, reason: 'task-finalizing' },
+    },
+  });
+  assert.equal(finalizingResolved.reason, 'interrupted');
+  assert.equal(finalizingResolved.terminal, false);
+
+  // 2. waitForTask defense-in-depth keeps waiting if a response reports ready while state is running + task-finalizing.
+  let obsCalls = 0;
+  let clockMs = 1_000_000;
+  const answer = await waitForTask({
+    taskId: 't-fin-2',
+    waitMs: 60_000,
+    now: () => clockMs,
+    sleep: async (ms) => { clockMs += ms; },
+    callExecution: async () => {
+      obsCalls += 1;
+      if (obsCalls === 1) {
+        return {
+          reason: 'ready',
+          task: {
+            taskId: 't-fin-2',
+            state: 'running',
+            phase: 'awaiting-host-review',
+            cleanupSettled: false,
+            recovery: { recoveryAction: 'wait-or-stop-original-task', resumable: false, reason: 'task-finalizing' },
+          },
+          wait: { waitMs: 25_000, waitedMs: 10 },
+        };
+      }
+      return {
+        reason: 'ready',
+        task: {
+          taskId: 't-fin-2',
+          state: 'awaiting-host-review',
+          phase: 'awaiting-host-review',
+          cleanupSettled: true,
+          recovery: { recoveryAction: 'review-delivery', resumable: false, reason: 'awaiting-host-review' },
+        },
+        wait: { waitMs: 25_000, waitedMs: 15 },
+      };
+    },
+  });
+  assert.equal(obsCalls, 2);
+  assert.equal(answer.reason, 'ready');
+  assert.equal(answer.terminal, true);
+  assert.equal(answer.state, 'awaiting-host-review');
+
+  // 3. Real JobEngine end-to-end: block persistTerminalRecord during finishTask so task.finishing === true,
+  // verify observeTask waits until persistence settles, then immediate review succeeds without JOB_REVIEW_NOT_REVIEWABLE.
+  const { createRealEngineHarness } = await import('./helpers/placement-engine.js');
+  let releasePersist;
+  let persistEntered;
+  const persistEnteredPromise = new Promise((resolve) => { persistEntered = resolve; });
+  const persistGate = new Promise((resolve) => { releasePersist = resolve; });
+  const h = await createRealEngineHarness();
+  try {
+    const origPersist = h.engine.persistTerminalRecord.bind(h.engine);
+    let gatedOnce = false;
+    h.engine.persistTerminalRecord = async (task) => {
+      if (!gatedOnce) {
+        gatedOnce = true;
+        persistEntered();
+        await persistGate;
+      }
+      return await origPersist(task);
+    };
+
+    const started = await h.engine.start({ workspacePath: h.repoPath, prompt: 'finishing race e2e' });
+    await persistEnteredPromise;
+
+    const liveTask = h.engine.tasks.get(started.taskId);
+    assert.equal(liveTask.finishing, true);
+    assert.equal(liveTask.state, 'awaiting-host-review');
+
+    // Cancelled state during finishing is also masked to running in public views.
+    const savedState = liveTask.state;
+    liveTask.state = 'cancelled';
+    assert.equal(h.engine.get(started.taskId).state, 'running');
+    liveTask.state = savedState;
+
+    // observeTask started during finishing must wait rather than returning ready prematurely.
+    let observeSettled = false;
+    const obsPromise = h.engine.observeTask(started.taskId, { connectionId: 'local-mcp', waitMs: 5_000 })
+      .then((res) => { observeSettled = true; return res; });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(observeSettled, false, 'observeTask must not return ready while task.finishing === true');
+
+    releasePersist();
+    const obs = await obsPromise;
+    assert.equal(obs.reason, 'ready');
+    assert.equal(obs.task.state, 'awaiting-host-review');
+    assert.equal(obs.task.cleanupSettled, true);
+    assert.equal(obs.task.recovery?.recoveryAction, 'review-delivery');
+
+    // Immediate review succeeds cleanly (no JOB_REVIEW_NOT_REVIEWABLE).
+    const reviewed = await h.engine.recordHostReview({
+      taskId: started.taskId,
+      connectionId: 'local-mcp',
+      decision: 'accepted',
+      note: 'verified after finishing settled',
+    });
+    assert.equal(reviewed.reviewPersistence.state, 'saved');
+    assert.equal(reviewed.reviewPersistence.durable, true);
+
+    // 4. Disposed monitor + active settlementAttempt (re-settlement path): observeTask awaits settlementAttempt cleanly.
+    let finishResettlement;
+    liveTask.settling = true;
+    liveTask.settlementAttempt = new Promise((resolve) => { finishResettlement = resolve; });
+    let obsResettled = false;
+    const resettlingObs = h.engine.observeTask(started.taskId, { connectionId: 'local-mcp', waitMs: 5_000 })
+      .then((res) => { obsResettled = true; return res; });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(obsResettled, false, 'observeTask must await active settlementAttempt on disposed monitor');
+    liveTask.settling = false;
+    liveTask.settlementAttempt = null;
+    finishResettlement(true);
+    const afterResettle = await resettlingObs;
+    assert.equal(afterResettle.reason, 'ready');
+    assert.equal(afterResettle.task.state, 'awaiting-host-review');
+  } finally {
+    releasePersist?.();
     await h.close();
   }
 });

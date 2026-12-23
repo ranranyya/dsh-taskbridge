@@ -149,9 +149,7 @@ export class JobError extends Error {
 export function projectTaskLifecycleFacts(task, { internal = false, committed = false } = {}) {
   const finishing = task.finishing === true;
   const settling = !committed && (finishing || task.settling === true || task.settlementAttempt !== null);
-  const state = (finishing
-    && (task.state === TASK_STATES.awaitingHostReview || task.state === TASK_STATES.failed)
-    && internal !== true)
+  const state = (finishing && TERMINAL.has(task.state) && internal !== true)
     ? TASK_STATES.running
     : task.state;
   const persistenceFailed = internal !== true && task.terminalPersistenceFailed === true;

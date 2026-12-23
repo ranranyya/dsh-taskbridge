@@ -15,8 +15,8 @@
 - 交付后调用一次 `delegate_result({ taskId, view: "auto" })` 读取紧凑摘要与 Store 封存差异（`base..T`，绑定 `diff.candidate.commit` 与 `diff.candidate.digest`）。
 - **补丁延迟、截断或扣留**：
   - 先核对文件清单是否完整（`diff.files`、`diff.truncatedFiles`、`diff.patchDeferred`、`diff.patchTruncated`、`diff.patchWithheld`）。
-  - 命中 `patchDeferred: true` 或 `patchTruncated: true` 时，**省略 `view`**，优先按 `delegate_result({ taskId, patchPaths: ["<核心源码或测试>"] })` 抽查核心行为、公共接口、配套测试及可疑越界改动（若子集仍分页，检查 `nextPage` 并带上 `patchDigest`）；或先取 `patchPage: 0` 获取 `patchDigest` 与 `totalPages` 后按页补读。
-  - 严禁仅凭零正文摘要签收；严禁混用不同候选/摘要的分页结果；独立核对测试断言与既定规格，防范自写测试把实现偏差固化成预期；在审查说明中简记已核对路径、依据与未覆盖范围。
+  - 命中 `patchDeferred: true` 或 `patchTruncated: true` 时，**省略 `view`**，优先按 `delegate_result({ taskId, patchPaths: ["<核心源码或测试>"] })` 抽查核心行为、公共接口、配套测试及可疑越界改动（若子集仍分页，核对每页 `pageFiles`、第 0 页 `pageIndex` 与 `nextPage` 并带上 `patchDigest`）；或先取 `patchPage: 0` 获取 `patchDigest`、`totalPages` 与 `pageIndex` 后按页补读。
+  - 严禁仅凭零正文摘要签收；严禁混用不同候选/摘要的分页结果；严禁把未出现在已读页 `pageFiles` 中的文件写入已审查说明；独立核对测试断言与既定规格，防范自写测试把实现偏差固化成预期；在审查说明中简记已核对路径、依据与未覆盖范围。
 - **验证与例外（P1-03）**：核对 `verificationConclusion` 且确认 `snapshot === diff.candidate.digest` 覆盖指定检查。已登记的必过检查（`verificationPlan`）不可由 `mark_non_blocking` 豁免；仅可选检查受阻且在授权内确认例外时，保留原始失败与退出码并在签收摘要中明确注明带例外，不得宣称“全部门禁通过”。
 
 ## 3. 隔离签收、三方并入与冲突恢复

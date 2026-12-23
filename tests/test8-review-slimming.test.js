@@ -12,11 +12,14 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 import { execFileSync } from 'node:child_process';
 import {
+  MAX_PATCH_PAGE_INDEX_JSON_CHARS,
   MAX_PATCH_PAGE_JSON_CHARS,
   MAX_PATCH_PAGE_UTF8_BYTES,
   buildStoreReviewDiff,
+  extractDiffFileSpans,
   normalizePatchPaths,
   paginatePatchText,
+  paginatePatchWithIndex,
 } from '../src/workspace/placement/review-diff.js';
 import { COMPACT_INLINE_DIFF_RESULT_CHARS, MAX_TOOL_TEXT_CHARS, createMcpServer } from '../src/mcp/server.js';
 import { waitForTask } from '../src/mcp/wait.js';
@@ -593,4 +596,123 @@ test('delegate_review rejects object candidate with self-explanatory diff.candid
   assert.equal(body.error.code, 'MCP_ARGUMENT_TYPE');
   assert.match(body.error.message, /delegate_review\.candidate must be a string/u);
   assert.match(body.error.message, /diff\.candidate\.digest/u);
+});
+
+test('P1 regression: multi-file paged diffs emit per-page pageFiles and page-0 bounded pageIndex without breaching 10 KB', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'taskbridge-page-index-'));
+  const workDir = join(root, 'work');
+  const storeDir = join(root, 'store.git');
+  mkdirSync(join(workDir, 'src'), { recursive: true });
+  const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  try {
+    git(workDir, ['init', '-q']);
+    git(workDir, ['config', 'user.email', 'test@example.com']);
+    git(workDir, ['config', 'user.name', 'Test']);
+    writeFileSync(join(workDir, 'src', 'app.mjs'), 'export const app = 1;\n');
+    writeFileSync(join(workDir, 'src', 'config.mjs'), 'export const cfg = 1;\n');
+    writeFileSync(join(workDir, 'src', 'errors.mjs'), 'export const err = 1;\n');
+    writeFileSync(join(workDir, 'src', 'http.mjs'), 'export const http = 1;\n');
+    writeFileSync(join(workDir, 'src', 'static.mjs'), 'export const stat = 1;\n');
+    writeFileSync(join(workDir, 'src', 'worker.mjs'), 'export const wrk = 1;\n');
+    writeFileSync(join(workDir, 'src', 'removed.mjs'), 'export const old = 1;\n');
+    writeFileSync(join(workDir, 'src', 'with space.mjs'), 'export const sp = 1;\n');
+    git(workDir, ['add', '.']);
+    git(workDir, ['commit', '-qm', 'base']);
+    const baseCommit = git(workDir, ['rev-parse', 'HEAD']);
+
+    const makeBody = (tag, lines) => Array.from({ length: lines }, (_, i) => `export const ${tag}_${i} = "${tag}-value-${i}";`).join('\n') + '\n';
+    // Include a literal `+diff --git a/fake.js b/fake.js` line inside hunk content to verify no false boundary.
+    writeFileSync(join(workDir, 'src', 'app.mjs'), `// diff --git a/fake.js b/fake.js\ndiff --git a/fake.js b/fake.js\n${makeBody('app', 105)}`);
+    writeFileSync(join(workDir, 'src', 'config.mjs'), makeBody('cfg', 105));
+    writeFileSync(join(workDir, 'src', 'errors.mjs'), makeBody('err', 35));
+    writeFileSync(join(workDir, 'src', 'http.mjs'), makeBody('http', 35));
+    writeFileSync(join(workDir, 'src', 'static.mjs'), makeBody('stat', 35));
+    writeFileSync(join(workDir, 'src', 'worker.mjs'), makeBody('wrk', 105));
+    unlinkSync(join(workDir, 'src', 'removed.mjs'));
+    writeFileSync(join(workDir, 'src', 'with space.mjs'), 'export const sp = 2;\n');
+    writeFileSync(join(workDir, 'src', 'icon.bin'), Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe]));
+    git(workDir, ['add', '-A']);
+    git(workDir, ['commit', '-qm', 'candidate']);
+    const candidateCommit = git(workDir, ['rev-parse', 'HEAD']);
+
+    git(root, ['clone', '--bare', '-q', workDir, storeDir]);
+
+    const sixPaths = ['src/app.mjs', 'src/config.mjs', 'src/errors.mjs', 'src/http.mjs', 'src/static.mjs', 'src/worker.mjs'];
+    const p0 = await buildStoreReviewDiff(storeDir, baseCommit, candidateCommit, {
+      patchPage: 0,
+      patchPaths: sixPaths,
+      owner: 'host-a',
+      taskId: 'task-m1',
+    });
+    assert.equal(p0.page.totalPages, 3);
+    assert.equal(p0.page.nextPage, 1);
+    assert.ok(Array.isArray(p0.page.pageFiles) && p0.page.pageFiles.length > 0);
+    assert.equal(p0.page.pageFiles.includes('fake.js'), false, 'hunk body line must not forge a diff file header');
+    assert.equal(p0.page.pageFiles.includes('src/errors.mjs'), false, 'page 0 must not claim page-1-only files');
+    assert.ok(Array.isArray(p0.page.pageIndex), 'page 0 of multi-page diff must include pageIndex');
+    assert.equal(p0.page.pageIndex.length, 3);
+    assert.equal(p0.page.pageIndexTruncated, undefined);
+    assert.ok(JSON.stringify(p0.page.pageIndex).length <= MAX_PATCH_PAGE_INDEX_JSON_CHARS);
+
+    const p1 = await buildStoreReviewDiff(storeDir, baseCommit, candidateCommit, {
+      patchPage: 1,
+      patchPaths: sixPaths,
+      owner: 'host-a',
+      taskId: 'task-m1',
+    });
+    const p2 = await buildStoreReviewDiff(storeDir, baseCommit, candidateCommit, {
+      patchPage: 2,
+      patchPaths: sixPaths,
+      owner: 'host-a',
+      taskId: 'task-m1',
+    });
+    assert.equal(p1.page.pageIndex, undefined, 'page > 0 omits pageIndex to avoid repeated context bloat');
+    assert.equal(p2.page.pageIndex, undefined, 'page > 0 omits pageIndex to avoid repeated context bloat');
+    assert.deepEqual(p0.page.pageIndex[0], { page: 0, files: p0.page.pageFiles });
+    assert.deepEqual(p0.page.pageIndex[1], { page: 1, files: p1.page.pageFiles });
+    assert.deepEqual(p0.page.pageIndex[2], { page: 2, files: p2.page.pageFiles });
+    assert.ok(p1.page.pageFiles.includes('src/errors.mjs'), 'page 1 must explicitly list src/errors.mjs');
+    assert.ok(p1.page.pageFiles.includes('src/http.mjs'), 'page 1 must explicitly list src/http.mjs');
+    assert.ok(p1.page.pageFiles.includes('src/static.mjs'), 'page 1 must explicitly list src/static.mjs');
+
+    // Realistic MCP envelope for page 0 must stay comfortably under Antigravity ~10 KB spill threshold.
+    const wirePage0 = JSON.stringify({
+      ok: true,
+      taskId: 'task-m1-phase3-000001',
+      ...p0.page,
+      base: p0.baseHead,
+      commit: p0.candidateCommit,
+      candidate: 'a'.repeat(64),
+      withheld: 0,
+      incompleteReasons: [],
+    });
+    assert.ok(Buffer.byteLength(wirePage0, 'utf8') <= 9_600, `expected page 0 wire size <= 9600 B, got ${Buffer.byteLength(wirePage0, 'utf8')}`);
+
+    // Single-page read emits pageFiles and omits redundant pageIndex.
+    const single = await buildStoreReviewDiff(storeDir, baseCommit, candidateCommit, {
+      patchPage: 0,
+      patchPaths: ['src/with space.mjs', 'src/removed.mjs', 'src/icon.bin'],
+      owner: 'host-a',
+      taskId: 'task-m1',
+    });
+    assert.equal(single.page.totalPages, 1);
+    assert.equal(single.page.pageIndex, undefined);
+    assert.deepEqual(single.page.pageFiles, ['src/icon.bin', 'src/removed.mjs', 'src/with space.mjs']);
+
+    // Oversized multi-page diff truncates pageIndex strictly within MAX_PATCH_PAGE_INDEX_JSON_CHARS.
+    const manySections = Array.from({ length: 40 }, (_, i) => (
+      `diff --git a/packages/module-${String(i).padStart(2, '0')}/very-long-implementation-file.mjs b/packages/module-${String(i).padStart(2, '0')}/very-long-implementation-file.mjs\n`
+      + `--- a/packages/module-${String(i).padStart(2, '0')}/very-long-implementation-file.mjs\n`
+      + `+++ b/packages/module-${String(i).padStart(2, '0')}/very-long-implementation-file.mjs\n`
+      + `@@ -1 +1,40 @@\n`
+      + `${'+const line = "payload-for-budget-test";\n'.repeat(40)}`
+    )).join('');
+    assert.equal(extractDiffFileSpans(manySections).length, 40);
+    const hugeP0 = paginatePatchWithIndex(manySections, 0);
+    assert.ok(hugeP0.totalPages > 1);
+    assert.equal(hugeP0.pageIndexTruncated, true);
+    assert.ok(JSON.stringify(hugeP0.pageIndex).length <= MAX_PATCH_PAGE_INDEX_JSON_CHARS);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

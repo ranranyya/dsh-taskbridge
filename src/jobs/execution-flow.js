@@ -843,6 +843,9 @@ export async function resolveDecisionFlow(request, { decisions, tasks, abortTask
 }
 
 function settleReason(task) {
+  if (task?.finishing === true || task?.settling === true || task?.settlementAttempt != null) {
+    return null;
+  }
   const terminal = terminalReason(task);
   if (terminal !== null) return terminal;
   if (task?.question?.pending !== null && task?.question?.pending !== undefined) {
@@ -1026,6 +1029,16 @@ export async function observeTaskFlow(taskId, options = {}, {
   }
   const monitor = ensureMonitor(task);
   const immediate = settleReason(task);
+  if (immediate === null && monitor.disposed === true && task.settlementAttempt != null) {
+    const started = clock();
+    await raceOutcome(task.settlementAttempt, waitMs, signal);
+    if (signal?.aborted === true) {
+      return observationOfFlow(task, OBSERVE_TASK_REASONS.interrupted, monitor, waitMs, Math.max(0, clock() - started), false, obsMeta);
+    }
+    const afterSettle = settleReason(task);
+    const reasonAfter = afterSettle ?? OBSERVE_TASK_REASONS.heartbeat;
+    return observationOfFlow(task, reasonAfter, monitor, waitMs, Math.max(0, clock() - started), afterSettle !== null, obsMeta);
+  }
   if (immediate !== null) {
     const entry = reviewState.get(task.taskId) ?? null;
     if (entry !== null && (entry.state === REVIEW_PERSISTENCE_STATES.saving || entry.state === REVIEW_PERSISTENCE_STATES.timedOut) && entry.done !== undefined) {

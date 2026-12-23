@@ -19,6 +19,7 @@ import {
   classifyActivityEvent,
   isPublicReason,
   sleep,
+  terminalReason,
 } from '../src/jobs/activity.js';
 
 /**
@@ -467,11 +468,11 @@ test('a run that produces nothing at all is still measured from its start', () =
 // 4. The self-check: once per episode, read-only, never an LLM call
 // ---------------------------------------------------------------------------
 
-test('the ten-minute self-check inspects local facts once per episode', () => {
+test('the ten-minute self-check inspects local facts at most once per run', () => {
   const { monitor, task, clock } = monitorFixture();
   monitor.onEvent(textDelta('a'), clock.clockMs);
   clock.advance(599_000);
-  assert.equal(monitor.selfCheckDue(), false, 'not idle long enough yet');
+  assert.equal(monitor.selfCheckDue(), false, 'not running long enough yet');
   assert.equal(monitor.runSelfCheck(), null);
 
   clock.advance(1_000);
@@ -483,16 +484,16 @@ test('the ten-minute self-check inspects local facts once per episode', () => {
   assert.equal(diagnostic.detail.nativeStarted, true);
   assert.equal(diagnostic.detail.nativeSettled, false);
 
-  // The same episode never checks twice, however often it is asked.
+  // The same run never checks twice, however often it is asked.
   clock.advance(1000);
   assert.equal(monitor.runSelfCheck(), null);
 
-  // Real activity starts a new episode, and that episode may check again.
+  // Subsequent activity after 10 minutes must NOT defeat the once-per-run latch.
   monitor.onEvent(textDelta('b'), clock.clockMs);
   clock.advance(600_000);
-  const second = monitor.runSelfCheck();
-  assert.ok(second !== null);
-  assert.notEqual(second.episode, diagnostic.episode);
+  assert.equal(monitor.runSelfCheck(), null, 'once per run: later activity must not re-trigger selfCheck');
+  assert.equal(monitor.lastSelfCheck().checkedAt, diagnostic.checkedAt);
+  assert.equal(monitor.lastSelfCheck().episode, diagnostic.episode);
 });
 
 test('a disabled self-check never runs, even after hours of silence', () => {
@@ -1804,4 +1805,75 @@ test('engine stops persistent pytest failures without claiming an undelivered wa
     }
     assert.match(task.localBlock.message, /repeat limit/);
   } finally { monitor.dispose(); }
+});
+
+test('P2 regression: activity events past selfCheckSeconds never re-arm 0ms timers or overwrite verdict before end', async () => {
+  const { monitor, clock, armed, fire } = monitorFixture();
+  monitor.scheduleSelfCheck();
+  assert.equal(armed().length, 1);
+
+  // At minute 10, a tool call is running; the one scheduled selfCheck records tool-running.
+  clock.advance(595_000);
+  monitor.onEvent(toolCall('pwsh', 'tool-10m'), clock.clockMs);
+  clock.advance(5_000);
+  fire();
+  const initialCheck = monitor.lastSelfCheck();
+  assert.ok(initialCheck !== null);
+  assert.equal(initialCheck.verdict, 'tool-running');
+  assert.equal(armed().length, 0);
+
+  // Tool finishes and normal work continues past minute 10 with many activityEvents and observe() slices.
+  clock.advance(1_000);
+  monitor.onEvent(toolResult('tool-10m'), clock.clockMs);
+  for (let i = 0; i < 15; i += 1) {
+    clock.advance(1_000);
+    monitor.onEvent(textDelta(`chunk-${i}`), clock.clockMs);
+    monitor.scheduleSelfCheck();
+    assert.equal(armed().length, 0, 'must never re-arm 0ms/1ms timer after selfCheck already ran');
+    const obs = await monitor.observe({ waitMs: 500 });
+    assert.equal(obs.reason, OBSERVE_REASONS.heartbeat);
+    assert.equal(obs.selfCheck, null, 'subsequent observe slices must not re-run selfCheck');
+  }
+
+  // Final assistant output right before task end must NOT overwrite selfCheck to executor-alive-silent.
+  clock.advance(200);
+  monitor.onEvent(textDelta('final answer'), clock.clockMs);
+  const preEndObs = await monitor.observe({ waitMs: 50 });
+  assert.equal(preEndObs.reason, OBSERVE_REASONS.heartbeat);
+  assert.equal(monitor.lastSelfCheck().checkedAt, initialCheck.checkedAt);
+  assert.equal(monitor.lastSelfCheck().verdict, 'tool-running');
+  assert.equal(monitor.lastSelfCheck().episode, initialCheck.episode);
+  assert.equal(armed().length, 0);
+});
+
+test('P1 regression: terminalReason excludes finishing/settling tasks and observe wakes cleanly on disposal', async () => {
+  assert.equal(terminalReason({ state: 'awaiting-host-review', finishing: true }), null);
+  assert.equal(terminalReason({ state: 'failed', finishing: true }), null);
+  assert.equal(terminalReason({ state: 'cancelled', finishing: true }), null);
+  assert.equal(terminalReason({ state: 'awaiting-host-verification', finishing: true }), null);
+  assert.equal(terminalReason({ state: 'awaiting-host-review', settling: true }), null);
+  assert.equal(terminalReason({ state: 'awaiting-host-review', settlementAttempt: Promise.resolve() }), null);
+  assert.equal(terminalReason({ state: 'awaiting-host-review', finishing: false, settling: false, settlementAttempt: null }), OBSERVE_REASONS.ready);
+
+  // While finishing === true, observe() does not announce ready and does not fire selfCheck/question/attention.
+  const { monitor, task, clock } = monitorFixture();
+  clock.advance(2_500_000);
+  task.state = 'awaiting-host-review';
+  task.finishing = true;
+  task.endedAt = clock.clockMs;
+  task.question = { pending: { requestId: 'stale-q', state: 'pending' } };
+  const duringFinish = await monitor.observe({ waitMs: 120 });
+  assert.equal(duringFinish.reason, OBSERVE_REASONS.heartbeat);
+  assert.equal(monitor.lastSelfCheck(), null, 'finishing task must not trigger selfCheck');
+
+  // Real abortable sleep: clearing finishing then disposing wakes observe() immediately with ready (not interrupted).
+  const realTask = taskRecord({ state: 'awaiting-host-review', finishing: true, endedAt: Date.now() });
+  const realMonitor = new TaskMonitor(realTask, { waitSliceMs: 500 });
+  const waitPromise = realMonitor.observe({ waitMs: 5_000 });
+  setTimeout(() => {
+    realTask.finishing = false;
+    realMonitor.dispose(realTask.endedAt);
+  }, 15);
+  const woken = await waitPromise;
+  assert.equal(woken.reason, OBSERVE_REASONS.ready);
 });

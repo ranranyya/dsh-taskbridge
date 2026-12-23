@@ -1619,6 +1619,7 @@ export class JobEngine {
     } finally {
       task.finishing = false;
       task.settle(task.cleanupSettled === true);
+      releaseMonitor(task, () => this.clock());
     }
   }
 
