@@ -164,3 +164,46 @@ test('the secret-key predicate is unchanged for references and counters', () => 
   assert.equal(isSecretKey('inputTokens'), true, 'a counter name still looks like a secret until its value is checked');
   assert.equal(redactText('sk-abcdefghijklmnopqrstuvwx'), MASK);
 });
+
+test('redactText is strictly idempotent across repeated passes and preserves trailing code punctuation', () => {
+  const samples = [
+    "const apiKey = 'sk-live-secret-1234567890';",
+    'const password = "hunter2".trim();',
+    'export API_KEY="real-secret-value";',
+    'const token = sk-abcdefghijklmnopqrstuvwx;',
+    'Authorization: Bearer abcdefghijklmnopqrstuvwx',
+    'DSH_API_KEY=secret-value',
+    'const secret = "top-secret", other = 1;',
+  ];
+  for (const input of samples) {
+    const once = redactText(input);
+    const twice = redactText(once);
+    assert.equal(twice, once, `second pass mutated redacted output: ${input}`);
+    assert.equal(once.includes(MASK), true, `expected credential to be masked: ${input}`);
+  }
+  assert.equal(redactText('export API_KEY="real-secret-value";'), `export API_KEY=${MASK};`);
+  assert.equal(redactText('const password = "hunter2".trim();'), `const password=${MASK}.trim();`);
+});
+
+test('redactText leaves harmless code literals and comparison operators readable while still masking real values', () => {
+  const harmless = [
+    "let token = '';",
+    'let token = "";',
+    'const tokens = [];',
+    'const tokenMap = {};',
+    'let token = null;',
+    'let token = undefined;',
+    'const token = ++routeRenderToken;',
+    "if (token === 'search') return;",
+    "if (token !== 'search') return;",
+    'if (token == "") return;',
+    'const fn = (token) => token;',
+  ];
+  for (const line of harmless) {
+    assert.equal(redactText(line), line, `harmless code line was falsely redacted: ${line}`);
+  }
+  // Real non-empty string or numeric values under secret-like names remain masked.
+  assert.equal(redactText("let token = 'actual-secret';"), `let token=${MASK};`);
+  assert.equal(redactText('token=424242'), `token=${MASK}`);
+  assert.equal(redactText('API_SECRET=super-secret-value'), `API_SECRET=${MASK}`);
+});

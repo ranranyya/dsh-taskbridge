@@ -10,7 +10,8 @@ export const MASK = '••••••••';
 const SECRET_KEY_PATTERN = /(api[_-]?key|apikey|secret|token|password|passwd|credential[_-]?value|authorization)/i;
 const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi;
 const KEYLIKE_PATTERN = /\b(sk|pk|ak)-[A-Za-z0-9_-]{16,}\b/g;
-const ASSIGNMENT_PATTERN = /\b([A-Za-z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*)\s*=\s*("[^"]*"|'[^']*'|\S+)/gi;
+const ASSIGNMENT_PATTERN = /\b([A-Za-z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*)\s*(?<![=!<>])=(?![=>])\s*(?!••••••••)("[^"]*"|'[^']*'|\S+)/gi;
+const HARMLESS_ASSIGNMENT_VALUE = /^(?:""|''|``|\[\]|\{\}|null|undefined|None|true|false|True|False|[+-]{2}[A-Za-z_$][A-Za-z0-9_$.]*)[;,)\]}]*$/u;
 /**
  * A per-user profile directory under the OPERATING SYSTEM'S temporary root.
  *
@@ -160,7 +161,9 @@ export function redactText(text) {
   return text
     .replace(BEARER_PATTERN, `Bearer ${MASK}`)
     .replace(KEYLIKE_PATTERN, MASK)
-    .replace(ASSIGNMENT_PATTERN, (_match, name) => `${name}=${MASK}`)
+    .replace(ASSIGNMENT_PATTERN, (match, name, value) => (
+      HARMLESS_ASSIGNMENT_VALUE.test(value) ? match : `${name}=${MASK}`
+    ))
     // Last, and path-anchored: an ordinary workspace path is shown so an operator can
     // recognise the repository; only a profile key under a temporary root is masked.
     // The leading-root form runs first. Each pass re-emits every separator and the
