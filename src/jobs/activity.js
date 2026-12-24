@@ -50,7 +50,7 @@ import { compactCommandLabel, extractFailureExcerpt } from './delivery-report.js
 import {
   editContentDigest, hasEmptyTestSummary, hasPassingTestSummary, isNodeDirectoryInvocationError,
   isTempScratchEdit, isTempScratchTest, isWorkspaceCommandDirectory, stripTrailingStderrRedirect,
-  unwrapTsxTestCommand, verificationSegments, workspaceEditTarget,
+  unwrapTsxTestCommand, verificationSegments, workspaceEditTarget, workspaceEditTargets,
 } from './verification-observation.js';
 
 /**
@@ -1508,9 +1508,11 @@ export class TaskMonitor {
         const id = ctx.callId;
         if (id === null || this.editCalls.has(id)) return;
         if (isTempScratchEdit(data.arguments, this.task.executionPath)) return;
-        const target = workspaceEditTarget(data.arguments, this.task.executionPath);
-        if (target === null) return;
-        this.editCalls.set(id, { target, digest: editContentDigest(target) });
+        const targets = workspaceEditTargets(data.arguments, this.task.executionPath)
+          .map((target) => ({ target, digest: editContentDigest(target) }))
+          .filter((entry) => entry.digest !== null);
+        if (targets.length === 0) return;
+        this.editCalls.set(id, { targets });
         if (this.editCalls.size > MAX_TRACKED_FAILURES) this.editCalls.delete(this.editCalls.keys().next().value);
         return;
       }
@@ -1563,9 +1565,12 @@ export class TaskMonitor {
       const edit = this.editCalls.get(callId);
       if (edit) {
         this.editCalls.delete(callId);
-        const currentTarget = workspaceEditTarget({ path: edit.target }, this.task.executionPath);
-        const current = editContentDigest(currentTarget);
-        if (edit.digest !== null && current !== null && current !== edit.digest) this.noteWorkspaceEdit();
+        const changed = edit.targets.some(({ target, digest }) => {
+          const currentTarget = workspaceEditTarget({ path: target }, this.task.executionPath);
+          const current = editContentDigest(currentTarget);
+          return current !== null && current !== digest;
+        });
+        if (changed) this.noteWorkspaceEdit();
         return;
       }
       const call = this.verifyCalls.get(callId);

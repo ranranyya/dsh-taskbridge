@@ -457,7 +457,7 @@ async function sealAndCaptureDeliveryFlow(task, ops) {
 
 function failNonCompletedRun(task, run) {
   markTerminalState(task, TASK_STATES.failed, 'failed');
-  const sessionBlocked = run.turnEnd?.reason === 'blocked';
+  const sessionBlocked = !run.policyErrorCode && run.turnEnd?.reason === 'blocked';
   const budgetExhausted = !sessionBlocked && run.turnEnd?.reason === 'max-tokens';
   const reported = run.error !== null && run.error !== undefined;
   if (sessionBlocked) {

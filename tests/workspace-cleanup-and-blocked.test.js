@@ -456,3 +456,91 @@ test('P2-03 (T16): mid-run blocked turn ending fails with JOB_SESSION_BLOCKED wi
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('P2-1 regression: policyErrorCode (AUTO_REVIEW_FAILED) takes precedence over turnEnd.reason === blocked', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tb-p2-policy-vs-blocked-'));
+  try {
+    const repo = join(dir, 'repo');
+    await mkdir(repo, { recursive: true });
+    const dataDir = join(dir, 'data');
+    const settings = new SettingsService(dataDir);
+    await settings.replace(validSettings());
+    const history = new HistoryStore(dataDir);
+    const sessionStore = new SessionStore(dataDir);
+    const policy = await nativePolicyServices();
+    const preExecuteHooks = [];
+    const origOn = policy.ctx.on.bind(policy.ctx);
+    policy.ctx.on = (event, fn, opts) => {
+      if (event === 'tools/pre-execute') preExecuteHooks.push(fn);
+      return origOn(event, fn, opts);
+    };
+    const workspaces = fakeWorkspaceController();
+    const sessionControllerBase = fakeSessionController({ workspaces });
+    const wrappedAgents = new WeakSet();
+    const sessionController = {
+      create: sessionControllerBase.create,
+      async resolveAgent(sessionId) {
+        const res = await sessionControllerBase.resolveAgent(sessionId);
+        if (res?.agent && !wrappedAgents.has(res.agent)) {
+          wrappedAgents.add(res.agent);
+          const agent = res.agent;
+          agent.ctx.tools = { register() { return () => {}; } };
+          agent.followup = (message) => {
+            agent.followups.push(message);
+            const emit = (event) => {
+              for (const entry of agent.listeners) {
+                if (entry.event === 'session/event') entry.listener({ id: agent.session.id }, event);
+              }
+            };
+            const hook = preExecuteHooks.at(-1);
+            Promise.resolve(hook?.({ agent, name: 'glob' }, async () => ({
+              kind: 'deny',
+              reason: 'auto-review: reviewer ended with tool-calls',
+              info: { code: 'AUTO_REVIEW_FAILED' },
+            }))).finally(() => {
+              emit({ type: 'turn/end', data: { reason: { kind: 'blocked' } } });
+            });
+          };
+        }
+        return res;
+      },
+    };
+    const engine = new JobEngine({
+      settings,
+      history,
+      sessionStore,
+      workspaces,
+      sessionController,
+      agents: fakeAgents(),
+      agentPresets: {
+        async mount(ctx, id) {
+          ctx.tools.schemas = () => [];
+          return { id: id ?? 'default-preset' };
+        },
+      },
+      sessions: { async flush() {} },
+      policyServices: () => policy,
+      locks: new WorkspaceLocks(),
+      runGit: blockedTestGit(),
+      ensureRoutes: fakeRoutes,
+      llm: fakeLlm({ providers: { 'relay-native': llmTable().relay } }),
+      delegationEnabled: true,
+      logger: { info() {}, warn() {} },
+    });
+    const started = await engine.start({
+      connectionId: 'local-mcp',
+      workspacePath: repo,
+      prompt: 'auto review fails while turnEnd reports blocked',
+    });
+    const res = await settle(engine, started.taskId);
+    assert.equal(res.state, TASK_STATES.failed);
+    assert.equal(res.error.code, 'AUTO_REVIEW_FAILED');
+    assert.notEqual(res.error.code, JOB_CODES.sessionBlocked);
+    assert.match(res.error.message, /DSH Auto Review failed/i);
+    assert.notEqual(res.error.details?.recoveryAction, 'inspect-dsh-session-gate');
+    await engine.dispose();
+    await sessionStore.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

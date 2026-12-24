@@ -9,6 +9,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import {
   ACTIVITY_KINDS,
@@ -1876,4 +1879,70 @@ test('P1 regression: terminalReason excludes finishing/settling tasks and observ
   }, 15);
   const woken = await waitPromise;
   assert.equal(woken.reason, OBSERVE_REASONS.ready);
+});
+
+test('P2-2 regression: apply_patch edits are observed in real time and invalidate prior test status', () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'tb-p2-apply-patch-ws-'));
+  const scratchDir = mkdtempSync(join(tmpdir(), 'tb-p2-apply-patch-tmp-'));
+  try {
+    const srcFile = join(workspace, 'pricing.js');
+    const addedFile = join(workspace, 'helper.js');
+    const scratchFile = join(scratchDir, 'scratch.js');
+    writeFileSync(srcFile, 'export const price = 1;\n', 'utf8');
+    writeFileSync(scratchFile, 'const x = 1;\n', 'utf8');
+
+    const { monitor, task } = monitorFixture();
+    task.executionPath = workspace;
+
+    // 1. Failing test observed before edit.
+    monitor.onEvent(toolCall('pwsh', 'test-1', JSON.stringify({ command: 'npm test', cwd: workspace })));
+    monitor.onEvent({ type: 'job/settled', data: { toolCall: { callId: 'test-1' }, status: 'completed', exitCode: 1 } });
+    monitor.onEvent(toolResult('test-1', '# tests 1\n# pass 0\n# fail 1\n'));
+    assert.equal(monitor.verificationSummary().status, 'failed');
+    assert.equal(monitor.verificationSummary().editsObserved, 0);
+    assert.equal(monitor.observedFailures().length, 1);
+
+    // 2. apply_patch (using DSH { input } format) updates pricing.js and adds helper.js.
+    const patchInput = [
+      '*** Begin Patch',
+      '*** Update File: pricing.js',
+      '@@',
+      '-export const price = 1;',
+      '+export const price = 2;',
+      '*** Add File: helper.js',
+      '+export const tax = 0.1;',
+      '*** End Patch',
+    ].join('\n');
+    monitor.onEvent(toolCall('apply_patch', 'patch-1', JSON.stringify({ input: patchInput })));
+    writeFileSync(srcFile, 'export const price = 2;\n', 'utf8');
+    writeFileSync(addedFile, 'export const tax = 0.1;\n', 'utf8');
+    monitor.onEvent(toolResult('patch-1', 'Success. Updated 2 files.'));
+
+    assert.equal(monitor.verificationSummary().editsObserved, 1);
+    assert.equal(monitor.verificationSummary().status, 'stale');
+    assert.equal(monitor.observedFailures().length, 0, 'edit after failing test invalidates stale failure evidence');
+
+    // 3. No-op apply_patch (content unchanged) does not increment editsObserved.
+    monitor.onEvent(toolCall('apply_patch', 'patch-noop', JSON.stringify({ input: patchInput })));
+    monitor.onEvent(toolResult('patch-noop', 'Failed to apply patch'));
+    assert.equal(monitor.verificationSummary().editsObserved, 1);
+
+    // 4. Temp-only apply_patch outside workspace is ignored.
+    const scratchPatch = `*** Begin Patch\n*** Update File: ${scratchFile}\n@@\n-const x = 1;\n+const x = 2;\n*** End Patch`;
+    monitor.onEvent(toolCall('apply_patch', 'patch-tmp', JSON.stringify({ input: scratchPatch })));
+    writeFileSync(scratchFile, 'const x = 2;\n', 'utf8');
+    monitor.onEvent(toolResult('patch-tmp', 'Success.'));
+    assert.equal(monitor.verificationSummary().editsObserved, 1);
+
+    // 5. Passing test after edit clears stale back to passed while keeping editsObserved === 1.
+    monitor.onEvent(toolCall('pwsh', 'test-2', JSON.stringify({ command: 'npm test', cwd: workspace })));
+    monitor.onEvent({ type: 'job/settled', data: { toolCall: { callId: 'test-2' }, status: 'completed', exitCode: 0 } });
+    monitor.onEvent(toolResult('test-2', '# tests 1\n# pass 1\n# fail 0\n'));
+    assert.equal(monitor.verificationSummary().status, 'passed');
+    assert.equal(monitor.verificationSummary().editsObserved, 1);
+    assert.equal(monitor.verificationSummary().testRuns, 2);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
 });

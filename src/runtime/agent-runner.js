@@ -869,7 +869,7 @@ export async function driveAgent(deps, request, maxTokens = maxTokensFor(request
       ? (state.abortCause === 'timeout' ? RUN_OUTCOMES.timedOut : RUN_OUTCOMES.cancelled)
       : deriveOutcome(state);
 
-    if (!state.abortRequested && state.turnEnd?.reason === 'blocked') {
+    if (!state.abortRequested && state.policyAbort === null && state.turnEnd?.reason === 'blocked') {
       const hostSnapshot = state.sessionId ? await readHostWorkspaceSnapshot(deps) : null;
       const archived = hostSnapshot !== null && hostSnapshot.archivedSessionIds.has(state.sessionId);
       const blockedDetail = typeof state.turnEnd?.detail === 'string' && state.turnEnd.detail !== ''

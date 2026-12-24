@@ -59,27 +59,50 @@ function tempRoots() {
 }
 
 export function isTempScratchEdit(rawArgs, workspacePath) {
-  const path = absoluteEditPath(rawArgs, workspacePath);
-  return path !== null && !isWorkspaceCommandDirectory(workspacePath, path)
-    && tempRoots().some((root) => isWithin(root, path));
+  const paths = absoluteEditPaths(rawArgs, workspacePath);
+  return paths.length > 0 && paths.every((path) => !isWorkspaceCommandDirectory(workspacePath, path)
+    && tempRoots().some((root) => isWithin(root, path)));
 }
 
-function absoluteEditPath(rawArgs, workspacePath) {
-  if (typeof workspacePath !== 'string' || workspacePath.trim() === '') return null;
+function absoluteEditPaths(rawArgs, workspacePath) {
+  if (typeof workspacePath !== 'string' || workspacePath.trim() === '') return [];
   let args = rawArgs;
   if (typeof args === 'string') {
-    try { args = JSON.parse(args); } catch { return null; }
+    try { args = JSON.parse(args); } catch { return []; }
   }
-  if (args === null || typeof args !== 'object') return null;
-  const targetPath = typeof args.path === 'string' ? args.path
+  if (args === null || typeof args !== 'object') return [];
+  const rawPaths = [];
+  const direct = typeof args.path === 'string' ? args.path
     : (typeof args.file_path === 'string' ? args.file_path
       : (typeof args.filePath === 'string' ? args.filePath : ''));
-  return targetPath.trim() ? resolveExistingRealpath(resolve(workspacePath, targetPath)) : null;
+  if (direct.trim()) rawPaths.push(direct.trim());
+  const patchText = typeof args.patch === 'string'
+    ? args.patch
+    : (typeof args.input === 'string' ? args.input : null);
+  if (patchText) {
+    for (const match of patchText.matchAll(/^\*\*\*\s+(?:Add|Update|Delete|Move to)\s+File:\s+(.+?)\s*$/gmu)) {
+      if (match[1]?.trim()) rawPaths.push(match[1].trim());
+    }
+  }
+  const seen = new Set();
+  const resolved = [];
+  for (const raw of rawPaths) {
+    const abs = resolveExistingRealpath(resolve(workspacePath, raw));
+    if (!seen.has(abs)) {
+      seen.add(abs);
+      resolved.push(abs);
+    }
+  }
+  return resolved;
+}
+
+export function workspaceEditTargets(rawArgs, workspacePath) {
+  return absoluteEditPaths(rawArgs, workspacePath)
+    .filter((target) => isWorkspaceCommandDirectory(workspacePath, target));
 }
 
 export function workspaceEditTarget(rawArgs, workspacePath) {
-  const target = absoluteEditPath(rawArgs, workspacePath);
-  return target !== null && isWorkspaceCommandDirectory(workspacePath, target) ? target : null;
+  return workspaceEditTargets(rawArgs, workspacePath)[0] ?? null;
 }
 
 export function editContentDigest(target) {
