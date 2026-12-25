@@ -1,72 +1,163 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="820" height="804" viewBox="0 0 820 804" role="img" aria-labelledby="title description" xml:lang="en">
-  <title id="title">DSH TaskBridge architecture</title>
-  <desc id="description">DSH TaskBridge four-layer architecture. Users and developers access the shared dispatch core, MCP protocol, and DSH shared-workspace execution and verification engine through host adapters.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="920" viewBox="0 0 880 920" role="img" aria-labelledby="title description" xml:lang="en">
+  <title id="title">DSH TaskBridge 2.0 Four-Layer Architecture</title>
+  <desc id="description">DSH TaskBridge 2.0 four-layer architecture connecting Codex, Antigravity, and Claude Code through a shared dispatch core, a 9-tool private authenticated MCP layer, and DSH's default isolated workspace engine (store.git snapshots, reusable slots, sealed diff review, and Git three-way merge) with optional shared mode.</desc>
+  <defs>
+    <filter id="card-shadow" x="-2%" y="-4%" width="104%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f2544" flood-opacity="0.05"/>
+    </filter>
+  </defs>
   <style>
-    text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif; fill: #142643; }
-    .title { font-size: 31px; font-weight: 700; }
-    .subtitle { font-size: 16px; fill: #465b75; }
-    .user { font-size: 19px; font-weight: 700; text-anchor: middle; }
-    .heading { font-size: 21px; font-weight: 700; }
-    .path { font: 14px Consolas, Menlo, 'DejaVu Sans Mono', monospace; fill: #355a8e; }
-    .detail { font-size: 15px; fill: #314762; }
-    .future { font-size: 14px; fill: #465b75; text-anchor: end; }
-    .level { font-size: 15px; font-weight: 700; text-anchor: middle; }
-    .card { fill: #fff; stroke: #bccce1; stroke-width: 1.2; }
-    .layer-1 { fill: #f5f9ff; stroke: #9bb8e6; }
-    .layer-4 { stroke: #a2c9c2; }
-    .connector { fill: none; stroke: #526d92; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-    .caption { fill: #eef3fa; }
-    .service { font-size: 14px; fill: #38516e; text-anchor: middle; }
+    text { font-family: 'Segoe UI', 'PingFang SC', 'Noto Sans', -apple-system, BlinkMacSystemFont, sans-serif; fill: #10233f; }
+    .title { font-size: 29px; font-weight: 700; letter-spacing: -0.3px; }
+    .subtitle { font-size: 14.5px; fill: #4a607a; }
+    .version-badge { font-size: 13px; font-weight: 700; fill: #1d4ed8; text-anchor: middle; }
+    .user { font-size: 17px; font-weight: 700; text-anchor: middle; }
+    .heading { font-size: 19px; font-weight: 700; }
+    .path { font: 12.8px Consolas, Menlo, 'DejaVu Sans Mono', monospace; fill: #315994; }
+    .detail { font-size: 13.8px; fill: #2f4663; }
+    .tag { font-size: 12px; font-weight: 600; fill: #0369a1; text-anchor: middle; }
+    .level { font-size: 14.5px; font-weight: 700; text-anchor: middle; }
+    .card { fill: #ffffff; stroke: #bdd0e6; stroke-width: 1.25; }
+    .layer-1 { fill: #f4f8ff; stroke: #94b6e8; }
+    .layer-4 { fill: #ffffff; stroke: #8bcab6; }
+    .mini-card { fill: #ffffff; stroke: #c5d7ee; stroke-width: 1.1; }
+    .mini-title { font-size: 14.5px; font-weight: 700; fill: #0f233f; }
+    .mini-line { font-size: 12.5px; fill: #334d6c; }
+    .mini-sub { font-size: 11.8px; fill: #556e8c; }
+    .connector { fill: none; stroke: #4e6b92; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .caption { fill: #eaf1fb; }
+    .service { font-size: 13px; fill: #334e6f; text-anchor: middle; }
+    .iso-box { fill: #f0fdf7; stroke: #6ee7b7; stroke-width: 1.2; }
+    .iso-step { fill: #ffffff; stroke: #a7f3d0; stroke-width: 1.1; }
+    .iso-title { font-size: 12.5px; font-weight: 700; fill: #065f46; text-anchor: middle; }
+    .iso-sub { font-size: 11.2px; fill: #2d6a56; text-anchor: middle; }
+    .iso-arrow { fill: none; stroke: #10b981; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+    .shared-bar { fill: #fffbeb; stroke: #f6c453; stroke-width: 1.1; stroke-dasharray: 5 4; }
+    .shared-text { font-size: 12px; fill: #92400e; }
+    .shared-bold { font-size: 12px; font-weight: 700; fill: #92400e; }
   </style>
-  <rect width="820" height="804" rx="16" fill="#f6f8fc"/>
-  <text class="title" x="36" y="49">DSH TaskBridge architecture</text>
-  <text class="subtitle" x="36" y="76">Each arrow shows what a layer provides to the layer above</text>
-  <rect class="card" x="242" y="96" width="336" height="43" rx="10"/>
-  <text class="user" x="410" y="124">Users and developers</text>
-  <path class="connector" d="M410 194V145m-5 6 5-6 5 6"/>
-  <rect class="caption" x="110" y="154.5" width="600" height="25" rx="12.5"/>
-  <text class="service" x="410" y="171.5">Low-overhead dispatch, per-call approvals, and independent review</text>
-  <path class="connector" d="M410 367V318m-5 6 5-6 5 6"/>
-  <rect class="caption" x="110" y="327.5" width="600" height="25" rx="12.5"/>
-  <text class="service" x="410" y="344.5">Unified dispatch rules (packets / contracts / review / prereview) &amp; state machine</text>
-  <path class="connector" d="M410 521V472m-5 6 5-6 5 6"/>
-  <rect class="caption" x="110" y="481.5" width="600" height="25" rx="12.5"/>
-  <text class="service" x="410" y="498.5">11 delegate_* MCP tools, wait &amp; control CLIs, and blocking event stream</text>
-  <path class="connector" d="M410 675V626m-5 6 5-6 5 6"/>
-  <rect class="caption" x="110" y="635.5" width="600" height="25" rx="12.5"/>
-  <text class="service" x="410" y="652.5">Shared-repo execution, default full access, verification gates &amp; multi-stage runs</text>
-  <g>
-    <rect class="card layer-1" x="36" y="194" width="748" height="118" rx="12"/>
-    <rect x="54" y="208" width="38" height="26" rx="7" fill="#e1ebff"/>
-    <text class="level" x="73" y="226">L1</text>
-    <text class="heading" x="107" y="226">Host adapters</text>
-    <text class="future" x="762" y="224">Extensible to new hosts (2.0 Claude)</text>
-    <text class="path" x="107" y="249">integrations/adapters/</text>
-    <text class="detail" x="107" y="273">Codex native skill dispatches in the current session and waits on one delegate_wait chain</text>
-    <text class="detail" x="107" y="295">Antigravity dispatches directly and waits via zero-token CLI (with Flash prereview &amp; fallback)</text>
+
+  <!-- Canvas -->
+  <rect width="880" height="920" rx="18" fill="#f6f8fc"/>
+
+  <!-- Header -->
+  <text class="title" x="36" y="48">DSH TaskBridge Architecture</text>
+  <rect x="768" y="23" width="76" height="28" rx="14" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <text class="version-badge" x="806" y="41.5">v2.0.0</text>
+  <text class="subtitle" x="36" y="74">Each upward arrow shows what a layer guarantees to the layer above</text>
+
+  <!-- Top Layer: User / Developer -->
+  <rect class="card" x="160" y="94" width="560" height="44" rx="11" filter="url(#card-shadow)"/>
+  <text class="user" x="440" y="122">Developers &amp; Flagship Host Models (Planning &amp; Final Review)</text>
+
+  <!-- Connectors & Service Captions -->
+  <path class="connector" d="M440 196V144m-5 6 5-6 5 6"/>
+  <rect class="caption" x="100" y="156" width="680" height="26" rx="13"/>
+  <text class="service" x="440" y="173.5">Provides: native low-overhead dispatch, silent waits, and independent acceptance across 3 hosts</text>
+
+  <path class="connector" d="M440 404V352m-5 6 5-6 5 6"/>
+  <rect class="caption" x="100" y="364" width="680" height="26" rx="13"/>
+  <text class="service" x="440" y="381.5">Provides: unified architect dispatch rules (packets / contracts / review) &amp; dual-mode state machine</text>
+
+  <path class="connector" d="M440 558V506m-5 6 5-6 5 6"/>
+  <rect class="caption" x="100" y="518" width="680" height="26" rx="13"/>
+  <text class="service" x="440" y="535.5">Provides: 9 bounded delegate_* MCP tools, per-host auth, wait/control CLIs &amp; durable decisions</text>
+
+  <path class="connector" d="M440 712V660m-5 6 5-6 5 6"/>
+  <rect class="caption" x="100" y="672" width="680" height="26" rx="13"/>
+  <text class="service" x="440" y="689.5">Provides: default isolated slots, structured delivery reports, live verification, redaction &amp; 3-way merge</text>
+
+  <!-- L1: Three Host Adapters -->
+  <g filter="url(#card-shadow)">
+    <rect class="card layer-1" x="36" y="196" width="808" height="154" rx="14"/>
+    <rect x="54" y="211" width="40" height="26" rx="7" fill="#dbeafe"/>
+    <text class="level" x="74" y="229" style="fill:#1e40af">L1</text>
+    <text class="heading" x="106" y="229">Host-Native Zero-Busy-Wait Adapters</text>
+    <rect x="692" y="212" width="134" height="24" rx="12" fill="#e0f2fe" stroke="#bae6fd" stroke-width="1"/>
+    <text class="tag" x="759" y="228">3 Hosts Supported</text>
+    <text class="path" x="106" y="250">integrations/adapters/  ·  integrations/targets/{codex,antigravity,claude-code}/</text>
+
+    <!-- Host 1: Codex -->
+    <rect class="mini-card" x="54" y="264" width="248" height="70" rx="9"/>
+    <circle cx="70" cy="283" r="4.5" fill="#2563eb"/>
+    <text class="mini-title" x="82" y="288">Codex</text>
+    <text class="mini-line" x="66" y="308">Native skill calls MCP directly</text>
+    <text class="mini-sub" x="66" y="325">Single-chain delegate_wait (3660s)</text>
+
+    <!-- Host 2: Antigravity -->
+    <rect class="mini-card" x="316" y="264" width="248" height="70" rx="9"/>
+    <circle cx="332" cy="283" r="4.5" fill="#0d9488"/>
+    <text class="mini-title" x="344" y="288">Antigravity</text>
+    <text class="mini-line" x="328" y="308">Self-contained plugin + CLI wait</text>
+    <text class="mini-sub" x="328" y="325">Zero-token wait + fallback subagent</text>
+
+    <!-- Host 3: Claude Code -->
+    <rect class="mini-card" x="578" y="264" width="248" height="70" rx="9"/>
+    <circle cx="594" cy="283" r="4.5" fill="#7c3aed"/>
+    <text class="mini-title" x="606" y="288">Claude Code</text>
+    <text class="mini-line" x="590" y="308">Personal skill + mode appendices</text>
+    <text class="mini-sub" x="590" y="325">Private authenticated loopback MCP</text>
   </g>
-  <g>
-    <rect class="card layer-2" x="36" y="367" width="748" height="99" rx="12"/>
-    <rect x="54" y="381" width="38" height="26" rx="7" fill="#e1ebff"/>
-    <text class="level" x="73" y="399">L2</text>
-    <text class="heading" x="107" y="399">Shared cross-platform dispatch core</text>
-    <text class="path" x="107" y="422">integrations/core/  ·  01–05</text>
-    <text class="detail" x="107" y="446">Activation rules · Work packets &amp; scope · Pragmatic review · Managed prereview</text>
+
+  <!-- L2: Shared Dispatch Core -->
+  <g filter="url(#card-shadow)">
+    <rect class="card" x="36" y="404" width="808" height="100" rx="14"/>
+    <rect x="54" y="419" width="40" height="26" rx="7" fill="#e0f2fe"/>
+    <text class="level" x="74" y="437" style="fill:#0369a1">L2</text>
+    <text class="heading" x="106" y="437">Shared Three-Host Dispatch Core</text>
+    <text class="path" x="106" y="459">integrations/core/  ·  01–06</text>
+    <text class="detail" x="106" y="484">Trigger guardrails · Host-side packets &amp; contracts (no ghostwriting) · Pragmatic review · Isolated &amp; shared rules</text>
   </g>
-  <g>
-    <rect class="card layer-3" x="36" y="521" width="748" height="99" rx="12"/>
-    <rect x="54" y="535" width="38" height="26" rx="7" fill="#e1ebff"/>
-    <text class="level" x="73" y="553">L3</text>
-    <text class="heading" x="107" y="553">MCP protocol and state-machine contract</text>
-    <text class="path" x="107" y="576">bin/dsh-delegate-{mcp,wait,control}.js  ·  src/mcp/server.js</text>
-    <text class="detail" x="107" y="600">Repository preflight · Silent wait &amp; run control · Per-call approvals · Saved reviews</text>
+
+  <!-- L3: Bounded MCP Protocol -->
+  <g filter="url(#card-shadow)">
+    <rect class="card" x="36" y="558" width="808" height="100" rx="14"/>
+    <rect x="54" y="573" width="40" height="26" rx="7" fill="#e0e7ff"/>
+    <text class="level" x="74" y="591" style="fill:#3730a3">L3</text>
+    <text class="heading" x="106" y="591">Bounded MCP Protocol &amp; Private Authenticated Loopback</text>
+    <text class="path" x="106" y="613">bin/dsh-delegate-{mcp,wait,control}.js  ·  src/mcp/server.js  ·  src/http/</text>
+    <text class="detail" x="106" y="638">Combined preflight + submit · Silent waits &amp; control · Paged sealed diff review · Durable task decisions &amp; receipts</text>
   </g>
-  <g>
-    <rect class="card layer-4" x="36" y="675" width="748" height="99" rx="12"/>
-    <rect x="54" y="689" width="38" height="26" rx="7" fill="#d9f3ed"/>
-    <text class="level" x="73" y="707">L4</text>
-    <text class="heading" x="107" y="707">DSH shared-workspace execution &amp; verification engine</text>
-    <text class="path" x="107" y="730">src/jobs/  ·  src/runtime/  ·  src/workspace/</text>
-    <text class="detail" x="107" y="754">Default full access &amp; policy gates · Per-repo lock &amp; RunCoordinator · Verification evidence</text>
+
+  <!-- L4: DSH Execution & Verification Engine -->
+  <g filter="url(#card-shadow)">
+    <rect class="card layer-4" x="36" y="712" width="808" height="184" rx="14"/>
+    <rect x="54" y="727" width="40" height="26" rx="7" fill="#d1fae5"/>
+    <text class="level" x="74" y="745" style="fill:#065f46">L4</text>
+    <text class="heading" x="106" y="745">DSH Isolated / Shared Execution &amp; Verification Engine</text>
+    <rect x="668" y="728" width="158" height="24" rx="12" fill="#d1fae5" stroke="#6ee7b7" stroke-width="1"/>
+    <text class="tag" x="747" y="744" style="fill:#065f46">Isolated Recommended</text>
+    <text class="path" x="106" y="766">src/jobs/  ·  src/runtime/  ·  src/workspace/</text>
+
+    <!-- Isolated Pipeline Box -->
+    <rect class="iso-box" x="54" y="778" width="772" height="64" rx="10"/>
+
+    <rect class="iso-step" x="64" y="787" width="166" height="46" rx="8"/>
+    <text class="iso-title" x="147" y="806">store.git Snapshot</text>
+    <text class="iso-sub" x="147" y="823">Dirty-safe · Zero source edits</text>
+
+    <path class="iso-arrow" d="M235 810h16m-5-4.5 5 4.5-5 4.5"/>
+
+    <rect class="iso-step" x="256" y="787" width="174" height="46" rx="8"/>
+    <text class="iso-title" x="343" y="806">Reusable Isolated Slot</text>
+    <text class="iso-sub" x="343" y="823">[TB] Repo · Full access</text>
+
+    <path class="iso-arrow" d="M435 810h16m-5-4.5 5 4.5-5 4.5"/>
+
+    <rect class="iso-step" x="456" y="787" width="174" height="46" rx="8"/>
+    <text class="iso-title" x="543" y="806">Sealed Diff &amp; Checks</text>
+    <text class="iso-sub" x="543" y="823">Delivery report · Redaction</text>
+
+    <path class="iso-arrow" d="M635 810h16m-5-4.5 5 4.5-5 4.5"/>
+
+    <rect class="iso-step" x="656" y="787" width="160" height="46" rx="8"/>
+    <text class="iso-title" x="736" y="806">Git 3-Way Merge</text>
+    <text class="iso-sub" x="736" y="823">On accept · Rollback safe</text>
+
+    <!-- Optional Shared Mode Strip -->
+    <rect class="shared-bar" x="54" y="852" width="772" height="30" rx="8"/>
+    <text class="shared-text" x="68" y="871.5">
+      <tspan class="shared-bold">Optional shared mode:</tspan> direct serialized checkout edits · DSH native Auto Review (capability-limited; isolated mode recommended)
+    </text>
   </g>
 </svg>

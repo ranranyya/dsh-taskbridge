@@ -350,18 +350,22 @@ test('the plugin restores the persisted local MCP switch at startup', async () =
   const { published: fresh, directory: freshDirectory } = await applyWithRealRuntime();
   try {
     assert.deepEqual(fresh.engine.posture(), {
-      authorized: false,
-      reason: 'delegation is disabled',
+      authorized: true,
+      reason: null,
       mode: 'switch',
     });
   } finally {
     await cleanup(freshDirectory);
   }
 
-  const persisted = { ...validSettings(), delegationEnabled: true };
+  const persisted = { ...validSettings(), delegationEnabled: false };
   const { published: restarted, directory } = await applyWithRealRuntime({ providers: persisted });
   try {
-    assert.deepEqual(restarted.engine.posture(), { authorized: true, reason: null, mode: 'switch' });
+    assert.deepEqual(restarted.engine.posture(), {
+      authorized: false,
+      reason: 'delegation is disabled',
+      mode: 'switch',
+    });
   } finally {
     await cleanup(directory);
   }

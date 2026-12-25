@@ -1,8 +1,8 @@
 // Plugin-owned configuration constants and defaults.
 //
 // dsh-delegate owns exactly one namespace and one document. Delegation is
-// disabled on a fresh install; the operator controls it with one persisted
-// switch in the authenticated DSH settings page.
+// enabled by default on a fresh install; the operator controls it with one
+// persisted switch in the authenticated DSH settings page.
 
 /** Persisted document format version. Unknown versions are refused, never migrated silently. */
 export const SCHEMA_VERSION = 1;
@@ -36,7 +36,7 @@ export const DEFAULT_ISOLATION = 'isolated';
 
 /** Default bounds for isolated placement snapshots and slot pools (Spec §6, §10.4). */
 export const DEFAULT_ISOLATION_LIMITS = Object.freeze({
-  maxSlotsPerRepo: 1,
+  maxSlotsPerRepo: 2,
   maxUntrackedFileBytes: 20 * 1024 * 1024,
   maxUntrackedTotalBytes: 200 * 1024 * 1024,
   reverifyOnSourceDrift: false,
@@ -193,12 +193,12 @@ export const EFFORT_ORDER = Object.freeze(new Map(KNOWN_EFFORTS.map((id, index) 
 export const DEFAULT_AGENT_TEAMS_FOR_NEW_TASKS = false;
 
 /**
- * Default settings document. Delegation is off until the operator enables it.
+ * Default settings document. Delegation is enabled by default and can be toggled off anytime.
  */
 export function defaultSettings() {
   return {
     schemaVersion: SCHEMA_VERSION,
-    delegationEnabled: false,
+    delegationEnabled: true,
     providers: [],
     worker: {
       providerId: null,
@@ -208,7 +208,7 @@ export function defaultSettings() {
       // longer offered in the settings page and no longer bounds an ordinary run;
       // `resolveEffectiveConfig` publishes it as `executionTimeoutSeconds`.
       timeoutSeconds: 1800,
-      maxParallelism: 1,
+      maxParallelism: 4,
       isolation: DEFAULT_ISOLATION,
     },
     // Kept separate from the legacy in-memory connection/grant compatibility

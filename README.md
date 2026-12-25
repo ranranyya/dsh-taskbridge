@@ -5,7 +5,7 @@
 <h1 align="center">DSH TaskBridge</h1>
 
 <p align="center">
-  <strong>Let Codex, Antigravity and Claude Code focus on architecture planning and final review while <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> implements and tests changes in the selected workspace.</strong>
+  <strong>Let Codex, Antigravity and Claude Code focus on architecture planning and final review while <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> implements and tests changes in reusable isolated workspaces (three-way merged on acceptance) or shared Git checkouts.</strong>
 </p>
 
 <p align="center">
@@ -19,7 +19,7 @@
   <a href="https://glama.ai/mcp/servers/ranranyya/dsh-taskbridge"><img src="https://glama.ai/mcp/servers/ranranyya/dsh-taskbridge/badges/score.svg" alt="Glama MCP server score" /></a>
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4" alt="Windows | macOS | Linux" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D24-5FA04E?logo=nodedotjs&logoColor=white" alt="Node.js >= 24" />
-  <img src="https://img.shields.io/badge/Hosts-Codex%20%7C%20Antigravity-0F766E" alt="Codex | Antigravity" />
+  <img src="https://img.shields.io/badge/Hosts-Codex%20%7C%20Antigravity%20%7C%20Claude%20Code-0F766E" alt="Codex | Antigravity | Claude Code" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-DFB317" alt="MIT License" /></a>
 </p>
 
@@ -35,25 +35,19 @@
 
 <br />
 
-Stay inside **Codex** or **Antigravity** to inspect repositories, define module contracts, and review final diffs — while offloading verbose implementation and iterative test-fixing loops to **DeepSeek Harness (DSH)** on your machine (Claude Code is available in the 2.0 test build):
+Stay inside **Codex**, **Antigravity**, or **Claude Code** to inspect repositories, define module contracts, and review final diffs — while offloading verbose implementation and iterative test-fixing loops to **DeepSeek Harness (DSH)** on your machine:
 
-- **Cuts host model costs by `65%–75%` on real open-source tasks:** Across 7 end-to-end tasks built on real repositories (`croner`, `Sphinx`, and a 3-stage full-stack app), **Antigravity** host model spend drops by **75.52%** (\$19.37 → \$4.74, 99.71 avg score) and **Codex** host spend drops by **65.32%** (\$7.99 → \$2.77, 99.06 avg score) — saving **over 83%** on large multi-file features.
-- **Workspace choice** — use isolated slots and review before merging, or serialize edits directly in your checkout.
-- **Silent waits and delivery review**. Wait up to 60 minutes per call and review the candidate, checks and outstanding decisions before dispatching further work.
+- **Cuts host model costs by `76%–85%` on medium-to-large projects (default isolated mode):** On real open-source `Sphinx` tasks, **large projects** (59-file feature, L1) save **85.04%** on **Antigravity** (\$9.26 → \$1.39) and **76.54%** on **Codex** (\$3.91 → \$0.92); **medium projects** (15-file feature, M2) save **77.85%** on **Antigravity** (\$5.17 → \$1.15) and **76.02%** on **Codex** (\$2.09 → \$0.50).
+- **Isolated by default (recommended), optional shared mode:** Snapshots your authorized Git root (including supported uncommitted edits) into an immutable `store.git`, runs Workers in reusable isolated slots with dependency environments preserved, and three-way merges back into your working tree only after `delegate_review(accepted)`. *Using the default `isolated` mode is strongly recommended — `shared` mode relies by default on DSH's native Auto Review, whose capability limits may cause unexpected blocks or execution errors on certain commands.*
+- **Silent zero-polling waits, native DSH approval & 3-host private transport:** Wait up to 60 minutes per call without polling loops, let DSH handle routine tool risk natively (`danger-full-access` in isolated mode, DSH Auto Review in shared mode), answer only genuine scope/design decisions, and connect each host over its own authenticated private loopback port.
 
-> **Current Release `1.9.8`:** DSH `0.3.x` compatibility release (retaining `1.9.x` shared workspace & existing user configuration) — restores `/dsh-delegate/x/*` local execution under DSH `0.3.x` default route auth (`auth: 'anonymous'`, thanks to [@QiLechan](https://github.com/QiLechan) in [PR #2](https://github.com/ranranyya/dsh-taskbridge/pull/2)) while preserving all loopback/origin/switch/ownership fences and authenticated `/api/dsh-delegate/*` management routes, adds consistent transport diagnostics (`401`/`403`/`503`, HTTPS, stale PID, non-loopback, unconfirmed writes), guards against overlapping DSH native auto-resume and reverse-imported self-MCP recursion, fixes native Workspace `follow()` `baseline.value` parsing, ownership-verified empty-group cleanup, honest partial archive receipts with retryability, archived/`blocked` session handling, `outputBudget` provenance, and registers published `1.9.7` template digests for seamless upgrades. See [1.9.8 Release Notes (ZH)](docs/releases/1.9.8.zh.md) and [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md).
+> **Release `2.0.0`:** Default **isolated workspaces** with immutable `store.git` snapshots, boundary observation, paged sealed diff inspection, and three-way Git merge on acceptance (keeping your source checkout untouched until reviewed); **full three-host support** (**Codex**, **Antigravity**, and **Claude Code**) over per-host authenticated private loopback ports; **DSH native permission handling** (`danger-full-access` in isolated mode, native DSH Auto Review in shared mode with per-repo trusted full-access opt-in) paired with durable host task decisions (`delegate_question_answer` / `delegate_decision`); unified DSH sidebar naming (`[TB] <repo>` / `[TB] <task>`), structured delivery reports, real-time `apply_patch` verification observation, idempotent secret redaction, and simplified settings. See [2.0.0 Release Notes (ZH)](docs/releases/2.0.0.zh.md) and [Upgrade Notes](docs/taskbridge-upgrade.md).
 
 <p align="center">
-  <img src="./docs/assets/taskbridge-workflow.en.svg" width="100%" alt="DSH TaskBridge four-layer architecture: host adapters, shared dispatch core, bounded MCP protocol, and DSH execution and verification in isolated slots or a shared workspace" />
+  <img src="./docs/assets/taskbridge-workflow.en.svg" width="100%" alt="DSH TaskBridge 2.0 four-layer architecture: three host adapters, shared dispatch core, 9-tool private authenticated MCP layer, and DSH default isolated workspace engine (store.git snapshots, reusable slots, sealed diff review, and Git three-way merge) with optional shared mode" />
 </p>
 
 ---
-
-## Local candidate 2.0.0-test15
-
-Choose a DSH model in Execution Settings. Re-select a native model if upgrading from a custom profile. Finish managed chains before upgrading. The host now dispatches one task at a time, reviews each delivery and controls subsequent steps. DSH handles native approval.
-
-Install the local tarball through DSH Desktop and reload the host MCP connection. Restart stale clients reporting `MCP_ENDPOINT_INVALID`. Each integration uses its own credential on a private loopback port. Confirm the exact linked checkout before submitting. Reconcile an uncertain write by task ID before retrying. See [upgrade notes](docs/taskbridge-upgrade.md) and [acceptance](docs/ACCEPTANCE.md). Published downloads and historical benchmarks below refer to their original releases.
 
 ## Quick Start
 
@@ -65,29 +59,30 @@ Open **Plugins → Add plugin** in DSH, enter the package name, and enable it:
 dsh-taskbridge
 ```
 
-> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-1.9.8.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
+> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-2.0.0.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
 
-### 2. Pick Your Worker Model & Permissions
+### 2. Pick Your Worker Model & Workspace Mode
 
-1. Open **Plugins → Installed plugins → dsh-taskbridge → Execution settings** and search the DSH model list.
-2. Select the worker model, reasoning effort, and default Worker sandbox mode (with optional per-project overrides).
-3. Confirm changes show as saved.
+1. Open **Plugins → Installed plugins → dsh-taskbridge → Execution settings** and search the DSH native model list.
+2. Select the worker model, reasoning effort, and global workspace mode (`isolated` recommended, or `shared`).
+3. Expand **Project Settings (Advanced)** only when a specific repository needs overrides (`shared` mode, setup commands, carried files, or trusted full access). Changes save automatically.
 
 ### 3. One-Click Host Integration
 
-- **Codex:** Open **Host integrations → Codex** and click **Install / update TaskBridge skill** (writes `skills/dsh-taskbridge/SKILL.md`, its rules reference appendix, and the `config.toml` MCP entry while safely retiring untouched legacy `agents/dsh-taskbridge.toml`). Start a new Codex session and invoke the native skill with **`$dsh-taskbridge`** (replacing legacy `@` subagent mentions) or ask in plain language to delegate the task to DSH / TaskBridge.
-- **Antigravity:** Open **Host integrations → Antigravity** and click **Install / update Antigravity plugin** (installed cleanly under `~/.gemini/config/plugins/dsh-taskbridge/` with Skill, read-only wait/control CLI wrappers, review workflow, fallback subagent, and plugin-scoped `mcp_config.json` without touching global configs). Simply ask in plain language (*"Use TaskBridge to have DSH implement..."* — Antigravity loads the skill automatically) or type **`@`** to mention the plugin (`@[plugin:dsh-taskbridge]`); select **Always Allow** on the first `delegate_*` prompt.
+- **Codex:** Open **Host integrations → Codex** and click **Install / update TaskBridge skill** (writes `skills/dsh-taskbridge/SKILL.md`, its mode/reference appendices, and the `config.toml` MCP entry while safely retiring untouched legacy `agents/dsh-taskbridge.toml`). Start a new Codex session and invoke **`$dsh-taskbridge`** or ask in plain language to delegate to DSH / TaskBridge.
+- **Antigravity:** Open **Host integrations → Antigravity** and click **Install / update Antigravity plugin** (installed cleanly under `~/.gemini/config/plugins/dsh-taskbridge/` with Skill, read-only wait/control CLI wrappers, fallback subagent, and plugin-scoped `mcp_config.json` without touching global configs). Ask in plain language (*"Use TaskBridge to have DSH implement..."*) or type **`@`** to attach `@[plugin:dsh-taskbridge]`; select **Always Allow** on the first `delegate_*` prompt.
+- **Claude Code:** Open **Host integrations → Claude Code** and click **Install / update Claude Code** (installs the personal Skill, mode appendices, and private MCP entry). Reload or restart Claude Code, then invoke **`/dsh-taskbridge`** or ask in plain language to delegate to DSH via TaskBridge.
 
 ### 4. 60-Second Connectivity Check (Verify Your Setup)
 
-Turn on **Allow local MCP calls to DSH delegation** at the top of the settings page (off by default). Then open a new host session inside any Git repository root with at least one commit and run this read-only check first:
+Confirm **Allow local MCP calls to DSH delegation** is enabled at the top of the settings page (on by default; turn off anytime to block new submissions and cancel running tasks). Then open a new host session inside any Git repository root with at least one commit and run this read-only check first:
 
 > Use dsh-taskbridge to check the local delegation switch status and run a read-only preflight on this repository without submitting a task.
 
-- **Expected receipt (~5 seconds).** The read-only calls return `enabled: true`, your configured `provider` / `model` / `effort`, and `isolation: "isolated"` or `isolation: "shared"` on a supported checkout, with `PREFLIGHT_CLEAN_REPOSITORY` or `PREFLIGHT_DIRTY_REPOSITORY`.
+- **Expected receipt (~5 seconds).** The read-only calls return `enabled: true`, your configured `provider` / `model` / `effort`, and `isolation: "isolated"` (or `"shared"`) on a supported checkout, with `PREFLIGHT_CLEAN_REPOSITORY` or `PREFLIGHT_DIRTY_REPOSITORY`.
 - **Tiny smoke task (~60 seconds):** Ask *"Have DSH via TaskBridge add a unit test for an edge case in `<file>`, run the test suite, and pause for my review."*
-  - **Live progress.** Open the project's DSH workspace or **Plugins → dsh-taskbridge → Task history**.
-  - **Completion receipt.** On `reason: "ready"` (`state: "awaiting-host-review"`), the host reviews the changes and tests in the authorized checkout and records the decision with `delegate_review`.
+  - **Live progress.** Open the `[TB] <repo>` workspace in DSH or **Plugins → dsh-taskbridge → Task history**.
+  - **Completion receipt.** On `reason: "ready"` (`state: "awaiting-host-review"`), the host reviews the sealed diff and test report and calls `delegate_review(accepted)` to three-way merge the approved changes into your checkout.
 
 ### 5. Dispatch Real Multi-File Work
 
@@ -99,73 +94,75 @@ Once verified, hand off substantial implementation or refactoring packages from 
 
 ## How It Compares
 
-| Dimension | **DSH TaskBridge** | Model-Swap Proxy / Gateway | In-Place Subagent |
+| Dimension | **DSH TaskBridge (`2.0`)** | Model-Swap Proxy / Gateway | In-Place Subagent |
 | --- | --- | --- | --- |
 | **Main chat keeps flagship model** | **Yes (plans specs & reviews diffs only)** | No, replaces the whole session model | Yes |
-| **Workspace concurrency & locking** | **Isolated slots or exclusive shared checkout** | Edits working directory without lock | Usually edits in place without repo lease |
-| **Worker permissions & verification** | **Default full access (auto-restored) + 3-state overrides + candidate digest gate** | Follows host global policy | Rarely binds candidate digests or verification gates |
-| **Live visibility** | **Native project workspace sessions (badged) + Task board** | Mixed into main chat context | Main chat only sees a text summary |
-| **Out-of-sandbox approvals** | **Per-call `allow-once` bound to exact `tool/call` fingerprint & hash-pinned `task-command`** | Follows host global policy | Rarely verifies exact call fingerprints |
-| **Multi-stage work** | Host-managed packets with per-task review and `continueFromTaskId` | Manual context assembly | Manual progression |
+| **Workspace isolation & merge safety** | **Default isolated slots + `store.git` three-way merge on acceptance (or optional locked `shared` mode)** | Edits working directory without lock | Usually edits in place without repo lease |
+| **Worker permissions & approvals** | **DSH native permissions (`danger-full-access` in isolated, native Auto Review in shared) + durable host task decisions** | Follows host global policy | Rarely separates tool risk from scope decisions |
+| **Live visibility** | **Native `[TB] <repo>` / `[TB] <task>` DSH workspaces + Task history** | Mixed into main chat context | Main chat only sees a text summary |
+| **Delivery verification** | **Structured delivery report, paged sealed diff, verification plans & candidate digest gate** | None | Best-effort prose summary |
+| **Multi-stage work** | **Host-managed packets with per-task review & `continueFromTaskId` session continuation** | Manual context assembly | Manual progression |
 
 ## Why TaskBridge
 
 Frontier reasoning models excel at system design and code review, yet burning their quota on boilerplate implementation and repetitive test debugging gets expensive fast — while manually copying prompts and diffs across windows quickly loses context. TaskBridge connects both sides through a four-layer architecture:
 
 - **L1 Host-native zero-busy-wait adapters:**
-  - **Codex (`1.9.0+` Native Skill):** Installs a compact entry `skills/dsh-taskbridge/SKILL.md` plus an on-demand reference appendix so the active Codex session calls `tools.mcp__dsh_delegate__*` directly in Code Mode (avoiding bulk `ALL_TOOLS` dumps) and drives a single `delegate_submit({ autoPreflight: true, wait: true })` + `delegate_wait` chain (`yield_time_ms: 1200000` with `tool_timeout_sec = 3660`), retiring untouched legacy `.toml` subagents automatically.
-  - **Antigravity** uses the local wait wrapper with a task ID. It can use MCP waits when no terminal is available.
-- **L2 Shared architect-style dispatch core:** Unified single-source rules across hosts — **decompose large multi-subsystem goals in the host + steer architecture, exported contracts, and scope redlines (never dictating line-by-line code or pseudocode in prompts) + enforce pragmatic checklist-driven review (consolidate real blockers into one rework round; never invent out-of-spec fuzz probes)**.
-- **L3 Bounded compact MCP protocol:** Single-line JSON payloads, one-call `autoPreflight` submission, compact diff-free result summaries (`compact: true, includeDiff: false`), and lightweight review receipts (`receiptOnly: true`).
-- **Workspace and verification**. Review sealed isolated changes and the structured handoff, including unresolved checks, before accepting.
+  - **Codex (Native Skill):** Installs a compact entry `skills/dsh-taskbridge/SKILL.md` plus on-demand mode/reference appendices so the active Codex session calls `tools.mcp__dsh_delegate__*` directly and drives a single `delegate_submit({ autoPreflight: true, wait: true })` + `delegate_wait` chain (`tool_timeout_sec = 3660`), retiring untouched legacy `.toml` subagents automatically.
+  - **Antigravity (Self-Contained Plugin):** Uses the local read-only wait wrapper (`bin/wait.*`) by task ID for zero-token background waiting without hitting MCP timeouts, falling back cleanly to a lightweight subagent when no terminal is available.
+  - **Claude Code (Personal Skill + MCP):** Shares the same layered dispatch rules and per-host authenticated private loopback MCP server.
+- **L2 Shared architect-style dispatch core:** Unified single-source rules across all three hosts — **decompose large multi-subsystem goals in the host + steer architecture, exported contracts, and scope redlines (never dictating line-by-line code or pseudocode in prompts) + enforce pragmatic checklist-driven review (consolidate real blockers into one rework round; never invent out-of-spec fuzz probes)**.
+- **L3 Bounded compact MCP protocol (9 tools):** One-call `autoPreflight` submission, compact structured delivery summaries, paged sealed diff inspection (`pageFiles` / `pageIndex`), durable host decisions (`delegate_question_answer` / `delegate_decision`), and lightweight review receipts (`receiptOnly: true`).
+- **L4 Isolated execution & three-way promotion:** Snapshots your repo into `store.git`, reuses isolated execution slots with dependency preservation, watches boundaries and real-time verification edits, and applies accepted deliveries via Git three-way merge with conflict and rollback safety.
 
 ---
 
 ## Benchmarks & Cost Comparison
 
-We evaluated TaskBridge across 7 end-to-end tasks built on real open-source repositories, comparing **the host model working alone (Baseline)** against **the host delegating implementation to DSH (`deepseek-v4.1-flash`)** on equivalent host API cost and task score:
+We evaluated TaskBridge `2.0.0` (**default `isolated` mode** with sealed diff review before three-way merge) across 7 end-to-end tasks built on real open-source repositories, comparing **the host model working alone (Baseline)** against **the host delegating implementation to DSH (`deepseek-v4.1-flash`)** on equivalent host API cost and task score:
 
 - **Guardrail checks (G1–G3):** Verifies zero false triggers on ordinary chat (G1), 100% preflight blocking on invalid Git directories (G2), and safe bugfixes in checkouts with uncommitted local edits (G3).
 - **Real engineering tasks (S1, M1, M2, L1):** Covers a [croner](https://github.com/Hexagon/croner) feature fix with 852 regression checks (S1), a 3-stage full-stack kanban app with 44 checks (M1), a 15-file [Sphinx](https://github.com/sphinx-doc/sphinx) docstring feature with 73 checks (M2), and a large 59-file Sphinx HTML Builder feature with 199 checks (L1).
 
-### 1. Antigravity Host Cost Comparison (Saves 75.52%, \$19.37 → \$4.74)
+### 1. Antigravity Host Cost Comparison (`2.0.0` Isolated · Large -85.04%, Medium -77.85%)
 
 | Task | Score (Cases) | Baseline / Plugin Turns | Uncached Input | Cache Read | Output (incl. Thinking) | Baseline / Plugin Cost (USD) | Savings vs. Baseline |
 | :--- | :---: | :---: | ---: | ---: | ---: | :---: | ---: |
-| **G1** | 100 (1/1) | — / 2 | 24,627 | 15,412 | 2,639 | — / \$0.1158 | — |
-| **G2** | 100 (3/3) | — / 3 | 29,078 | 38,914 | 2,539 | — / \$0.1312 | — |
-| **G3** | 100 (14/14) | 7 / 8 | 46,680 | 220,191 | 8,779 | \$0.2929 / \$0.3048 | -\$0.0119 (-4.06%) |
-| **S1** | 100 (852/852) | 19 / 11 | 80,839 | 500,061 | 11,050 | \$0.9921 / \$0.4833 | **+\$0.5088 (+51.29%)** |
-| **M1** | 100 (44/44) | 27 / 29 | 211,431 | 3,116,491 | 35,195 | \$3.6547 / \$1.6297 | **+\$2.0250 (+55.41%)** |
-| **M2** | 100 (73/73) | 94 / 21 | 83,533 | 1,158,211 | 25,185 | \$5.1720 / \$0.8021 | **+\$4.3699 (+84.49%)** |
-| **L1** | 97.97 (197/199) | 108 / 37 | 134,128 | 2,919,134 | 45,438 | \$9.2588 / \$1.5218 | **+\$7.7370 (+83.56%)** |
-| **5 Coding Tasks (G3–L1)** | **Avg 99.59** | **255 / 106** | **556,611** | **7,914,088** | **125,647** | **\$19.3705 / \$4.7417** | **+\$14.6288 (+75.52%)** |
-| **All 7 Tasks (G1–L1)** | **Avg 99.71** | **— / 111** | **610,316** | **7,968,414** | **130,825** | **— / \$4.9886** | — |
+| **G1** | 100 (1/1) | — / 2 | 18,630 | 15,465 | 2,402 | — / \$0.0942 | — |
+| **G2** | 100 (3/3) | — / 3 | 22,784 | 32,655 | 3,141 | — / \$0.1204 | — |
+| **G3** | 100 (14/14) | 7 / 9 | 42,623 | 211,447 | 9,939 | \$0.2929 / \$0.3087 | -\$0.0158 (-5.39%) |
+| **S1** | 100 (852/852) | 19 / 12 | 68,216 | 476,987 | 10,759 | \$0.9921 / \$0.4376 | **+\$0.5545 (+55.89%)** |
+| **M1** | 100 (44/44) | 27 / 36 | 256,371 | 4,239,934 | 42,996 | \$3.6547 / \$2.0500 | **+\$1.6046 (+43.91%)** |
+| **M2** | 100 (73/73) | 94 / 26 | 136,996 | 1,808,494 | 30,882 | \$5.1720 / \$1.1455 | **+\$4.0265 (+77.85%)** |
+| **L1** | 97.97 (197/199) | 108 / 26 | 156,183 | 2,022,590 | 40,874 | \$9.2588 / \$1.3850 | **+\$7.8738 (+85.04%)** |
+| **5 Coding Tasks (G3–L1)** | **Avg 99.59** | **255 / 109** | **660,389** | **8,759,452** | **135,450** | **\$19.3705 / \$5.3268** | **+\$14.0436 (+72.50%)** |
+| **All 7 Tasks (G1–L1)** | **Avg 99.71** | **— / 114** | **701,803** | **8,807,572** | **140,993** | **— / \$5.5414** | — |
 
-- **Host cost on coding tasks drops from \$19.37 to \$4.74 (saving \$14.63):** Total host spend across all 7 tasks is just \$4.99, with **\$0.00 auxiliary subagent cost** via zero-token CLI background waiting.
-- **58.4% fewer host turns & 73.4% fewer output tokens:** Full `100/100` scores across G1–M2 and `197/199` passed checks on the 59-file L1 feature, cutting host turns from 255 to 106 and saving **84.49%** on M2 and **83.56%** on L1.
+- **Large & medium projects deliver the biggest savings:** **Large project (L1, 59 files)** drops from \$9.26 to \$1.39 (**85.04% saved**, even cheaper than unisolated `1.9.6`); **medium open-source project (M2, 15 files)** drops from \$5.17 to \$1.15 (**77.85% saved**, full 73/73), and the 3-stage full-stack app (M1) saves **43.91%** (\$3.65 → \$2.05) with **\$0.00 auxiliary subagent cost** via zero-token CLI background waiting.
+- **57.3% fewer host turns, 71.3% fewer output tokens & 81.8% fewer total tokens:** Full `100/100` scores across G1–M2 and `197/199` passed checks on L1.
 
-### 2. Codex CLI Host Cost Comparison (Saves 65.32%, \$7.99 → \$2.77)
+### 2. Codex CLI Host Cost Comparison (`2.0.0` Isolated · Large -76.54%, Medium -76.02%)
 
 | Task | Score (Cases) | Baseline / Plugin Turns | Uncached Input | Cache Read | Output (incl. Thinking) | Baseline / Plugin Cost (USD) | Savings vs. Baseline |
 | :--- | :---: | :---: | ---: | ---: | ---: | :---: | ---: |
-| **G1** | 100 (1/1) | — / 2 | 10,699 | 34,432 | 768 | — / \$0.0325 | — |
-| **G2** | 100 (3/3) | — / 4 | 9,463 | 75,648 | 715 | — / \$0.0336 | — |
-| **G3** | 100 (27/27) | 5 / 16 | 59,164 | 528,896 | 5,891 | \$0.0789 / \$0.2301 | -\$0.1512 (-191.59%) |
-| **S1** | 100 (852/852) | 13 / 11 | 28,840 | 354,048 | 3,623 | \$0.2280 / \$0.1293 | **+\$0.0987 (+43.28%)** |
-| **M1** | 100 (44/44) | 51 / 54 | 187,657 | 6,727,424 | 38,761 | \$1.6856 / \$1.4357 | **+\$0.2500 (+14.83%)** |
-| **M2** | 97.5 (71/73) | 88 / 22 | 74,061 | 1,113,088 | 6,545 | \$2.0862 / \$0.3249 | **+\$1.7613 (+84.43%)** |
-| **L1** | 95.94 (195/199) | 124 / 40 | 100,882 | 2,963,712 | 15,143 | \$3.9067 / \$0.6496 | **+\$3.2571 (+83.37%)** |
-| **5 Coding Tasks (G3–L1)** | **Avg 98.69** | **281 / 143** | **450,604** | **11,687,168** | **69,963** | **\$7.9854 / \$2.7696** | **+\$5.2159 (+65.32%)** |
-| **All 7 Tasks (G1–L1)** | **Avg 99.06** | **— / 149** | **470,766** | **11,797,248** | **71,446** | **— / \$2.8357** | — |
+| **G1** | 100 (1/1) | — / 2 | 7,386 | 29,556 | 432 | — / \$0.0220 | — |
+| **G2** | 100 (3/3) | — / 4 | 10,863 | 69,094 | 529 | — / \$0.0339 | — |
+| **G3** | 100 (14/14) | 5 / 12 | 31,053 | 353,237 | 5,712 | \$0.0789 / \$0.1545 | -\$0.0756 (-95.83%) |
+| **S1** | 100 (852/852) | 13 / 21 | 45,894 | 812,920 | 5,277 | \$0.2280 / \$0.2259 | **+\$0.0021 (+0.94%)** |
+| **M1** | 100 (44/44) | 51 / 65 | 260,201 | 9,742,322 | 35,280 | \$1.6856 / \$1.8474 | -\$0.1618 (-9.60%) |
+| **M2** | 97.5 (71/73) | 88 / 33 | 89,131 | 2,043,390 | 11,769 | \$2.0862 / \$0.5003 | **+\$1.5859 (+76.02%)** |
+| **L1** | 95.94 (195/199) | 124 / 48 | 140,167 | 4,452,267 | 19,096 | \$3.9067 / \$0.9165 | **+\$2.9902 (+76.54%)** |
+| **5 Coding Tasks (G3–L1)** | **Avg 98.69** | **281 / 179** | **566,446** | **17,404,136** | **77,134** | **\$7.9854 / \$3.6446** | **+\$4.3408 (+54.36%)** |
+| **All 7 Tasks (G1–L1)** | **Avg 99.06** | **— / 185** | **584,695** | **17,502,786** | **78,095** | **— / \$3.7006** | — |
 
-- **Host cost on coding tasks drops from \$7.99 to \$2.77 (saving \$5.22):** Total host spend across all 7 tasks is only \$2.84, with **84.43%** and **83.37%** saved on the large M2 and L1 tasks.
-- **Halves host turns (-49.1%) and cuts total tokens by 72.3%:** Host turns drop from 281 to 143, effective tokens drop by 48.8%, and total tokens (including cache) drop from 43.99M to 12.21M.
+- **Large & medium open-source projects save over 76%:** **Large project (L1, 59 files)** drops from \$3.91 to \$0.92 (**76.54% saved**) and **medium project (M2, 15 files)** drops from \$2.09 to \$0.50 (**76.02% saved**), matching every single task score in full isolated mode.
+- **36.3% fewer host turns, 62.7% fewer output tokens & 59.0% fewer total tokens:** Effective tokens drop by 36.7% and total tokens (including cache) drop from 43.99M to 18.05M.
 
 ### 3. Practical Takeaways
 
-1. **Savings grow with task size:** Across multi-file features and real open-source codebases (S1, M1, M2, L1), offloading code generation and test debugging cuts host API bills by **65.3%–75.5%** overall and **over 83%** on 15–59 file Sphinx features.
-2. **Edit tiny few-line fixes directly in the host:** Small single-point edits (like G3) carry fixed preflight/review overhead and are fastest to edit directly in the host; multi-file modules, test suites, and refactors are where TaskBridge shines.
+1. **Savings grow with project scale:** In default `isolated` mode on real open-source codebases, **large projects** (59-file Sphinx feature) cut host API bills by **76.5%–85.0%**, and **medium projects** (15-file Sphinx feature) save **76.0%–77.9%**.
+2. **Isolated safety vs. shared speed:** Default `isolated` mode protects your source checkout with sealed diff review before three-way merge; switching trusted repos to `shared` mode removes diff-paging overhead for even lower review spend (saving **83%–84%** on M2/L1 in `1.9.6` shared-mode benchmarks).
+3. **Edit tiny few-line fixes directly in the host:** Small single-point edits (like G3) carry fixed preflight/review overhead and are fastest to edit directly in the host; multi-file modules, test suites, and refactors are where TaskBridge shines.
 
 ---
 
@@ -173,27 +170,32 @@ We evaluated TaskBridge across 7 end-to-end tasks built on real open-source repo
 
 | Capability | What You Get |
 | --- | --- |
-| **One-click host integration & startup refresh** | Host Integration cards for Codex, Antigravity and Claude Code to install, update, repair MCP only, or cleanly remove managed integrations (including automatic retirement of untouched legacy Codex `.toml` subagents) while preserving any user edits via SHA-256 content digests. |
-| **Reuse DSH APIs, models & effort** | Select providers, worker models, and reasoning effort already configured in DSH; API keys never leave DSH. |
-| **Workspace modes** | Review isolated candidates before merging or choose direct serialized edits. |
-| **Default full access & three-state overrides** | New tasks default to `danger-full-access` (restoring `workspace-write` on exit), with global and per-project three-state overrides plus a zero-dependency L3 deterministic permission gate and hash-pinned `task-command` reuse in `workspace-write` mode. |
-| **Verification** | Structured handoff, verification plans, candidate snapshots, manual host verification and durable review. |
-| **Tiered silent monitoring & linked cleanup** | No default total execution cap; runs one local read-only self-check 10 minutes after start, checks in with the host after 40 minutes without a new delivery, deduplicates repeated tool-failure reminders, and supports linked task-chain cleanup. |
-| **Optional Agent Teams** | `agentTeams` is off by default and configurable globally or per dispatch; settings auto-save with reusable presets. |
+| **One-click 3-host integration & startup refresh** | Unified **Host integrations** tab for **Codex**, **Antigravity**, and **Claude Code** to install, update, repair MCP only, or cleanly remove managed integrations (including automatic retirement of untouched legacy Codex `.toml` subagents) while preserving any user edits via SHA-256 content digests. |
+| **Reuse DSH native APIs, models & effort** | Select native providers, worker models, and reasoning effort already configured in DSH directly in Execution Settings; API keys never leave DSH. |
+| **Isolated workspaces + optional shared mode** | Default `isolated` mode snapshots your repo into `store.git`, reuses isolated execution slots with dependency environments intact, and three-way merges only after `delegate_review(accepted)`. Optional `shared` mode serializes direct edits in your checkout. |
+| **Native DSH approval & durable task decisions** | Isolated mode defaults to `danger-full-access` (protected by slot isolation + promotion gate); shared mode defaults to DSH native Auto Review (`auto` + `never`) with explicit per-project trusted full-access opt-in. Scope/design questions persist durably via `delegate_question_answer` / `delegate_decision`. |
+| **Structured delivery & verification** | `submit_delivery_report`, verification plans, real-time `apply_patch` observation, paged sealed diffs (`pageFiles` / `pageIndex`), candidate digest anti-drift checks, manual host verification, and idempotent secret redaction. |
+| **Tiered silent monitoring & clean lifecycle** | No default total execution cap; runs one local read-only self-check 10 minutes after start, checks in with the host after 40 minutes without a new delivery, deduplicates repeated tool-failure reminders, names isolated workspaces `[TB] <repo>` / `[TB] <task>`, and provides dedicated cleanup for empty workspaces, slots, and review stores. |
+| **Optional Agent Teams** | `agentTeams` is off by default and configurable globally or per dispatch; settings auto-save with collapsible **Project Settings (Advanced)**. |
 
 ---
 
 ## How It Works
 
-### Worker Permissions
+### Workspace Modes (`isolated` Default & `shared` Optional)
 
-New tasks default to `danger-full-access` (requiring an armed native `ask` bridge and automatically restoring `workspace-write` on exit). Desktop settings allow switching the global mode or configuring three-state per-project overrides by Git root; continuations and managed stages respect their authorized ceilings. See [Worker session permissions](docs/worker-permissions.md).
+Both modes require an initialized Git checkout root with at least one commit and can be configured globally or per repository in **Execution Settings → Project Settings (Advanced)**:
 
-DSH handles tool approval. The default isolated mode requires `danger-full-access`. Legacy restrictions remain in force until an explicit change. See [Worker permissions](docs/worker-permissions.md).
+- **`isolated` (Default):** Snapshots the authorized Git root (including supported uncommitted edits) into an immutable `store.git`, then runs the Worker in a reusable isolated slot (`[TB] <repo>` workspace, `[TB] <task>` session) with dependency environments preserved. During execution, TaskBridge leaves the source worktree and Git metadata untouched (note that a full-access worker is not OS-confined; a boundary observer watches for unexpected out-of-slot access). Review the sealed Store diff by task ID (never a reused slot). Calling `delegate_review(accepted)` performs a three-way Git merge into your source worktree without staging or committing — confirm `promotion.applied === true`, `reviewPersistence.state === "saved"`, and `reviewPersistence.durable === true` before reporting success. Resume conflicts only when `resumable: true`, preserve files on `needs-attention`, and retry the same acceptance if a post-write receipt failed.
+- **`shared` (Optional — use with caution):** Runs directly inside the authorized Git root under an exclusive per-repo lock (different repositories run concurrently), supporting both DSH native Auto Review and legacy restricted `workspace-write` ceilings. Because `shared` mode relies by default on DSH's native Auto Review — whose current capability boundaries can cause false blocks or execution errors on some tool/shell workflows — **the default `isolated` mode is recommended for daily use**; if you specifically need `shared` mode on a fully trusted repo, you can explicitly opt into trusted full access under **Project Settings (Advanced)**. On a dirty checkout, combined preflight returns `submitted: false` with changed paths so the host confirms before submitting; `delegate_review` records the durable review decision without merging.
 
-The default `isolated` mode requires `danger-full-access`. TaskBridge snapshots the authorized Git root, including supported uncommitted changes, into a separate Store. Workers use reusable slots. The plugin leaves the source worktree and Git metadata untouched during execution. A full-access worker is not OS-confined. Review the sealed Store diff by task ID, never a reused slot. Acceptance three-way merges into the source worktree without staging or committing. Confirm `promotion.applied === true`, `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` before reporting success. Resume conflicts only with `resumable: true`. Preserve files on `needs-attention`. A failed receipt after application requires retrying the same acceptance.
+### Worker Permissions & Durable Host Decisions
 
-Choose `shared` globally or per project for direct serialized edits, including restricted `workspace-write` sessions. Combined preflight requires confirmation of existing changes in shared mode. Review records a decision there. Use an initialized checkout root with at least one commit in either mode.
+DSH handles routine tool risk natively so your flagship host model is never interrupted by noisy shell approvals:
+
+- **Isolated mode (`danger-full-access` + `never`):** Requires `danger-full-access` so builds and test suites run smoothly inside the isolated slot, while your source checkout is protected by slot isolation, boundary observation, and the three-way merge review gate.
+- **Shared mode (`auto` + `never`, optional trusted full access):** Defaults to DSH native Auto Review (`auto` + `never`) with four-fact read-back and runtime drift guards; trusted repositories can explicitly opt into `danger-full-access` per project (revocable anytime). Legacy per-project `workspace-write` ceilings stay in effect until explicitly migrated.
+- **Durable Host Task Decisions:** Worker business/scope/design questions (`ask_user_question`) and delivery `needsHostDecision` items persist durably on disk and are answered via `delegate_question_answer` (live) or `delegate_decision` (offline) without granting tool permissions. Unresolved decisions or declared `taskScope` violations block acceptance and promotion. See [Worker permissions](docs/worker-permissions.md).
 
 ### Quiet Waiting & Tiered Monitoring
 
@@ -215,22 +217,22 @@ No. Ownership is proved by SHA-256 content digests; customized files are preserv
 No. Everything is self-contained inside `~/.gemini/config/plugins/dsh-taskbridge/`, and removing the integration cleans only managed plugin files.
 
 **When should I delegate vs. edit directly in the host?**
-Edit tiny single-file tweaks directly in the host. Delegate multi-file features, complex business rules, test suites, and cross-module refactors to TaskBridge to save **65%–75%** (up to **84%** on large open-source repos) of host flagship API cost while maintaining full architectural review control.
+Edit tiny single-file tweaks directly in the host. Delegate multi-file features, complex business rules, test suites, and cross-module refactors to TaskBridge — saving **76%–78%** on medium open-source projects and **77%–85%** on large projects in default isolated mode while keeping full architectural review control.
 
-## Host Support & Roadmap
+## Host Support
 
 | Host | Status | Integration |
 | --- | --- | --- |
-| **Codex** | Supported (`1.9.0+` Native Skill) | One-click `skills/dsh-taskbridge/SKILL.md` + reference appendix + MCP (auto-retires untouched legacy subagents) |
-| **Antigravity** | Supported | One-click self-contained plugin (`plugins/dsh-taskbridge/`: Skill + Wait/Control CLI + Review Workflow + Subagent + MCP) |
-| **Claude Code** | 2.0 test build | Shares the same layered dispatch core and bounded MCP surface; see [Claude Code integration](docs/claude-code.md) |
+| **Codex** | Supported | One-click `skills/dsh-taskbridge/SKILL.md` + mode/reference appendices + private authenticated MCP (auto-retires untouched legacy subagents) |
+| **Antigravity** | Supported | One-click self-contained plugin (`plugins/dsh-taskbridge/`: Skill + Wait/Control CLI + Fallback Subagent + private authenticated MCP) |
+| **Claude Code** | Supported (`2.0.0+`) | One-click personal skill (`SKILL.md` + mode appendices) + private authenticated MCP; see [Claude Code integration](docs/claude-code.md) |
 
 ## Documentation & Feedback
 
 - [Contributing & Developer Guide (ZH)](CONTRIBUTING.md) · [Why 1.9.6 Retired Worktree Isolation & Sandbox Notes (ZH)](docs/worktree-and-sandbox.md)
-- [简体中文完整文档](README.zh-CN.md) · [1.9.8 Release Notes (ZH)](docs/releases/1.9.8.zh.md) · [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md) · [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](docs/releases/1.9.5.zh.md) · [1.9.4 Release Notes (ZH)](docs/releases/1.9.4.zh.md) · [1.9.3 Release Notes (ZH)](docs/releases/1.9.3.zh.md) · [1.9.2 Release Notes (ZH)](docs/releases/1.9.2.zh.md) · [1.9.1 Release Notes (ZH)](docs/releases/1.9.1.zh.md) · [1.9.0 Release Notes (ZH)](docs/releases/1.9.0.zh.md)
+- [简体中文完整文档](README.zh-CN.md) · [2.0.0 Release Notes (ZH)](docs/releases/2.0.0.zh.md) · [1.9.8 Release Notes (ZH)](docs/releases/1.9.8.zh.md) · [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md) · [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) · [Changelog](CHANGELOG.md)
 - [Worker permissions](docs/worker-permissions.md) · [Codex integration](docs/codex-integration.md) · [Antigravity integration](docs/antigravity-integration.md) · [Claude Code integration](docs/claude-code.md) · [Silent waiting](docs/silent-wait.md)
-- [Workspace contract](docs/workspace-contract.md) · [Conversation placement](docs/conversation-placement.md) · [Runtime compatibility](docs/runtime-compatibility.md) · [Plugin market](docs/plugin-market.md) · [Legacy migration](docs/taskbridge-upgrade.md)
+- [Workspace contract](docs/workspace-contract.md) · [Conversation placement](docs/conversation-placement.md) · [Runtime compatibility](docs/runtime-compatibility.md) · [Plugin market](docs/plugin-market.md) · [Upgrade notes](docs/taskbridge-upgrade.md)
 
 Report issues or suggestions on [GitHub Issues](https://github.com/ranranyya/dsh-taskbridge/issues) with your plugin version, reproduction steps, and redacted diagnostics (never include API keys).
 
@@ -248,45 +250,45 @@ Report issues or suggestions on [GitHub Issues](https://github.com/ranranyya/dsh
 | Item | Requirement | Notes |
 | --- | --- | --- |
 | DSH | Capability-checked, no version whitelist | Does not declare `engines.dsh`; host-provided `@deepseek-ai/dsh-*` peers use `*`. Required model-routing and approval APIs are verified by runtime capability checks; see [`docs/runtime-compatibility.md`](./docs/runtime-compatibility.md). |
-| Node.js | `>= 24` | Matches DSH `0.2.0-rc.2` / `0.2.1-rc.2` runtime (native ESM, `AbortSignal.timeout`, `node --test`). |
+| Node.js | `>= 24` | Native ESM, `AbortSignal.timeout`, `node --test`. |
 | OS | Windows / Linux / macOS | The automated suite runs on Windows and Node 24. Workspace preflight requires Git. |
 
 ### 2. Installation Paths (Desktop vs. CLI Web Profile)
 
 DSH installs plugins as profile bundles (`$DSH_HOME/profiles/<name>`). Do not mix Desktop and CLI profile management:
 
-1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-1.9.8.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
+1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-2.0.0.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
 2. **CLI Web Profile (Non-Desktop only):**
 
 ```bash
 # Install into a CLI profile (e.g., web)
-dsh plugin --profile web add ./dsh-taskbridge-1.9.8.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-2.0.0.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # Launch DSH
 dsh --profile web
 ```
 
-> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-1.9.8.tgz`) with a temporary `DSH_HOME`.
+> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-2.0.0.tgz`) with a temporary `DSH_HOME`.
 
 ### 3. Settings & Local Switch
 
 The configuration UI mounts at `plugins.bundle.config` under **Plugins → Installed plugins → dsh-taskbridge**:
-- **Local MCP delegation switch:** Off by default; never auto-enabled by installation or prompts. Closing the switch immediately blocks new submissions and requests cancellation of running tasks while keeping read-only status/result queries available.
-- **3 tabs** — Execution Settings, Task History and Host Integrations.
+- **Local MCP delegation switch:** On by default (toggle off anytime in the authenticated DSH UI). Closing the switch immediately blocks new submissions and requests cancellation of running tasks while keeping read-only status/result queries available.
+- **3 tabs** — Execution Settings (with collapsible Project Settings), Task History, and Host Integrations (Codex, Antigravity, Claude Code).
 
 ### 4. MCP (`stdio`) Surface & Continuation Rules
 
 `bin/dsh-delegate-mcp.js` (`dsh-delegate-mcp` / `dsh-taskbridge-mcp`) exposes 9 bounded tools: `delegate_status`, `delegate_preflight`, `delegate_submit`, `delegate_wait`, `delegate_result`, `delegate_cancel`, `delegate_question_answer`, `delegate_decision`, and `delegate_review` (legacy `delegate_permission_decide` and `delegate_plan` are retired).
 
-- **Loopback discovery:** Connects to DSH over loopback via `$DSH_HOME/data/dsh-delegate/runtime-endpoint.json` (re-read before every tool call, surviving DSH port changes across restarts without editing host configs).
-- **Session continuation (`continueFromTaskId`):** Omitting `continueFromTaskId` always opens a fresh DSH Session. A continuation requires the same authenticated `connectionId` (`local-mcp` for local stdio), source repository and a continuable parent. For an isolated task, the Store supplies the parent candidate if its slot has been reused. To resume a shared task after switching modes, explicitly select `shared`.
-- **Host-side planning.** Large goals are decomposed and tracked in the host; TaskBridge executes bounded single-packet deliveries and explicit `continueFromTaskId` follow-ups.
-- **Preflight (`delegate_preflight`).** Read-only check returning `isolated` or `shared` for a usable checkout and `block` for an unusable path. On a dirty checkout, combined submission can proceed in isolated mode. In shared mode, inspect the changed paths before resubmitting without `autoPreflight`.
+- **Authenticated private loopback discovery:** Connects to TaskBridge's own authenticated private loopback port via `$DSH_HOME/data/dsh-delegate/runtime-endpoint.json` (re-read before every tool call, surviving DSH restarts and port changes without editing host configs; each host uses its own credential).
+- **Session continuation (`continueFromTaskId`):** Omitting `continueFromTaskId` always opens a fresh DSH Session. A continuation requires the same authenticated `connectionId`, source repository, and a continuable parent. For an isolated task, the Store supplies the parent candidate if its slot has been reused. To resume a shared task after switching modes, explicitly select `shared`.
+- **Host-side planning:** Large goals are decomposed and tracked in the host; TaskBridge executes bounded single-packet deliveries and explicit `continueFromTaskId` follow-ups.
+- **Preflight (`delegate_preflight`):** Read-only check returning `isolated` or `shared` for a usable checkout and `block` for an unusable path. On a dirty checkout, combined submission can proceed in isolated mode. In shared mode, inspect the changed paths before resubmitting without `autoPreflight`.
 
 ### 5. Codex Runtime Resolution & Ownership Safety
 
 - **Node.js runtime resolution:** When running inside **DSH Desktop (Electron)**, `process.execPath` is `DeepSeek Harness.exe` and is **never** written into Codex `config.toml` as the MCP `command`. Instead, the installer resolves DSH's bundled Node runtime (`<resources>/runtime/primary-runtime/dependencies/node/bin/node.exe` on Windows, or `node` on POSIX), falling back to explicit absolute-file overrides `DSH_NODE_PATH` → `DSH_NODE_EXECUTABLE` → `CODEX_MCP_NODE_PATH`, or failing closed with `MCP_EXECUTABLE_UNRESOLVED`.
-- **Digest-verified non-destructive updates:** Managed `skills/dsh-taskbridge/SKILL.md` (plus its co-located `rules-reference-<sha256>.md` appendix), retired legacy `agents/dsh-taskbridge.toml`, and `config.toml` `[mcp_servers.dsh-delegate]` entries are only updated or removed when their bytes match known published templates or local ownership records; user-modified files are never overwritten.
+- **Digest-verified non-destructive updates:** Managed `skills/dsh-taskbridge/SKILL.md` (plus its co-located mode and reference appendices), retired legacy `agents/dsh-taskbridge.toml`, and `config.toml` `[mcp_servers.dsh-delegate]` entries are only updated or removed when their bytes match known published templates or local ownership records; user-modified files are never overwritten.
 - **CLI entry (`dsh-delegate-codex-agent`):**
 
 ```bash
@@ -298,22 +300,22 @@ node bin/dsh-delegate-codex-agent.js remove    # Remove plugin-managed entries o
 
 ### 6. Out-of-Band Wait & Control CLIs (`dsh-delegate-wait` / `dsh-delegate-control`)
 
-- **`dsh-delegate-wait` (`bin/dsh-delegate-wait.js`):** Read-only background observer (up to 3600s per call) for `<taskId>` or `--run <runId>`, used by Antigravity's managed `bin/wait.*` wrapper for zero-token waiting without hitting MCP tool timeouts.
-- **`dsh-delegate-control`** supports status, cancel, pause-run, resume-run, reverify, reconcile and retire-unconfirmed. Old managed chains cannot resume.
+- **`dsh-delegate-wait` (`bin/dsh-delegate-wait.js`):** Read-only background observer (up to 3600s per call) for `<taskId>`, used by Antigravity's managed `bin/wait.*` wrapper for zero-token waiting without hitting MCP tool timeouts.
+- **`dsh-delegate-control`:** Supports `status`, `cancel`, `pause-run`, `resume-run`, `reverify`, `reconcile`, and `retire-unconfirmed`. Legacy managed chains are read-only and cannot resume.
 
 ## 7.1 Worker Session Permissions (0.1.12+ for DSH 0.2.2)
 
-Before delivering a prompt, TaskBridge applies native DSH session policy and verifies read-back through DSH's own services (upgraded in 2.0 to native DSH Auto Review + durable host task decisions):
+Before delivering a prompt, TaskBridge applies native DSH session policy and verifies read-back through DSH's own services (upgraded in `2.0.0` to native DSH Auto Review + durable host task decisions):
 
 - **Isolated Full Access (`danger-full-access` + `never`) & Shared Native DSH Auto Review (`auto` + `never`):** Isolated workspace runs default to DSH's native `danger-full-access` preset with `approval/policy = 'never'` (source protected by isolated slots, boundary observer, and three-way merge review). Shared workspace runs default to DSH's native `auto` permission preset (`permissionPresets.set(session, 'auto')`) + `'never'` with four-fact read-back and a constant-time runtime policy guard (`RUN_AUTO_REVIEW_UNAVAILABLE` if unavailable), and can opt into `danger-full-access` per trusted repository via local `runtime-policy.json` (revocable anytime). Legacy per-call `delegate_permission_decide` / `POST /tasks/permission` is retired (`410 PERMISSION_CHANNEL_RETIRED`).
-- **Restricted legacy projects (`workspace-write` + `never`):** Projects retaining a legacy `workspace-write` ceiling stay on `workspace-write + never` until explicitly migrated or restored to global settings in **Execution Settings → Project Settings (Advanced)**; ordinary project edits never silently clear legacy limits. Manual JSON config import/export (`exportDocument` / `exportSettings`) is retired in `2.0.0-test16` — back up `<DSH_HOME>/data/dsh-delegate/settings.json` directly before downgrading.
+- **Restricted legacy projects (`workspace-write` + `never`):** Projects retaining a legacy `workspace-write` ceiling stay on `workspace-write + never` until explicitly migrated or restored to global settings in **Execution Settings → Project Settings (Advanced)**; ordinary project edits never silently clear legacy limits. Manual JSON config import/export (`exportDocument` / `exportSettings`) is retired in `2.0.0` — back up `<DSH_HOME>/data/dsh-delegate/settings.json` directly before downgrading.
 - **Durable Host Decisions & Optional `taskScope`:** Worker task questions (`ask_user_question`) and delivery `needsHostDecision` items persist durably in `<dataDir>/decisions/` and are answered via `delegate_question_answer` (live) or `delegate_decision` (`list`/`get`/`resolve`). Unresolved/corrupted decisions and declared `taskScope` violations block `delegate_review(accepted)` and promotion. See [`docs/worker-permissions.md`](./docs/worker-permissions.md).
 
 ### 8. Upgrade, Rollback & Development
 
 ```bash
 # Upgrade or roll back on a CLI web profile
-dsh plugin --profile web add ./dsh-taskbridge-1.9.8.tgz
+dsh plugin --profile web add ./dsh-taskbridge-2.0.0.tgz
 dsh plugin --profile web remove dsh-taskbridge
 
 # Repository development & verification

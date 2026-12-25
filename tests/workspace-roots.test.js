@@ -54,8 +54,8 @@ test('retired /workspaces/roots route is absent and workspace-parents/ is never 
   assert.equal(routes.find((r) => r.path.endsWith('/workspaces/roots')), undefined);
 
   const placed = await placeSession(deps, request);
-  assert.equal(placed.workspaceTitle, '[TB] 重构登录验证 · MyWebsite');
-  assert.equal(placed.workspaceTitleConfirmed, true);
+  assert.equal(placed.workspaceTitle, '[TB] MyWebsite');
+  assert.equal(placed.namingError, null);
   await assert.rejects(access(join(dataDir, 'workspace-parents')), { code: 'ENOENT' });
 });
 

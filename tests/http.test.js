@@ -667,7 +667,7 @@ test('the monitoring route writes only the reminders and the failure count, and 
     assert.equal(stored.monitoring.selfCheckSeconds, 120);
     assert.equal(stored.monitoring.attentionSeconds, 300);
     assert.equal(stored.monitoring.repeatFailureThreshold, 5);
-    assert.equal(stored.delegationEnabled, false, 'the switch is untouched');
+    assert.equal(stored.delegationEnabled, true, 'the switch is untouched');
     assert.equal(stored.worker.model, 'deepseek-chat', 'the worker selection is untouched');
     assert.equal(stored.providers.length, 1);
 

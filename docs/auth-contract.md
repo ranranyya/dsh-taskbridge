@@ -1,7 +1,7 @@
 # Local delegation switch and transport fence
 
 The DSH plugin uses one persisted `delegationEnabled` switch. A fresh
-installation starts OFF. When it is OFF, the execution plane refuses new task
+installation starts ON and can be turned OFF at any time from the settings page. When it is OFF, the execution plane refuses new task
 submissions, permission decisions, question answers, reverifications and managed
 run resumes with `DELEGATION_DISABLED`, and the engine requests cancellation of
 live tasks. Status, preflight, result reads, delivery review recording and

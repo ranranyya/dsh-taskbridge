@@ -151,6 +151,7 @@ test('T-GATES (c): releaseCapacity holds SlotPool occupancy lease until native.s
   const workerCanFinish = new Promise((resolve) => { releaseWorkerTurn = resolve; });
 
   const h = await createRealEngineHarness({
+    isolationSettings: { maxSlotsPerRepo: 1 },
     files: { 'a.txt': 'v1\n' },
     onFollowup: async ({ cwd }) => {
       await writeRepoFile(cwd, 'a.txt', 'v2\n');
@@ -226,6 +227,7 @@ test('T-GATES (c): releaseCapacity holds SlotPool occupancy lease until native.s
 
 test('T-GATES (d+e): two-layer lock decoupling in awaitingHostVerification prevents self-deadlock, blocks concurrent slot use, and refuses candidate-less reverifyDelivery', async () => {
   const h = await createRealEngineHarness({
+    isolationSettings: { maxSlotsPerRepo: 1 },
     files: {
       'app.js': 'export const ok = 1;\n',
       'smoke.test.js': [
@@ -633,8 +635,10 @@ test('T-PERM-CAP: unified sourcePath + ceiling resolution refuses isolated under
 test('T-SHARED: 2.0 defaults to isolated while explicit shared mode executes directly in sourcePath with zero regression', async () => {
   assert.equal(DEFAULT_ISOLATION, 'isolated');
   const defaults = defaultSettings();
+  assert.equal(defaults.delegationEnabled, true);
   assert.equal(defaults.worker.isolation, 'isolated');
-  assert.equal(defaults.isolation.maxSlotsPerRepo, 1);
+  assert.equal(defaults.worker.maxParallelism, 4);
+  assert.equal(defaults.isolation.maxSlotsPerRepo, 2);
   assert.equal(defaults.isolation.reverifyOnSourceDrift, false);
 
   let observedCwd = null;

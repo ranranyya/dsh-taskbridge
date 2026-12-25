@@ -1,16 +1,16 @@
 # Codex integration contract
 
-## test5
+## 2.0 Upgrade Notes
 
 Reload MCP after upgrading. Check the host and original task ID before reconciling an uncertain write. For linked roots follow [checkout confirmation](workspace-contract.md).
 
-Permission events report the standing Worker sandbox and native request source. Native Auto Review denials and unknown sources use one-call review. See [Worker permissions](worker-permissions.md).
+Tool risk approval is handled natively by DSH (`danger-full-access` in default isolated mode, native Auto Review in optional shared mode). Business/scope/design questions persist as durable host task decisions. See [Worker permissions](worker-permissions.md).
 
 The default `isolated` mode requires `danger-full-access`. TaskBridge snapshots the authorized Git root, including supported uncommitted changes, into a separate Store. Workers use reusable slots. The plugin leaves the source worktree and Git metadata untouched during execution. A full-access worker is not OS-confined. Review the sealed Store diff by task ID, never a reused slot. Acceptance three-way merges into the source worktree without staging or committing. Confirm `promotion.applied === true`, `reviewPersistence.state === "saved"` and `reviewPersistence.durable === true` before reporting success. Resume conflicts only with `resumable: true`. Preserve files on `needs-attention`. A failed receipt after application requires retrying the same acceptance.
 
 Choose `shared` globally or per project for direct serialized edits, including restricted `workspace-write` sessions. Combined preflight requires confirmation of existing changes in shared mode. Review records a decision there. Use an initialized checkout root with at least one commit in either mode.
 
-Status: implemented in 1.9.8 (retaining the 1.9.0 native skill migration from legacy subagent `agents/dsh-taskbridge.toml` to `skills/dsh-taskbridge/SKILL.md`, with safe automatic retirement of untouched 0.1.6–1.8.x legacy subagents and automatic refresh of untouched 1.9.0–1.9.7 skills; Antigravity integration is documented in `docs/antigravity-integration.md`, and Claude Code / Claude Desktop integration is planned for 2.0).
+Status: implemented in 2.0.0 (retaining the 1.9.0 native skill migration from legacy subagent `agents/dsh-taskbridge.toml` to `skills/dsh-taskbridge/SKILL.md`, with safe automatic retirement of untouched 0.1.6–1.8.x legacy subagents and automatic refresh of untouched 1.9.0–1.9.8 skills; Antigravity integration is documented in `docs/antigravity-integration.md`, and Claude Code integration is documented in `docs/claude-code.md`).
 
 The 1.7.0 release also makes future managed upgrades self-recognising: the two exact
 companions this machine really held (`1.6.1` in both terminator spellings and the local
@@ -603,7 +603,7 @@ successful diagnosis.
 ```jsonc
 {
   "codexHome": "…",
-  "packageVersion": "1.9.8",
+  "packageVersion": "2.0.0",
   "boundary": {
     "blocked": false, "link": null, "unknown": false,
     "home": "directory", "skills": "directory", "skillDir": "directory", "agents": "directory"
@@ -688,7 +688,7 @@ If the combined receipt limits those details, call `delegate_preflight` directly
 ## 5. Skill ownership & historical legacy TOML identities
 
 From `1.9.0`, the active shipped file is the Markdown skill `$CODEX_HOME/skills/dsh-taskbridge/SKILL.md`
-(with `<!-- dsh-taskbridge-version: 1.9.8 -->` and its content-addressed `rules-reference-<sha256>.md`).
+(with `<!-- dsh-taskbridge-version: 2.0.0 -->` and its content-addressed `rules-reference-<sha256>.md`).
 Earlier `0.1.6`–`1.8.x` releases shipped a custom-agent TOML file:
 
 ```toml

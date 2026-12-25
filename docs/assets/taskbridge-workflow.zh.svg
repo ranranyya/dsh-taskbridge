@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="920" viewBox="0 0 880 920" role="img" aria-labelledby="title description" xml:lang="zh-CN">
+  <title id="title">DSH TaskBridge 2.0 四层协同架构</title>
+  <desc id="description">DSH TaskBridge 2.0 四层协同架构：Codex、Antigravity 与 Claude Code 三宿主通过共享派工内核、9 工具私有认证 MCP 协议层与 DSH 默认隔离工作区（store.git 快照、可复用槽位、封存 diff 审查与签收后三方并入）及可选共享模式协同工作。</desc>
+  <defs>
+    <filter id="card-shadow" x="-2%" y="-4%" width="104%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f2544" flood-opacity="0.05"/>
+    </filter>
+  </defs>
+  <style>
+    text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif; fill: #10233f; }
+    .title { font-size: 29px; font-weight: 700; letter-spacing: -0.2px; }
+    .subtitle { font-size: 14.5px; fill: #4a607a; }
+    .version-badge { font-size: 13px; font-weight: 700; fill: #1d4ed8; text-anchor: middle; }
+    .user { font-size: 17.5px; font-weight: 700; text-anchor: middle; }
+    .heading { font-size: 19.5px; font-weight: 700; }
+    .path { font: 13px Consolas, Menlo, 'DejaVu Sans Mono', monospace; fill: #315994; }
+    .detail { font-size: 14px; fill: #2f4663; }
+    .tag { font-size: 12.5px; font-weight: 600; fill: #0369a1; text-anchor: middle; }
+    .level { font-size: 14.5px; font-weight: 700; text-anchor: middle; }
+    .card { fill: #ffffff; stroke: #bdd0e6; stroke-width: 1.25; }
+    .layer-1 { fill: #f4f8ff; stroke: #94b6e8; }
+    .layer-4 { fill: #ffffff; stroke: #8bcab6; }
+    .mini-card { fill: #ffffff; stroke: #c5d7ee; stroke-width: 1.1; }
+    .mini-title { font-size: 14.5px; font-weight: 700; fill: #0f233f; }
+    .mini-line { font-size: 12.5px; fill: #334d6c; }
+    .mini-sub { font-size: 12px; fill: #556e8c; }
+    .connector { fill: none; stroke: #4e6b92; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+    .caption { fill: #eaf1fb; }
+    .service { font-size: 13.5px; fill: #334e6f; text-anchor: middle; }
+    .iso-box { fill: #f0fdf7; stroke: #6ee7b7; stroke-width: 1.2; }
+    .iso-step { fill: #ffffff; stroke: #a7f3d0; stroke-width: 1.1; }
+    .iso-title { font-size: 13px; font-weight: 700; fill: #065f46; text-anchor: middle; }
+    .iso-sub { font-size: 11.5px; fill: #2d6a56; text-anchor: middle; }
+    .iso-arrow { fill: none; stroke: #10b981; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+    .shared-bar { fill: #fffbeb; stroke: #f6c453; stroke-width: 1.1; stroke-dasharray: 5 4; }
+    .shared-text { font-size: 12.5px; fill: #92400e; }
+    .shared-bold { font-size: 12.5px; font-weight: 700; fill: #92400e; }
+  </style>
+
+  <!-- Canvas -->
+  <rect width="880" height="920" rx="18" fill="#f6f8fc"/>
+
+  <!-- Header -->
+  <text class="title" x="36" y="48">DSH TaskBridge 四层协同架构</text>
+  <rect x="768" y="23" width="76" height="28" rx="14" fill="#dbeafe" stroke="#93c5fd" stroke-width="1"/>
+  <text class="version-badge" x="806" y="41.5">v2.0.0</text>
+  <text class="subtitle" x="36" y="74">自下而上的箭头表示每一层向上层提供的能力与契约保障</text>
+
+  <!-- Top Layer: User / Developer -->
+  <rect class="card" x="220" y="94" width="440" height="44" rx="11" filter="url(#card-shadow)"/>
+  <text class="user" x="440" y="122">顶层：用户 / 开发者（架构规划与最终验收）</text>
+
+  <!-- Connectors & Service Captions -->
+  <path class="connector" d="M440 196V144m-5 6 5-6 5 6"/>
+  <rect class="caption" x="120" y="156" width="640" height="26" rx="13"/>
+  <text class="service" x="440" y="173.5">提供：贴合三宿主原生交互的低耗派工、静默长等与独立审查签收</text>
+
+  <path class="connector" d="M440 404V352m-5 6 5-6 5 6"/>
+  <rect class="caption" x="120" y="364" width="640" height="26" rx="13"/>
+  <text class="service" x="440" y="381.5">提供：统一的架构师派工哲学（拆包 / 定契约 / 务实验收）与双模式状态机</text>
+
+  <path class="connector" d="M440 558V506m-5 6 5-6 5 6"/>
+  <rect class="caption" x="120" y="518" width="640" height="26" rx="13"/>
+  <text class="service" x="440" y="535.5">提供：9 个有界 delegate_* MCP 工具、每宿主独立凭据、等待/控制 CLI 与持久化决策</text>
+
+  <path class="connector" d="M440 712V660m-5 6 5-6 5 6"/>
+  <rect class="caption" x="120" y="672" width="640" height="26" rx="13"/>
+  <text class="service" x="440" y="689.5">提供：默认隔离槽位执行、结构化交付报告、实时校验观测、幂等脱敏与审后三方并入</text>
+
+  <!-- L1: Three Host Adapters -->
+  <g filter="url(#card-shadow)">
+    <rect class="card layer-1" x="36" y="196" width="808" height="154" rx="14"/>
+    <rect x="54" y="211" width="40" height="26" rx="7" fill="#dbeafe"/>
+    <text class="level" x="74" y="229" style="fill:#1e40af">L1</text>
+    <text class="heading" x="106" y="229">顶层三宿主原生适配层</text>
+    <rect x="698" y="212" width="128" height="24" rx="12" fill="#e0f2fe" stroke="#bae6fd" stroke-width="1"/>
+    <text class="tag" x="762" y="228">三宿主正式支持</text>
+    <text class="path" x="106" y="250">integrations/adapters/  ·  integrations/targets/{codex,antigravity,claude-code}/</text>
+
+    <!-- Host 1: Codex -->
+    <rect class="mini-card" x="54" y="264" width="248" height="70" rx="9"/>
+    <circle cx="70" cy="283" r="4.5" fill="#2563eb"/>
+    <text class="mini-title" x="82" y="288">Codex</text>
+    <text class="mini-line" x="66" y="308">原生技能当前会话直调 MCP</text>
+    <text class="mini-sub" x="66" y="325">单链 delegate_wait 静默长等</text>
+
+    <!-- Host 2: Antigravity -->
+    <rect class="mini-card" x="316" y="264" width="248" height="70" rx="9"/>
+    <circle cx="332" cy="283" r="4.5" fill="#0d9488"/>
+    <text class="mini-title" x="344" y="288">Antigravity</text>
+    <text class="mini-line" x="328" y="308">独立插件包 + 只读 CLI 后台等待</text>
+    <text class="mini-sub" x="328" y="325">等待期零 Token 消耗（含兜底子代理）</text>
+
+    <!-- Host 3: Claude Code -->
+    <rect class="mini-card" x="578" y="264" width="248" height="70" rx="9"/>
+    <circle cx="594" cy="283" r="4.5" fill="#7c3aed"/>
+    <text class="mini-title" x="606" y="288">Claude Code</text>
+    <text class="mini-line" x="590" y="308">个人技能 + 隔离 / 共享按需附页</text>
+    <text class="mini-sub" x="590" y="325">独立认证私有回环 MCP 接入</text>
+  </g>
+
+  <!-- L2: Shared Dispatch Core -->
+  <g filter="url(#card-shadow)">
+    <rect class="card" x="36" y="404" width="808" height="100" rx="14"/>
+    <rect x="54" y="419" width="40" height="26" rx="7" fill="#e0f2fe"/>
+    <text class="level" x="74" y="437" style="fill:#0369a1">L2</text>
+    <text class="heading" x="106" y="437">三宿主共享派工指挥内核</text>
+    <text class="path" x="106" y="459">integrations/core/  ·  01–06</text>
+    <text class="detail" x="106" y="484">触发边界与红线 · 宿主侧拆包与契约指引（不代写代码） · 务实独立验收 · 隔离 / 共享双模式规则</text>
+  </g>
+
+  <!-- L3: Bounded MCP Protocol -->
+  <g filter="url(#card-shadow)">
+    <rect class="card" x="36" y="558" width="808" height="100" rx="14"/>
+    <rect x="54" y="573" width="40" height="26" rx="7" fill="#e0e7ff"/>
+    <text class="level" x="74" y="591" style="fill:#3730a3">L3</text>
+    <text class="heading" x="106" y="591">有界 MCP 协议与私有认证回环层</text>
+    <text class="path" x="106" y="613">bin/dsh-delegate-{mcp,wait,control}.js  ·  src/mcp/server.js  ·  src/http/</text>
+    <text class="detail" x="106" y="638">预检与提交合并 · 静默长等与运行控制 · 按文件分页封存 diff · 持久化宿主任务决策与签收回执</text>
+  </g>
+
+  <!-- L4: DSH Execution & Verification Engine -->
+  <g filter="url(#card-shadow)">
+    <rect class="card layer-4" x="36" y="712" width="808" height="184" rx="14"/>
+    <rect x="54" y="727" width="40" height="26" rx="7" fill="#d1fae5"/>
+    <text class="level" x="74" y="745" style="fill:#065f46">L4</text>
+    <text class="heading" x="106" y="745">DSH 隔离 / 共享工作区执行与验证引擎</text>
+    <rect x="688" y="728" width="138" height="24" rx="12" fill="#d1fae5" stroke="#6ee7b7" stroke-width="1"/>
+    <text class="tag" x="757" y="744" style="fill:#065f46">默认推荐隔离模式</text>
+    <text class="path" x="106" y="766">src/jobs/  ·  src/runtime/  ·  src/workspace/</text>
+
+    <!-- Isolated Pipeline Box -->
+    <rect class="iso-box" x="54" y="778" width="772" height="64" rx="10"/>
+
+    <rect class="iso-step" x="64" y="787" width="166" height="46" rx="8"/>
+    <text class="iso-title" x="147" y="806">store.git 不可变快照</text>
+    <text class="iso-sub" x="147" y="823">支持脏仓 · 源仓零改写</text>
+
+    <path class="iso-arrow" d="M235 810h16m-5-4.5 5 4.5-5 4.5"/>
+
+    <rect class="iso-step" x="256" y="787" width="174" height="46" rx="8"/>
+    <text class="iso-title" x="343" y="806">可复用隔离槽位</text>
+    <text class="iso-sub" x="343" y="823">[TB] 项目 · 完全权限</text>
+
+    <path class="iso-arrow" d="M435 810h16m-5-4.5 5 4.5-5 4.5"/>
+
+    <rect class="iso-step" x="456" y="787" width="174" height="46" rx="8"/>
+    <text class="iso-title" x="543" y="806">封存 diff &amp; 校验观测</text>
+    <text class="iso-sub" x="543" y="823">结构化报告 · 幂等脱敏</text>
+
+    <path class="iso-arrow" d="M635 810h16m-5-4.5 5 4.5-5 4.5"/>
+
+    <rect class="iso-step" x="656" y="787" width="160" height="46" rx="8"/>
+    <text class="iso-title" x="736" y="806">签收后 Git 三方并入</text>
+    <text class="iso-sub" x="736" y="823">冲突保护 · 可安全回退</text>
+
+    <!-- Optional Shared Mode Strip -->
+    <rect class="shared-bar" x="54" y="852" width="772" height="30" rx="8"/>
+    <text class="shared-text" x="68" y="871.5">
+      <tspan class="shared-bold">可选共享模式 (shared)：</tspan>授权 Git 根目录排他直改 · 默认 DSH 原生 Auto Review（能力受限可能出错，日常建议优先使用隔离模式）
+    </text>
+  </g>
+</svg>

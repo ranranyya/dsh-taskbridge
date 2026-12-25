@@ -1,7 +1,7 @@
 {
   "name": "dsh-taskbridge",
-  "version": "1.9.8",
-  "description": "Let Codex, Claude Code and Antigravity focus on planning and code review while DeepSeek Harness handles heavy coding and test loops in a reusable isolated slot or a shared Git checkout — saves 65%–75% in host model costs with zero-polling waits, per-project permission controls, and delivery verification.",
+  "version": "2.0.0",
+  "description": "Let Codex, Antigravity and Claude Code focus on architecture planning and final review while DeepSeek Harness implements and tests changes in reusable isolated workspaces (three-way merge on acceptance) or shared Git checkouts — cutting host model costs by 76%–85% on medium-to-large projects with zero-polling waits and native DSH approval.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -97,7 +97,7 @@
     "locale/*.json",
     "docs/INTRODUCTION.zh.md",
     "docs/INTRODUCTION.md",
-    "docs/assets/taskbridge-workflow.zh.png",
+    "docs/assets/taskbridge-workflow.zh.svg",
     "docs/assets/taskbridge-workflow.en.svg",
     "docs/claude-code.md",
     "docs/plugin-market.md",
@@ -114,7 +114,8 @@
     "docs/releases/1.9.5.zh.md",
     "docs/releases/1.9.6.zh.md",
     "docs/releases/1.9.7.zh.md",
-    "docs/releases/1.9.8.zh.md"
+    "docs/releases/1.9.8.zh.md",
+    "docs/releases/2.0.0.zh.md"
   ],
   "dsh": {
     "manifestVersion": 1,
@@ -181,7 +182,9 @@
     "mcp",
     "mcp-server",
     "ai-coding",
-    "delegation"
+    "delegation",
+    "git-isolation",
+    "code-review"
   ],
   "author": "ranranyya",
   "icon": "./icon.svg"

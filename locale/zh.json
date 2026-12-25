@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH TaskBridge",
-    "description": "让 Codex、Antigravity 或 Claude Code 负责规划与审查，由 DeepSeek Harness 执行编码和测试。支持隔离工作区、审查后并入、共享工作区、分级审批和多阶段任务。",
+    "description": "让 Codex、Antigravity 或 Claude Code 专注规划与审查，由 DeepSeek Harness 执行编码和测试。默认隔离工作区执行与审查后三方并入，支持可选共享直改、DSH 原生自动审批与静默长等待。",
     "detail": "docs/INTRODUCTION.zh.md"
   }
 }

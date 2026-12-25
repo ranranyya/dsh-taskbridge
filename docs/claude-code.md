@@ -1,11 +1,10 @@
 # Claude Code 本地集成
 
-## test5 安装恢复
+## 安装恢复与冲突保护
 
 安装、修复和移除会复查个人配置和所有权。中途失败时仅恢复仍与本次写入匹配的文件。若出现 `CLAUDE_ROLLBACK_CONFLICT`，请保留当前配置，确认并发编辑已结束，再检查技能与 MCP 状态。不要覆盖用户自定义条目。
 
-
-2.0 测试版支持 Claude Code 本地终端。Claude Desktop 的普通聊天、远程和云端会话另行规划。
+TaskBridge 2.0 正式支持 Claude Code 本地终端。Claude Desktop 的普通聊天、远程和云端会话另行规划。
 
 ## 安装和检查
 

@@ -1371,6 +1371,7 @@ test('B02a: transient assertNativeIdle failure keeps reconcileSubmission consist
   const h = await createRealEngineHarness({
     isolation: 'isolated',
     maxParallelism: 2,
+    isolationSettings: { maxSlotsPerRepo: 1 },
     executionControl: true,
     async onFollowup({ cwd, emit }) {
       workerStarts += 1;
@@ -1518,6 +1519,7 @@ test('B02b: post-restart persisted slot occupancy recovers via production HTTP c
   const h = await createRealEngineHarness({
     isolation: 'isolated',
     maxParallelism: 2,
+    isolationSettings: { maxSlotsPerRepo: 1 },
     executionControl: true,
     async onFollowup({ cwd, emit }) {
       await writeFile(join(cwd, 'restarted-b02.js'), 'export const restarted = true;\n', 'utf8');

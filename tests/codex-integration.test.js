@@ -96,7 +96,7 @@ function expectedInstalledText(template, version) {
   return lines2.join('\n');
 }
 
-const DELIVERABLE_VERSION = '1.9.8';
+const DELIVERABLE_VERSION = '2.0.0';
 
 // The boundary check asks the platform whether `$CODEX_HOME` and `$CODEX_HOME/agents`
 // are real directories. On Windows that answer comes from a `powershell.exe` child, and
@@ -3033,7 +3033,7 @@ test('published 1.9.0-1.9.8 native skill digests are registered in KNOWN_SKILL_T
     assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => entry.version === version && entry.sha256 === sha256), true, `${version} ${sha256.slice(0, 8)} must stay enumerated`);
   }
   assert.equal(KNOWN_SKILL_TEMPLATES.some((entry) => /-(?:test|pre|preview)/iu.test(entry.version)), false);
-  assert.equal(DELIVERABLE_VERSION, '1.9.8');
+  assert.equal(DELIVERABLE_VERSION, '2.0.0');
 });
 
 test('linked skills and skills/dsh-taskbridge boundaries are refused without writing through', async () => {

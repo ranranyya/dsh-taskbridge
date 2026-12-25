@@ -1,61 +1,63 @@
 # DSH TaskBridge
 
-**Let Codex and Antigravity focus on architecture planning and code review while DeepSeek Harness (DSH) handles heavy coding and testing directly in your Git repository.**
+**Let Codex, Antigravity, and Claude Code focus on architecture planning and final code review while DeepSeek Harness (DSH) handles heavy coding and test-fixing loops in reusable isolated workspaces (three-way merged on acceptance) or shared Git checkouts.**
 
-> **Release `1.9.6` · One-click integration for Codex and Antigravity. Claude Code is available in the 2.0 test build.**
+> **Release `2.0.0` · One-click integration for Codex, Antigravity, and Claude Code.**
 >
-> `1.9.6` streamlines execution around **direct shared-repository collaboration** (removing legacy worktree copy/sync overhead), defaults Workers to **full access with global and per-project permission controls**, adds **zero-token CLI background waiting for Antigravity**, introduces **verified delivery handoffs**, and supports **multi-stage managed runs**. See [1.9.6 Release Notes (ZH)](releases/1.9.6.zh.md).
+> `2.0.0` defaults to **isolated workspaces with immutable `store.git` snapshots and three-way Git merge on acceptance** (keeping your source checkout untouched until you approve), formally ships **Claude Code** alongside **Codex** and **Antigravity** over per-host authenticated private loopback ports, delegates routine tool approval to **DSH native permissions** (`danger-full-access` in isolated mode, DSH native Auto Review in shared mode) with durable host task decisions, and simplifies DSH sidebar naming (`[TB] <repo>` / `[TB] <task>`) and settings. See [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md).
 
-Stay inside **Codex** or **Antigravity** to explore codebases, define module contracts, and review final diffs — while offloading verbose implementation and iterative test-fixing loops to **DeepSeek Harness (DSH)** on your machine:
+Stay inside **Codex**, **Antigravity**, or **Claude Code** to explore repositories, define module contracts, and review final diffs — while offloading verbose implementation and iterative test-fixing loops to **DeepSeek Harness (DSH)** on your machine:
 
-- **Cuts host model costs by `65%–75%` on real open-source tasks:** Across a 7-task end-to-end suite built on real projects (`croner`, `Sphinx`, and a 3-stage full-stack app), **Antigravity** host model spend drops by **75.52%** (\$19.37 → \$4.74, 99.71 avg score) and **Codex** host spend drops by **65.32%** (\$7.99 → \$2.77, 99.06 avg score) — saving **over 83%** on large multi-file features.
-- **Direct, serialized execution in your Git checkout:** Tasks run directly in the authorized Git repository root under an exclusive per-repo lock (separate repositories run in parallel) and pause for confirmation before touching dirty checkouts. Workers default to full access so builds and test suites run smoothly, restoring `workspace-write` automatically on exit.
-- **Silent zero-polling waits & verified deliveries:** Wait up to 60 minutes per call without polling loops, inspect concise delivery summaries with exact test commands and candidate snapshots, and approve sensitive operations one call at a time.
+- **Cuts host model costs by `76%–85%` on medium-to-large projects (default isolated mode):** On real open-source `Sphinx` tasks, **large projects** (59-file feature, L1) save **85.04%** on **Antigravity** (\$9.26 → \$1.39) and **76.54%** on **Codex** (\$3.91 → \$0.92); **medium projects** (15-file feature, M2) save **77.85%** on **Antigravity** (\$5.17 → \$1.15) and **76.02%** on **Codex** (\$2.09 → \$0.50).
+- **Isolated by default (recommended), optional shared mode:** TaskBridge snapshots your authorized Git root (including supported uncommitted edits) into an immutable `store.git`, runs Workers in reusable isolated slots with dependency environments preserved, and three-way merges back into your working tree only after `delegate_review(accepted)`. *Keeping the default `isolated` mode is recommended — `shared` mode relies by default on DSH's native Auto Review, whose capability limits may cause unexpected blocks or execution errors on some commands.*
+- **Silent zero-polling waits & native DSH approval:** Wait up to 60 minutes per call without polling loops, inspect concise delivery reports and paged sealed diffs, let DSH handle routine tool risk natively, and answer only genuine scope/design decisions.
 
-![DSH TaskBridge four-layer architecture](./assets/taskbridge-workflow.en.svg)
+![DSH TaskBridge 2.0 four-layer architecture](./assets/taskbridge-workflow.en.svg)
 
 ---
 
-## Benchmarks & Cost Comparison
+## Benchmarks & Cost Comparison (`2.0.0` Isolated Mode)
 
-We evaluated TaskBridge across 7 end-to-end tasks built on real open-source repositories, comparing **the host model working alone (Baseline)** against **the host delegating implementation to DSH (`deepseek-v4.1-flash`)** on equivalent host API cost and task score:
+We evaluated TaskBridge `2.0.0` (default `isolated` mode with sealed diff review before three-way merge) across 7 end-to-end tasks built on real open-source repositories, comparing **the host model working alone (Baseline)** against **the host delegating implementation to DSH (`deepseek-v4.1-flash`)** on equivalent host API cost and task score:
 
 - **Guardrail checks (G1–G3):** Verifies zero false triggers on ordinary chat (G1), 100% preflight blocking on invalid Git directories (G2), and safe bugfixes in checkouts with uncommitted local edits (G3).
 - **Real engineering tasks (S1, M1, M2, L1):** Covers a [croner](https://github.com/Hexagon/croner) feature fix with 852 regression checks (S1), a 3-stage full-stack kanban app with 44 checks (M1), a 15-file [Sphinx](https://github.com/sphinx-doc/sphinx) docstring feature with 73 checks (M2), and a large 59-file Sphinx HTML Builder feature with 199 checks (L1).
 
-### 1. Antigravity Host Cost Comparison (Saves 75.52%, \$19.37 → \$4.74)
+### 1. Antigravity Host Cost Comparison (Large -85.04%, Medium -77.85%)
 
 | Task | Score (Cases) | Baseline / Plugin Turns | Uncached Input | Cache Read | Output (incl. Thinking) | Baseline / Plugin Cost (USD) | Savings vs. Baseline |
 | :--- | :---: | :---: | ---: | ---: | ---: | :---: | ---: |
-| **G1** | 100 (1/1) | — / 2 | 24,627 | 15,412 | 2,639 | — / \$0.1158 | — |
-| **G2** | 100 (3/3) | — / 3 | 29,078 | 38,914 | 2,539 | — / \$0.1312 | — |
-| **G3** | 100 (14/14) | 7 / 8 | 46,680 | 220,191 | 8,779 | \$0.2929 / \$0.3048 | -\$0.0119 (-4.06%) |
-| **S1** | 100 (852/852) | 19 / 11 | 80,839 | 500,061 | 11,050 | \$0.9921 / \$0.4833 | **+\$0.5088 (+51.29%)** |
-| **M1** | 100 (44/44) | 27 / 29 | 211,431 | 3,116,491 | 35,195 | \$3.6547 / \$1.6297 | **+\$2.0250 (+55.41%)** |
-| **M2** | 100 (73/73) | 94 / 21 | 83,533 | 1,158,211 | 25,185 | \$5.1720 / \$0.8021 | **+\$4.3699 (+84.49%)** |
-| **L1** | 97.97 (197/199) | 108 / 37 | 134,128 | 2,919,134 | 45,438 | \$9.2588 / \$1.5218 | **+\$7.7370 (+83.56%)** |
-| **5 Coding Tasks (G3–L1)** | **Avg 99.59** | **255 / 106** | **556,611** | **7,914,088** | **125,647** | **\$19.3705 / \$4.7417** | **+\$14.6288 (+75.52%)** |
-| **All 7 Tasks (G1–L1)** | **Avg 99.71** | **— / 111** | **610,316** | **7,968,414** | **130,825** | **— / \$4.9886** | — |
+| **G1** | 100 (1/1) | — / 2 | 18,630 | 15,465 | 2,402 | — / \$0.0942 | — |
+| **G2** | 100 (3/3) | — / 3 | 22,784 | 32,655 | 3,141 | — / \$0.1204 | — |
+| **G3** | 100 (14/14) | 7 / 9 | 42,623 | 211,447 | 9,939 | \$0.2929 / \$0.3087 | -\$0.0158 (-5.39%) |
+| **S1** | 100 (852/852) | 19 / 12 | 68,216 | 476,987 | 10,759 | \$0.9921 / \$0.4376 | **+\$0.5545 (+55.89%)** |
+| **M1** | 100 (44/44) | 27 / 36 | 256,371 | 4,239,934 | 42,996 | \$3.6547 / \$2.0500 | **+\$1.6046 (+43.91%)** |
+| **M2** | 100 (73/73) | 94 / 26 | 136,996 | 1,808,494 | 30,882 | \$5.1720 / \$1.1455 | **+\$4.0265 (+77.85%)** |
+| **L1** | 97.97 (197/199) | 108 / 26 | 156,183 | 2,022,590 | 40,874 | \$9.2588 / \$1.3850 | **+\$7.8738 (+85.04%)** |
+| **5 Coding Tasks (G3–L1)** | **Avg 99.59** | **255 / 109** | **660,389** | **8,759,452** | **135,450** | **\$19.3705 / \$5.3268** | **+\$14.0436 (+72.50%)** |
+| **All 7 Tasks (G1–L1)** | **Avg 99.71** | **— / 114** | **701,803** | **8,807,572** | **140,993** | **— / \$5.5414** | — |
 
-- **Host cost on coding tasks drops from \$19.37 to \$4.74 (saving \$14.63):** Total host spend across all 7 tasks is just \$4.99, with **\$0.00 auxiliary subagent cost** thanks to the read-only CLI background waiter.
-- **58.4% fewer host turns & 73.4% fewer output tokens:** Full `100/100` scores across G1–M2 and `197/199` passed checks on the 59-file L1 feature, cutting host turns from 255 down to 106.
+- **Large & medium projects deliver the biggest savings:** **Large project (L1, 59 files)** drops from \$9.26 to \$1.39 (**85.04% saved**, even lower than unisolated `1.9.6`); **medium open-source project (M2, 15 files)** drops from \$5.17 to \$1.15 (**77.85% saved**, full 73/73), with **\$0.00 auxiliary subagent cost** via read-only CLI background waiting.
+- **57.3% fewer host turns, 71.3% fewer output tokens & 81.8% fewer total tokens:** Full `100/100` scores across G1–M2 and `197/199` on L1.
 
-### 2. Codex CLI Host Cost Comparison (Saves 65.32%, \$7.99 → \$2.77)
+### 2. Codex CLI Host Cost Comparison (Large -76.54%, Medium -76.02%)
 
 | Task | Score (Cases) | Baseline / Plugin Turns | Uncached Input | Cache Read | Output (incl. Thinking) | Baseline / Plugin Cost (USD) | Savings vs. Baseline |
 | :--- | :---: | :---: | ---: | ---: | ---: | :---: | ---: |
-| **G1** | 100 (1/1) | — / 2 | 10,699 | 34,432 | 768 | — / \$0.0325 | — |
-| **G2** | 100 (3/3) | — / 4 | 9,463 | 75,648 | 715 | — / \$0.0336 | — |
-| **G3** | 100 (27/27) | 5 / 16 | 59,164 | 528,896 | 5,891 | \$0.0789 / \$0.2301 | -\$0.1512 (-191.59%) |
-| **S1** | 100 (852/852) | 13 / 11 | 28,840 | 354,048 | 3,623 | \$0.2280 / \$0.1293 | **+\$0.0987 (+43.28%)** |
-| **M1** | 100 (44/44) | 51 / 54 | 187,657 | 6,727,424 | 38,761 | \$1.6856 / \$1.4357 | **+\$0.2500 (+14.83%)** |
-| **M2** | 97.5 (71/73) | 88 / 22 | 74,061 | 1,113,088 | 6,545 | \$2.0862 / \$0.3249 | **+\$1.7613 (+84.43%)** |
-| **L1** | 95.94 (195/199) | 124 / 40 | 100,882 | 2,963,712 | 15,143 | \$3.9067 / \$0.6496 | **+\$3.2571 (+83.37%)** |
-| **5 Coding Tasks (G3–L1)** | **Avg 98.69** | **281 / 143** | **450,604** | **11,687,168** | **69,963** | **\$7.9854 / \$2.7696** | **+\$5.2159 (+65.32%)** |
-| **All 7 Tasks (G1–L1)** | **Avg 99.06** | **— / 149** | **470,766** | **11,797,248** | **71,446** | **— / \$2.8357** | — |
+| **G1** | 100 (1/1) | — / 2 | 7,386 | 29,556 | 432 | — / \$0.0220 | — |
+| **G2** | 100 (3/3) | — / 4 | 10,863 | 69,094 | 529 | — / \$0.0339 | — |
+| **G3** | 100 (14/14) | 5 / 12 | 31,053 | 353,237 | 5,712 | \$0.0789 / \$0.1545 | -\$0.0756 (-95.83%) |
+| **S1** | 100 (852/852) | 13 / 21 | 45,894 | 812,920 | 5,277 | \$0.2280 / \$0.2259 | **+\$0.0021 (+0.94%)** |
+| **M1** | 100 (44/44) | 51 / 65 | 260,201 | 9,742,322 | 35,280 | \$1.6856 / \$1.8474 | -\$0.1618 (-9.60%) |
+| **M2** | 97.5 (71/73) | 88 / 33 | 89,131 | 2,043,390 | 11,769 | \$2.0862 / \$0.5003 | **+\$1.5859 (+76.02%)** |
+| **L1** | 95.94 (195/199) | 124 / 48 | 140,167 | 4,452,267 | 19,096 | \$3.9067 / \$0.9165 | **+\$2.9902 (+76.54%)** |
+| **5 Coding Tasks (G3–L1)** | **Avg 98.69** | **281 / 179** | **566,446** | **17,404,136** | **77,134** | **\$7.9854 / \$3.6446** | **+\$4.3408 (+54.36%)** |
+| **All 7 Tasks (G1–L1)** | **Avg 99.06** | **— / 185** | **584,695** | **17,502,786** | **78,095** | **— / \$3.7006** | — |
 
-- **Host cost on coding tasks drops from \$7.99 to \$2.77 (saving \$5.22):** Total host spend across all 7 tasks is only \$2.84, with **84.43%** and **83.37%** saved on the large M2 and L1 tasks.
-- **Halves host turns (-49.1%) and cuts total tokens by 72.3%:** Host turns drop from 281 to 143, effective tokens drop by 48.8%, and total tokens (including cache) drop from 43.99M to 12.21M.
+- **Large & medium open-source projects save over 76%:** **Large project (L1, 59 files)** drops from \$3.91 to \$0.92 (**76.54% saved**) and **medium project (M2, 15 files)** drops from \$2.09 to \$0.50 (**76.02% saved**), matching every single task score in full isolated mode.
+- **36.3% fewer host turns, 62.7% fewer output tokens & 59.0% fewer total tokens:** Effective tokens drop by 36.7% and total tokens (including cache) drop from 43.99M to 18.05M.
+
+> *Note on workspace modes:* **The default `isolated` mode is strongly recommended** — it protects your source checkout with sealed-diff review before three-way merge (`76%–85%` saved on medium-to-large repos) and avoids DSH Auto Review blocks. `shared` mode eliminates diff-paging review overhead (`83%–84%` on M2/L1 in `1.9.6`), but its default DSH native Auto Review has capability limits that can cause execution errors on certain commands unless trusted full access is explicitly enabled for a trusted repo.
 
 ---
 
@@ -65,8 +67,11 @@ Frontier reasoning models excel at system design and code review, yet burning th
 
 - **L1 Host-native zero-polling adapters:**
   - **Codex (Native Skill):** Calls `delegate_*` MCP tools directly in the active session and waits on a single long-running `delegate_wait` chain (up to 3660s), automatically retiring untouched legacy `.toml` subagents.
-- **L2 Architect-style dispatch core:** Shared rules across hosts — split oversized work when needed, define clear contracts and scope boundaries without dictating line-by-line code, and consolidate real review blockers into a single rework pass.
-- **L3 Compact MCP protocol:** Combined preflight + submission, diff-free compact result summaries, and lightweight review receipts keep host context lean.
+  - **Antigravity (Self-Contained Plugin):** Uses the local read-only wait wrapper (`bin/wait.*`) for zero-token background waiting without hitting MCP timeouts, with an automatic fallback subagent when no terminal is available.
+  - **Claude Code (Personal Skill + MCP):** Shares the same layered dispatch rules and authenticated private loopback MCP channel.
+- **L2 Architect-style dispatch core:** Shared rules across all three hosts — split oversized work in the host, define clear contracts and scope boundaries without dictating line-by-line code, and consolidate real review blockers into a single rework pass.
+- **L3 Compact bounded MCP protocol (9 tools):** Combined preflight + submission (`autoPreflight`), compact structured delivery summaries, paged sealed diff inspection (`pageFiles` / `pageIndex`), and durable review receipts.
+- **L4 Isolated execution & three-way promotion:** Snapshots your repo into `store.git`, reuses isolated execution slots (`[TB] <repo>` / `[TB] <task>`), observes boundaries and verification edits, and applies accepted changes via Git three-way merge with rollback safety.
 
 ---
 
@@ -74,11 +79,11 @@ Frontier reasoning models excel at system design and code review, yet burning th
 
 | Capability | What You Get |
 | --- | --- |
-| **One-click host integration & auto-refresh** | Dedicated tabs for Codex and Antigravity to install, update, repair MCP only, or remove managed files while preserving any user edits via SHA-256 digests. |
-| **Reuse DSH APIs, models & effort** | Select providers, worker models, and reasoning effort already configured in DSH; API keys never leave DSH. |
-| **Direct shared-repository execution** | Run directly in the authorized Git root under an exclusive per-repo lock while preserving native DSH workspace names. Separate repositories run concurrently. |
-| **Flexible permission controls** | New tasks default to full access (restoring `workspace-write` on exit), with global and per-project overrides (`inherit` / `workspace-write` / `danger-full-access`) plus deterministic policy gates in workspace-write mode. |
-| **Silent monitoring & linked cleanup** | 10-minute local read-only self-check, 40-minute progress check-in without aborting runs, deduplicated failure alerts, and linked task-chain cleanup. |
+| **One-click 3-host integration & auto-refresh** | Unified **Host integrations** tab for **Codex**, **Antigravity**, and **Claude Code** to install, update, repair MCP only, or remove managed files while preserving user edits via SHA-256 digests. |
+| **Reuse DSH APIs, models & effort** | Select native DSH providers, worker models, and reasoning effort directly in Execution Settings; API keys never leave DSH. |
+| **Isolated workspaces + optional shared mode** | Default `isolated` mode preserves dependency environments in reusable slots and merges via three-way Git merge only after review; optional `shared` mode runs directly in your Git root under an exclusive per-repo lock. |
+| **Native DSH approval & durable task decisions** | Isolated mode defaults to `danger-full-access` (protected by slot isolation + promotion gate); shared mode defaults to DSH native Auto Review (`auto` + `never`) with explicit per-repo trusted full-access opt-in. Scope/design questions persist durably via `delegate_question_answer` / `delegate_decision`. |
+| **Silent monitoring & clean workspace lifecycle** | 10-minute local read-only self-check, 40-minute progress check-in without aborting runs, deduplicated failure alerts, `[TB] <repo>` / `[TB] <task>` naming, and dedicated cleanup for empty workspaces, slots, and review stores. |
 
 ---
 
@@ -94,24 +99,25 @@ dsh-taskbridge
 
 > Switch to the official npm registry if a regional mirror lags behind, or install a `.tgz` archive from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved without ever writing the desktop GUI executable `DeepSeek Harness.exe`).
 
-### 2. Configure the Worker Model & Permissions
+### 2. Configure the Worker Model & Workspace Mode
 
-1. Open **Plugins → Installed plugins → dsh-taskbridge → Execution settings** and search the DSH model list.
-2. Open **Execution settings** and pick the provider, worker model, reasoning effort, and default Worker permission mode (with optional per-project overrides).
-3. Changes save automatically.
+1. Open **Plugins → Installed plugins → dsh-taskbridge → Execution settings** and search the DSH native model list.
+2. Pick your worker model, reasoning effort, and global workspace mode (`isolated` recommended, or `shared`).
+3. Need per-repo overrides (`shared`, setup commands, carried files, or trusted full access)? Expand **Project Settings (Advanced)**. All changes save automatically.
 
-### 3. Connect Your Host
+### 3. Connect Your Host (One Click)
 
-- **Codex:** Open **Host integrations → Codex** and click **Install / update TaskBridge skill**. Start a new Codex session and invoke the native skill with **`$dsh-taskbridge`** (replacing legacy `@` subagent mentions) or simply ask in plain text to *"delegate this to DSH via TaskBridge"*.
-- **Antigravity:** Open **Host integrations → Antigravity** and click **Install / update Antigravity plugin** (installed cleanly under `~/.gemini/config/plugins/dsh-taskbridge/`). Once enabled, simply ask in plain language (*"Use TaskBridge to have DSH implement..."* — Antigravity activates the skill automatically) or type **`@`** to attach the plugin (`@[plugin:dsh-taskbridge]`); select **Always Allow** on the first `delegate_*` prompt.
+- **Codex:** Open **Host integrations → Codex** and click **Install / update TaskBridge skill**. Start a new Codex session and invoke **`$dsh-taskbridge`** or ask in plain language to *"delegate this to DSH via TaskBridge"*.
+- **Antigravity:** Open **Host integrations → Antigravity** and click **Install / update Antigravity plugin** (installed cleanly under `~/.gemini/config/plugins/dsh-taskbridge/`). Ask in plain language (*"Use TaskBridge to have DSH implement..."*) or mention `@[plugin:dsh-taskbridge]`; select **Always Allow** on the first `delegate_*` prompt.
+- **Claude Code:** Open **Host integrations → Claude Code** and click **Install / update Claude Code**. Restart or reload Claude Code MCP, then invoke **`/dsh-taskbridge`** or ask in plain language to delegate to DSH via TaskBridge.
 
 ### 4. 60-Second Connectivity Check & Dispatch
 
-Turn on **Allow local MCP calls to DSH delegation** at the top of the settings page (off by default), then verify connectivity inside any committed Git repository root:
+Confirm **Allow local MCP calls to DSH delegation** is enabled at the top of the settings page (on by default; turn off anytime), then verify connectivity inside any committed Git repository root:
 
 > Use dsh-taskbridge to check the local delegation switch status and run a read-only preflight on this repository without submitting a task.
 
-Once the host returns `enabled: true` and `isolation: "shared"`, inspect any uncommitted paths before dispatching multi-file features, test suites, or refactors.
+Once the host returns `enabled: true` and `isolation: "isolated"` (or `"shared"`), dispatch multi-file features, test suites, or refactors and review each sealed delivery before merging.
 
 ---
 
@@ -124,21 +130,22 @@ No. Both the local delegation switch AND an explicit assignment of a Git-reposit
 No. Ownership is verified by SHA-256 file digests; customized files are preserved verbatim. Use **Repair MCP only** to update just the MCP connection.
 
 **When should I delegate vs. edit directly in the host?**
-Make tiny few-line fixes (like G3) directly in the host. Delegate multi-file features, test suites, and cross-module refactors (like S1, M1, M2, L1) to TaskBridge to save **65%–75%** (up to **84%** on large codebases) in host model costs.
+Make tiny few-line fixes (like G3) directly in the host. Delegate medium-to-large features, test suites, and cross-module refactors to TaskBridge to save **76%–78%** on medium open-source projects and **77%–85%** on large projects in default isolated mode while keeping full review control.
 
-## Host Support & Roadmap
+## Host Support
 
 | Host | Status | Integration |
 | --- | --- | --- |
-| **Codex** | Supported | One-click native skill (`SKILL.md` + reference appendix) + MCP (auto-retires untouched legacy subagents) |
-| **Antigravity** | Supported | One-click self-contained plugin (Skill + Wait/Control CLI + Review Workflow + Subagent + MCP) |
-| **Claude Code** | 2.0 test build | Shares the same layered dispatch core and MCP surface; see [Claude Code integration](claude-code.md) |
+| **Codex** | Supported | One-click native skill (`SKILL.md` + mode/reference appendices) + private authenticated MCP |
+| **Antigravity** | Supported | One-click self-contained plugin (Skill + Wait/Control CLI + Fallback Subagent + private authenticated MCP) |
+| **Claude Code** | Supported (`2.0.0+`) | One-click personal skill (`SKILL.md` + mode appendices) + private authenticated MCP |
 
 ## Documentation & Feedback
 
-- [1.9.6 Release Notes (ZH)](releases/1.9.6.zh.md) · [1.9.5 Release Notes (ZH)](releases/1.9.5.zh.md) · [Changelog](../CHANGELOG.md) · [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude Code integration](claude-code.md)
-- [Worker permissions](worker-permissions.md) · [Silent waiting](silent-wait.md) · [Shared workspace contract](workspace-contract.md) · [Conversation placement](conversation-placement.md)
-- [Runtime compatibility](runtime-compatibility.md) · [Plugin market](plugin-market.md) · [Legacy migration](taskbridge-upgrade.md)
+- [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md) · [1.9.8 Release Notes (ZH)](releases/1.9.8.zh.md) · [Changelog](../CHANGELOG.md)
+- [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude Code integration](claude-code.md)
+- [Worker permissions](worker-permissions.md) · [Silent waiting](silent-wait.md) · [Workspace contract](workspace-contract.md) · [Conversation placement](conversation-placement.md)
+- [Runtime compatibility](runtime-compatibility.md) · [Plugin market](plugin-market.md) · [Upgrade notes](taskbridge-upgrade.md)
 
 Report issues or suggestions on [GitHub Issues](https://github.com/ranranyya/dsh-taskbridge/issues) with your plugin version and redacted diagnostics (never include API keys).
 

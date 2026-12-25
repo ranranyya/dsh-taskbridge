@@ -679,7 +679,7 @@ export function validateWorkerSettings(value, providers) {
   // failing the whole document, and the run is not limited by it either way.
   const timeoutSeconds = legacyTimeoutSeconds(source.timeoutSeconds);
   const maxParallelism = requireInt(
-    source.maxParallelism ?? 1,
+    source.maxParallelism ?? defaultSettings().worker.maxParallelism,
     'WORKER_PARALLELISM_INVALID',
     'worker.maxParallelism',
     LIMITS.maxParallelismMin,
@@ -1132,7 +1132,7 @@ export function validateSettings(value, options = {}) {
   // is projected into current settings.
   return {
     schemaVersion: SCHEMA_VERSION,
-    delegationEnabled: requireBool(value.delegationEnabled ?? false, 'SETTINGS_INVALID', 'delegationEnabled'),
+    delegationEnabled: requireBool(value.delegationEnabled ?? defaultSettings().delegationEnabled, 'SETTINGS_INVALID', 'delegationEnabled'),
     providers,
     worker,
     // The operator's default for NEW tasks. An absent block is the documented

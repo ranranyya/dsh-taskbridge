@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH TaskBridge",
-    "description": "Plan and review in Codex, Antigravity or Claude Code. Run coding and tests in DeepSeek Harness with isolated or shared workspaces, scoped approvals and review before merge.",
+    "description": "Plan and review in Codex, Antigravity or Claude Code. Run coding and tests in DeepSeek Harness with isolated workspaces and three-way merge on acceptance, optional shared checkouts, native DSH Auto Review, and zero-polling waits.",
     "detail": "docs/INTRODUCTION.md"
   }
 }

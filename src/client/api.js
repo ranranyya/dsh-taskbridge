@@ -1053,14 +1053,14 @@ export function clone(value) {
 export function defaultDraft() {
   return {
     schemaVersion: 1,
-    delegationEnabled: false,
+    delegationEnabled: true,
     providers: [],
     worker: {
       providerId: null,
       model: null,
       reasoningEffort: null,
       timeoutSeconds: 1800,
-      maxParallelism: 1,
+      maxParallelism: 4,
       isolation: DEFAULT_ISOLATION,
     },
     // Silence thresholds. Present in a fresh draft so the controls render without a
