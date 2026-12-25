@@ -545,6 +545,11 @@ test('T-OPS & T-CRLF: supports add/delete/rename/binary/100755 preservation and 
       'bin.dat': Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe]),
     });
     await git(opsRepo, ['update-index', '--chmod=+x', 'run.sh']);
+    if (process.platform !== 'win32') {
+      // `git update-index --chmod=+x` updates only the index; on POSIX (`core.filemode=true`),
+      // keep the working-tree mode aligned so snapshot creation does not record a 0644 mode change.
+      await chmod(join(opsRepo, 'run.sh'), 0o755);
+    }
     await git(opsRepo, ['commit', '-q', '-m', 'set exec mode']);
 
     const { placement: pOps, task: tOps } = await prepareTask(opsRepo, slotRoot, 'task-ops-1');

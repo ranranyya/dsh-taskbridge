@@ -495,13 +495,14 @@ test('T-XVOL: cross-volume Store + slot clone --shared works without hardlinks, 
   try {
     await initRealRepo(sourceDir, { 'app.txt': 'line1\nline2\n' });
 
-    // 1. Test unwritable Windows drive-root fallback behavior deterministically.
+    // 1. Test unwritable Windows drive-root fallback behavior on Windows,
+    // and direct dataDir/slots resolution on POSIX (where paths have no drive letters).
     const fallbackResolved = await resolveSlotRoot(sourceDir, {
-      platform: 'win32',
+      platform: process.platform === 'win32' ? 'win32' : process.platform,
       dataDir: fallbackDataDir,
       probeWritable: async () => false,
     });
-    assert.equal(fallbackResolved.usedFallback, true);
+    assert.equal(fallbackResolved.usedFallback, process.platform === 'win32');
     assert.equal(fallbackResolved.slotRoot, join(resolve(fallbackDataDir), 'slots'));
 
     // 2. Test REAL cross-drive Store + slot when a second writable drive exists (e.g. C: vs E: on Windows).

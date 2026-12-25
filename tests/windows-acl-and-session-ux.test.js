@@ -243,10 +243,13 @@ test('shared workspaces keep native DSH names untouched while isolated workspace
 
   // Isolated mode names newly created workspace `[TB] <repoName>`,
   // using `（重名 2）` on explicit workspace/name-conflict (never slot/task/hash suffix).
+  const otherSlotPath = join(tmpdir(), 'dsh-taskbridge-slots', 'other', 'slot-1');
+  const mywebSlotPath = join(tmpdir(), 'dsh-taskbridge-slots', 'myweb', 'slot-1');
+  const mywebSourcePath = join(tmpdir(), 'projects', 'MyWebsite');
   const workspaces = fakeWorkspaceController();
   workspaces.workspaces.set('ws-other', {
     workspaceId: 'ws-other',
-    path: 'C:\\.dsh-taskbridge\\slots\\other\\slot-1',
+    path: otherSlotPath,
     title: '[TB] MyWebsite',
     sessionIds: [],
   });
@@ -255,8 +258,8 @@ test('shared workspaces keep native DSH names untouched while isolated workspace
   const placed = await placeSession(
     { workspaces, sessionController: sessions },
     {
-      path: 'C:\\.dsh-taskbridge\\slots\\myweb\\slot-1',
-      sourcePath: 'E:\\projects\\MyWebsite',
+      path: mywebSlotPath,
+      sourcePath: mywebSourcePath,
       isolation: 'isolated',
       slotId: 'slot-1',
       title: '修复登录验证',
