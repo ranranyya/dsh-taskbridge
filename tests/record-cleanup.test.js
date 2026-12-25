@@ -901,3 +901,168 @@ test('S3: POST /tasks/cleanup-orphans returns 410 and never touches sessions or 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// 11. 2.0.1 regression: legacy pre-test17 history rows missing `cleanupSettled`
+// ---------------------------------------------------------------------------
+
+test('2.0.1: legacy pre-test17 accepted and failed rows missing cleanupSettled are cleanable when quiescent and slot is idle/absent, while active/leased/unconfirmed rows stay blocked', async () => {
+  const dir = await dataDir();
+  const built = await buildDeps(dir);
+  try {
+    const legacyAccepted = record('task-legacy-accepted', {
+      createdAt: 1_700_000_100_000,
+      startedAt: 1_700_000_101_000,
+      endedAt: 1_700_000_200_000,
+      state: 'awaiting-host-review',
+      nativeStopped: true,
+      isolation: 'isolated',
+      sessionId: 'session-legacy-accepted',
+      placement: {
+        mode: 'isolated',
+        repoKey: 'repo-legacy-1',
+        slotId: 'slot-1',
+        slotPath: join(dir, 'slots', 'repo-legacy-1', 'slot-1'),
+        storePath: join(dir, 'slots', 'repo-legacy-1', 'store.git'),
+        candidateCommit: 'a'.repeat(40),
+        promotion: { state: 'applied', intent: 'accepted', applied: true },
+      },
+      hostAcceptance: {
+        accepted: true,
+        state: 'accepted',
+        decision: 'accepted',
+        acceptedAt: 1_700_000_210_000,
+        note: 'accepted in pre-test17',
+      },
+    });
+    delete legacyAccepted.cleanupSettled;
+
+    const legacyFailed = record('task-legacy-failed', {
+      createdAt: 1_700_000_300_000,
+      startedAt: 1_700_000_301_000,
+      endedAt: 1_700_000_350_000,
+      state: 'failed',
+      isolation: 'isolated',
+      sessionId: 'session-legacy-failed',
+      execution: { outcome: 'failed', text: '' },
+      error: { code: 'JOB_EXECUTION_FAILED', message: 'failed before test17' },
+    });
+    delete legacyFailed.nativeStopped;
+    delete legacyFailed.cleanupSettled;
+
+    const legacyLeasedSlot = record('task-legacy-leased', {
+      createdAt: 1_700_000_400_000,
+      startedAt: 1_700_000_401_000,
+      endedAt: 1_700_000_450_000,
+      state: 'failed',
+      isolation: 'isolated',
+      sessionId: 'session-legacy-leased',
+      placement: {
+        mode: 'isolated',
+        repoKey: 'repo-legacy-2',
+        slotId: 'slot-1',
+        slotPath: join(dir, 'slots', 'repo-legacy-2', 'slot-1'),
+        storePath: join(dir, 'slots', 'repo-legacy-2', 'store.git'),
+      },
+    });
+    delete legacyLeasedSlot.nativeStopped;
+    delete legacyLeasedSlot.cleanupSettled;
+
+    const legacyActiveSession = record('task-legacy-active-session', {
+      createdAt: 1_700_000_500_000,
+      startedAt: 1_700_000_501_000,
+      endedAt: 1_700_000_550_000,
+      state: 'failed',
+      isolation: 'shared',
+      sessionId: 'session-still-running',
+    });
+    delete legacyActiveSession.nativeStopped;
+    delete legacyActiveSession.cleanupSettled;
+
+    const realUnconfirmed = record('task-real-unconfirmed', {
+      createdAt: 1_700_000_600_000,
+      startedAt: 1_700_000_601_000,
+      endedAt: 1_700_000_650_000,
+      state: 'failed',
+      nativeStopped: false,
+      cleanupSettled: false,
+      stopUnconfirmed: true,
+    });
+
+    for (const row of [legacyAccepted, legacyFailed, legacyLeasedSlot, legacyActiveSession, realUnconfirmed]) {
+      await built.history.save(row);
+    }
+
+    built.engine.isNativeSessionQuiescent = async (sid) => (
+      sid === 'session-still-running' ? { ok: false, reason: 'agent-busy' } : { ok: true }
+    );
+    built.engine.inspectHistoricalSlotSettlement = async (row) => (
+      row.taskId === 'task-legacy-leased'
+        ? { ok: false, state: 'leased-by-owner', reason: 'slot-still-leased-by-owner' }
+        : { ok: false, state: 'metadata-missing', reason: 'isolated-slot-metadata-missing' }
+    );
+
+    const overview = await cleanupOverview(built.deps);
+    const byId = new Map(overview.chains.map((c) => [c.chainId, c]));
+
+    assert.equal(byId.get('task-legacy-accepted')?.eligible, true);
+    assert.deepEqual(byId.get('task-legacy-accepted')?.blockers, []);
+
+    assert.equal(byId.get('task-legacy-failed')?.eligible, true);
+    assert.deepEqual(byId.get('task-legacy-failed')?.blockers, []);
+
+    assert.equal(byId.get('task-legacy-leased')?.eligible, false);
+    assert.ok(byId.get('task-legacy-leased')?.blockers.includes(CLEANUP_CODES.stopUnconfirmed));
+
+    assert.equal(byId.get('task-legacy-active-session')?.eligible, false);
+    assert.ok(byId.get('task-legacy-active-session')?.blockers.includes(CLEANUP_CODES.stopUnconfirmed));
+
+    assert.equal(byId.get('task-real-unconfirmed')?.eligible, false);
+    assert.ok(byId.get('task-real-unconfirmed')?.blockers.includes(CLEANUP_CODES.stopUnconfirmed));
+
+    // Also verify isolated storage deletion allows legacy accepted slot while blocking leased legacy slot.
+    const { assertIsolatedStorageDeletable } = await import('../src/jobs/record-cleanup.js');
+    await assertIsolatedStorageDeletable(built.deps, {
+      repoDir: join(dir, 'slots', 'repo-legacy-1'),
+      slotId: 'slot-1',
+    });
+    await assert.rejects(
+      () => assertIsolatedStorageDeletable(built.deps, {
+        repoDir: join(dir, 'slots', 'repo-legacy-2'),
+        slotId: 'slot-1',
+      }),
+      { code: 'ISOLATION_SLOT_IN_USE' },
+    );
+
+    // Confirm legacy accepted + failed delete cleanly while blocked rows remain refused.
+    const del = await call(built.deps, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
+      confirm: true,
+      chains: [
+        { chainId: 'task-legacy-accepted', taskIds: ['task-legacy-accepted'] },
+        { chainId: 'task-legacy-failed', taskIds: ['task-legacy-failed'] },
+      ],
+    });
+    assert.equal(del.status, 200, JSON.stringify(del.body));
+    assert.deepEqual(del.body.deletedTaskIds.sort(), ['task-legacy-accepted', 'task-legacy-failed']);
+
+    const refusedLeased = await call(built.deps, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
+      confirm: true,
+      chains: [{ chainId: 'task-legacy-leased', taskIds: ['task-legacy-leased'] }],
+    });
+    assert.equal(refusedLeased.status, 409);
+    assert.equal(refusedLeased.body.error.code, CLEANUP_CODES.stopUnconfirmed);
+
+    // Reconciling a legacy row with missing cleanupSettled backfills cleanupSettled: true instead of deadlocking.
+    await built.history.save(legacyAccepted);
+    const rec = await built.engine.reconcileTaskStop('task-legacy-accepted');
+    assert.equal(rec.found, true);
+    assert.equal(rec.settled, true);
+    assert.equal(rec.cleanupSettled, true);
+    assert.equal(rec.nativeStopped, true);
+    const afterRec = (await built.history.load()).find((r) => r.taskId === 'task-legacy-accepted');
+    assert.equal(afterRec?.cleanupSettled, true);
+  } finally {
+    await teardown(built);
+    await rm(dir, { recursive: true, force: true });
+  }
+});

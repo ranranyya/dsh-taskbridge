@@ -171,6 +171,7 @@ export const KNOWN_SKILL_TEMPLATES = [
   { version: '1.9.6', sha256: 'f28e42307c1748dd0c35b4c2a2726092ff7d484ee96543e232161021a7668098' },
   { version: '1.9.7', sha256: 'c5974591d31f02bb937467545439d6e7ca1cf818d3ed87ac4f18f2b41243e04b' },
   { version: '1.9.8', sha256: 'bc7fadeadd39c78e19fa72e8f3f7620429d663968ed23767180e98a5404c0f85' },
+  { version: '2.0.0', sha256: '7956a921a1793e04defa3bf8af459014f3eca55e50ddb8f4ea30a81d1ba61cc7' },
 ];
 
 /** The version provenance comment line inside a shipped Markdown Codex skill file. */

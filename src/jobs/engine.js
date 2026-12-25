@@ -73,6 +73,7 @@ import {
   assertSealedBinding,
   attachContinuationProof,
   boundedHistorySave,
+  classifyHistoricalStopProof,
   errorOf,
   historyEvidenceOf,
   inspectHistoricalSlotSettlement,
@@ -1164,10 +1165,10 @@ export class JobEngine {
     if (!row) {
       return { found: false, settled: false, cleanupSettled: false, nativeStopped: false, stopConfirmedAt: null, row: null };
     }
-    if (!isHistoryRowStopUnconfirmed(row)) {
-      const confirmed = row.nativeStopped === true && row.cleanupSettled === true;
+    const stopProof = classifyHistoricalStopProof(row);
+    if (stopProof === 'confirmed') {
       return {
-        found: true, settled: confirmed, cleanupSettled: confirmed, nativeStopped: confirmed,
+        found: true, settled: true, cleanupSettled: true, nativeStopped: true,
         stopConfirmedAt: row.stopConfirmedAt ?? null, row,
       };
     }
@@ -1186,7 +1187,7 @@ export class JobEngine {
     }
     if (row.isolation === 'isolated' || row.placement?.mode === 'isolated') {
       const slotCheck = await this.inspectHistoricalSlotSettlement(row, { allowRelease: true });
-      if (!slotCheck.ok) {
+      if (!slotCheck.ok && !(stopProof === 'unknown' && slotCheck.state === 'metadata-missing')) {
         return { found: true, settled: false, cleanupSettled: false, nativeStopped: false, stopConfirmedAt: null, row };
       }
     }

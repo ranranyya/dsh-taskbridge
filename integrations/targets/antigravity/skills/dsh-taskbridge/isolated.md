@@ -1,5 +1,5 @@
 <!-- Generated from integrations/core/06-isolated-mode.md — run `npm run build:integrations` after editing layered sources. -->
-<!-- dsh-taskbridge-version: 2.0.0 -->
+<!-- dsh-taskbridge-version: 2.0.1 -->
 
 # TaskBridge · 隔离模式（`isolated`）按需规则
 

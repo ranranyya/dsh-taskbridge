@@ -41,7 +41,7 @@
 - **大型与中型项目大幅降低宿主端模型开销（默认隔离模式）**：在基于 `Sphinx` 等真实开源项目的实测中，**大型项目**（跨 59 个源码文件的特性开发，L1）在 **Antigravity** 端节省 **85.04%**（\$9.26 → \$1.39）、**Codex** 端节省 **76.54%**（\$3.91 → \$0.92）；**中型项目**（跨 15 个源码文件的特性开发，M2）在 **Antigravity** 端节省 **77.85%**（\$5.17 → \$1.15）、**Codex** 端节省 **76.02%**（\$2.09 → \$0.50）。
 - **后台静默长等、DSH 原生审批与三宿主独立认证通道**：单次调用最长静默等待 60 分钟、全程零轮询；常规工具风险由 DSH 原生权限承接（隔离默认完全权限、共享默认原生 Auto Review），仅在需要范围/设计决策时唤醒宿主，三宿主各自使用独立认证的本机私有回环端口。
 
-> **当前正式版 `2.0.0`**：默认采用**隔离工作区 + 不可变 `store.git` 封存 + 边界哨兵 + 审查后 Git 三方并入**（未签收前不改写源仓工作树），并保留可选 `shared` 共享模式；正式支持 **Codex、Antigravity 与 Claude Code 三宿主一键集成**与每宿主独立认证回环通道；升级至 **DSH 原生审批与持久化宿主任务决策**（隔离模式默认 `danger-full-access`，共享模式默认 DSH 原生 Auto Review 并支持受信任仓显式授信完全权限，退役旧版逐次调用审批桥与托管阶段链）；统一侧栏命名（`[TB] <项目名>` / `[TB] <任务名>`），精简日常设置页，新增结构化交付报告、按文件摘要分页读取封存 diff、实时 `apply_patch` 校验观测与幂等脱敏保护。详见 [2.0.0 更新说明](docs/releases/2.0.0.zh.md) 与 [升级说明](docs/taskbridge-upgrade.md)。
+> **当前正式版 `2.0.1`**：在 `2.0.0` 基础上修复旧版（`1.9.x` / 早期测试版）历史任务记录升级后无法清理与停稳对账卡死的问题，并同步 Linux CI 跨平台测试修复。继续采用 `2.0` 默认**隔离工作区 + 不可变 `store.git` 封存 + 边界哨兵 + 审查后 Git 三方并入**（未签收前不改写源仓工作树），并保留可选 `shared` 共享模式；正式支持 **Codex、Antigravity 与 Claude Code 三宿主一键集成**与每宿主独立认证回环通道；采用 **DSH 原生审批与持久化宿主任务决策**。详见 [2.0.1 更新说明](docs/releases/2.0.1.zh.md)、[2.0.0 更新说明](docs/releases/2.0.0.zh.md) 与 [升级说明](docs/taskbridge-upgrade.md)。
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.zh.svg" width="100%" alt="DSH TaskBridge 2.0 四层协同架构：三宿主原生适配层、共享派工内核、9 工具私有认证 MCP 协议层与 DSH 默认隔离（store.git 快照、可复用槽位、封存 diff 审查与审后三方并入）及可选共享执行引擎" />
@@ -59,7 +59,7 @@
 dsh-taskbridge
 ```
 
-> 若区域镜像尚未同步最新版，可切换 npm 官方源，或从 [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases) 下载 `dsh-taskbridge-2.0.0.tgz` 本地安装。本机 MCP 连接需要 Node.js 24+，插件集成安装器会自动解析可用 Node 运行时（绝不会误写桌面端可执行文件 `DeepSeek Harness.exe`）。
+> 若区域镜像尚未同步最新版，可切换 npm 官方源，或从 [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases) 下载 `dsh-taskbridge-2.0.1.tgz` 本地安装。本机 MCP 连接需要 Node.js 24+，插件集成安装器会自动解析可用 Node 运行时（绝不会误写桌面端可执行文件 `DeepSeek Harness.exe`）。
 
 ### 2. 配好执行模型与工作区模式
 
@@ -243,7 +243,7 @@ dsh-taskbridge
 ## 更多文档
 
 - [参与贡献与本地开发指南](CONTRIBUTING.md) · [为什么 1.9.6 弃用 Worktree 隔离及沙箱说明](docs/worktree-and-sandbox.md)
-- [2.0.0 更新说明](docs/releases/2.0.0.zh.md) · [1.9.8 更新说明](docs/releases/1.9.8.zh.md) · [1.9.7 更新说明](docs/releases/1.9.7.zh.md) · [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [完整更新日志](CHANGELOG.md)
+- [2.0.1 更新说明](docs/releases/2.0.1.zh.md) · [2.0.0 更新说明](docs/releases/2.0.0.zh.md) · [1.9.8 更新说明](docs/releases/1.9.8.zh.md) · [1.9.7 更新说明](docs/releases/1.9.7.zh.md) · [1.9.6 更新说明](docs/releases/1.9.6.zh.md) · [完整更新日志](CHANGELOG.md)
 - [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude Code 接入](docs/claude-code.md)
 - [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md) · [工作区契约](docs/workspace-contract.md) · [会话放置与续接](docs/conversation-placement.md)
 - [运行时兼容性](docs/runtime-compatibility.md) · [插件发现与更新](docs/plugin-market.md) · [升级与迁移说明](docs/taskbridge-upgrade.md)
@@ -283,7 +283,7 @@ Desktop 的插件由应用自身的 **Plugins manager** 负责安装、升级与
 
    ```bash
    npm pack
-   #    → dsh-taskbridge-2.0.0.tgz
+   #    → dsh-taskbridge-2.0.1.tgz
    ```
 
 2. 使用本地包时，通过 **添加插件** 入口选择下载或生成的 `.tgz`（或本仓库目录）完成安装。
@@ -296,13 +296,13 @@ Desktop 的插件由应用自身的 **Plugins manager** 负责安装、升级与
 
 ```bash
 # 装进一个 profile（例：web）
-dsh plugin --profile web add ./dsh-taskbridge-2.0.0.tgz && dsh plugin --profile web why dsh-taskbridge
+dsh plugin --profile web add ./dsh-taskbridge-2.0.1.tgz && dsh plugin --profile web why dsh-taskbridge
 
 # 启动（首次启动会自动把插件 bundle 追加到 dsh.profile.bundles）
 dsh --profile web
 ```
 
-> **不要用这条路径装进 Desktop。** 建议试验时使用一次性 profile：`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-2.0.0.tgz`，配合临时 `DSH_HOME`。若包管理器默认自动安装 peer，可显式关闭：`npm_config_auto_install_peers=false`（pnpm）或 `--legacy-peer-deps`（npm）。
+> **不要用这条路径装进 Desktop。** 建议试验时使用一次性 profile：`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-2.0.1.tgz`，配合临时 `DSH_HOME`。若包管理器默认自动安装 peer，可显式关闭：`npm_config_auto_install_peers=false`（pnpm）或 `--legacy-peer-deps`（npm）。
 
 ## 3. 界面位置
 
@@ -368,7 +368,7 @@ node bin/dsh-delegate-codex-agent.js remove    # 只删除插件托管项
 ```bash
 # Desktop：在 Plugins manager 里对已安装的 dsh-taskbridge 执行更新 / 卸载
 # CLI web profile 的升级与卸载：
-dsh plugin --profile web add ./dsh-taskbridge-2.0.0.tgz
+dsh plugin --profile web add ./dsh-taskbridge-2.0.1.tgz
 dsh plugin --profile web remove dsh-taskbridge
 ```
 

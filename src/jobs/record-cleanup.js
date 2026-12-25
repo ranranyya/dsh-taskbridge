@@ -11,7 +11,11 @@ import { basename, dirname, join } from 'node:path';
 import { CANDIDATE_REF_PREFIX, deleteStoreRef, runGitRaw } from '../workspace/placement/store.js';
 import { indexTaskRelations } from './task-tree.js';
 import { HISTORY_CODES, HISTORY_DELETE_MAX_TASKS } from './history.js';
-import { classifyHistoricalStopProof, provenHistoricalNeverStarted } from './lifecycle-facts.js';
+import {
+  classifyHistoricalStopProof,
+  extractRowSessionId,
+  provenHistoricalNeverStarted,
+} from './lifecycle-facts.js';
 import { readLegacyPlans } from './plan-store.js';
 
 export const MAX_CLEANUP_CHAINS = 100;
@@ -152,12 +156,67 @@ async function cleanupRepoDirs(engine, rows) {
   return dirs;
 }
 
-function isStopUnconfirmedForCleanup(live, archived) {
-  for (const row of [live, archived]) {
-    if (!row) continue;
-    const status = classifyHistoricalStopProof(row);
+async function isLegacyRowStopVerifiedForCleanup(row, engine) {
+  if (!row || typeof row !== 'object') return false;
+  if (!FINISHED.has(row.state)) return false;
+  if (classifyHistoricalStopProof(row) !== 'unknown') return false;
+  if (provenHistoricalNeverStarted(row)) return true;
+
+  const sessionId = extractRowSessionId(row);
+  const canProbeSession = typeof engine?.isNativeSessionQuiescent === 'function';
+  // Legacy records predating `cleanupSettled` (1.9.x / pre-test17) are only verified when:
+  //   1. `nativeStopped: true` was explicitly recorded (before `cleanupSettled` existed), OR
+  //   2. A terminal `failed`/`cancelled`/`interrupted` record has a recorded `endedAt` and
+  //      either restart-interrupted closure or a live quiescence probe confirming its session is idle.
+  // An unreviewed `awaiting-host-review` row with neither `nativeStopped` nor `cleanupSettled`
+  // remains conservative (`CLEANUP_STOP_UNCONFIRMED`).
+  const hasExplicitNativeStop = row.nativeStopped === true;
+  const isLegacyTerminalFailure = (row.state === 'failed' || row.state === 'cancelled' || row.state === 'interrupted')
+    && typeof row.endedAt === 'number'
+    && (row.state === 'interrupted' || (sessionId !== null && canProbeSession));
+  if (!hasExplicitNativeStop && !isLegacyTerminalFailure) return false;
+
+  if (sessionId && canProbeSession) {
+    const quiescent = await engine.isNativeSessionQuiescent(sessionId).catch(() => ({ ok: false }));
+    if (!quiescent?.ok) return false;
+  }
+
+  const isIsolated = row.isolation === 'isolated' || row.placement?.mode === 'isolated';
+  if (isIsolated && typeof engine?.inspectHistoricalSlotSettlement === 'function') {
+    const slotCheck = await engine.inspectHistoricalSlotSettlement(row, { allowRelease: false })
+      .catch(() => ({ ok: false, state: 'read-error' }));
+    if (!slotCheck?.ok && slotCheck?.state !== 'metadata-missing') return false;
+  } else if (!isIsolated && typeof row.sourcePath === 'string' && row.sourcePath !== ''
+    && typeof engine?.locks?.isLocked === 'function') {
+    if (engine.locks.isLocked(row.sourcePath)) return false;
+  }
+  return true;
+}
+
+async function resolveLegacyStopProofs(engine, rows, liveById = null) {
+  const verified = new Set();
+  for (const row of rows) {
+    if (!row?.taskId || liveById?.has(row.taskId)) continue;
+    if (classifyHistoricalStopProof(row) !== 'unknown' || provenHistoricalNeverStarted(row)) continue;
+    if (await isLegacyRowStopVerifiedForCleanup(row, engine)) {
+      verified.add(row.taskId);
+    }
+  }
+  return verified;
+}
+
+function isStopUnconfirmedForCleanup(live, archived, legacyStopVerified = null) {
+  if (live) {
+    const status = classifyHistoricalStopProof(live);
     if (status === 'unconfirmed') return true;
-    if (status === 'unknown' && !provenHistoricalNeverStarted(row)) return true;
+    if (status === 'unknown' && !provenHistoricalNeverStarted(live)) return true;
+  }
+  if (archived) {
+    const status = classifyHistoricalStopProof(archived);
+    if (status === 'unconfirmed') return true;
+    if (status === 'unknown' && !provenHistoricalNeverStarted(archived)) {
+      if (live || !legacyStopVerified?.has(archived.taskId)) return true;
+    }
   }
   return false;
 }
@@ -186,7 +245,7 @@ function blockersFor(chain, context) {
       blockers.add(CLEANUP_CODES.live);
     } else if (!archived || (live && !context.engine?.isTaskSettledForCleanup?.(taskId))) {
       blockers.add(CLEANUP_CODES.notDurable);
-    } else if (isStopUnconfirmedForCleanup(live, archived)) {
+    } else if (isStopUnconfirmedForCleanup(live, archived, context.legacyStopVerified)) {
       blockers.add(CLEANUP_CODES.stopUnconfirmed);
     }
     const row = archived ?? live;
@@ -224,6 +283,7 @@ export async function cleanupOverview(deps) {
   }
   const context = cleanupContext(deps.engine, archived, legacyPlans, legacyPlanError);
   context.repoDirs = await cleanupRepoDirs(deps.engine, archived);
+  context.legacyStopVerified = await resolveLegacyStopProofs(deps.engine, archived, context.liveById);
   const chains = [...context.byChain.values()].map((chain) => {
     const blockers = blockersFor(chain, context);
     return { chainId: chain.chainId, taskIds: [...chain.taskIds], eligible: blockers.length === 0, blockers };
@@ -271,7 +331,10 @@ export async function runCleanup(deps, body) {
         { deleted: 0 },
       );
     }
-    repoDirs = await cleanupRepoDirs(engine, (await store.load()).filter((row) => idsSet.has(row.taskId)));
+    const selectedRows = (await store.load()).filter((row) => idsSet.has(row.taskId));
+    const liveIds = new Set((engine?.list?.() ?? []).map((row) => row.taskId));
+    repoDirs = await cleanupRepoDirs(engine, selectedRows);
+    const legacyStopVerified = await resolveLegacyStopProofs(engine, selectedRows, liveIds);
     let release;
     try {
       result = await store.deleteMany(ids, {
@@ -279,6 +342,7 @@ export async function runCleanup(deps, body) {
           // Re-check latest live + persisted state synchronously inside the history write queue.
           const context = cleanupContext(engine, archived, legacyPlans);
           context.repoDirs = repoDirs;
+          context.legacyStopVerified = legacyStopVerified;
           checkBatch(chains, context);
           release = engine?.reserveCleanupIds?.(ids);
         },
@@ -341,16 +405,24 @@ export async function assertIsolatedStorageDeletable(deps, { repoDir, slotId = n
   };
 
   const liveTasks = deps.engine?.list?.() ?? [];
+  const liveById = new Map(liveTasks.map((row) => [row.taskId, row]));
   const archived = typeof deps.history?.load === 'function'
     ? await deps.history.load().catch(() => {
       throw new CleanupError(CLEANUP_CODES.unavailable, 'history is unreadable; refusing isolated storage deletion');
     })
     : [];
-  const allRows = [...liveTasks, ...archived];
+  const matchedArchived = archived.filter((row) => matchesTarget(row));
+  const legacyStopVerified = await resolveLegacyStopProofs(deps.engine, matchedArchived, liveById);
+  const allRows = [
+    ...liveTasks.filter((row) => matchesTarget(row)).map((row) => ({ row, isLive: true })),
+    ...matchedArchived.map((row) => ({ row, isLive: false })),
+  ];
 
-  for (const row of allRows) {
-    if (!matchesTarget(row)) continue;
-    if (!FINISHED.has(row.state) || isStopUnconfirmedForCleanup(row, null)) {
+  for (const { row, isLive } of allRows) {
+    const blockedByStop = isLive
+      ? isStopUnconfirmedForCleanup(row, null)
+      : isStopUnconfirmedForCleanup(liveById.get(row.taskId) ?? null, row, legacyStopVerified);
+    if (!FINISHED.has(row.state) || blockedByStop) {
       throw new CleanupError(
         'ISOLATION_SLOT_IN_USE',
         'cannot delete isolated storage referenced by an active, pending-verification, or stop-unconfirmed task',
