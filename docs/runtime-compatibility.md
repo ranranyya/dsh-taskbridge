@@ -198,10 +198,10 @@ Register a compatible test command before submission. For the single-file E driv
 
 ## 5. Upgrading from an older plugin build
 
-1. Download `dsh-taskbridge-2.0.0.tgz` from the GitHub Release (or install `dsh-taskbridge` from npm), or build the package locally (`npm pack`).
+1. Download `dsh-taskbridge-2.0.1.tgz` from the GitHub Release (or install `dsh-taskbridge` from npm), or build the package locally (`npm pack`).
 2. Install it the way your surface requires: the Desktop **Plugins manager** for a
    Desktop profile (npm/CLI operations on that profile are refused), or
-   `dsh plugin --profile <name> add ./dsh-taskbridge-2.0.0.tgz` for a CLI profile you
+   `dsh plugin --profile <name> add ./dsh-taskbridge-2.0.1.tgz` for a CLI profile you
    start yourself.
 3. The settings, the switch value and the task history are preserved
    (`$DSH_HOME/data/dsh-delegate`); nothing is migrated destructively.

@@ -197,6 +197,19 @@ test('T-BOUNDARY: boundary observer detects hard/soft signals, blocks acceptance
     assert.equal(soft.violations.length, 0);
     assert.equal(soft.warnings.length, 1);
     assert.equal(soft.warnings[0].severity, 'soft');
+
+    // Sibling prefix (`source-cache`) before real S path must NOT hide the later write to S.
+    const siblingPrefixOnly = inspectToolCallForBoundary(
+      { type: 'tool/call', data: { name: 'bash', arguments: { cwd: slotDir, command: `cp "${srcDir}-cache/a.txt" "${slotDir}/a.txt"` } } },
+      { sourcePath: srcDir, storePath: storeDir, executionPath: slotDir },
+    );
+    assert.equal(siblingPrefixOnly.warnings.length, 0);
+    const siblingThenReal = inspectToolCallForBoundary(
+      { type: 'tool/call', data: { name: 'bash', arguments: { cwd: slotDir, command: `cp "${srcDir}-cache/a.txt" "${join(srcDir, 'a.txt')}"` } } },
+      { sourcePath: srcDir, storePath: storeDir, executionPath: slotDir },
+    );
+    assert.equal(siblingThenReal.warnings.length, 1);
+    assert.equal(siblingThenReal.warnings[0].area, 'source');
   } finally {
     await cleanupDirs(scratch);
   }

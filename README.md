@@ -41,7 +41,7 @@ Stay inside **Codex**, **Antigravity**, or **Claude Code** to inspect repositori
 - **Cuts host model costs by `76%–85%` on medium-to-large projects (default isolated mode):** On real open-source `Sphinx` tasks, **large projects** (59-file feature, L1) save **85.04%** on **Antigravity** (\$9.26 → \$1.39) and **76.54%** on **Codex** (\$3.91 → \$0.92); **medium projects** (15-file feature, M2) save **77.85%** on **Antigravity** (\$5.17 → \$1.15) and **76.02%** on **Codex** (\$2.09 → \$0.50).
 - **Silent zero-polling waits, native DSH approval & 3-host private transport:** Wait up to 60 minutes per call without polling loops, let DSH handle routine tool risk natively (`danger-full-access` in isolated mode, DSH Auto Review in shared mode), answer only genuine scope/design decisions, and connect each host over its own authenticated private loopback port.
 
-> **Release `2.0.1`:** Patch release on `2.0.0` fixing legacy (`1.9.x` / pre-`2.0.0`) task-record cleanup & stop-proof reconciliation deadlocks, plus Linux CI test portability. Built on `2.0.0`'s default **isolated workspaces** with immutable `store.git` snapshots, boundary observation, paged sealed diff inspection, and three-way Git merge on acceptance (keeping your source checkout untouched until reviewed); **full three-host support** (**Codex**, **Antigravity**, and **Claude Code**) over per-host authenticated private loopback ports; **DSH native permission handling** (`danger-full-access` in isolated mode, native DSH Auto Review in shared mode with per-repo trusted full-access opt-in) paired with durable host task decisions (`delegate_question_answer` / `delegate_decision`). See [2.0.1 Release Notes (ZH)](docs/releases/2.0.1.zh.md), [2.0.0 Release Notes (ZH)](docs/releases/2.0.0.zh.md), and [Upgrade Notes](docs/taskbridge-upgrade.md).
+> **Release `2.0.1`:** Patch release on `2.0.0` fixing the DSH global default `ptc` preset delegation deadlock ([Issue #3](https://github.com/ranranyya/dsh-taskbridge/issues/3) — automatically pins new delegated sessions to `standard` when DSH defaults to PTC), legacy (`1.9.x` / pre-`2.0.0`) task-record cleanup & stop-proof reconciliation deadlocks, isolated boundary-observer sibling-prefix misses, plus Linux CI test portability. Built on `2.0.0`'s default **isolated workspaces** with immutable `store.git` snapshots, boundary observation, paged sealed diff inspection, and three-way Git merge on acceptance (keeping your source checkout untouched until reviewed); **full three-host support** (**Codex**, **Antigravity**, and **Claude Code**) over per-host authenticated private loopback ports; **DSH native permission handling** (`danger-full-access` in isolated mode, native DSH Auto Review in shared mode with per-repo trusted full-access opt-in) paired with durable host task decisions (`delegate_question_answer` / `delegate_decision`). See [2.0.1 Release Notes (ZH)](docs/releases/2.0.1.zh.md), [2.0.0 Release Notes (ZH)](docs/releases/2.0.0.zh.md), and [Upgrade Notes](docs/taskbridge-upgrade.md).
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.en.svg" width="100%" alt="DSH TaskBridge 2.0 four-layer architecture: three host adapters, shared dispatch core, 9-tool private authenticated MCP layer, and DSH default isolated workspace engine (store.git snapshots, reusable slots, sealed diff review, and Git three-way merge) with optional shared mode" />
@@ -119,7 +119,7 @@ Frontier reasoning models excel at system design and code review, yet burning th
 
 ## Benchmarks & Cost Comparison
 
-We evaluated TaskBridge `2.0.0` (**default `isolated` mode** with sealed diff review before three-way merge) across 7 end-to-end tasks built on real open-source repositories, comparing **the host model working alone (Baseline)** against **the host delegating implementation to DSH (`deepseek-v4.1-flash`)** on equivalent host API cost and task score:
+We evaluated TaskBridge `2.0.x` (**default `isolated` mode** with sealed diff review before three-way merge) across 7 end-to-end tasks built on real open-source repositories, comparing **the host model working alone (Baseline)** against **the host delegating implementation to DSH (`deepseek-v4.1-flash`)** on equivalent host API cost and task score:
 
 - **Guardrail checks (G1–G3):** Verifies zero false triggers on ordinary chat (G1), 100% preflight blocking on invalid Git directories (G2), and safe bugfixes in checkouts with uncommitted local edits (G3).
 - **Real engineering tasks (S1, M1, M2, L1):** Covers a [croner](https://github.com/Hexagon/croner) feature fix with 852 regression checks (S1), a 3-stage full-stack kanban app with 44 checks (M1), a 15-file [Sphinx](https://github.com/sphinx-doc/sphinx) docstring feature with 73 checks (M2), and a large 59-file Sphinx HTML Builder feature with 199 checks (L1).
@@ -141,22 +141,23 @@ We evaluated TaskBridge `2.0.0` (**default `isolated` mode** with sealed diff re
 - **Large & medium projects deliver the biggest savings:** **Large project (L1, 59 files)** drops from \$9.26 to \$1.39 (**85.04% saved**, even cheaper than unisolated `1.9.6`); **medium open-source project (M2, 15 files)** drops from \$5.17 to \$1.15 (**77.85% saved**, full 73/73), and the 3-stage full-stack app (M1) saves **43.91%** (\$3.65 → \$2.05) with **\$0.00 auxiliary subagent cost** via zero-token CLI background waiting.
 - **57.3% fewer host turns, 71.3% fewer output tokens & 81.8% fewer total tokens:** Full `100/100` scores across G1–M2 and `197/199` passed checks on L1.
 
-### 2. Codex CLI Host Cost Comparison (`2.0.0` Isolated · Large -76.54%, Medium -76.02%)
+### 2. Codex CLI Host Cost Comparison (`2.0.x` Isolated · Large -76.54%, Medium -76.02%, 5-Task Avg -62.42%)
 
 | Task | Score (Cases) | Baseline / Plugin Turns | Uncached Input | Cache Read | Output (incl. Thinking) | Baseline / Plugin Cost (USD) | Savings vs. Baseline |
 | :--- | :---: | :---: | ---: | ---: | ---: | :---: | ---: |
 | **G1** | 100 (1/1) | — / 2 | 7,386 | 29,556 | 432 | — / \$0.0220 | — |
 | **G2** | 100 (3/3) | — / 4 | 10,863 | 69,094 | 529 | — / \$0.0339 | — |
-| **G3** | 100 (14/14) | 5 / 12 | 31,053 | 353,237 | 5,712 | \$0.0789 / \$0.1545 | -\$0.0756 (-95.83%) |
+| **G3** | 100 (14/14) | 5 / 12 | 26,414 | 356,399 | 3,235 | \$0.0789 / \$0.1208 | -\$0.0419 (-53.09%) |
 | **S1** | 100 (852/852) | 13 / 21 | 45,894 | 812,920 | 5,277 | \$0.2280 / \$0.2259 | **+\$0.0021 (+0.94%)** |
-| **M1** | 100 (44/44) | 51 / 65 | 260,201 | 9,742,322 | 35,280 | \$1.6856 / \$1.8474 | -\$0.1618 (-9.60%) |
+| **M1** | 100 (44/44) | 51 / 70 | 180,227 | 6,968,357 | 18,034 | \$1.6856 / \$1.2376 | **+\$0.4480 (+26.58%)** |
 | **M2** | 97.5 (71/73) | 88 / 33 | 89,131 | 2,043,390 | 11,769 | \$2.0862 / \$0.5003 | **+\$1.5859 (+76.02%)** |
 | **L1** | 95.94 (195/199) | 124 / 48 | 140,167 | 4,452,267 | 19,096 | \$3.9067 / \$0.9165 | **+\$2.9902 (+76.54%)** |
-| **5 Coding Tasks (G3–L1)** | **Avg 98.69** | **281 / 179** | **566,446** | **17,404,136** | **77,134** | **\$7.9854 / \$3.6446** | **+\$4.3408 (+54.36%)** |
-| **All 7 Tasks (G1–L1)** | **Avg 99.06** | **— / 185** | **584,695** | **17,502,786** | **78,095** | **— / \$3.7006** | — |
+| **5 Coding Tasks (G3–L1)** | **Avg 98.69** | **281 / 184** | **481,833** | **14,633,333** | **57,411** | **\$7.9854 / \$3.0011** | **+\$4.9843 (+62.42%)** |
+| **All 7 Tasks (G1–L1)** | **Avg 99.06** | **— / 190** | **500,082** | **14,731,983** | **58,372** | **— / \$3.0571** | — |
 
-- **Large & medium open-source projects save over 76%:** **Large project (L1, 59 files)** drops from \$3.91 to \$0.92 (**76.54% saved**) and **medium project (M2, 15 files)** drops from \$2.09 to \$0.50 (**76.02% saved**), matching every single task score in full isolated mode.
-- **36.3% fewer host turns, 62.7% fewer output tokens & 59.0% fewer total tokens:** Effective tokens drop by 36.7% and total tokens (including cache) drop from 43.99M to 18.05M.
+- **Large & medium projects deliver strong savings across the board:** **Large project (L1, 59 files)** drops from \$3.91 to \$0.92 (**76.54% saved**), **medium open-source project (M2, 15 files)** drops from \$2.09 to \$0.50 (**76.02% saved**), and the 3-stage full-stack app (**M1**, re-verified on `2.0.1`) drops from \$1.69 to \$1.24 (**26.58% saved**, full 44/44).
+- **34.5% fewer host turns, 72.2% fewer output tokens & 65.5% fewer total tokens:** Effective tokens drop by 47.0% and total tokens (including cache) drop from 43.99M to 15.17M, cutting 5-task coding spend by **62.42%** (\$7.99 → \$3.00).
+- *Benchmark & scoring note:* Codex **G3** and **M1** reflect fresh `2.0.1` isolated re-runs (with the remaining tasks measured on `2.0.0` under the same rules and baseline). Multi-part benchmark tasks (such as `M2` and `L1`) use **rubric-weighted scoring across functional sub-checks** rather than unweighted `passed / total` case division, which is why `197/199` and `195/199` on `L1` map to weighted scores `97.97` and `95.94`.
 
 ### 3. Practical Takeaways
 

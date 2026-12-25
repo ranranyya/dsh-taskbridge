@@ -4,7 +4,7 @@
 // `permissionPresets` (`auto`) + `approval` (`never`) pipeline instead of
 // running a host-mediated approval bridge:
 //
-//  1. `danger-full-access` (isolated or shared):
+//  1. `auto` review policy (shared mode default):
 //     - Subscribe `permission-presets/catalog-changed`, then verify `auto` is live
 //       in `permissionPresets.catalog()`.
 //     - Select `auto` via `permissionPresets.set(session, 'auto')`, then pin
@@ -13,13 +13,20 @@
 //     - Read back ALL FOUR facts: `permissionPresets.current(session) === 'auto'`,
 //       `sandboxPolicy.resolve({ session }).mode === 'danger-full-access'`,
 //       matching `workspaceRoot`, and `approval` policy === `'never'`.
-//     - Bare `danger-full-access + never` WITHOUT verified `auto` is REFUSED.
+//     - Under `auto` review policy, bare `danger-full-access + never` WITHOUT
+//       verified `auto` is REFUSED.
 //
-//  2. `workspace-write` (restricted legacy project in shared mode):
+//  2. `full` review policy (isolated mode default, or explicitly trusted shared repo):
+//     - Select `danger-full-access` via `permissionPresets.set(session, 'danger-full-access')`,
+//       pin `approval/policy` to `'never'`, and read back full-access + workspaceRoot +
+//       `never` (isolated runs rely on slot isolation, boundary observer, and
+//       review-before-promote; trusted shared repos require explicit per-repo opt-in).
+//
+//  3. `restricted` (`workspace-write` legacy project in shared mode):
 //     - Install `sandbox/mode: 'workspace-write'` and `approval/policy: 'never'`,
 //       then read back both facts. Escalations reject deterministically.
 //
-//  3. Runtime constant-time guard (`armDelegatedPolicyGuard`):
+//  4. Runtime constant-time guard (`armDelegatedPolicyGuard`):
 //     - Subscribes to `permission-presets/catalog-changed` and prepends a
 //       `tools/pre-execute` guard scoped strictly to tracked delegated agents
 //       (and their child subagents).

@@ -132,10 +132,18 @@ function commandMentionsPath(command, targetRoot) {
   const normCmd = normalizeForCommandMatch(command);
   const normRoot = normalizeForCommandMatch(resolveExistingRealpath(targetRoot));
   if (normRoot === '' || normRoot === '/') return false;
-  const idx = normCmd.indexOf(normRoot);
-  if (idx < 0) return false;
-  const after = normCmd[idx + normRoot.length];
-  return after === undefined || after === '/' || /[\s"'`;|&)]/u.test(after);
+  let fromIndex = 0;
+  while (fromIndex <= normCmd.length - normRoot.length) {
+    const idx = normCmd.indexOf(normRoot, fromIndex);
+    if (idx < 0) return false;
+    const before = idx > 0 ? normCmd[idx - 1] : undefined;
+    const after = normCmd[idx + normRoot.length];
+    const leftOk = before === undefined || /[\s"'`=:(;|&<>,[{]/u.test(before);
+    const rightOk = after === undefined || after === '/' || /[\s"'`;|&)\]},]/u.test(after);
+    if (leftOk && rightOk) return true;
+    fromIndex = idx + 1;
+  }
+  return false;
 }
 
 /**

@@ -1,9 +1,11 @@
 # Changelog
 
-## 2.0.1 — 修复旧版历史任务记录升级后无法清理的停稳校验死锁（2026-12-25）
+## 2.0.1 — 修复默认 PTC 预设派工死锁与旧版历史记录清理死锁（2026-12-25）
 
-- **修复 `1.9.x` / `2.0.0-test1..test16` 历史记录升级后无法清理与删除旧隔离存储的死锁**：`2.0.0` 新增历史 `cleanupSettled` 停稳落盘字段后，此前版本留下的已完成/已签收或已失败历史任务因缺少 `cleanupSettled`，在清理页面被误判为「原生执行尚未确认停止，不能清理」（`CLEANUP_STOP_UNCONFIRMED`），且停稳对账（`reconcileTaskStop`）直接跳过该类旧记录导致永久卡死。现对无未停稳标记的旧版历史记录按「原生会话静止 + 隔离槽未租用/已不存在 + 源仓无锁」实证放行清理与存储删除，并允许停稳对账补齐 `cleanupSettled: true`；对真实未停稳任务（`stopUnconfirmed` / `cleanupSettled: false` / `nativeStopped: false`）及仍占槽或活动中的旧任务仍严格阻断。
-- **跨平台 CI 与仓库说明同步**：纳入 `master` 上修复的 3 项 Linux CI 测试可移植性断言（POSIX 可执行位同步、跨平台盘符回退校验、`placeSession` 路径拼接）与 2.0.0 仓库维护说明更新。详见 [2.0.1 更新说明](docs/releases/2.0.1.zh.md)。
+- **修复 DSH 全局默认预设为 `ptc` 时委派任务死锁（[Issue #3](https://github.com/ranranyya/dsh-taskbridge/issues/3)）**：当用户在 DSH Desktop 中将全局默认 Agent 预设设为 `ptc` 时，新建委派会话未显式传入 `agentPreset` 会继承仅含 `run_code` 的 PTC 预设，而 `sandbox.js` 刻意拦截外层 `run_code`（`RUN_PTC_UNSUPPORTED`）导致 Worker 无法调用任何工具。现将实时 `agentPresets` 访问器注入运行依赖，在检测到全局默认预设属于 `ptc` 系列时自动为新建委派会话显式指定 `standard`（若 `standard` 不可用则回退首个可用非 PTC 预设，均不可用则在建会话前快速拒绝 `SESSION_PRESET_UNSUPPORTED`），不影响非 PTC 默认预设或自定义预设；同时在续接历史 PTC 会话时于开跑前快速阻断并提示开启新会话。
+- **修复 `1.9.x` / `2.0.0-test1..test16` 历史记录升级后无法清理与删除旧隔离存储的死锁**：`2.0.0` 新增历史 `cleanupSettled` 停稳落盘字段且未在清理终态表中兼容 `1.9.x` 归档的 `awaiting-host-verification`（共享/旧工作树）记录，导致升级后此前已结束任务在清理页被误判为「原生执行尚未确认停止，不能清理」（`CLEANUP_STOP_UNCONFIRMED`）或「仍在运行中」（`CLEANUP_CHAIN_LIVE`）且停稳对账直接跳过。现对无未停稳标记的旧版归档记录按「原生会话静止 + 隔离槽未租用/已不存在 + 源仓无锁」实证放行清理与存储删除，兼容 `1.9.x` 归档非隔离 `awaiting-host-verification` 链，并允许停稳对账补齐 `cleanupSettled: true`；对真实未停稳任务、未审阅隔离候选（`CLEANUP_UNREVIEWED_CANDIDATE`）、在途隔离复验及仍占槽或活动中的任务仍严格阻断。
+- **修复隔离模式越界哨兵同名长前缀漏报**：`src/workspace/placement/boundary.js` 中 `commandMentionsPath()` 此前仅检查第一次 `indexOf` 命中，若命令先出现源仓同名长前缀路径（如 `e:/proj-cache/tmp`）再写入真实源仓（`e:/proj/src/a.js`）会漏报；现改为遍历全部命中并校验左右边界字符。
+- **源码注释、公开文档口径与实测同步**：修正 `src/index.js`（默认开启本机开关）与 `src/runtime/sandbox.js`（`auto` / `full` / `restricted` 三态策略）两处过时顶部注释，清理仓内残留的 `2.0.0-test2/3` 内部测试草稿，纳入 `master` 上修复的 3 项 Linux CI 测试可移植性断言，并同步 `2.0.1` 在 DSH Desktop `selectedDefault: ptc` 实机环境下的复测成绩（Codex 默认隔离模式 G3 满分 0 返工 \$0.1208、M1 满分 \$1.2376 较基线净省 26.58%，编码 5 题总省 62.42%）。详见 [2.0.1 更新说明](docs/releases/2.0.1.zh.md)。
 
 ## 2.0.0 — 默认隔离工作区与审后三方并入、三宿主一键接入、DSH 原生审批与持久化任务决策（2026-12-25）
 
@@ -27,7 +29,7 @@
 - **修复前端提供方 ID 预检拦截保存（对齐后端 `PROVIDER_ID_PATTERN`）**：`src/client/api.js` 中 `precheckDraft()` 原先仍使用旧版 3–40 位小写字母/数字/连字符正则，导致 DSH 中配置的 1–2 位短 ID（如 `ao`）或含大写字母、下划线、冒号等合法原生接口 ID 在桌面端选中后被前端本地预检静默拦截、无法落盘 `settings.json`。现已对齐后端 `validate.js` 规则（1–160 位字母/数字开头，允许 `. _ : @ / -`）。
 - **强化配置未保存与失效原生接口提示**：在 DSH 设置面板顶部新增自动保存失败/校验拦截告警条（`data-dshdg-autosave-alert`），无需翻到页面最底部即可立刻看到拦截原因；在「接口管理」中为已从 DSH 停用或移除的原生接口显示明确警告徽标与操作提示，避免遗留失效接口触发 `NATIVE_PROVIDER_UNAVAILABLE`。
 - **自动移除已清空的派工工作区分组（零误伤门禁）**：在「任务记录」执行清理并勾选「同时归档对应的 DSH 派工对话」或执行「清理残留派工对话」时，同步检查对应工作区；仅在同时满足「属于 TaskBridge 新建命名工作区（`TaskBridge · ` 前缀 / `· 隔离区` 后缀）」「已无任何残留或待续接任务引用」「经 DSH 实时快照确认已无未归档活跃会话」三道 fail-closed 门禁后，才调用 `WorkspaceController.delete({ workspaceId })` 从左侧栏移除空壳分组（绝不删除磁盘目录、源码文件、会话日志或用户原有工作区）。
-- **修复 Antigravity 基准工作流脚本沙箱兼容**：`benchmarks/general-benchmark/scripts/antigravity/run-plugin-workflow.py` 在 `run_workflow` 沙箱中未定义 `__file__` 时会抛出 `NameError`，现改为自动兼容 `__file__` 与当前工作目录向上定位 `benchmarks/general-benchmark`。
+- **修复 Antigravity 基准工作流脚本沙箱兼容（本机独立评测仓）**：`benchmarks/general-benchmark/scripts/antigravity/run-plugin-workflow.py` 在 `run_workflow` 沙箱中未定义 `__file__` 时会抛出 `NameError`，现改为自动兼容 `__file__` 与当前工作目录向上定位 `benchmarks/general-benchmark`。
 - **补齐 `1.9.6` 正式版托管模板哈希**：在 `src/codex/installer.js` 与 `src/antigravity/installer.js` 中登记已公开发布的 `1.9.6` 双端模板精确 SHA-256，确保从 `1.9.6` 升级至 `1.9.7` 时自动无感刷新托管文件并完整保留用户自定义改动。详见 [1.9.7 更新说明](docs/releases/1.9.7.zh.md)。
 
 ## 1.9.6 — 原仓库直接协作、默认完整权限、命令行零耗等待、验证把关与多阶段托管（2026-12-06）

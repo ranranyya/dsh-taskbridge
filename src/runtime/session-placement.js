@@ -112,7 +112,75 @@ export const SESSION_CODES = Object.freeze({
   resumeFailed: 'SESSION_RESUME_FAILED',
   // A resolved session's own header names another directory.
   resumePathMismatch: 'SESSION_RESUME_PATH_MISMATCH',
+  // The requested, default, or continued agent preset (e.g. PTC) is incompatible
+  // with TaskBridge delegated runs and no usable non-PTC fallback was available.
+  presetUnsupported: 'SESSION_PRESET_UNSUPPORTED',
 });
+
+export const DEFAULT_NON_PTC_PRESET = 'standard';
+
+export function isPtcPresetId(presetId) {
+  return typeof presetId === 'string' && /^ptc(?:$|[-_])/iu.test(presetId.trim());
+}
+
+async function sessionPresetOf(deps, agent) {
+  const direct = agent?.session?.header?.agentPreset;
+  if (typeof direct === 'string' && direct.trim() !== '') return direct.trim();
+  const agentPresets = controllerOf(deps?.agentPresets);
+  if (typeof agentPresets?.presetForSession !== 'function' || !agent?.session) return null;
+  try {
+    const resolved = await agentPresets.presetForSession(agent.session);
+    const id = typeof resolved === 'string' ? resolved : resolved?.id;
+    return typeof id === 'string' && id.trim() !== '' ? id.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveDelegatedAgentPreset(deps, requestedPresetId) {
+  if (typeof requestedPresetId === 'string' && requestedPresetId.trim() !== '') {
+    const trimmed = requestedPresetId.trim();
+    if (isPtcPresetId(trimmed)) {
+      throw new SessionPlacementError(
+        SESSION_CODES.presetUnsupported,
+        `DSH agent preset "${trimmed}" (PTC) is incompatible with TaskBridge delegated runs; use "${DEFAULT_NON_PTC_PRESET}" instead`,
+        { presetId: trimmed, suggestedPreset: DEFAULT_NON_PTC_PRESET },
+      );
+    }
+    return trimmed;
+  }
+  const agentPresets = controllerOf(deps?.agentPresets);
+  const rawDefault = agentPresets?.defaultId ?? agentPresets?.config?.selectedDefault ?? null;
+  const defaultId = typeof rawDefault === 'string' && rawDefault.trim() !== '' ? rawDefault.trim() : null;
+  if (!isPtcPresetId(defaultId)) return undefined;
+
+  const isUsable = async (id) => {
+    if (typeof agentPresets.resolve !== 'function') return true;
+    try {
+      const resolved = await agentPresets.resolve(id);
+      return resolved != null && resolved.broken === undefined;
+    } catch {
+      return false;
+    }
+  };
+  if (await isUsable(DEFAULT_NON_PTC_PRESET)) {
+    deps?.logger?.info?.(`dsh-delegate: DSH default preset is "${defaultId}"; overriding delegated session preset to "${DEFAULT_NON_PTC_PRESET}"`);
+    return DEFAULT_NON_PTC_PRESET;
+  }
+  const entries = typeof agentPresets.list === 'function' ? await agentPresets.list().catch(() => []) : [];
+  for (const item of Array.isArray(entries) ? entries : []) {
+    const id = typeof item === 'string' ? item.trim() : (typeof item?.id === 'string' ? item.id.trim() : '');
+    if (id && !isPtcPresetId(id) && item?.broken === undefined && await isUsable(id)) {
+      deps?.logger?.info?.(`dsh-delegate: DSH default preset is "${defaultId}"; overriding delegated session preset to "${id}"`);
+      return id;
+    }
+  }
+  throw new SessionPlacementError(
+    SESSION_CODES.presetUnsupported,
+    `DSH default preset is "${defaultId}" (PTC) and no usable non-PTC preset (such as "${DEFAULT_NON_PTC_PRESET}") is available`,
+    { defaultPresetId: defaultId, suggestedPreset: DEFAULT_NON_PTC_PRESET },
+  );
+}
 
 /**
  * The conversation mode a stored settings document may still carry.
@@ -541,6 +609,11 @@ export async function placeSession(deps, request) {
   if (isolated && (!/^slot-[1-4]$/u.test(slotId) || basename(execPath) !== slotId)) {
     throw new SessionPlacementError(SESSION_CODES.workspaceRefused, 'execution directory does not match the leased slot', {});
   }
+  const resolvedPresetId = continueFromTaskId === null
+    ? await resolveDelegatedAgentPreset(deps, request?.presetId)
+    : (isPtcPresetId(request?.presetId)
+      ? await resolveDelegatedAgentPreset(deps, request?.presetId)
+      : request?.presetId);
   const workspace = await ensureWorkspace(workspaces, execPath, {
     dataDir: deps.dataDir,
     isolation: request?.isolation ?? deps.isolation ?? null,
@@ -555,8 +628,16 @@ export async function placeSession(deps, request) {
       workspace,
       parent,
       execPath,
-      presetId: request?.presetId,
+      presetId: resolvedPresetId,
     });
+    const activePresetId = await sessionPresetOf(deps, resumed.agent);
+    if (isPtcPresetId(activePresetId)) {
+      throw new SessionPlacementError(
+        SESSION_CODES.presetUnsupported,
+        `the continued DSH session uses preset "${activePresetId}" (PTC); omit continueFromTaskId to start a new session with "${DEFAULT_NON_PTC_PRESET}"`,
+        { continueFromTaskId, presetId: activePresetId, suggestedPreset: DEFAULT_NON_PTC_PRESET },
+      );
+    }
     return {
       kind: PLACEMENT_KINDS.continuation,
       continuedFromTaskId: continueFromTaskId,
@@ -572,7 +653,7 @@ export async function placeSession(deps, request) {
     };
   }
 
-  const sessionId = await createWorkspaceSession(sessions, workspace.workspaceId, request?.presetId);
+  const sessionId = await createWorkspaceSession(sessions, workspace.workspaceId, resolvedPresetId);
   // A freshly created Session is joined to its Agent by resolving it, through the
   // same call a continuation uses. Nothing else attaches an Agent to a Session
   // that the caller did not create through `agents.create`, and `agents.create`

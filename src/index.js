@@ -4,8 +4,8 @@
 // read, the provider, workspace locks and history services are constructed,
 // both HTTP planes are registered on their respective carriers immediately, and
 // byte-exact shipped Codex / Antigravity integrations are refreshed in parallel.
-// The persisted local-call switch is restored at startup and defaults to OFF;
-// no task is dispatched until an operator enables it in the DSH plugin settings.
+// The persisted local-call switch is restored at startup and defaults to ON for
+// fresh installs; an operator can disable it at any time in the DSH plugin settings.
 //
 // Service access is deliberately split in three:
 //
@@ -125,8 +125,8 @@ export async function apply(ctx, config = {}) {
   // surfacing as a confusing refusal on the first request.
   const initialSettings = await settings.read();
 
-  // Optional services, read non-strictly so their absence is a fact and not a throw.
-  const agentPresets = ctx.get('agentPresets', false) ?? null;
+  // Optional services are read lazily via `liveControllerAccessor` below so their
+  // absence is a fact (not a throw) and late composition is observed per run.
 
   const locks = new WorkspaceLocks();
   const runGit = createGitRunner();
@@ -184,6 +184,10 @@ export async function apply(ctx, config = {}) {
     mcpManager: liveControllerAccessor(
       () => ctx.get('mcpManager', false),
       { onError: (error) => warnControllerRead('mcpManager', error) },
+    ),
+    agentPresets: liveControllerAccessor(
+      () => ctx.get('agentPresets', false),
+      { onError: (error) => warnControllerRead('agentPresets', error) },
     ),
     sessionStore,
     llm: ctx.llm,
@@ -335,7 +339,7 @@ export async function apply(ctx, config = {}) {
       port: ctx.webServer?.port ?? null,
       executionPlane: EXECUTION_PREFIX,
       executionPlaneLocalOnly: ctx.webServer?.host === '127.0.0.1',
-      presetRegistry: agentPresets === null ? 'unavailable' : 'available',
+      presetRegistry: deps.agentPresets?.current === null ? 'unavailable' : 'available',
       workspaceController: deps.workspaces?.current === null ? 'unavailable' : 'available',
       sessionController: deps.sessionController?.current === null ? 'unavailable' : 'available',
       conversation: 'per-task',

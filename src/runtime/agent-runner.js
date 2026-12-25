@@ -400,6 +400,7 @@ export async function runAgent(deps, request) {
   const placement = request.signal?.aborted ? null : await placeSession(deps, {
     path: request.cwd,
     continueFromTaskId: request.continueFromTaskId,
+    presetId: request.presetId,
     taskId: request.taskId,
     title: request.title,
     prompt: request.prompt,

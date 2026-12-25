@@ -2,9 +2,9 @@
 
 **Let Codex, Antigravity, and Claude Code focus on architecture planning and final code review while DeepSeek Harness (DSH) codes and tests in safe isolated workspaces — zero source-repo pollution until approved, cutting host model costs by 76%–85% on medium-to-large projects.**
 
-> **Release `2.0.0` · One-click integration for Codex, Antigravity, and Claude Code.**
+> **Release `2.0.1` · One-click integration for Codex, Antigravity, and Claude Code.**
 >
-> `2.0.0` defaults to **isolated workspaces with immutable `store.git` snapshots and three-way Git merge on acceptance** (keeping your source checkout untouched until you approve), formally ships **Claude Code** alongside **Codex** and **Antigravity** over per-host authenticated private loopback ports, delegates routine tool approval to **DSH native permissions** (`danger-full-access` in isolated mode, DSH native Auto Review in shared mode) with durable host task decisions, and simplifies DSH sidebar naming (`[TB] <repo>` / `[TB] <task>`) and settings. See [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md).
+> `2.0.1` fixes the DSH global default `ptc` preset delegation deadlock ([Issue #3](https://github.com/ranranyya/dsh-taskbridge/issues/3) — automatically selects `standard` for new delegated sessions), legacy (`1.9.x` / pre-`2.0.0`) task-record cleanup & stop-proof reconciliation deadlocks, and isolated boundary-observer sibling-prefix misses on top of `2.0.0`: default **isolated workspaces with immutable `store.git` snapshots and three-way Git merge on acceptance**, three-host private loopback transport (**Codex**, **Antigravity**, **Claude Code**), **DSH native permissions** (`danger-full-access` in isolated mode, DSH native Auto Review in shared mode) with durable host task decisions, and unified sidebar naming (`[TB] <repo>` / `[TB] <task>`). See [2.0.1 Release Notes (ZH)](releases/2.0.1.zh.md) and [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md).
 
 Stay inside **Codex**, **Antigravity**, or **Claude Code** to explore repositories, define module contracts, and review final diffs — while offloading verbose implementation and iterative test-fixing loops to **DeepSeek Harness (DSH)** on your machine:
 
@@ -16,9 +16,9 @@ Stay inside **Codex**, **Antigravity**, or **Claude Code** to explore repositori
 
 ---
 
-## Benchmarks & Cost Comparison (`2.0.0` Isolated Mode)
+## Benchmarks & Cost Comparison (`2.0.x` Isolated Mode)
 
-We evaluated TaskBridge `2.0.0` (default `isolated` mode with sealed diff review before three-way merge) across 7 end-to-end tasks built on real open-source repositories, comparing **the host model working alone (Baseline)** against **the host delegating implementation to DSH (`deepseek-v4.1-flash`)** on equivalent host API cost and task score:
+We evaluated TaskBridge `2.0.x` (default `isolated` mode with sealed diff review before three-way merge) across 7 end-to-end tasks built on real open-source repositories, comparing **the host model working alone (Baseline)** against **the host delegating implementation to DSH (`deepseek-v4.1-flash`)** on equivalent host API cost and task score:
 
 - **Guardrail checks (G1–G3):** Verifies zero false triggers on ordinary chat (G1), 100% preflight blocking on invalid Git directories (G2), and safe bugfixes in checkouts with uncommitted local edits (G3).
 - **Real engineering tasks (S1, M1, M2, L1):** Covers a [croner](https://github.com/Hexagon/croner) feature fix with 852 regression checks (S1), a 3-stage full-stack kanban app with 44 checks (M1), a 15-file [Sphinx](https://github.com/sphinx-doc/sphinx) docstring feature with 73 checks (M2), and a large 59-file Sphinx HTML Builder feature with 199 checks (L1).
@@ -40,22 +40,23 @@ We evaluated TaskBridge `2.0.0` (default `isolated` mode with sealed diff review
 - **Large & medium projects deliver the biggest savings:** **Large project (L1, 59 files)** drops from \$9.26 to \$1.39 (**85.04% saved**, even lower than unisolated `1.9.6`); **medium open-source project (M2, 15 files)** drops from \$5.17 to \$1.15 (**77.85% saved**, full 73/73), with **\$0.00 auxiliary subagent cost** via read-only CLI background waiting.
 - **57.3% fewer host turns, 71.3% fewer output tokens & 81.8% fewer total tokens:** Full `100/100` scores across G1–M2 and `197/199` on L1.
 
-### 2. Codex CLI Host Cost Comparison (Large -76.54%, Medium -76.02%)
+### 2. Codex CLI Host Cost Comparison (Large -76.54%, Medium -76.02%, 5-Task Avg -62.42%)
 
 | Task | Score (Cases) | Baseline / Plugin Turns | Uncached Input | Cache Read | Output (incl. Thinking) | Baseline / Plugin Cost (USD) | Savings vs. Baseline |
 | :--- | :---: | :---: | ---: | ---: | ---: | :---: | ---: |
 | **G1** | 100 (1/1) | — / 2 | 7,386 | 29,556 | 432 | — / \$0.0220 | — |
 | **G2** | 100 (3/3) | — / 4 | 10,863 | 69,094 | 529 | — / \$0.0339 | — |
-| **G3** | 100 (14/14) | 5 / 12 | 31,053 | 353,237 | 5,712 | \$0.0789 / \$0.1545 | -\$0.0756 (-95.83%) |
+| **G3** | 100 (14/14) | 5 / 12 | 26,414 | 356,399 | 3,235 | \$0.0789 / \$0.1208 | -\$0.0419 (-53.09%) |
 | **S1** | 100 (852/852) | 13 / 21 | 45,894 | 812,920 | 5,277 | \$0.2280 / \$0.2259 | **+\$0.0021 (+0.94%)** |
-| **M1** | 100 (44/44) | 51 / 65 | 260,201 | 9,742,322 | 35,280 | \$1.6856 / \$1.8474 | -\$0.1618 (-9.60%) |
+| **M1** | 100 (44/44) | 51 / 70 | 180,227 | 6,968,357 | 18,034 | \$1.6856 / \$1.2376 | **+\$0.4480 (+26.58%)** |
 | **M2** | 97.5 (71/73) | 88 / 33 | 89,131 | 2,043,390 | 11,769 | \$2.0862 / \$0.5003 | **+\$1.5859 (+76.02%)** |
 | **L1** | 95.94 (195/199) | 124 / 48 | 140,167 | 4,452,267 | 19,096 | \$3.9067 / \$0.9165 | **+\$2.9902 (+76.54%)** |
-| **5 Coding Tasks (G3–L1)** | **Avg 98.69** | **281 / 179** | **566,446** | **17,404,136** | **77,134** | **\$7.9854 / \$3.6446** | **+\$4.3408 (+54.36%)** |
-| **All 7 Tasks (G1–L1)** | **Avg 99.06** | **— / 185** | **584,695** | **17,502,786** | **78,095** | **— / \$3.7006** | — |
+| **5 Coding Tasks (G3–L1)** | **Avg 98.69** | **281 / 184** | **481,833** | **14,633,333** | **57,411** | **\$7.9854 / \$3.0011** | **+\$4.9843 (+62.42%)** |
+| **All 7 Tasks (G1–L1)** | **Avg 99.06** | **— / 190** | **500,082** | **14,731,983** | **58,372** | **— / \$3.0571** | — |
 
-- **Large & medium open-source projects save over 76%:** **Large project (L1, 59 files)** drops from \$3.91 to \$0.92 (**76.54% saved**) and **medium project (M2, 15 files)** drops from \$2.09 to \$0.50 (**76.02% saved**), matching every single task score in full isolated mode.
-- **36.3% fewer host turns, 62.7% fewer output tokens & 59.0% fewer total tokens:** Effective tokens drop by 36.7% and total tokens (including cache) drop from 43.99M to 18.05M.
+- **Large & medium projects deliver strong savings across the board:** **Large project (L1, 59 files)** drops from \$3.91 to \$0.92 (**76.54% saved**), **medium open-source project (M2, 15 files)** drops from \$2.09 to \$0.50 (**76.02% saved**), and the 3-stage full-stack app (**M1**, re-verified on `2.0.1`) drops from \$1.69 to \$1.24 (**26.58% saved**, full 44/44).
+- **34.5% fewer host turns, 72.2% fewer output tokens & 65.5% fewer total tokens:** Effective tokens drop by 47.0% and total tokens (including cache) drop from 43.99M to 15.17M, cutting 5-task coding spend by **62.42%** (\$7.99 → \$3.00).
+- *Benchmark & scoring note:* Codex **G3** and **M1** reflect fresh `2.0.1` isolated re-runs (with the remaining tasks measured on `2.0.0` under the same rules and baseline). Multi-part benchmark tasks (such as `M2` and `L1`) use **rubric-weighted scoring across functional sub-checks** rather than unweighted `passed / total` case division, so `197/199` and `195/199` on `L1` map to weighted scores `97.97` and `95.94`.
 
 > *Note on workspace modes:* **The default `isolated` mode is strongly recommended** — it protects your source checkout with sealed-diff review before three-way merge (`76%–85%` saved on medium-to-large repos) and avoids DSH Auto Review blocks. `shared` mode eliminates diff-paging review overhead (`83%–84%` on M2/L1 in `1.9.6`), but its default DSH native Auto Review has capability limits that can cause execution errors on certain commands unless trusted full access is explicitly enabled for a trusted repo.
 
@@ -142,7 +143,7 @@ Make tiny few-line fixes (like G3) directly in the host. Delegate medium-to-larg
 
 ## Documentation & Feedback
 
-- [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md) · [1.9.8 Release Notes (ZH)](releases/1.9.8.zh.md) · [Changelog](../CHANGELOG.md)
+- [2.0.1 Release Notes (ZH)](releases/2.0.1.zh.md) · [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md) · [1.9.8 Release Notes (ZH)](releases/1.9.8.zh.md) · [Changelog](../CHANGELOG.md)
 - [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude Code integration](claude-code.md)
 - [Worker permissions](worker-permissions.md) · [Silent waiting](silent-wait.md) · [Workspace contract](workspace-contract.md) · [Conversation placement](conversation-placement.md)
 - [Runtime compatibility](runtime-compatibility.md) · [Plugin market](plugin-market.md) · [Upgrade notes](taskbridge-upgrade.md)

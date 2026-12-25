@@ -36,9 +36,12 @@ import {
   SessionStore,
   continuationOf,
   ensureWorkspace,
+  isPtcPresetId,
+  liveControllerAccessor,
   migrateSessionRow,
   placeSession,
   rememberSession,
+  resolveDelegatedAgentPreset,
   sameSessionPath,
   sessionPathKey,
 } from '../src/runtime/session-placement.js';
@@ -712,4 +715,139 @@ test('rememberSession tolerates a missing store or placement, and needs both ids
   // A row that names no task or no path is not written half-way.
   assert.equal(await rememberSession({ put: async () => ({}) }, { sessionId: 'x' }, { executionPath: DIR_A }), false);
   assert.equal(await rememberSession({ put: async () => ({}) }, { sessionId: 'x' }, { taskId: 'task-a' }), false);
+});
+
+// --- Issue #3: PTC global default preset auto-override & continuation guard --
+
+test('isPtcPresetId matches ptc family and ignores non-PTC presets', () => {
+  assert.equal(isPtcPresetId('ptc'), true);
+  assert.equal(isPtcPresetId('PTC'), true);
+  assert.equal(isPtcPresetId('ptc-default'), true);
+  assert.equal(isPtcPresetId('ptc_v2'), true);
+  assert.equal(isPtcPresetId('standard'), false);
+  assert.equal(isPtcPresetId('my-coding-preset'), false);
+  assert.equal(isPtcPresetId('scriptc'), false);
+  assert.equal(isPtcPresetId(null), false);
+});
+
+test('when DSH global default preset is PTC, placeSession pins new delegated sessions to standard', async () => {
+  const deps = controllers();
+  const infoLogs = [];
+  deps.logger = { info: (msg) => infoLogs.push(msg) };
+  deps.agentPresets = liveControllerAccessor(() => ({
+    config: { selectedDefault: 'ptc' },
+    async resolve(id) {
+      if (id === 'standard' || id === 'ptc') return { id };
+      throw new Error(`Unknown agent preset: ${id}`);
+    },
+  }));
+
+  const placed = await placeSession(deps, { path: DIR_A });
+  assert.equal(placed.kind, PLACEMENT_KINDS.new);
+  assert.equal(deps.sessionController.creates.length, 1);
+  assert.equal(deps.sessionController.creates[0].agentPreset, 'standard');
+  assert.equal(infoLogs.some((line) => /overriding delegated session preset to "standard"/.test(line)), true);
+});
+
+test('when DSH global default preset is non-PTC, placeSession leaves agentPreset unspecified', async () => {
+  const deps = controllers();
+  deps.agentPresets = {
+    defaultId: 'my-custom-preset',
+    async resolve(id) { return { id }; },
+  };
+  await placeSession(deps, { path: DIR_A });
+  assert.equal(deps.sessionController.creates.length, 1);
+  assert.equal('agentPreset' in deps.sessionController.creates[0], false);
+});
+
+test('when DSH default preset is PTC and standard is unavailable, falls back to first usable non-PTC preset', async () => {
+  const deps = controllers();
+  deps.agentPresets = {
+    defaultId: 'ptc',
+    async list() {
+      return [
+        { id: 'ptc' },
+        { id: 'standard', broken: 'missing tool' },
+        { id: 'coding-safe' },
+      ];
+    },
+    async resolve(id) {
+      if (id === 'standard') return { id: 'standard', broken: 'missing tool' };
+      return { id };
+    },
+  };
+
+  await placeSession(deps, { path: DIR_A });
+  assert.equal(deps.sessionController.creates[0].agentPreset, 'coding-safe');
+});
+
+test('when DSH default preset is PTC and no usable non-PTC preset exists, refuses before creating workspace or session', async () => {
+  const deps = controllers();
+  deps.agentPresets = {
+    defaultId: 'ptc',
+    async list() {
+      return [{ id: 'ptc' }, { id: 'standard', broken: 'broken config' }];
+    },
+    async resolve(id) {
+      if (id === 'standard') return { id: 'standard', broken: 'broken config' };
+      return { id };
+    },
+  };
+
+  await assert.rejects(
+    () => placeSession(deps, { path: DIR_A }),
+    (error) => error instanceof SessionPlacementError
+      && error.code === SESSION_CODES.presetUnsupported
+      && error.details.defaultPresetId === 'ptc',
+  );
+  assert.equal(deps.workspaces.creates.length, 0);
+  assert.equal(deps.sessionController.creates.length, 0);
+});
+
+test('minimal agentPresets stub reporting selectedDefault ptc without resolve/list still selects standard', async () => {
+  const resolved = await resolveDelegatedAgentPreset(
+    { agentPresets: { config: { selectedDefault: 'ptc' } } },
+    undefined,
+  );
+  assert.equal(resolved, 'standard');
+});
+
+test('explicitly requesting a PTC preset is refused before creating workspace or session', async () => {
+  const deps = controllers();
+  await assert.rejects(
+    () => placeSession(deps, { path: DIR_A, presetId: 'ptc' }),
+    (error) => error instanceof SessionPlacementError && error.code === SESSION_CODES.presetUnsupported,
+  );
+  assert.equal(deps.workspaces.creates.length, 0);
+  assert.equal(deps.sessionController.creates.length, 0);
+});
+
+test('continuing an existing PTC session fails fast with SESSION_PRESET_UNSUPPORTED', async () => {
+  const dir = await makeTempDir();
+  try {
+    const store = new SessionStore(dir);
+    const deps = controllers();
+    deps.sessionStore = store;
+    const first = await placeSession(deps, { path: DIR_A });
+    await rememberSession(store, first, identityRow({ taskId: 'task-ptc-parent' }));
+
+    deps.agentPresets = {
+      defaultId: 'ptc',
+      presetForSession(session) {
+        const sid = session?.id ?? session?.header?.id ?? null;
+        return sid === first.sessionId ? 'ptc' : 'standard';
+      },
+    };
+
+    await assert.rejects(
+      () => placeSession(deps, { path: DIR_A, continueFromTaskId: 'task-ptc-parent' }),
+      (error) => error instanceof SessionPlacementError
+        && error.code === SESSION_CODES.presetUnsupported
+        && error.details.continueFromTaskId === 'task-ptc-parent'
+        && error.details.presetId === 'ptc',
+    );
+    await store.dispose();
+  } finally {
+    await cleanup(dir);
+  }
 });

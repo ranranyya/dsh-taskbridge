@@ -156,25 +156,33 @@ async function cleanupRepoDirs(engine, rows) {
   return dirs;
 }
 
+function isLegacyArchivedVerificationFinished(row) {
+  return Boolean(
+    row
+    && row.state === 'awaiting-host-verification'
+    && row.isolation !== 'isolated'
+    && row.placement?.mode !== 'isolated',
+  );
+}
+
 async function isLegacyRowStopVerifiedForCleanup(row, engine) {
   if (!row || typeof row !== 'object') return false;
-  if (!FINISHED.has(row.state)) return false;
+  if (!FINISHED.has(row.state) && !isLegacyArchivedVerificationFinished(row)) return false;
   if (classifyHistoricalStopProof(row) !== 'unknown') return false;
   if (provenHistoricalNeverStarted(row)) return true;
 
   const sessionId = extractRowSessionId(row);
   const canProbeSession = typeof engine?.isNativeSessionQuiescent === 'function';
-  // Legacy records predating `cleanupSettled` (1.9.x / pre-test17) are only verified when:
+  // Legacy records predating `cleanupSettled` (1.9.x / pre-test17) are verified when:
   //   1. `nativeStopped: true` was explicitly recorded (before `cleanupSettled` existed), OR
-  //   2. A terminal `failed`/`cancelled`/`interrupted` record has a recorded `endedAt` and
-  //      either restart-interrupted closure or a live quiescence probe confirming its session is idle.
-  // An unreviewed `awaiting-host-review` row with neither `nativeStopped` nor `cleanupSettled`
-  // remains conservative (`CLEANUP_STOP_UNCONFIRMED`).
+  //   2. The row has a recorded `endedAt` AND either restart-interrupted closure or a
+  //      live quiescence probe confirming its recorded native session is quiescent.
+  // An archived row lacking both `nativeStopped: true` and a live quiescence proof
+  // (e.g. missing sessionId or no quiescence probe) remains `CLEANUP_STOP_UNCONFIRMED`.
   const hasExplicitNativeStop = row.nativeStopped === true;
-  const isLegacyTerminalFailure = (row.state === 'failed' || row.state === 'cancelled' || row.state === 'interrupted')
-    && typeof row.endedAt === 'number'
+  const hasLiveQuiescenceProof = typeof row.endedAt === 'number'
     && (row.state === 'interrupted' || (sessionId !== null && canProbeSession));
-  if (!hasExplicitNativeStop && !isLegacyTerminalFailure) return false;
+  if (!hasExplicitNativeStop && !hasLiveQuiescenceProof) return false;
 
   if (sessionId && canProbeSession) {
     const quiescent = await engine.isNativeSessionQuiescent(sessionId).catch(() => ({ ok: false }));
@@ -241,7 +249,13 @@ function blockersFor(chain, context) {
   for (const taskId of members) {
     const live = context.liveById.get(taskId);
     const archived = context.archivedById.get(taskId);
-    if ((live && !FINISHED.has(live.state)) || (archived && !FINISHED.has(archived.state))) {
+    const liveUnfinished = Boolean(live && !FINISHED.has(live.state));
+    const archivedUnfinished = Boolean(
+      archived
+      && !FINISHED.has(archived.state)
+      && !(live === undefined && isLegacyArchivedVerificationFinished(archived)),
+    );
+    if (liveUnfinished || archivedUnfinished) {
       blockers.add(CLEANUP_CODES.live);
     } else if (!archived || (live && !context.engine?.isTaskSettledForCleanup?.(taskId))) {
       blockers.add(CLEANUP_CODES.notDurable);

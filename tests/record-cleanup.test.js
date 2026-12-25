@@ -1066,3 +1066,96 @@ test('2.0.1: legacy pre-test17 accepted and failed rows missing cleanupSettled a
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('2.0.1: legacy 1.9.x non-isolated awaiting-host-verification chains are cleanable, while live/isolated verification and unreviewed isolated candidates stay blocked', async () => {
+  const dir = await dataDir();
+  const built = await buildDeps(dir);
+  try {
+    const legacySharedVerify = record('task-legacy-19x-shared', {
+      createdAt: 1_700_000_100_000,
+      startedAt: 1_700_000_101_000,
+      endedAt: 1_700_000_120_000,
+      state: 'awaiting-host-verification',
+      phase: 'awaiting-host-verification',
+      isolation: 'shared',
+      nativeStopped: true,
+      sessionId: 'session-legacy-19x-shared',
+    });
+    delete legacySharedVerify.cleanupSettled;
+
+    const legacyWorktreeVerify = record('task-legacy-19x-worktree', {
+      createdAt: 1_700_000_200_000,
+      startedAt: 1_700_000_201_000,
+      endedAt: 1_700_000_220_000,
+      state: 'awaiting-host-verification',
+      phase: 'awaiting-host-verification',
+      isolation: 'worktree',
+      nativeStopped: true,
+      sessionId: 'session-legacy-19x-wt',
+    });
+    delete legacyWorktreeVerify.cleanupSettled;
+
+    const isolatedVerify = record('task-200-isolated-verify', {
+      createdAt: 1_700_000_300_000,
+      startedAt: 1_700_000_301_000,
+      endedAt: 1_700_000_320_000,
+      state: 'awaiting-host-verification',
+      phase: 'awaiting-host-verification',
+      isolation: 'isolated',
+      nativeStopped: true,
+      cleanupSettled: true,
+      placement: { mode: 'isolated', slotId: 'slot-1', candidateCommit: 'b'.repeat(40) },
+    });
+
+    const unreviewedLegacyIsolated = record('task-legacy-unreviewed-iso', {
+      createdAt: 1_700_000_400_000,
+      startedAt: 1_700_000_401_000,
+      endedAt: 1_700_000_420_000,
+      state: 'awaiting-host-review',
+      phase: 'awaiting-host-review',
+      isolation: 'isolated',
+      sessionId: 'session-legacy-unreviewed-iso',
+      placement: { mode: 'isolated', slotId: 'slot-1', candidateCommit: 'c'.repeat(40) },
+    });
+    delete unreviewedLegacyIsolated.nativeStopped;
+    delete unreviewedLegacyIsolated.cleanupSettled;
+
+    for (const row of [legacySharedVerify, legacyWorktreeVerify, isolatedVerify, unreviewedLegacyIsolated]) {
+      await built.history.save(row);
+    }
+
+    built.engine.isNativeSessionQuiescent = async () => ({ ok: true });
+    built.engine.inspectHistoricalSlotSettlement = async () => ({ ok: true, state: 'idle' });
+
+    const overview = await cleanupOverview(built.deps);
+    const byId = new Map(overview.chains.map((c) => [c.chainId, c]));
+
+    assert.equal(byId.get('task-legacy-19x-shared')?.eligible, true);
+    assert.deepEqual(byId.get('task-legacy-19x-shared')?.blockers, []);
+
+    assert.equal(byId.get('task-legacy-19x-worktree')?.eligible, true);
+    assert.deepEqual(byId.get('task-legacy-19x-worktree')?.blockers, []);
+
+    // Isolated awaiting-host-verification stays blocked as live.
+    assert.equal(byId.get('task-200-isolated-verify')?.eligible, false);
+    assert.ok(byId.get('task-200-isolated-verify')?.blockers.includes(CLEANUP_CODES.live));
+
+    // Legacy unreviewed isolated candidate with quiescent session clears stopUnconfirmed,
+    // while intentionally staying blocked ONLY by CLEANUP_UNREVIEWED_CANDIDATE until reviewed.
+    assert.equal(byId.get('task-legacy-unreviewed-iso')?.eligible, false);
+    assert.deepEqual(byId.get('task-legacy-unreviewed-iso')?.blockers, [CLEANUP_CODES.unreviewedCandidate]);
+
+    const del = await call(built.deps, 'POST', `${USER_PLANE_PREFIX}/tasks/cleanup`, {
+      confirm: true,
+      chains: [
+        { chainId: 'task-legacy-19x-shared', taskIds: ['task-legacy-19x-shared'] },
+        { chainId: 'task-legacy-19x-worktree', taskIds: ['task-legacy-19x-worktree'] },
+      ],
+    });
+    assert.equal(del.status, 200, JSON.stringify(del.body));
+    assert.deepEqual(del.body.deletedTaskIds.sort(), ['task-legacy-19x-shared', 'task-legacy-19x-worktree']);
+  } finally {
+    await teardown(built);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
