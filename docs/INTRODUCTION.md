@@ -1,6 +1,6 @@
 # DSH TaskBridge
 
-**Let Codex, Antigravity, and Claude Code focus on architecture planning and final code review while DeepSeek Harness (DSH) handles heavy coding and test-fixing loops in reusable isolated workspaces (three-way merged on acceptance) or shared Git checkouts.**
+**Let Codex, Antigravity, and Claude Code focus on architecture planning and final code review while DeepSeek Harness (DSH) codes and tests in safe isolated workspaces — zero source-repo pollution until approved, cutting host model costs by 76%–85% on medium-to-large projects.**
 
 > **Release `2.0.0` · One-click integration for Codex, Antigravity, and Claude Code.**
 >
@@ -8,8 +8,8 @@
 
 Stay inside **Codex**, **Antigravity**, or **Claude Code** to explore repositories, define module contracts, and review final diffs — while offloading verbose implementation and iterative test-fixing loops to **DeepSeek Harness (DSH)** on your machine:
 
+- **Safe isolation, zero source pollution, review before merge (default `isolated` mode — strongly recommended):** TaskBridge snapshots your authorized Git root (including supported uncommitted drafts) into an immutable `store.git` and runs Workers inside reusable isolated slots with dependency environments preserved. **Your real checkout and Git index stay untouched throughout execution — broken edits or failed experiments never pollute your repo**, and rejected deliveries leave zero trace. Only after your host reviews the sealed diff and test report and calls `delegate_review(accepted)` are changes applied via conflict-safe Git three-way merge, backed by a boundary observer and idempotent secret redaction. *Keeping default `isolated` mode is recommended — `shared` mode relies by default on DSH's native Auto Review, whose capability limits may cause unexpected blocks or execution errors on some commands.*
 - **Cuts host model costs by `76%–85%` on medium-to-large projects (default isolated mode):** On real open-source `Sphinx` tasks, **large projects** (59-file feature, L1) save **85.04%** on **Antigravity** (\$9.26 → \$1.39) and **76.54%** on **Codex** (\$3.91 → \$0.92); **medium projects** (15-file feature, M2) save **77.85%** on **Antigravity** (\$5.17 → \$1.15) and **76.02%** on **Codex** (\$2.09 → \$0.50).
-- **Isolated by default (recommended), optional shared mode:** TaskBridge snapshots your authorized Git root (including supported uncommitted edits) into an immutable `store.git`, runs Workers in reusable isolated slots with dependency environments preserved, and three-way merges back into your working tree only after `delegate_review(accepted)`. *Keeping the default `isolated` mode is recommended — `shared` mode relies by default on DSH's native Auto Review, whose capability limits may cause unexpected blocks or execution errors on some commands.*
 - **Silent zero-polling waits & native DSH approval:** Wait up to 60 minutes per call without polling loops, inspect concise delivery reports and paged sealed diffs, let DSH handle routine tool risk natively, and answer only genuine scope/design decisions.
 
 ![DSH TaskBridge 2.0 four-layer architecture](./assets/taskbridge-workflow.en.svg)

@@ -2,7 +2,7 @@
 
 ## 2.0.0 — 默认隔离工作区与审后三方并入、三宿主一键接入、DSH 原生审批与持久化任务决策（2026-12-25）
 
-- **默认隔离工作区 + 不可变 `store.git` 封存 + 审查后 Git 三方并入**：默认采用 `isolated` 隔离模式（强烈推荐），支持脏仓直接派工；派工前将授权 Git 根目录快照封存至独立 `store.git`，在可复用隔离槽位内保留依赖环境执行并挂载越界哨兵，未签收前不改写源仓工作树与 Git 索引；宿主按任务 ID 与摘要分页审阅封存 diff，仅在 `delegate_review(accepted)` 后通过 Git 三方合并写回源仓（含临时索引校验、原子事务锁 `tx.json`、冲突续接与安全回退）。保留可选 `shared` 原仓串行直改模式（因默认依赖的 DSH 原生 Auto Review 能力受限可能出错，日常建议优先使用隔离模式）。
+- **默认安全隔离工作区（源仓零污染）+ 不可变 `store.git` 封存 + 审查后 Git 三方并入**：默认采用 `isolated` 隔离模式（强烈推荐），支持保留未提交草稿直接派工；执行期间绝不触碰源仓工作树与 Git 索引（写坏、改偏不伤原代码，拒收无痕放弃），在可复用隔离槽位内保留依赖环境运行并挂载越界哨兵与幂等脱敏；宿主按任务 ID 与摘要分页审阅封存 diff，仅在 `delegate_review(accepted)` 后通过 Git 三方合并安全写回源仓（含临时索引校验、原子事务锁 `tx.json`、冲突续接与安全回退）。保留可选 `shared` 原仓串行直改模式（因默认依赖的 DSH 原生 Auto Review 能力受限可能出错，日常建议优先使用隔离模式）。
 - **正式支持 Codex、Antigravity 与 Claude Code 三宿主与私有认证回环通道**：统一「宿主集成」页签覆盖三宿主一键安装、更新、仅修复 MCP 与移除托管项（按 SHA-256 哈希与本机所有权保护用户手改文件，保留 `1.9.0–1.9.8` 正式版无感刷新）；TaskBridge 在私有回环端口运行并为各宿主签发独立本机凭据，与 DSH 浏览器鉴权解耦，全面兼容 DSH `0.3.x`。
 - **DSH 原生权限模型、持久化宿主任务决策与 9 工具精简协议**：隔离模式默认 `danger-full-access + never`，共享模式默认 DSH 原生 Auto Review（`auto + never`，四项回读 + 漂移守卫）并支持受信任仓库按项显式授信完全权限，保留历史 `workspace-write` 项目上限；退役旧逐次审批桥（`delegate_permission_decide` / `POST /tasks/permission` 返回 `410 PERMISSION_CHANNEL_RETIRED`）、旧托管阶段链（`delegate_plan`）与 Flash 预审，收敛为 9 个有界 MCP 工具；Worker 提问与交付 `needsHostDecision` 持久化至 `<dataDir>/decisions/` 并经 `delegate_question_answer` / `delegate_decision` 处理，未决事项与 `taskScope` 越界阻断签收与并入。
 - **侧栏统一命名、精简日常设置与新开箱默认值**：隔离工作区统一命名为 `[TB] <项目名>`、会话命名为 `[TB] <任务名>`，退役旧侧栏父目录收纳与手工 JSON 导入导出（破坏性移除 `exportDocument` / `exportSettings` 与旧自建接口 `checkConnectivity`）；执行设置直接搜索选用 DSH 原生模型，特殊仓库覆写折叠进「项目设置（高级）」，清理入口独立区分移除空工作区登记、删除执行环境与删除审查存储；全新安装默认开启本机 MCP 委派开关（`delegationEnabled: true`）、全局最大并发 `4`、单项目隔离槽位 `2`（既有配置升级原样保留）。

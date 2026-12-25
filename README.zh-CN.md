@@ -5,7 +5,7 @@
 <h1 align="center">DSH TaskBridge</h1>
 
 <p align="center">
-  <strong>让 Codex、Antigravity 与 Claude Code 专注架构规划和最终验收，由 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> 在可复用隔离工作区（审查后三方并入）或共享 Git 仓库中写代码和跑测试。</strong>
+  <strong>让 Codex、Antigravity 与 Claude Code 专注架构规划和最终验收，由 <a href="https://github.com/deepseek-ai/deepseek-harness">DeepSeek Harness</a> 在安全隔离的工作区里放手写代码和跑测试——源仓零污染、审完才并入，大中型项目宿主模型费用直省 76%–85%。</strong>
 </p>
 
 <p align="center">
@@ -37,8 +37,8 @@
 
 在 **Codex**、**Antigravity** 或 **Claude Code** 中正常阅读代码、设计接口契约并做最终审查，把大量样板代码编写和反复跑测试排错的工作交给本机 **DeepSeek Harness（DSH）** 执行：
 
+- **安全隔离、源仓零污染，先审后并（强烈推荐使用默认 `isolated` 模式）**：执行端在独立隔离槽位内运行，源仓（含未提交草稿）以不可变快照封存进 `store.git`；**执行期间不触碰你的一行源码和 Git 索引，写崩、改偏或误删文件都不会污染原仓库**，拒收即可无痕放弃。只有宿主审完封存 diff 与实测报告并明确 `delegate_review(accepted)`，才通过 Git 三方合并安全写回（不自动暂存/提交、冲突保护、随时可回退），同时配备越界哨兵与幂等密钥脱敏。*日常强烈推荐保持 `isolated` 模式：`shared` 共享模式默认依赖 DSH 原生 Auto Review，受限于原生审查能力边界，在部分命令下可能出现误拦截或执行出错。*
 - **大型与中型项目大幅降低宿主端模型开销（默认隔离模式）**：在基于 `Sphinx` 等真实开源项目的实测中，**大型项目**（跨 59 个源码文件的特性开发，L1）在 **Antigravity** 端节省 **85.04%**（\$9.26 → \$1.39）、**Codex** 端节省 **76.54%**（\$3.91 → \$0.92）；**中型项目**（跨 15 个源码文件的特性开发，M2）在 **Antigravity** 端节省 **77.85%**（\$5.17 → \$1.15）、**Codex** 端节省 **76.02%**（\$2.09 → \$0.50）。
-- **默认隔离执行、审查后三方并入（强烈推荐使用 `isolated` 模式）**：默认将授权 Git 根目录（含支持的未提交改动）快照封存到不可变 `store.git`，在可复用隔离槽位内保留依赖环境执行，仅在宿主执行 `delegate_review(accepted)` 后通过 Git 三方合并写回源工作树。*日常使用强烈推荐保持默认的 `isolated` 模式：`shared` 共享模式默认依赖 DSH 原生 Auto Review 自动审查，受限于该原生审查能力边界，在部分命令或环境下可能出现误拦截或执行出错。*
 - **后台静默长等、DSH 原生审批与三宿主独立认证通道**：单次调用最长静默等待 60 分钟、全程零轮询；常规工具风险由 DSH 原生权限承接（隔离默认完全权限、共享默认原生 Auto Review），仅在需要范围/设计决策时唤醒宿主，三宿主各自使用独立认证的本机私有回环端口。
 
 > **当前正式版 `2.0.0`**：默认采用**隔离工作区 + 不可变 `store.git` 封存 + 边界哨兵 + 审查后 Git 三方并入**（未签收前不改写源仓工作树），并保留可选 `shared` 共享模式；正式支持 **Codex、Antigravity 与 Claude Code 三宿主一键集成**与每宿主独立认证回环通道；升级至 **DSH 原生审批与持久化宿主任务决策**（隔离模式默认 `danger-full-access`，共享模式默认 DSH 原生 Auto Review 并支持受信任仓显式授信完全权限，退役旧版逐次调用审批桥与托管阶段链）；统一侧栏命名（`[TB] <项目名>` / `[TB] <任务名>`），精简日常设置页，新增结构化交付报告、按文件摘要分页读取封存 diff、实时 `apply_patch` 校验观测与幂等脱敏保护。详见 [2.0.0 更新说明](docs/releases/2.0.0.zh.md) 与 [升级说明](docs/taskbridge-upgrade.md)。
