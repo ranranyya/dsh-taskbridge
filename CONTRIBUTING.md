@@ -27,22 +27,22 @@ npm test
 .
 ├── bin/                        # L3 可执行入口：MCP stdio 服务、只读长等待 CLI、运行控制 CLI、Codex 安装 CLI
 ├── integrations/               # L1 & L2 宿主集成规则（单一真源）
-│   ├── core/                   #   L2 跨宿主共享派工内核（触发红线、拆包理念、状态机、务实审查、托管预审）
-│   ├── adapters/               #   L1 各宿主薄适配壳（Codex 原生技能/附页、Antigravity 技能/子智能体/工作流）
-│   └── targets/                #   构建产物（由 npm run build:integrations 自动生成，严禁手改）
+│   ├── core/                   #   L2 跨宿主共享派工内核（触发红线、拆包理念、状态机、务实审查与模式参考）
+│   ├── adapters/               #   L1 各宿主薄适配壳（Codex、Antigravity、Claude Code 各自技能与附页）
+│   └── targets/                #   构建产物（{codex,antigravity,claude-code}/，由 npm run build:integrations 自动生成，严禁手改）
 ├── src/
-│   ├── index.js / version.js   # DSH 插件主入口（路由挂载、能力探测、启动自检刷新）
-│   ├── auth/                   # 回环地址围栏、同源校验与本机开关门禁
-│   ├── config/                 # 设置 schema 校验、脱敏规则、持久化存储与配置预设
-│   ├── credentials/            # DSH 原生凭据只读桥接（绝不向外暴露密钥明文）
-│   ├── model/                  # 原生模型目录同步、推理强度校验、连通性探测与路由绑定
-│   ├── workspace/              # Git 预检、共享工作区互斥、隔离槽位、候选封存与签收写回
-│   ├── runtime/                # 原生 Agent 驱动、沙箱策略写入与回读、单次审批桥、提问通道与交付验证
-│   ├── jobs/                   # L4 任务引擎、多阶段 start-run 协调器、静默监控、结构化交付报告、历史与联动清理
-│   ├── http/                   # 用户配置平面（UI 路由）与本机执行平面（/dsh-delegate/x/*）
-│   ├── mcp/                    # L3 11 个有界 delegate_* 工具协议、长连接等待器、续接鉴权与预审协议
+│   ├── index.js / version.js   # DSH 插件主入口（私有执行通道挂载、能力探测、启动自检刷新）
+│   ├── auth/                   # 回环地址围栏、同源校验、每宿主独立凭据与本机委派开关门禁
+│   ├── config/                 # 设置 schema 校验、幂等脱敏规则、持久化存储与默认配置
+│   ├── model/                  # DSH 原生模型目录查询、推理强度校验与路由绑定
+│   ├── workspace/              # Git 预检、不可变 store.git 快照、可复用隔离槽位、封存 diff 与三方并入、共享互斥锁
+│   ├── runtime/                # 原生 Agent 驱动、私有回环端口监听、DSH 原生沙箱与审批策略、提问通道与交付验证
+│   ├── jobs/                   # L4 任务引擎、持久化宿主任务决策（decisions/）、静默监控、结构化交付报告、历史与联动清理
+│   ├── http/                   # 用户配置平面（UI 路由）与每宿主独立认证的私有执行平面
+│   ├── mcp/                    # L3 9 个有界 delegate_* 工具协议、长连接等待器与分页封存补丁读取
 │   ├── codex/                  # Codex 原生技能 + TOML 结构化 MCP 安装器与所有权哈希迁移
 │   ├── antigravity/            # Antigravity 独立插件包安装器、CLI 包装脚本与所有权账本
+│   ├── claude-code/            # Claude Code 个人技能 + ~/.claude.json MCP 安装器与回滚冲突保护
 │   └── client/                 # DSH 插件设置页前端源码（React + JSX，构建输出至 lib/client.js）
 ├── lib/                        # 前端打包产物（lib/client.js 及类型声明）
 ├── scripts/                    # 构建与校验脚本（build-client、build-integrations、build-plugin-market 等）
@@ -54,7 +54,7 @@ npm test
 - [分层集成规范](integrations/README.md)
 - [为什么 1.9.6 弃用 Git Worktree 隔离及 DSH 沙箱限制说明](docs/worktree-and-sandbox.md)
 - [双模式工作区契约](docs/workspace-contract.md) · [任务生命周期](docs/placement-lifecycle.md) · [Worker 会话权限](docs/worker-permissions.md) · [静默等待说明](docs/silent-wait.md)
-- [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude 2.0 接入规划](docs/claude-code.md)
+- [Codex 集成契约](docs/codex-integration.md) · [Antigravity 集成契约](docs/antigravity-integration.md) · [Claude Code 本地集成](docs/claude-code.md)
 
 ---
 
@@ -63,7 +63,7 @@ npm test
 提交代码前，请确保与 GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）一致的以下检查全部通过：
 
 ```bash
-# 1. 修改 integrations/core/ 或 integrations/adapters/ 后重新组装双端模板并校验字节同步
+# 1. 修改 integrations/core/ 或 integrations/adapters/ 后重新组装三宿主模板并校验字节同步
 npm run build:integrations
 npm run check:integrations
 
@@ -90,7 +90,7 @@ node --test tests/mcp.test.js
 
 1. **宿主集成单一真源**：修改派工规则、提示词或工作流时，只允许编辑 `integrations/core/` 与 `integrations/adapters/`，然后运行 `npm run build:integrations`。**严禁直接手改 `integrations/targets/**`**，也不要在仓库根目录重建旧版 `codex/` 或 `antigravity/` 目录（`tests/integrations-layering.test.js` 会逐字节校验）。
 2. **前端产物保持同步**：修改 `src/client/**` 中的任何 `.js` / `.jsx` 文件后，必须运行 `npm run build:client` 更新 `lib/client.js`（CI 中的 `npm run check:client` 会拦截未同步产物）。
-3. **安装器模板哈希铁律（极易踩坑）**：在本地打 `test` / `preview` 候选测试包反复安装验证时，**严禁**向 `src/codex/installer.js` 或 `src/antigravity/installer.js` 的已知发布模板列表中追加临时测试包哈希！本机连续覆盖安装测试包直接依赖 `$DSH_HOME/data/dsh-delegate/*-ownership` 自动记录的所有权摘要即可无损刷新；只有**正式公开发布**的版本才允许在下一版升级时登记正式版模板哈希。
+3. **安装器模板哈希铁律（极易踩坑）**：在本地打 `test` / `preview` 候选测试包反复安装验证时，**严禁**向 `src/codex/installer.js`、`src/antigravity/installer.js` 或 `src/claude-code/installer.js` 的已知发布模板列表中追加临时测试包哈希！本机连续覆盖安装测试包直接依赖 `$DSH_HOME/data/dsh-delegate/*-ownership` 自动记录的所有权摘要即可无损刷新；只有**正式公开发布**的版本才允许在下一版升级时登记正式版模板哈希。
 4. **按 2.0 工作区契约开发**　默认 `isolated` 模式要求 `danger-full-access`，以独立 Store 保存基线与候选，槽位执行后由宿主审查，签收时三方合并。`shared` 在源仓独占执行，兼容 `workspace-write`。禁止自动提权、静默切换模式或恢复旧版 detached worktree 补丁同步。详见[架构决策](docs/worktree-and-sandbox.md)。
 
 ---
@@ -110,13 +110,13 @@ npm pack
 
 - **方式 A：DSH Desktop（推荐日常联调）**
   1. 打开 DSH Desktop → **Plugins → Add plugin**（若已安装也可在插件管理页更新本地包），选择刚生成的 `.tgz` 安装并确保插件处于启用状态；
-  2. 进入 **Plugins → Installed plugins → dsh-taskbridge**，在对应宿主集成页签点击「安装 / 更新」将最新技能和 MCP 配置同步到本机 Codex 或 Antigravity，重开宿主对话即可实测。
+  2. 进入 **Plugins → Installed plugins → dsh-taskbridge**，在对应宿主集成页签点击「安装 / 更新」将最新技能和 MCP 配置同步到本机 Codex、Antigravity 或 Claude Code，重开宿主对话即可实测。
   > 注意：Desktop 的正式 profile 受应用自身保护，请勿在命令行用 `dsh plugin` 或 `npm`/`pnpm` 直接修改 Desktop 的保留 profile。
 
 - **方式 B：DSH CLI 一次性隔离 Profile（适合干净环境回归）**
   使用独立的临时 `DSH_HOME` 和测试 profile，零污染验证安装、启停与卸载：
   ```bash
-  dsh plugin --profile taskbridge-dev add ./dsh-taskbridge-1.9.7.tgz
+  dsh plugin --profile taskbridge-dev add ./dsh-taskbridge-2.0.0.tgz
   dsh --profile taskbridge-dev
   ```
 
@@ -127,5 +127,5 @@ npm pack
 - **锁文件与根目录整洁**：仅维护 `package-lock.json`（请勿提交 `pnpm-lock.yaml` 或 `yarn.lock`）；请勿在仓库根目录遗留 `.probe-*` 临时探针、`.log` 日志或个人交接草稿。
 - **隐私与本机路径脱敏**：任何源码、文档与测试夹具中严禁出现真实 API 密钥、Token 或个人机器绝对用户路径（如 `C:\Users\<name>\...`），`tests/package.test.js` 会对发布清单做强制正则扫描。
 - **版本发布与基准跑分说明**：
-  - 日常功能迭代、UI 优化、Bug 修复与新宿主适配（如 `2.0` Claude Code 支持）只需在 PR 中确保 `check:integrations`、`check:client`、`npm test` 与 `pack:dry` 全绿，不要在功能 PR 中自行修改 `package.json` 发布版本号。
+  - 日常功能迭代、UI 优化、Bug 修复与新宿主适配只需在 PR 中确保 `check:integrations`、`check:client`、`npm test` 与 `pack:dry` 全绿，不要在功能 PR 中自行修改 `package.json` 发布版本号。
   - 七题端到端评测由独立项目 TaskBridge Benchmark 维护。开发与打包无需安装它。实测请在评测仓中按其 RUNBOOK 核对目标包，并单独授权真实模型调用。
