@@ -1,4 +1,4 @@
-<!-- dsh-taskbridge-version: 2.0.2 -->
+<!-- dsh-taskbridge-version: 2.0.3 -->
 
 # TaskBridge — Isolated Mode (`isolated`) On-Demand Rules
 

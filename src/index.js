@@ -52,8 +52,13 @@ import { createExecutionHandler, EXECUTION_PREFIX } from './http/execution-plane
 import { wrapUserPlaneRoutes } from './http/user-plane.js';
 import { diagnostic } from './runtime/agent-runner.js';
 import { SessionStore, liveControllerAccessor } from './runtime/session-placement.js';
-import { listenForHosts } from './runtime/host-transport.js';
-import { ENDPOINT_DISCOVERY_FILE, publishRuntimeEndpoint } from './runtime/endpoint-discovery.js';
+import { cleanStaleHostDirectories, listenForHosts } from './runtime/host-transport.js';
+import {
+  ENDPOINT_DISCOVERY_FILE,
+  isProcessRunning,
+  publishRuntimeEndpoint,
+  readRuntimeEndpoint,
+} from './runtime/endpoint-discovery.js';
 import { resolveCodexActionSeam } from './codex/seam.js';
 import { createClaudeCodeIntegration } from './claude-code/installer.js';
 import { resolveAntigravityActionSeam } from './antigravity/seam.js';
@@ -363,6 +368,7 @@ export async function apply(ctx, config = {}) {
     });
     let listener;
     try {
+      const previousEndpoint = await readRuntimeEndpoint(discoveryFile).catch(() => null);
       listener = await listenForHosts(discoveryFile, handler);
       const endpointLease = await publishRuntimeEndpoint({
         filePath: discoveryFile, host: '127.0.0.1', port: listener.port,
@@ -371,6 +377,22 @@ export async function apply(ctx, config = {}) {
       hostPort = listener.port;
       ctx.effect(() => async () => {
         try { await endpointLease.dispose(); } finally { await listener.dispose(); }
+      });
+      const keepInstanceIds = [listener.instanceId];
+      const knownDeadInstanceIds = [];
+      if (previousEndpoint?.instanceId && previousEndpoint.instanceId !== listener.instanceId) {
+        if (isProcessRunning(previousEndpoint.processId) === false) {
+          knownDeadInstanceIds.push(previousEndpoint.instanceId);
+        } else {
+          keepInstanceIds.push(previousEndpoint.instanceId);
+        }
+      }
+      await cleanStaleHostDirectories(discoveryFile, {
+        keepInstanceIds,
+        knownDeadInstanceIds,
+        logger,
+      }).catch((error) => {
+        logger?.warn?.(`dsh-delegate: stale host credential sweep failed (${diagnostic(error?.message ?? error, 200)})`);
       });
     } catch (error) {
       await listener?.dispose();
@@ -487,7 +509,20 @@ export async function apply(ctx, config = {}) {
   });
   deps.antigravityStartupRefresh = antigravityStartupRefresh;
 
-  await Promise.all([codexStartupRefresh, antigravityStartupRefresh]);
+  const slotReconciliation = (async () => {
+    try {
+      const rec = await engine.reconcileIsolatedSlots();
+      if (rec.released > 0 || rec.broken > 0) {
+        logger?.info?.(
+          `dsh-delegate: reconciled isolated slots on startup (repos=${rec.repoCount}, retained=${rec.retained}, released=${rec.released}, broken=${rec.broken})`,
+        );
+      }
+    } catch (error) {
+      logger?.warn?.(`dsh-delegate: isolated slot startup reconciliation failed (${diagnostic(error?.message ?? error, 200)})`);
+    }
+  })();
+
+  await Promise.all([codexStartupRefresh, antigravityStartupRefresh, slotReconciliation]);
 }
 
 /**

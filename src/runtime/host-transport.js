@@ -5,7 +5,10 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { dirname, join } from 'node:path';
-import { mkdir, writeFile, rm } from 'node:fs/promises';
+import { lstat, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+
+const HOST_DIR_PATTERN = /^host-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u;
+const DEFAULT_STALE_HOST_DIR_MS = 60_000;
 
 const exec = promisify(execFile);
 const hosts = new Map([
@@ -76,4 +79,53 @@ export async function listenForHosts(filePath, handler) {
     await dispose();
     throw error;
   }
+}
+
+// Sweep `host-<uuid>` credential directories left behind by crashed activations
+// without touching the active instance, a live previous instance, symlinks, or
+// freshly created directories from an overlapping startup.
+export async function cleanStaleHostDirectories(filePath, {
+  keepInstanceIds = [],
+  knownDeadInstanceIds = [],
+  maxAgeMs = DEFAULT_STALE_HOST_DIR_MS,
+  now = Date.now(),
+  logger = null,
+} = {}) {
+  const parent = dirname(filePath);
+  let entries;
+  try { entries = await readdir(parent, { withFileTypes: true }); }
+  catch (error) {
+    if (error?.code === 'ENOENT') return { removed: 0, failed: 0 };
+    throw error;
+  }
+  const keep = new Set(keepInstanceIds.filter((id) => typeof id === 'string' && id !== ''));
+  const knownDead = new Set(knownDeadInstanceIds.filter((id) => typeof id === 'string' && id !== ''));
+  let removed = 0;
+  let failed = 0;
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const match = HOST_DIR_PATTERN.exec(entry.name);
+    if (!match) continue;
+    const id = match[1];
+    if (keep.has(id)) continue;
+
+    const target = join(parent, entry.name);
+    if (!knownDead.has(id)) {
+      let meta;
+      try { meta = await lstat(target); }
+      catch { continue; }
+      if (meta.isSymbolicLink() || !meta.isDirectory()) continue;
+      if (now - meta.mtimeMs < maxAgeMs) continue;
+    }
+
+    try {
+      await rm(target, { recursive: true, force: true });
+      removed += 1;
+    } catch (error) {
+      failed += 1;
+      logger?.warn?.(`dsh-delegate: could not clean stale host credential directory ${entry.name} (${error?.code ?? 'error'})`);
+    }
+  }
+  return { removed, failed };
 }

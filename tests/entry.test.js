@@ -589,3 +589,83 @@ test('a re-activation after a hot update stamps the Codex agent with the version
     'each activation forces one manifest re-read');
   void readdirSync;
 });
+
+test('apply() reconciles crash-orphaned isolated slot leases and sweeps stale host credential directories on startup', async () => {
+  const { LlmRuntime } = await import('@deepseek-ai/dsh-llm');
+  const { mkdir, readFile, stat, utimes, writeFile } = await import('node:fs/promises');
+  const { rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { makeTempDir, validSettings } = await import('./helpers/fakes.js');
+  const { initRealRepo } = await import('./helpers/placement-git.js');
+  const { ensureStore } = await import('../src/workspace/placement/store.js');
+  const { SlotPool } = await import('../src/workspace/placement/slots.js');
+  const { readRuntimeEndpoint } = await import('../src/runtime/endpoint-discovery.js');
+
+  const directory = await makeTempDir();
+  const dataDir = join(directory, 'dsh-delegate');
+  const slotRoot = join(directory, 'isolated-slots');
+  const repo = await initRealRepo(join(directory, 'repo'), { 'src/app.js': 'export const ok = true;\n' });
+  const disposeFns = [];
+  const restoreHomes = isolatePluginHomes(directory);
+
+  try {
+    await mkdir(dataDir, { recursive: true, mode: 0o700 });
+    const settingsDoc = validSettings();
+    settingsDoc.isolation = { ...(settingsDoc.isolation ?? {}), slotRoot };
+    await writeFile(join(dataDir, 'settings.json'), JSON.stringify(settingsDoc), 'utf8');
+
+    // Seed an isolated Store + Slot whose lease survived a simulated mid-run crash
+    // (confirmAdmission already cleared preparingPid, leaving state === 'leased').
+    const storeInfo = await ensureStore(repo.repoPath, { dataDir, configuredSlotRoot: slotRoot });
+    const pool = new SlotPool();
+    const leased = await pool.leaseSlot(storeInfo, 'task-crashed-before-restart', { maxSlots: 1 });
+    await pool.confirmAdmission(storeInfo.repoDir, leased.slotId);
+    const beforeDoc = JSON.parse(await readFile(join(storeInfo.repoDir, 'slots.json'), 'utf8'));
+    assert.equal(beforeDoc.slots[leased.slotId].state, 'leased');
+    assert.equal(beforeDoc.slots[leased.slotId].preparingPid, undefined);
+
+    // Seed an aged stale host-<uuid> directory from an earlier crashed activation.
+    const staleHostDir = join(dataDir, 'host-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+    await mkdir(staleHostDir, { recursive: true });
+    await writeFile(join(staleHostDir, 'codex'), '1234:' + 'b'.repeat(64));
+    const oldTime = new Date(Date.now() - 120_000);
+    await utimes(staleHostDir, oldTime, oldTime);
+
+    const ctx = {
+      logger: { info() {}, warn() {}, debug() {}, error() {} },
+      reflect: { provide: () => () => {} },
+      events: { dispatch: () => [] },
+      effect(fn) {
+        const d = typeof fn === 'function' ? fn() : () => {};
+        const disposer = typeof d === 'function' ? d : () => {};
+        disposeFns.push(disposer);
+        return disposer;
+      },
+      waterfall: () => Promise.resolve([]),
+      get() { return null; },
+      provide() {},
+      agents: { create: async () => ({}) },
+      sessions: {},
+      tools: {},
+      webServer: { host: '127.0.0.1', port: 3210, register: () => () => {} },
+      connection: { fetch: { register: () => () => {} } },
+    };
+    ctx.llm = new LlmRuntime(ctx);
+
+    await entry.apply(ctx, { dataDir: directory });
+
+    // Crash-orphaned isolated slot is automatically released back to idle on startup.
+    const afterDoc = JSON.parse(await readFile(join(storeInfo.repoDir, 'slots.json'), 'utf8'));
+    assert.equal(afterDoc.slots[leased.slotId].state, 'idle');
+    assert.equal(afterDoc.slots[leased.slotId].leasedBy, null);
+
+    // Aged stale host directory was swept while the newly active instance directory remains.
+    await assert.rejects(() => stat(staleHostDir), { code: 'ENOENT' });
+    const active = await readRuntimeEndpoint(join(dataDir, 'runtime-endpoint.json'));
+    await stat(join(dataDir, `host-${active.instanceId}`));
+  } finally {
+    for (const d of disposeFns.reverse()) await d();
+    restoreHomes();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

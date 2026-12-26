@@ -19,7 +19,7 @@ import { AUDIT_CODES, probeRepository } from '../workspace/audit.js';
 import { LOCK_CODES, WorkspaceError, resolveWorkspacePath } from '../workspace/locks.js';
 import { PlacementError } from '../workspace/placement/index.js';
 import { managedStoreMetadata, collectExpiredCandidates } from '../workspace/placement/carry-and-env.js';
-import { fallbackSlotRoot, locateRepoDir } from '../workspace/placement/store.js';
+import { fallbackSlotRoot, locateRepoDir, windowsDriveSlotRoot } from '../workspace/placement/store.js';
 import { checkoutConfirmation, PREFLIGHT_REASONS } from '../workspace/preflight.js';
 import {
   isPathDigest,
@@ -786,6 +786,7 @@ export async function admitTaskFlow(task, request, ops) {
 export async function reconcileIsolatedSlotsFlow(options = {}, {
   placementFor,
   history,
+  settings,
   resolveIsolatedPaths,
   slotPool,
   clock,
@@ -798,10 +799,16 @@ export async function reconcileIsolatedSlotsFlow(options = {}, {
   const placement = placementFor('isolated');
   const cfg = await placement.resolveOptions(null).catch(() => ({}));
 
-  const root = cfg.configuredSlotRoot ?? (cfg.dataDir ? fallbackSlotRoot(cfg.dataDir) : null);
-  if (root) {
-    for (const item of await readSlotRoot(root, { withFileTypes: true }).catch(() => [])) {
-      if (item.isDirectory() && !item.isSymbolicLink()) repoDirs.add(resolve(root, item.name));
+  const slotRoots = new Set();
+  const primaryRoot = cfg.configuredSlotRoot ?? (cfg.dataDir ? fallbackSlotRoot(cfg.dataDir) : null);
+  if (primaryRoot) slotRoots.add(resolve(primaryRoot));
+  if (process.platform === 'win32' && !cfg.configuredSlotRoot && typeof settings?.read === 'function') {
+    const snap = await settings.read().catch(() => null);
+    if (snap?.projectOverrides && typeof snap.projectOverrides === 'object') {
+      for (const projectPath of Object.keys(snap.projectOverrides)) {
+        const driveRoot = windowsDriveSlotRoot(projectPath);
+        if (driveRoot) slotRoots.add(resolve(driveRoot));
+      }
     }
   }
   if (history && typeof history.load === 'function') {
@@ -810,10 +817,15 @@ export async function reconcileIsolatedSlotsFlow(options = {}, {
     for (const row of retainedHistory ?? []) {
       if (row?.isolation !== 'isolated' && row?.placement?.mode !== 'isolated') continue;
       const resolved = await resolveIsolatedPaths(row).catch(() => ({ sourcePath: null, slotPath: null }));
+      const sourcePath = resolved.sourcePath ?? row?.sourcePath;
+      if (process.platform === 'win32' && !cfg.configuredSlotRoot && typeof sourcePath === 'string' && !recordedPathIsMasked(sourcePath)) {
+        const driveRoot = windowsDriveSlotRoot(sourcePath);
+        if (driveRoot) slotRoots.add(resolve(driveRoot));
+      }
       const repoDir = await locateRepoDir({
         storePath: row?.placement?.storePath,
         slotPath: resolved.slotPath ?? row?.placement?.slotPath,
-        sourcePath: resolved.sourcePath ?? row?.sourcePath,
+        sourcePath,
         repoKey: row?.placement?.repoKey,
         dataDir: cfg.dataDir,
         configuredSlotRoot: cfg.configuredSlotRoot,
@@ -822,6 +834,11 @@ export async function reconcileIsolatedSlotsFlow(options = {}, {
       if (row.state === TASK_STATES.awaitingHostVerification && typeof row.taskId === 'string') {
         pendingVerificationByTaskId.set(row.taskId, row);
       }
+    }
+  }
+  for (const root of slotRoots) {
+    for (const item of await readSlotRoot(root, { withFileTypes: true }).catch(() => [])) {
+      if (item.isDirectory() && !item.isSymbolicLink()) repoDirs.add(resolve(root, item.name));
     }
   }
 

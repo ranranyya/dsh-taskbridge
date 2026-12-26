@@ -39,9 +39,9 @@ Stay inside **Codex**, **Antigravity**, or **Claude Code** to inspect repositori
 
 - **Safe isolation, zero source pollution, review before merge (default `isolated` mode — strongly recommended):** TaskBridge snapshots your authorized Git root (including supported uncommitted drafts) into an immutable `store.git` and runs Workers inside reusable isolated slots with dependency environments preserved. **Your real checkout and Git index stay untouched throughout execution — broken edits, bad refactors, or failed experiments never pollute your repo**, and rejected deliveries leave zero trace. Only after your host reviews the sealed diff and test report and calls `delegate_review(accepted)` are changes applied via conflict-safe Git three-way merge (never auto-staging or committing), backed by a boundary observer and idempotent secret redaction. *Keeping default `isolated` mode is strongly recommended — `shared` mode relies by default on DSH's native Auto Review, whose capability limits may cause unexpected blocks or execution errors on certain commands.*
 - **Cuts host model costs by `76%–85%` on medium-to-large projects (default isolated mode):** On real open-source `Sphinx` tasks, **large projects** (59-file feature, L1) save **85.04%** on **Antigravity** (\$9.26 → \$1.39) and **76.54%** on **Codex** (\$3.91 → \$0.92); **medium projects** (15-file feature, M2) save **77.85%** on **Antigravity** (\$5.17 → \$1.15) and **76.02%** on **Codex** (\$2.09 → \$0.50).
-- **Silent zero-polling waits, native DSH approval & 3-host private transport:** Wait up to 60 minutes per call without polling loops, let DSH handle routine tool risk natively (`danger-full-access` in isolated mode, DSH Auto Review in shared mode), answer only genuine scope/design decisions, and connect each host over its own authenticated private loopback port.
+- **Silent zero-polling waits, native DSH approval & 3-host private transport:** Wait up to 60 minutes per call without polling loops, let DSH handle routine tool risk natively (`danger-full-access` in isolated mode, DSH Auto Review in shared mode), answer only genuine scope/design decisions, and connect each host over a private loopback port with per-host authenticated credentials and task namespaces.
 
-> **Release `2.0.2`** gives review and verification requests more time, blocks recursive delegation through on-demand tools, and ends pending waits when a host disconnects. It also improves secret masking, allows credential-related source modules and environment templates, and supports symlinks to Node executables. Reconnect your MCP clients after updating. See [2.0.2 Release Notes (ZH)](docs/releases/2.0.2.zh.md).
+> **Release `2.0.3`** wires startup isolated-slot reconciliation and `store.git` expired-candidate GC into plugin activation (preventing stale `WORKSPACE_BUSY` leases after an abrupt DSH crash), adds dead-owner recovery to the endpoint `.publishing` lock, and sweeps stale `host-<uuid>` credential directories on startup. See [2.0.3 Release Notes (ZH)](docs/releases/2.0.3.zh.md).
 
 <p align="center">
   <img src="./docs/assets/taskbridge-workflow.en.svg" width="100%" alt="DSH TaskBridge 2.0 four-layer architecture: three host adapters, shared dispatch core, 9-tool private authenticated MCP layer, and DSH default isolated workspace engine (store.git snapshots, reusable slots, sealed diff review, and Git three-way merge) with optional shared mode" />
@@ -60,7 +60,7 @@ Stay inside **Codex**, **Antigravity**, or **Claude Code** to inspect repositori
 dsh plugin --profile web add dsh-taskbridge
 ```
 
-> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-2.0.2.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Never run `dsh plugin` against Desktop's reserved profile. Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
+> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-2.0.3.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Never run `dsh plugin` against Desktop's reserved profile. Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
 
 ### 2. Pick Your Worker Model & Workspace Mode
 
@@ -232,7 +232,7 @@ Edit tiny single-file tweaks directly in the host. Delegate multi-file features,
 ## Documentation & Feedback
 
 - [Contributing & Developer Guide (ZH)](CONTRIBUTING.md) · [Why 1.9.6 Retired Worktree Isolation & Sandbox Notes (ZH)](docs/worktree-and-sandbox.md)
-- [简体中文完整文档](README.zh-CN.md) · [2.0.2 Release Notes (ZH)](docs/releases/2.0.2.zh.md) · [2.0.1 Release Notes (ZH)](docs/releases/2.0.1.zh.md) · [2.0.0 Release Notes (ZH)](docs/releases/2.0.0.zh.md) · [1.9.8 Release Notes (ZH)](docs/releases/1.9.8.zh.md) · [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md) · [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) · [Changelog](CHANGELOG.md)
+- [简体中文完整文档](README.zh-CN.md) · [2.0.3 Release Notes (ZH)](docs/releases/2.0.3.zh.md) · [2.0.2 Release Notes (ZH)](docs/releases/2.0.2.zh.md) · [2.0.1 Release Notes (ZH)](docs/releases/2.0.1.zh.md) · [2.0.0 Release Notes (ZH)](docs/releases/2.0.0.zh.md) · [1.9.8 Release Notes (ZH)](docs/releases/1.9.8.zh.md) · [1.9.7 Release Notes (ZH)](docs/releases/1.9.7.zh.md) · [1.9.6 Release Notes (ZH)](docs/releases/1.9.6.zh.md) · [Changelog](CHANGELOG.md)
 - [Worker permissions](docs/worker-permissions.md) · [Codex integration](docs/codex-integration.md) · [Antigravity integration](docs/antigravity-integration.md) · [Claude Code integration](docs/claude-code.md) · [Silent waiting](docs/silent-wait.md)
 - [Workspace contract](docs/workspace-contract.md) · [Conversation placement](docs/conversation-placement.md) · [Runtime compatibility](docs/runtime-compatibility.md) · [Plugin market](docs/plugin-market.md) · [Upgrade notes](docs/taskbridge-upgrade.md)
 
@@ -259,7 +259,7 @@ Report issues or suggestions on [GitHub Issues](https://github.com/ranranyya/dsh
 
 DSH installs plugins as profile bundles (`$DSH_HOME/profiles/<name>`). Do not mix Desktop and CLI profile management:
 
-1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-2.0.2.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
+1. **DSH Desktop (Recommended):** Manage installation, updates, and removal exclusively inside **Plugins manager → Add plugin** (`dsh-taskbridge`, or select a local tarball built via `npm pack` → `dsh-taskbridge-2.0.3.tgz`). Never run `dsh plugin` or `npm`/`pnpm` directly against Desktop's reserved profile.
 2. **CLI Web Profile (Non-Desktop only):**
 
 ```bash
@@ -270,7 +270,7 @@ dsh plugin --profile web add dsh-taskbridge && dsh plugin --profile web why dsh-
 dsh --profile web
 ```
 
-> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add dsh-taskbridge`, or pass `./dsh-taskbridge-2.0.2.tgz` for local builds) with a temporary `DSH_HOME`.
+> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add dsh-taskbridge`, or pass `./dsh-taskbridge-2.0.3.tgz` for local builds) with a temporary `DSH_HOME`.
 
 ### 3. Settings & Local Switch
 
@@ -316,7 +316,7 @@ Before delivering a prompt, TaskBridge applies native DSH session policy and ver
 ### 8. Upgrade, Rollback & Development
 
 ```bash
-# Upgrade or roll back on a CLI web profile (or pass ./dsh-taskbridge-2.0.2.tgz for local builds)
+# Upgrade or roll back on a CLI web profile (or pass ./dsh-taskbridge-2.0.3.tgz for local builds)
 dsh plugin --profile web add dsh-taskbridge
 dsh plugin --profile web remove dsh-taskbridge
 

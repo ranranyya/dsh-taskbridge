@@ -1,27 +1,80 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { lstat, readFile, rm, mkdir, rmdir } from 'node:fs/promises';
+import { lstat, readdir, readFile, rm, mkdir, rmdir, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { writeFileAtomic } from '../config/store.js';
 
+const LOCK_OWNER_FILE = 'owner.json';
+const DEFAULT_STALE_LOCK_MS = 30_000;
+
+async function reclaimStalePublicationLock(lock, staleMs) {
+  let meta;
+  try { meta = await lstat(lock); }
+  catch (error) { return error?.code === 'ENOENT'; }
+  if (meta.isSymbolicLink() || !meta.isDirectory()) return false;
+
+  const ownerPath = join(lock, LOCK_OWNER_FILE);
+  let owner = null;
+  try {
+    const parsed = JSON.parse(await readFile(ownerPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && Number.isSafeInteger(parsed.pid) && parsed.pid >= 1) {
+      owner = parsed;
+    }
+  } catch { /* Missing or malformed owner file falls back to directory age check. */ }
+
+  if (owner !== null) {
+    if (isProcessRunning(owner.pid) !== false) return false;
+  } else if (Date.now() - meta.mtimeMs < staleMs) {
+    return false;
+  }
+
+  let entries;
+  try { entries = await readdir(lock); }
+  catch (error) { return error?.code === 'ENOENT'; }
+  if (entries.some((name) => name !== LOCK_OWNER_FILE)) return false;
+
+  try {
+    await rm(ownerPath, { force: true });
+    await rmdir(lock);
+    return true;
+  } catch (error) {
+    return error?.code === 'ENOENT';
+  }
+}
+
 // Serialize publication and conditional removal even across overlapping
-// plugin instances. Never steal a possibly live lock after a timeout.
-export async function withPublicationLock(filePath, action) {
+// plugin instances. Only reclaim a lock whose owner PID is confirmed dead
+// or a legacy ownerless directory that has aged past the stale threshold.
+export async function withPublicationLock(filePath, action, options = {}) {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   const lock = filePath + '.publishing';
+  const ownerPath = join(lock, LOCK_OWNER_FILE);
+  const maxAttempts = Number.isInteger(options.maxAttempts) && options.maxAttempts >= 0 ? options.maxAttempts : 100;
+  const retryDelayMs = Number.isInteger(options.retryDelayMs) && options.retryDelayMs >= 0 ? options.retryDelayMs : 20;
+  const staleMs = Number.isFinite(options.staleMs) && options.staleMs >= 0 ? options.staleMs : DEFAULT_STALE_LOCK_MS;
+  const reclaimAfter = Number.isInteger(options.reclaimAfter) && options.reclaimAfter >= 0 ? options.reclaimAfter : 5;
+
   for (let i = 0; ; i++) {
     try { await mkdir(lock, { mode: 0o700 }); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      if (i >= 100) throw new EndpointDiscoveryError('MCP_PUBLICATION_BUSY',
+      if (i >= reclaimAfter && await reclaimStalePublicationLock(lock, staleMs)) continue;
+      if (i >= maxAttempts) throw new EndpointDiscoveryError('MCP_PUBLICATION_BUSY',
         'Endpoint publication is locked. Stop all Desktop instances before removing a stale .publishing directory.');
-      await delay(20);
+      await delay(retryDelayMs);
     }
   }
-  try { return await action(); }
-  finally { await rmdir(lock); }
+  try {
+    await writeFile(ownerPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600 });
+    return await action();
+  } finally {
+    await rm(ownerPath, { force: true }).catch(() => {});
+    await rmdir(lock).catch((error) => {
+      if (error?.code !== 'ENOENT') throw error;
+    });
+  }
 }
 
 export const ENDPOINT_DISCOVERY_FILE = 'runtime-endpoint.json';

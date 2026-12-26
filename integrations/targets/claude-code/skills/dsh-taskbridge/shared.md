@@ -1,4 +1,4 @@
-<!-- dsh-taskbridge-version: 2.0.2 -->
+<!-- dsh-taskbridge-version: 2.0.3 -->
 
 # TaskBridge — Shared Mode (`shared`) On-Demand Rules
 

@@ -1,15 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  isProcessRunning,
   publishRuntimeEndpoint,
   readRuntimeEndpoint,
   resolveDefaultEndpointDiscoveryPath,
   resolveEndpointDiscoveryPath,
+  withPublicationLock,
 } from '../src/runtime/endpoint-discovery.js';
+import { cleanStaleHostDirectories } from '../src/runtime/host-transport.js';
 
 test('the DSH plugin publishes a bounded loopback endpoint record and removes its own record', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-endpoint-publish-'));
@@ -143,6 +146,89 @@ test('the discovery publisher and reader explicitly reject HTTPS auto-discovery 
     }));
     const legacy = await readRuntimeEndpoint(filePath);
     assert.equal(legacy.baseUrl, 'http://127.0.0.1:3210');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('withPublicationLock reclaims stale locks from dead owners or aged legacy dirs, but never steals a live lock', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-endpoint-lock-'));
+  const filePath = join(directory, 'runtime-endpoint.json');
+  const lockDir = `${filePath}.publishing`;
+  try {
+    // 1. Live owner lock is never stolen and times out with MCP_PUBLICATION_BUSY.
+    await mkdir(lockDir, { mode: 0o700 });
+    await writeFile(join(lockDir, 'owner.json'), JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+    await assert.rejects(
+      () => withPublicationLock(filePath, async () => 'never', { maxAttempts: 4, retryDelayMs: 5, reclaimAfter: 1 }),
+      (error) => error.code === 'MCP_PUBLICATION_BUSY',
+    );
+    await rm(lockDir, { recursive: true, force: true });
+
+    // 2. Dead owner PID lock is safely reclaimed without manual deletion.
+    let deadPid = 2_147_483_640;
+    while (isProcessRunning(deadPid) !== false && deadPid > 100_000) deadPid -= 1;
+    assert.equal(isProcessRunning(deadPid), false);
+    await mkdir(lockDir, { mode: 0o700 });
+    await writeFile(join(lockDir, 'owner.json'), JSON.stringify({ pid: deadPid, createdAt: Date.now() }));
+    const recovered = await withPublicationLock(
+      filePath,
+      async () => 'recovered-dead-pid',
+      { maxAttempts: 10, retryDelayMs: 5, reclaimAfter: 1 },
+    );
+    assert.equal(recovered, 'recovered-dead-pid');
+    await assert.rejects(() => stat(lockDir), { code: 'ENOENT' });
+
+    // 3. Fresh ownerless legacy lock is respected until staleMs elapses, then reclaimed once aged.
+    await mkdir(lockDir, { mode: 0o700 });
+    await assert.rejects(
+      () => withPublicationLock(
+        filePath,
+        async () => 'never',
+        { maxAttempts: 3, retryDelayMs: 5, reclaimAfter: 1, staleMs: 60_000 },
+      ),
+      (error) => error.code === 'MCP_PUBLICATION_BUSY',
+    );
+    const oldTime = new Date(Date.now() - 120_000);
+    await utimes(lockDir, oldTime, oldTime);
+    const legacyRecovered = await withPublicationLock(
+      filePath,
+      async () => 'recovered-legacy',
+      { maxAttempts: 10, retryDelayMs: 5, reclaimAfter: 1, staleMs: 30_000 },
+    );
+    assert.equal(legacyRecovered, 'recovered-legacy');
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('cleanStaleHostDirectories removes dead and aged host directories while keeping active, fresh, and unrelated entries', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-host-sweep-'));
+  const filePath = join(directory, 'runtime-endpoint.json');
+  const keepId = '11111111-1111-4111-8111-111111111111';
+  const deadId = '22222222-2222-4222-8222-222222222222';
+  const agedId = '33333333-3333-4333-8333-333333333333';
+  const freshId = '44444444-4444-4444-8444-444444444444';
+  try {
+    for (const name of [`host-${keepId}`, `host-${deadId}`, `host-${agedId}`, `host-${freshId}`, 'host-custom']) {
+      await mkdir(join(directory, name), { recursive: true });
+      await writeFile(join(directory, name, 'codex'), '1234:' + 'a'.repeat(64));
+    }
+    const agedPath = join(directory, `host-${agedId}`);
+    const oldTime = new Date(Date.now() - 120_000);
+    await utimes(agedPath, oldTime, oldTime);
+
+    const outcome = await cleanStaleHostDirectories(filePath, {
+      keepInstanceIds: [keepId],
+      knownDeadInstanceIds: [deadId],
+      maxAgeMs: 60_000,
+    });
+    assert.deepEqual(outcome, { removed: 2, failed: 0 });
+    await stat(join(directory, `host-${keepId}`));
+    await stat(join(directory, `host-${freshId}`));
+    await stat(join(directory, 'host-custom'));
+    await assert.rejects(() => stat(join(directory, `host-${deadId}`)), { code: 'ENOENT' });
+    await assert.rejects(() => stat(agedPath), { code: 'ENOENT' });
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

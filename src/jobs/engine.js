@@ -1292,6 +1292,7 @@ export class JobEngine {
     return await reconcileIsolatedSlotsFlow(options, {
       placementFor: (mode) => this.placementFor(mode),
       history: this.history,
+      settings: this.settings,
       resolveIsolatedPaths: (r) => this.resolveIsolatedPaths(r),
       slotPool: this.slotPool,
       clock: () => this.clock(),
