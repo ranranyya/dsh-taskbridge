@@ -84,7 +84,7 @@ Frontier reasoning models excel at system design and code review, yet burning th
 | **Reuse DSH APIs, models & effort** | Select native DSH providers, worker models, and reasoning effort directly in Execution Settings; API keys never leave DSH. |
 | **Isolated workspaces + optional shared mode** | Default `isolated` mode preserves dependency environments in reusable slots and merges via three-way Git merge only after review; optional `shared` mode runs directly in your Git root under an exclusive per-repo lock. |
 | **Native DSH approval & durable task decisions** | Isolated mode defaults to `danger-full-access` (protected by slot isolation + promotion gate); shared mode defaults to DSH native Auto Review (`auto` + `never`) with explicit per-repo trusted full-access opt-in. Scope/design questions persist durably via `delegate_question_answer` / `delegate_decision`. |
-| **Silent monitoring & clean workspace lifecycle** | 10-minute local read-only self-check, 40-minute progress check-in without aborting runs, deduplicated failure alerts, `[TB] <repo>` / `[TB] <task>` naming, and dedicated cleanup for empty workspaces, slots, and review stores. |
+| **Silent monitoring & clean workspace lifecycle** | 10-minute local read-only self-check, 40-minute progress check-in without aborting runs, deduplicated failure alerts, `[TB] <repo>` / `[TB] <task>` naming, and separate cleanup for task records, execution slots, and review stores. Manage native workspaces and sessions in DSH. |
 
 ---
 

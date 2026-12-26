@@ -5,13 +5,14 @@ import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createRealEngineHarness } from './helpers/placement-engine.js';
-import { writeRepoFile } from './helpers/placement-git.js';
+import { leaseInExitedProcess, writeRepoFile } from './helpers/placement-git.js';
 import { ensureStore, readStoreRef, runGitRaw } from '../src/workspace/placement/store.js';
 import { collectExpiredCandidates, inspectIsolatedStorage, managedStoreMetadata,
   deleteIsolatedRepoStore, deleteIsolatedSlot } from '../src/workspace/placement/carry-and-env.js';
 import { assertIsolatedStorageDeletable, cleanupOverview, runCleanup } from '../src/jobs/record-cleanup.js';
 
 import { createGitRunner } from '../src/workspace/audit.js';
+import { SlotPool } from '../src/workspace/placement/slots.js';
 
 test('Store delete requires evidence for the actual sealed ref even without history', async t => {
   const { a, dir, store } = await delivered(t);
@@ -51,6 +52,71 @@ async function delivered(t) {
   const store = await ensureStore(h.repoPath, { configuredSlotRoot: h.slotRoot });
   return { h, a, store, dir: dirname(a.placement.storePath), pool: h.engine.slotPool };
 }
+
+test('unreadable history defers startup recovery instead of releasing a possible pending verification', async t => {
+  const h = await createRealEngineHarness();
+  t.after(() => h.close());
+  const store = await ensureStore(h.repoPath, { configuredSlotRoot: h.slotRoot });
+  await leaseInExitedProcess(store, 'pending');
+  await writeFile(join(h.dataDir, 'history.json'), '{');
+  await assert.rejects(h.engine.reconcileIsolatedSlots(), { code: 'HISTORY_MALFORMED' });
+  assert.ok(await h.engine.slotPool.isSlotLeasedBy(store.repoDir, 'slot-1', 'pending'));
+});
+
+test('overlapping startup preserves a live lease before and after admission', async t => {
+  const { pool, store, dir } = await delivered(t);
+  const next = new SlotPool();
+  const { slotId } = await pool.leaseSlot(store, 'live');
+  for (const admitted of [false, true]) {
+    if (admitted) await pool.confirmAdmission(dir, slotId);
+    assert.deepEqual((await next.reconcileRepoSlots(dir)).retained, [slotId]);
+    assert.ok(await pool.isSlotLeasedBy(dir, slotId, 'live'));
+    await assert.rejects(next.leaseSlot(store, 'replacement'), { code: 'WORKSPACE_BUSY' });
+  }
+  assert.ok(await pool.releaseSlot(dir, slotId, 'live'));
+  assert.equal((await next.leaseSlot(store, 'replacement')).slotId, slotId);
+});
+
+test('failed slot rebuild drops the admitted owner and permits a fresh lease', async t => {
+  const h = await createRealEngineHarness();
+  t.after(() => h.close());
+  const store = await ensureStore(h.repoPath, { configuredSlotRoot: h.slotRoot });
+  const pool = h.engine.slotPool;
+  const { slotId } = await pool.leaseSlot(store, 'first');
+  await pool.confirmAdmission(store.repoDir, slotId);
+  await assert.rejects(pool.resetSlotToCommit(store, slotId, 'f'.repeat(40), { processReaper: free }),
+    { code: 'JOB_SLOT_UNAVAILABLE' });
+  const slot = await pool.getSlot(store.repoDir, slotId);
+  assert.equal(slot.state, 'broken');
+  assert.equal(slot.leasedBy, null);
+  assert.equal(slot.preparingPid, undefined);
+  assert.equal(slot.leasePid, undefined);
+  assert.equal((await pool.leaseSlot(store, 'replacement', { processReaper: free })).slotId, slotId);
+});
+
+test('a legacy broken slot with a live PID is neither retained nor left owned after failed provisioning', async t => {
+  const h = await createRealEngineHarness();
+  t.after(() => h.close());
+  const store = await ensureStore(h.repoPath, { configuredSlotRoot: h.slotRoot });
+  const pool = h.engine.slotPool;
+  const { repoDir } = store;
+  const { slotId } = await pool.leaseSlot(store, 'first');
+  const doc = await pool.readDocument(repoDir);
+  Object.assign(doc.slots[slotId], { state: 'broken', leasedBy: null });
+  await pool.writeDocument(repoDir, doc);
+  assert.deepEqual((await pool.reconcileRepoSlots(repoDir)).retained, []);
+  assert.equal((await pool.getSlot(repoDir, slotId)).preparingPid, undefined);
+
+  const stale = await pool.readDocument(repoDir);
+  stale.slots[slotId].leasePid = process.pid;
+  await pool.writeDocument(repoDir, stale);
+  const missing = { ...store, storePath: join(h.root, 'missing.git') };
+  await assert.rejects(pool.leaseSlot(missing, 'retry', { processReaper: free }), { code: 'JOB_SLOT_UNAVAILABLE' });
+  const failed = await pool.getSlot(repoDir, slotId);
+  assert.equal(failed.state, 'broken');
+  assert.equal(failed.preparingPid, undefined);
+  assert.equal(failed.leasePid, undefined);
+});
 
 test('NEW-01: live owner and residual processes block recovery, clean orphan is rebuilt', async t => {
   const { pool, store, dir } = await delivered(t);

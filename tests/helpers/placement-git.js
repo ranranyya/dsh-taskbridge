@@ -2,11 +2,25 @@
 // Strictly executes real `git` binaries against real temporary directories — zero Git mocks.
 
 import { createHash, randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 
 import { runGitRaw } from '../../src/workspace/placement/store.js';
+
+// Leave a real lease behind with a dead owner, without changing the test runner's PID.
+export async function leaseInExitedProcess(store, taskId, head = null) {
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+    import { SlotPool } from './src/workspace/placement/slots.js';
+    const [store, taskId, head] = JSON.parse(process.argv[1]);
+    const pool = new SlotPool();
+    const { slotId } = await pool.leaseSlot(store, taskId);
+    if (head) await pool.resetSlotToCommit(store, slotId, head);
+    await pool.confirmAdmission(store.repoDir, slotId);
+  `, JSON.stringify([store, taskId, head])], { cwd: new URL('../../', import.meta.url), windowsHide: true });
+}
 
 const TEST_GIT_ENV = Object.freeze({
   GIT_AUTHOR_NAME: 'Test User',

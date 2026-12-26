@@ -12,7 +12,7 @@ import {
   resolveEndpointDiscoveryPath,
   withPublicationLock,
 } from '../src/runtime/endpoint-discovery.js';
-import { cleanStaleHostDirectories } from '../src/runtime/host-transport.js';
+import { cleanStaleHostDirectories, listenForHosts } from '../src/runtime/host-transport.js';
 
 test('the DSH plugin publishes a bounded loopback endpoint record and removes its own record', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-endpoint-publish-'));
@@ -202,6 +202,74 @@ test('withPublicationLock reclaims stale locks from dead owners or aged legacy d
   }
 });
 
+test('one publication waits out the remaining grace period for an ownerless lock', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-ownerless-'));
+  const filePath = join(directory, 'runtime-endpoint.json');
+  try {
+    await mkdir(filePath + '.publishing');
+    const lease = await withPublicationLock(filePath, () => 'published', { retryDelayMs: 0, staleMs: 600 });
+    assert.equal(lease, 'published');
+    await assert.rejects(stat(filePath + '.publishing'), { code: 'ENOENT' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('concurrent publications recover a crashed publisher and respect the next live owner', async () => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-publication-crash-'));
+  const filePath = join(directory, 'runtime-endpoint.json');
+  try {
+    await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+      import { withPublicationLock } from './src/runtime/endpoint-discovery.js';
+      await withPublicationLock(process.argv[1], () => process.exit(0));
+    `, filePath], { cwd: new URL('../', import.meta.url), windowsHide: true });
+    await stat(filePath + '.publishing');
+    let inside = false;
+    const publish = () => withPublicationLock(filePath, async () => {
+      assert.equal(inside, false);
+      inside = true;
+      try {
+        await assert.rejects(withPublicationLock(filePath, () => {}, {
+          reclaimAfter: 0, maxAttempts: 0, staleMs: 0,
+        }), { code: 'MCP_PUBLICATION_BUSY' });
+      } finally {
+        inside = false;
+      }
+    }, { reclaimAfter: 0 });
+    const results = await Promise.allSettled([publish(), publish()]);
+    for (const result of results) assert.equal(result.status, 'fulfilled', result.reason?.stack);
+    await assert.rejects(stat(filePath + '.publishing'), { code: 'ENOENT' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('sweep preserves older live listeners with or without an owner file and leaves unrelated files alone', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-live-hosts-'));
+  const filePath = join(directory, 'runtime-endpoint.json');
+  const listeners = [];
+  try {
+    for (let i = 0; i < 3; i++) listeners.push(await listenForHosts(filePath, () => {}));
+    const paths = listeners.map(listener => join(directory, 'host-' + listener.instanceId));
+    await rm(join(paths[0], 'owner.json'));
+    const unrelated = join(directory, 'host-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+    await mkdir(unrelated);
+    await writeFile(join(unrelated, 'notes'), 'keep');
+    const now = Date.now() + 120_000;
+    const result = await cleanStaleHostDirectories(filePath, {
+      keepInstanceIds: [listeners[2].instanceId], now,
+    });
+    assert.deepEqual(result, { removed: 0, failed: 0 });
+    for (const path of paths) await stat(join(path, 'codex'));
+    assert.equal(await readFile(join(unrelated, 'notes'), 'utf8'), 'keep');
+  } finally {
+    for (const listener of listeners) await listener.dispose();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('cleanStaleHostDirectories removes dead and aged host directories while keeping active, fresh, and unrelated entries', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-host-sweep-'));
   const filePath = join(directory, 'runtime-endpoint.json');
@@ -209,11 +277,16 @@ test('cleanStaleHostDirectories removes dead and aged host directories while kee
   const deadId = '22222222-2222-4222-8222-222222222222';
   const agedId = '33333333-3333-4333-8333-333333333333';
   const freshId = '44444444-4444-4444-8444-444444444444';
+  const exitedId = '55555555-5555-4555-8555-555555555555';
   try {
-    for (const name of [`host-${keepId}`, `host-${deadId}`, `host-${agedId}`, `host-${freshId}`, 'host-custom']) {
+    const stopped = await listenForHosts(filePath, () => {});
+    await stopped.dispose();
+    for (const name of [`host-${keepId}`, `host-${deadId}`, `host-${agedId}`, `host-${freshId}`, `host-${exitedId}`, 'host-custom']) {
       await mkdir(join(directory, name), { recursive: true });
-      await writeFile(join(directory, name, 'codex'), '1234:' + 'a'.repeat(64));
+      await writeFile(join(directory, name, 'codex'), stopped.port + ':' + 'a'.repeat(64));
     }
+    const exitedPath = join(directory, `host-${exitedId}`);
+    await writeFile(join(exitedPath, 'owner.json'), JSON.stringify({ pid: 2_147_483_640 }));
     const agedPath = join(directory, `host-${agedId}`);
     const oldTime = new Date(Date.now() - 120_000);
     await utimes(agedPath, oldTime, oldTime);
@@ -223,7 +296,8 @@ test('cleanStaleHostDirectories removes dead and aged host directories while kee
       knownDeadInstanceIds: [deadId],
       maxAgeMs: 60_000,
     });
-    assert.deepEqual(outcome, { removed: 2, failed: 0 });
+    assert.deepEqual(outcome, { removed: 3, failed: 0 });
+    await assert.rejects(() => stat(exitedPath), { code: 'ENOENT' });
     await stat(join(directory, `host-${keepId}`));
     await stat(join(directory, `host-${freshId}`));
     await stat(join(directory, 'host-custom'));

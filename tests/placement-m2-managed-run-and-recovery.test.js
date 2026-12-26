@@ -10,7 +10,7 @@ import { normalizeVerificationPlan } from '../src/runtime/verification.js';
 import { captureContentSnapshot } from '../src/workspace/audit.js';
 import { PLACEMENT_CODES } from '../src/workspace/placement/index.js';
 import { createRealEngineHarness } from './helpers/placement-engine.js';
-import { pathExists, writeRepoFile } from './helpers/placement-git.js';
+import { leaseInExitedProcess, pathExists, writeRepoFile } from './helpers/placement-git.js';
 
 test('Restart recovery: retains intact awaitingHostVerification lease, rejects broken slot, frees orphan leases, and completes K7 redacted historical review with & without candidate', async () => {
   let round = 0;
@@ -48,10 +48,9 @@ test('Restart recovery: retains intact awaitingHostVerification lease, rejects b
     const inputSnap = await captureContentSnapshot(h.deps, slotPath, plan[0]);
     const configDigest = executionIdentity(captureBaselineConfigSnapshot(slotPath)?.digests);
 
-    await h.engine.slotPool.leaseSlot(
+    await leaseInExitedProcess(
       { repoDir, storePath: s1.placement.storePath, sourcePath: h.repoPath, repoKey: s1.placement.repoKey },
       s1.taskId,
-      { maxSlots: 1 },
     );
     await h.history.update(s1.taskId, (row) => ({
       ...row,
@@ -126,10 +125,9 @@ test('Restart recovery: retains intact awaitingHostVerification lease, rejects b
       const input2 = await captureContentSnapshot(h.deps, s2.executionWorkspacePath, plan[0]);
       const cfg2 = executionIdentity(captureBaselineConfigSnapshot(s2.executionWorkspacePath)?.digests);
 
-      await engineAfterRestart.slotPool.leaseSlot(
+      await leaseInExitedProcess(
         { repoDir, storePath: s2.placement.storePath, sourcePath: h.repoPath, repoKey: s2.placement.repoKey },
         s2.taskId,
-        { maxSlots: 1 },
       );
       await h.history.update(s2.taskId, (row) => ({
         ...row,
@@ -167,10 +165,9 @@ test('Restart recovery: retains intact awaitingHostVerification lease, rejects b
         );
 
         // 3. Test orphan lease release on restart.
-        await engineAfterRestart2.slotPool.leaseSlot(
+        await leaseInExitedProcess(
           { repoDir, storePath: s2.placement.storePath, sourcePath: h.repoPath, repoKey: s2.placement.repoKey },
           'orphan-crashed-task-id',
-          { maxSlots: 1 },
         );
         assert.equal(await engineAfterRestart2.slotPool.isSlotLeasedBy(repoDir, 'slot-1', 'orphan-crashed-task-id'), true);
         const rec3 = await engineAfterRestart2.reconcileIsolatedSlots({ activeRunIds: new Set() });

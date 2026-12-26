@@ -254,6 +254,8 @@ test('T-CARRY-RESET: reap before cleanup, preserve junction targets and replacem
     assert.equal(reaped, true);
     const entry = await pool.getSlot(storeInfo.repoDir, facts.slotId);
     assert.equal(entry.state, 'broken');
+    assert.equal(entry.preparingPid, undefined);
+    assert.equal(entry.leasePid, undefined);
     assert.deepEqual(entry.lastCarriedPaths, [path]);
     assert.equal(await readFile(join(repoPath, path), 'utf8'), 'source sentinel');
     if (kind === 'directory') assert.equal(await readFile(join(target, 'keep.txt'), 'utf8'), 'directory sentinel');

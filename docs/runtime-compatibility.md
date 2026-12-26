@@ -62,7 +62,7 @@ The default full-access Worker requires native `sandboxPolicy.resolve`, native a
   restrict the host-provided peer versions used by an installed plugin.
 - Older plugin packages keep their own metadata and can still be refused by a
   newer host. Upgrade to `dsh-taskbridge@2.0.0` (or `1.4.2+`) to use this loading policy.
-- For DSH `0.3.x` hosts where `WebServer` enforces browser authentication by default on routes that omit `auth`, upgrade to `dsh-taskbridge@2.0.0` (which runs local MCP execution on a dedicated per-host authenticated loopback port while keeping `/api/dsh-delegate/*` browser-authenticated).
+- For DSH `0.3.x` hosts where `WebServer` enforces browser authentication by default on routes that omit `auth`, upgrade to `dsh-taskbridge@2.0.0` (which runs local MCP execution on one shared loopback port with separate credentials for each host while keeping `/api/dsh-delegate/*` browser-authenticated).
 
 ## 2. What DSH 0.2.2 changes
 

@@ -596,9 +596,8 @@ test('apply() reconciles crash-orphaned isolated slot leases and sweeps stale ho
   const { rmSync } = await import('node:fs');
   const { join } = await import('node:path');
   const { makeTempDir, validSettings } = await import('./helpers/fakes.js');
-  const { initRealRepo } = await import('./helpers/placement-git.js');
-  const { ensureStore } = await import('../src/workspace/placement/store.js');
-  const { SlotPool } = await import('../src/workspace/placement/slots.js');
+  const { initRealRepo, leaseInExitedProcess } = await import('./helpers/placement-git.js');
+  const { ensureStore, readStoreRef, writeStoreRef } = await import('../src/workspace/placement/store.js');
   const { readRuntimeEndpoint } = await import('../src/runtime/endpoint-discovery.js');
 
   const directory = await makeTempDir();
@@ -617,16 +616,18 @@ test('apply() reconciles crash-orphaned isolated slot leases and sweeps stale ho
     // Seed an isolated Store + Slot whose lease survived a simulated mid-run crash
     // (confirmAdmission already cleared preparingPid, leaving state === 'leased').
     const storeInfo = await ensureStore(repo.repoPath, { dataDir, configuredSlotRoot: slotRoot });
-    const pool = new SlotPool();
-    const leased = await pool.leaseSlot(storeInfo, 'task-crashed-before-restart', { maxSlots: 1 });
-    await pool.confirmAdmission(storeInfo.repoDir, leased.slotId);
+    await leaseInExitedProcess(storeInfo, 'task-crashed-before-restart', repo.head);
     const beforeDoc = JSON.parse(await readFile(join(storeInfo.repoDir, 'slots.json'), 'utf8'));
-    assert.equal(beforeDoc.slots[leased.slotId].state, 'leased');
-    assert.equal(beforeDoc.slots[leased.slotId].preparingPid, undefined);
+    assert.equal(beforeDoc.slots['slot-1'].state, 'leased');
+    const expired = 'refs/taskbridge/cand/expired-orphan';
+    await writeStoreRef(storeInfo.storePath, expired, repo.head);
+    const eightDaysAgo = new Date(Date.now() - 8 * 86400000);
+    await utimes(join(storeInfo.storePath, expired), eightDaysAgo, eightDaysAgo);
 
     // Seed an aged stale host-<uuid> directory from an earlier crashed activation.
     const staleHostDir = join(dataDir, 'host-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
     await mkdir(staleHostDir, { recursive: true });
+    await writeFile(join(staleHostDir, 'owner.json'), JSON.stringify({ pid: beforeDoc.slots['slot-1'].leasePid }));
     await writeFile(join(staleHostDir, 'codex'), '1234:' + 'b'.repeat(64));
     const oldTime = new Date(Date.now() - 120_000);
     await utimes(staleHostDir, oldTime, oldTime);
@@ -656,8 +657,9 @@ test('apply() reconciles crash-orphaned isolated slot leases and sweeps stale ho
 
     // Crash-orphaned isolated slot is automatically released back to idle on startup.
     const afterDoc = JSON.parse(await readFile(join(storeInfo.repoDir, 'slots.json'), 'utf8'));
-    assert.equal(afterDoc.slots[leased.slotId].state, 'idle');
-    assert.equal(afterDoc.slots[leased.slotId].leasedBy, null);
+    assert.equal(afterDoc.slots['slot-1'].state, 'idle');
+    assert.equal(afterDoc.slots['slot-1'].leasedBy, null);
+    assert.equal(await readStoreRef(storeInfo.storePath, expired), null);
 
     // Aged stale host directory was swept while the newly active instance directory remains.
     await assert.rejects(() => stat(staleHostDir), { code: 'ENOENT' });

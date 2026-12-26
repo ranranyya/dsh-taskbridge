@@ -14,6 +14,7 @@ import { lstat, mkdir, readFile, realpath, rm, stat, unlink } from 'node:fs/prom
 import { join, resolve } from 'node:path';
 
 import { LOCK_CODES, WorkspaceError } from '../locks.js';
+import { isProcessRunning } from '../../runtime/endpoint-discovery.js';
 import { inspectPathSafely } from './tree-snapshot.js';
 import {
   PLACEMENT_CODES,
@@ -114,6 +115,7 @@ export class SlotPool {
     delete entry.stopUnconfirmed;
     delete entry.stopUnconfirmedPid;
     delete entry.preparingPid;
+    delete entry.leasePid;
     return true;
   }
 
@@ -234,6 +236,7 @@ export class SlotPool {
           try { await this.assertNativeIdle?.(entry.slotPath); }
           catch { continue; }
           delete entry.nativePending;
+          delete entry.leasePid;
           entry.state = 'idle';
           entry.leasedBy = null;
         }
@@ -244,6 +247,7 @@ export class SlotPool {
           entry.state = 'broken';
           entry.leasedBy = null;
           delete entry.preparingPid;
+          delete entry.leasePid;
         }
       }
       let chosenId = null;
@@ -317,6 +321,7 @@ export class SlotPool {
             prev.leasedBy = null;
             prev.updatedAt = Date.now();
             delete prev.preparingPid;
+            delete prev.leasePid;
             await this.writeDocument(storeInfo.repoDir, doc);
             throw error;
           }
@@ -397,6 +402,8 @@ export class SlotPool {
       } catch (rebuildError) {
         entry.state = 'broken';
         entry.leasedBy = null;
+        delete entry.preparingPid;
+        delete entry.leasePid;
         entry.updatedAt = Date.now();
         await this.writeDocument(storeInfo.repoDir, doc);
         throw new PlacementError(
@@ -471,6 +478,8 @@ export class SlotPool {
     } catch (error) {
       entry.state = 'broken';
       entry.leasedBy = null;
+      delete entry.preparingPid;
+      delete entry.leasePid;
       entry.updatedAt = Date.now();
       await this.writeDocument(repoDir, doc);
       throw new PlacementError(PLACEMENT_CODES.slotUnavailable, 'cannot safely clean isolated slot', {
@@ -527,18 +536,13 @@ export class SlotPool {
     });
   }
 
-  /**
-   * Release a slot occupancy lease if held by `ownerId` (idempotent, owner-fenced).
-   * @param {string} repoDir - repository slot directory.
-   * @param {string} slotId - slot id.
-   * @param {string} ownerId - taskId or runId.
-   * @returns {Promise<boolean>} true when released.
-   */
+  // Keep proof of ownership after preparation, including the gap before a native session exists.
   async confirmAdmission(repoDir, slotId) {
     await this.serialize(repoDir, async () => {
       const doc = await this.readDocument(repoDir);
       const slot = doc.slots[slotId];
       if (!slot || slot.state !== 'leased' || slot.stopUnconfirmed) throw new WorkspaceError(LOCK_CODES.busy, 'slot was not safely admitted');
+      slot.leasePid = process.pid;
       delete slot.preparingPid;
       await this.writeDocument(repoDir, doc);
     });
@@ -555,6 +559,13 @@ export class SlotPool {
     });
   }
 
+  /**
+   * Release a slot occupancy lease if held by `ownerId` (idempotent, owner-fenced).
+   * @param {string} repoDir - repository slot directory.
+   * @param {string} slotId - slot id.
+   * @param {string} ownerId - taskId or runId.
+   * @returns {Promise<boolean>} true when released.
+   */
   async releaseSlot(repoDir, slotId, ownerId) {
     return await this.serialize(repoDir, async () => {
       const doc = await this.readDocument(repoDir);
@@ -572,6 +583,7 @@ export class SlotPool {
       delete entry.stopUnconfirmed;
       delete entry.stopUnconfirmedPid;
       delete entry.preparingPid;
+      delete entry.leasePid;
       if (entry.state === 'leased') entry.state = 'idle';
       entry.updatedAt = Date.now();
       await this.writeDocument(repoDir, doc);
@@ -653,6 +665,12 @@ export class SlotPool {
 
       for (const [slotId, entry] of Object.entries(doc.slots ?? {})) {
         if (classifySlotRecord(entry).kind === 'corrupted') { retained.push(slotId); continue; }
+        const pid = entry.preparingPid ?? entry.leasePid;
+        if ((entry.state === 'leased' || entry.state === 'provisioning')
+          && !entry.stopUnconfirmed && !entry.nativePending && pid !== undefined && isProcessRunning(pid) !== false) {
+          retained.push(slotId);
+          continue;
+        }
         const slotPath = entry.slotPath ?? join(repoDir, slotId);
         try { await this.assertNativeIdle?.(slotPath); }
         catch { retained.push(slotId); continue; }
@@ -668,6 +686,12 @@ export class SlotPool {
           }
           retained.push(slotId);
           continue;
+        }
+        if (pid !== undefined || entry.nativePending) {
+          delete entry.preparingPid;
+          delete entry.leasePid;
+          delete entry.nativePending;
+          dirty = true;
         }
         let matchedPendingTask = null;
         for (const [taskId, taskRow] of pendingByTask.entries()) {

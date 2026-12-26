@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 import { writeFileAtomic } from '../config/store.js';
 
-const LOCK_OWNER_FILE = 'owner.json';
+const LOCK_OWNER_FILE = /^owner(?:-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})?\.json$/u;
 const DEFAULT_STALE_LOCK_MS = 30_000;
 
 async function reclaimStalePublicationLock(lock, staleMs) {
@@ -15,28 +15,31 @@ async function reclaimStalePublicationLock(lock, staleMs) {
   catch (error) { return error?.code === 'ENOENT'; }
   if (meta.isSymbolicLink() || !meta.isDirectory()) return false;
 
-  const ownerPath = join(lock, LOCK_OWNER_FILE);
-  let owner = null;
-  try {
-    const parsed = JSON.parse(await readFile(ownerPath, 'utf8'));
-    if (parsed && typeof parsed === 'object' && Number.isSafeInteger(parsed.pid) && parsed.pid >= 1) {
-      owner = parsed;
-    }
-  } catch { /* Missing or malformed owner file falls back to directory age check. */ }
-
-  if (owner !== null) {
-    if (isProcessRunning(owner.pid) !== false) return false;
-  } else if (Date.now() - meta.mtimeMs < staleMs) {
-    return false;
-  }
-
   let entries;
   try { entries = await readdir(lock); }
   catch (error) { return error?.code === 'ENOENT'; }
-  if (entries.some((name) => name !== LOCK_OWNER_FILE)) return false;
+  if (entries.length > 1 || (entries.length && !LOCK_OWNER_FILE.test(entries[0]))) return false;
+  const ownerPath = entries.length ? join(lock, entries[0]) : null;
+  let pid;
+  if (ownerPath) {
+    try {
+      const info = await lstat(ownerPath);
+      if (!info.isFile() || info.size > 256) return false;
+      pid = JSON.parse(await readFile(ownerPath, 'utf8'))?.pid;
+    } catch (error) {
+      // A crash can leave a partially written PID. Access errors are not proof of death.
+      if (!(error instanceof SyntaxError)) return error?.code === 'ENOENT';
+    }
+  }
+
+  if (Number.isSafeInteger(pid) && pid >= 1) {
+    if (isProcessRunning(pid) !== false) return false;
+  } else if (Date.now() - meta.mtimeMs < staleMs) {
+    return 'grace';
+  }
 
   try {
-    await rm(ownerPath, { force: true });
+    if (ownerPath) await rm(ownerPath);
     await rmdir(lock);
     return true;
   } catch (error) {
@@ -50,29 +53,38 @@ async function reclaimStalePublicationLock(lock, staleMs) {
 export async function withPublicationLock(filePath, action, options = {}) {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
   const lock = filePath + '.publishing';
-  const ownerPath = join(lock, LOCK_OWNER_FILE);
+  // A competing reclaimer must never unlink a new owner's PID after checking an old one.
+  const ownerPath = join(lock, `owner-${randomUUID()}.json`);
   const maxAttempts = Number.isInteger(options.maxAttempts) && options.maxAttempts >= 0 ? options.maxAttempts : 100;
   const retryDelayMs = Number.isInteger(options.retryDelayMs) && options.retryDelayMs >= 0 ? options.retryDelayMs : 20;
   const staleMs = Number.isFinite(options.staleMs) && options.staleMs >= 0 ? options.staleMs : DEFAULT_STALE_LOCK_MS;
   const reclaimAfter = Number.isInteger(options.reclaimAfter) && options.reclaimAfter >= 0 ? options.reclaimAfter : 5;
+  const graceDeadline = Date.now() + staleMs;
 
   for (let i = 0; ; i++) {
     try { await mkdir(lock, { mode: 0o700 }); break; }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      if (i >= reclaimAfter && await reclaimStalePublicationLock(lock, staleMs)) continue;
-      if (i >= maxAttempts) throw new EndpointDiscoveryError('MCP_PUBLICATION_BUSY',
+      const recovery = i >= reclaimAfter && await reclaimStalePublicationLock(lock, staleMs);
+      if (recovery === true) continue;
+      // Keep the short timeout for live owners. Allow a legacy lock to age
+      // out during this same activation unless the caller set a tighter limit.
+      const waitingForLegacy = recovery === 'grace' && options.maxAttempts === undefined && Date.now() < graceDeadline;
+      if (i >= maxAttempts && !waitingForLegacy) throw new EndpointDiscoveryError('MCP_PUBLICATION_BUSY',
         'Endpoint publication is locked. Stop all Desktop instances before removing a stale .publishing directory.');
-      await delay(retryDelayMs);
+      await delay(waitingForLegacy && i >= maxAttempts ? 250 : retryDelayMs);
     }
   }
   try {
-    await writeFile(ownerPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600 });
+    await writeFile(ownerPath, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600, flag: 'wx' });
+    if ((await readdir(lock)).length !== 1) {
+      throw new EndpointDiscoveryError('MCP_PUBLICATION_BUSY', 'Another publisher acquired the endpoint lock.');
+    }
     return await action();
   } finally {
     await rm(ownerPath, { force: true }).catch(() => {});
     await rmdir(lock).catch((error) => {
-      if (error?.code !== 'ENOENT') throw error;
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTEMPTY') throw error;
     });
   }
 }

@@ -1,11 +1,13 @@
 // One private listener per activation. The DSH WebServer authenticates its own
 // clients; a stdio host has no DSH browser session and must never borrow one.
 import { createServer } from 'node:http';
+import { createConnection } from 'node:net';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { dirname, join } from 'node:path';
-import { lstat, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, rm, rmdir, writeFile } from 'node:fs/promises';
+import { isProcessRunning } from './endpoint-discovery.js';
 
 const HOST_DIR_PATTERN = /^host-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/u;
 const DEFAULT_STALE_HOST_DIR_MS = 60_000;
@@ -64,6 +66,7 @@ export async function listenForHosts(filePath, handler) {
     await mkdir(directory, { mode: 0o700 });
     created = true;
     await privateDirectory(directory);
+    await writeFile(join(directory, 'owner.json'), JSON.stringify({ pid: process.pid }), { mode: 0o600, flag: 'wx' });
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', resolve);
@@ -81,9 +84,28 @@ export async function listenForHosts(filePath, handler) {
   }
 }
 
-// Sweep `host-<uuid>` credential directories left behind by crashed activations
-// without touching the active instance, a live previous instance, symlinks, or
-// freshly created directories from an overlapping startup.
+// Older activations have no PID file. Only a refused loopback connection
+// proves that their listener is gone. Never send a credential to the port.
+async function legacyListenerStopped(directory, entries) {
+  let port;
+  for (const name of entries) {
+    const path = join(directory, name);
+    if ((await lstat(path)).size > 128) return false;
+    const match = /^(\d{1,5}):[0-9a-f]{64}$/u.exec(await readFile(path, 'utf8'));
+    if (!match || !Number(match[1]) || Number(match[1]) > 65535) return false;
+    if (port !== undefined && port !== Number(match[1])) return false;
+    port = Number(match[1]);
+  }
+  if (port === undefined) return true;
+  return new Promise(resolve => {
+    const socket = createConnection({ host: '127.0.0.1', port, timeout: 3000 });
+    const finish = stopped => { socket.destroy(); resolve(stopped); };
+    socket.once('connect', () => finish(false));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', error => finish(error.code === 'ECONNREFUSED'));
+  });
+}
+
 export async function cleanStaleHostDirectories(filePath, {
   keepInstanceIds = [],
   knownDeadInstanceIds = [],
@@ -111,18 +133,26 @@ export async function cleanStaleHostDirectories(filePath, {
     if (keep.has(id)) continue;
 
     const target = join(parent, entry.name);
-    if (!knownDead.has(id)) {
-      let meta;
-      try { meta = await lstat(target); }
-      catch { continue; }
-      if (meta.isSymbolicLink() || !meta.isDirectory()) continue;
-      if (now - meta.mtimeMs < maxAgeMs) continue;
-    }
-
     try {
-      await rm(target, { recursive: true, force: true });
+      const meta = await lstat(target);
+      if (meta.isSymbolicLink() || !meta.isDirectory()) continue;
+      const files = await readdir(target, { withFileTypes: true });
+      if (files.some(file => !file.isFile() || (!hosts.has(file.name)
+        && file.name !== 'desktop-observer' && file.name !== 'owner.json'))) continue;
+      const names = files.map(file => file.name);
+      if (names.includes('owner.json')) {
+        const owner = join(target, 'owner.json');
+        if ((await lstat(owner)).size > 128) continue;
+        const { pid } = JSON.parse(await readFile(owner, 'utf8'));
+        if (isProcessRunning(pid) !== false) continue;
+      } else if (!knownDead.has(id)) {
+        if (now - meta.mtimeMs < maxAgeMs || !await legacyListenerStopped(target, names)) continue;
+      }
+      for (const name of names) await rm(join(target, name));
+      await rmdir(target);
       removed += 1;
     } catch (error) {
+      if (error?.code === 'ENOENT') continue;
       failed += 1;
       logger?.warn?.(`dsh-delegate: could not clean stale host credential directory ${entry.name} (${error?.code ?? 'error'})`);
     }

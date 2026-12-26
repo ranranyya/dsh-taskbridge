@@ -812,7 +812,8 @@ export async function reconcileIsolatedSlotsFlow(options = {}, {
     }
   }
   if (history && typeof history.load === 'function') {
-    const rows = await history.load().catch(() => null);
+    // A failed read cannot distinguish orphan leases from pending verification.
+    const rows = await history.load();
     retainedHistory = Array.isArray(rows) ? rows : null;
     for (const row of retainedHistory ?? []) {
       if (row?.isolation !== 'isolated' && row?.placement?.mode !== 'isolated') continue;
