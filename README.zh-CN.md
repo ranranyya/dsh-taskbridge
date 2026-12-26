@@ -53,13 +53,14 @@
 
 ### 1. 在 DSH 中安装插件
 
-在 DSH 中打开 **插件 → 添加插件**，输入包名安装并启用：
+- **DSH Desktop（推荐）**：打开 **插件 → 添加插件**，输入 `dsh-taskbridge` 安装并启用。
+- **CLI web profile（仅限非 Desktop）**：
 
-```text
-dsh-taskbridge
+```bash
+dsh plugin --profile web add dsh-taskbridge
 ```
 
-> 若区域镜像尚未同步最新版，可切换 npm 官方源，或从 [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases) 下载 `dsh-taskbridge-2.0.2.tgz` 本地安装。本机 MCP 连接需要 Node.js 24+，插件集成安装器会自动解析可用 Node 运行时（绝不会误写桌面端可执行文件 `DeepSeek Harness.exe`）。
+> 若区域镜像尚未同步最新版，可切换 npm 官方源，或从 [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases) 下载 `dsh-taskbridge-2.0.2.tgz` 本地安装。不要在 Desktop 保留的 profile 中运行 `dsh plugin`。本机 MCP 连接需要 Node.js 24+，插件集成安装器会自动解析可用 Node 运行时（绝不会误写桌面端可执行文件 `DeepSeek Harness.exe`）。
 
 ### 2. 配好执行模型与工作区模式
 
@@ -296,14 +297,14 @@ Desktop 的插件由应用自身的 **Plugins manager** 负责安装、升级与
 如果你是自己用 `dsh` CLI 启动的 web profile，可以用 `dsh plugin` 安装：
 
 ```bash
-# 装进一个 profile（例：web）
-dsh plugin --profile web add ./dsh-taskbridge-2.0.2.tgz && dsh plugin --profile web why dsh-taskbridge
+# 从 npm 装进一个 profile（例：web）
+dsh plugin --profile web add dsh-taskbridge && dsh plugin --profile web why dsh-taskbridge
 
 # 启动（首次启动会自动把插件 bundle 追加到 dsh.profile.bundles）
 dsh --profile web
 ```
 
-> **不要用这条路径装进 Desktop。** 建议试验时使用一次性 profile：`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-2.0.2.tgz`，配合临时 `DSH_HOME`。若包管理器默认自动安装 peer，可显式关闭：`npm_config_auto_install_peers=false`（pnpm）或 `--legacy-peer-deps`（npm）。
+> **不要用这条路径装进 Desktop。** 建议试验时使用一次性 profile：`dsh plugin --profile dsh-delegate-try add dsh-taskbridge`（或本地 `./dsh-taskbridge-2.0.2.tgz`），配合临时 `DSH_HOME`。若包管理器默认自动安装 peer，可显式关闭：`npm_config_auto_install_peers=false`（pnpm）或 `--legacy-peer-deps`（npm）。
 
 ## 3. 界面位置
 
@@ -368,8 +369,8 @@ node bin/dsh-delegate-codex-agent.js remove    # 只删除插件托管项
 
 ```bash
 # Desktop：在 Plugins manager 里对已安装的 dsh-taskbridge 执行更新 / 卸载
-# CLI web profile 的升级与卸载：
-dsh plugin --profile web add ./dsh-taskbridge-2.0.2.tgz
+# CLI web profile 的升级与卸载（本地包可将包名换为 ./dsh-taskbridge-2.0.2.tgz）：
+dsh plugin --profile web add dsh-taskbridge
 dsh plugin --profile web remove dsh-taskbridge
 ```
 

@@ -53,13 +53,14 @@ Stay inside **Codex**, **Antigravity**, or **Claude Code** to inspect repositori
 
 ### 1. Install in DSH
 
-Open **Plugins → Add plugin** in DSH, enter the package name, and enable it:
+- **DSH Desktop (Recommended):** Open **Plugins → Add plugin**, enter `dsh-taskbridge`, and enable it.
+- **CLI Web Profile (Non-Desktop only):**
 
-```text
-dsh-taskbridge
+```bash
+dsh plugin --profile web add dsh-taskbridge
 ```
 
-> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-2.0.2.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
+> Switch to the official npm registry if a regional mirror lags behind, or install `dsh-taskbridge-2.0.2.tgz` from [GitHub Releases](https://github.com/ranranyya/dsh-taskbridge/releases). Never run `dsh plugin` against Desktop's reserved profile. Requires Node.js 24+ (automatically resolved from DSH's bundled runtime — never writing the desktop GUI executable `DeepSeek Harness.exe`).
 
 ### 2. Pick Your Worker Model & Workspace Mode
 
@@ -262,14 +263,14 @@ DSH installs plugins as profile bundles (`$DSH_HOME/profiles/<name>`). Do not mi
 2. **CLI Web Profile (Non-Desktop only):**
 
 ```bash
-# Install into a CLI profile (e.g., web)
-dsh plugin --profile web add ./dsh-taskbridge-2.0.2.tgz && dsh plugin --profile web why dsh-taskbridge
+# Install from npm into a CLI profile (e.g., web)
+dsh plugin --profile web add dsh-taskbridge && dsh plugin --profile web why dsh-taskbridge
 
 # Launch DSH
 dsh --profile web
 ```
 
-> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add ./dsh-taskbridge-2.0.2.tgz`) with a temporary `DSH_HOME`.
+> For isolated testing on CLI profiles, use a disposable profile (`dsh plugin --profile dsh-delegate-try add dsh-taskbridge`, or pass `./dsh-taskbridge-2.0.2.tgz` for local builds) with a temporary `DSH_HOME`.
 
 ### 3. Settings & Local Switch
 
@@ -315,8 +316,8 @@ Before delivering a prompt, TaskBridge applies native DSH session policy and ver
 ### 8. Upgrade, Rollback & Development
 
 ```bash
-# Upgrade or roll back on a CLI web profile
-dsh plugin --profile web add ./dsh-taskbridge-2.0.2.tgz
+# Upgrade or roll back on a CLI web profile (or pass ./dsh-taskbridge-2.0.2.tgz for local builds)
+dsh plugin --profile web add dsh-taskbridge
 dsh plugin --profile web remove dsh-taskbridge
 
 # Repository development & verification
