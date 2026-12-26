@@ -2,7 +2,7 @@
 name: dsh-taskbridge
 description: Delegate explicitly assigned Git implementation or verification to DSH, then review the sealed result in Claude Code. Use only for explicit TaskBridge / DSH requests.
 ---
-<!-- dsh-taskbridge-version: 2.0.1 -->
+<!-- dsh-taskbridge-version: 2.0.2 -->
 # Claude Code · TaskBridge
 
 Treat /dsh-taskbridge as explicit delegation only for Git implementation or verification.

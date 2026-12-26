@@ -1417,6 +1417,11 @@ export async function driveAgent(deps, request, maxTokens = maxTokensFor(request
           latch('auto-review-failed');
         },
       });
+      if (!state.policyGuard.preExecuteRegistered) {
+        throw new RunError(RUN_CODES.sandboxPolicyUnavailable,
+          'DSH tools/pre-execute policy guard could not be registered; refusing to start the worker',
+          { reason: 'pre-execute-guard-unavailable' });
+      }
       state.approval = {
         policy: configured?.approvalPolicy ?? null,
         preset: configured?.preset ?? null,

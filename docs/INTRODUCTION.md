@@ -2,9 +2,9 @@
 
 **Let Codex, Antigravity, and Claude Code focus on architecture planning and final code review while DeepSeek Harness (DSH) codes and tests in safe isolated workspaces — zero source-repo pollution until approved, cutting host model costs by 76%–85% on medium-to-large projects.**
 
-> **Release `2.0.1` · One-click integration for Codex, Antigravity, and Claude Code.**
+> **Release `2.0.2` · One-click integration for Codex, Antigravity, and Claude Code.**
 >
-> `2.0.1` fixes the DSH global default `ptc` preset delegation deadlock ([Issue #3](https://github.com/ranranyya/dsh-taskbridge/issues/3) — automatically selects `standard` for new delegated sessions), legacy (`1.9.x` / pre-`2.0.0`) task-record cleanup & stop-proof reconciliation deadlocks, and isolated boundary-observer sibling-prefix misses on top of `2.0.0`: default **isolated workspaces with immutable `store.git` snapshots and three-way Git merge on acceptance**, three-host private loopback transport (**Codex**, **Antigravity**, **Claude Code**), **DSH native permissions** (`danger-full-access` in isolated mode, DSH native Auto Review in shared mode) with durable host task decisions, and unified sidebar naming (`[TB] <repo>` / `[TB] <task>`). See [2.0.1 Release Notes (ZH)](releases/2.0.1.zh.md) and [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md).
+> This patch gives review and verification requests more time, blocks recursive delegation through on-demand tools, and ends pending waits when a host disconnects. It also improves secret masking, allows credential-related source modules and environment templates, and supports symlinks to Node executables. Reconnect your MCP clients after updating. See [2.0.2 Release Notes (ZH)](releases/2.0.2.zh.md).
 
 Stay inside **Codex**, **Antigravity**, or **Claude Code** to explore repositories, define module contracts, and review final diffs — while offloading verbose implementation and iterative test-fixing loops to **DeepSeek Harness (DSH)** on your machine:
 
@@ -143,7 +143,7 @@ Make tiny few-line fixes (like G3) directly in the host. Delegate medium-to-larg
 
 ## Documentation & Feedback
 
-- [2.0.1 Release Notes (ZH)](releases/2.0.1.zh.md) · [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md) · [1.9.8 Release Notes (ZH)](releases/1.9.8.zh.md) · [Changelog](../CHANGELOG.md)
+- [2.0.2 Release Notes (ZH)](releases/2.0.2.zh.md) · [2.0.1 Release Notes (ZH)](releases/2.0.1.zh.md) · [2.0.0 Release Notes (ZH)](releases/2.0.0.zh.md) · [1.9.8 Release Notes (ZH)](releases/1.9.8.zh.md) · [Changelog](../CHANGELOG.md)
 - [Codex integration](codex-integration.md) · [Antigravity integration](antigravity-integration.md) · [Claude Code integration](claude-code.md)
 - [Worker permissions](worker-permissions.md) · [Silent waiting](silent-wait.md) · [Workspace contract](workspace-contract.md) · [Conversation placement](conversation-placement.md)
 - [Runtime compatibility](runtime-compatibility.md) · [Plugin market](plugin-market.md) · [Upgrade notes](taskbridge-upgrade.md)

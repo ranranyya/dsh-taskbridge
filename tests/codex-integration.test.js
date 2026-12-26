@@ -25,7 +25,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, posix, resolve, win32 } from 'node:path';
+import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -557,6 +557,39 @@ test('an absolute environment override is used when the bundled runtime is absen
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+test('Node links resolve to regular Node executables only', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-node-link-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const link = join(root, basename(process.execPath));
+  const inspect = () => resolveNodeExecutable({ env: { DSH_NODE_PATH: link }, execPath: DESKTOP_EXE,
+    resourcesPath: root, versions: ELECTRON_VERSIONS });
+  try {
+    symlinkSync(process.execPath, link, 'file');
+  } catch (error) {
+    if (error.code === 'EPERM' && process.platform === 'win32') return t.skip('file symlink privilege unavailable');
+    throw error;
+  }
+  assert.equal(inspect(), realpathSync(process.execPath));
+  const other = join(root, 'unrelated.exe');
+  writeFileSync(other, 'not Node');
+  for (const target of [other, join(root, 'missing', 'node')]) {
+    unlinkSync(link);
+    symlinkSync(target, link, 'file');
+    assertUnresolved(inspect, 'invalid link target');
+  }
+});
+
+test('a Node link to a directory is refused even if the directory is named node', t => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-node-directory-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const folder = join(root, 'bin', 'node');
+  const link = join(root, 'node');
+  mkdirSync(folder, { recursive: true });
+  symlinkSync(folder, link, 'junction');
+  assertUnresolved(() => resolveNodeExecutable({ env: { DSH_NODE_PATH: link },
+    execPath: DESKTOP_EXE, resourcesPath: root, versions: ELECTRON_VERSIONS }), 'directory target');
 });
 
 test('an invalid override is refused rather than trusted', () => {

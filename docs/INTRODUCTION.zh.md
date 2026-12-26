@@ -2,9 +2,9 @@
 
 **让 Codex、Antigravity 与 Claude Code 专注架构规划和最终验收，由 DeepSeek Harness（DSH）在安全隔离的工作区里放手写代码和跑测试——源仓零污染、审完才并入，大中型项目宿主模型费用直省 76%–85%。**
 
-> **当前正式版 `2.0.1` · 一键集成 Codex、Antigravity 与 Claude Code 三宿主。**
+> **当前正式版 `2.0.2` · 一键集成 Codex、Antigravity 与 Claude Code 三宿主。**
 >
-> `2.0.1` 在 `2.0.0` 基础上修复 DSH 全局默认 `ptc` 预设下的委派死锁（[Issue #3](https://github.com/ranranyya/dsh-taskbridge/issues/3)，自动为新建委派会话切换至 `standard`）、旧版（`1.9.x` / 早期测试版）历史任务记录无法清理与停稳对账卡死，以及隔离越界哨兵同名长前缀漏报；继续采用 `2.0` 默认**隔离工作区 + 不可变 `store.git` 封存 + 审查后 Git 三方并入**（未签收前不改写源仓工作树）、**Claude Code / Codex / Antigravity** 三端独立认证回环通道、**DSH 原生权限体系**（隔离模式默认完全权限，共享模式默认 DSH 原生 Auto Review）与持久化宿主任务决策，以及统一侧栏命名（`[TB] <项目名>` / `[TB] <任务名>`）。详见 [2.0.1 更新说明](releases/2.0.1.zh.md) 与 [2.0.0 更新说明](releases/2.0.0.zh.md)。
+> 本次更新延长了签收写回和复验的等待时间，修复了递归派工防护和 MCP 断连处理。隔离审查可正常合入凭证相关业务源码和环境变量模板，并能识别更多密钥格式。宿主安装器支持指向 Node 可执行文件的软链接。升级后请重新连接宿主 MCP。详见 [2.0.2 更新说明](releases/2.0.2.zh.md)。
 
 在 **Codex**、**Antigravity** 或 **Claude Code** 中阅读代码、设计接口契约并做最终审查，把大量样板代码编写和反复跑测试排错的工作交给本机 **DeepSeek Harness（DSH）** 执行：
 
@@ -143,7 +143,7 @@ dsh-taskbridge
 
 ## 更多文档与反馈
 
-- [2.0.1 更新说明](releases/2.0.1.zh.md) · [2.0.0 更新说明](releases/2.0.0.zh.md) · [1.9.8 更新说明](releases/1.9.8.zh.md) · [更新日志](../CHANGELOG.md)
+- [2.0.2 更新说明](releases/2.0.2.zh.md) · [2.0.1 更新说明](releases/2.0.1.zh.md) · [2.0.0 更新说明](releases/2.0.0.zh.md) · [1.9.8 更新说明](releases/1.9.8.zh.md) · [更新日志](../CHANGELOG.md)
 - [Codex 集成契约](codex-integration.md) · [Antigravity 集成契约](antigravity-integration.md) · [Claude Code 接入](claude-code.md)
 - [Worker 会话权限](worker-permissions.md) · [静默等待说明](silent-wait.md) · [工作区契约](workspace-contract.md) · [会话放置与续接](conversation-placement.md)
 - [运行时兼容性](runtime-compatibility.md) · [插件发现与更新](plugin-market.md) · [升级说明](taskbridge-upgrade.md)

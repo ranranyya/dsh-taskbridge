@@ -22,6 +22,8 @@ export interface McpConfig {
   defaultWaitSeconds?: number;
   /** Per-call bound in milliseconds. */
   timeoutMs: number;
+  /** Synchronous promotion / re-verification. Explicit per-call overrides still apply. */
+  reviewTimeoutMs?: number;
 }
 
 /** Error codes `readConfig` refuses with. */

@@ -30,7 +30,7 @@ import { localAuthorization, isProcessRunning, readRuntimeEndpoint, resolveEndpo
 /**
  * Read the endpoint configuration for the local DSH instance.
  * @param {Record<string, string | undefined>} env - process environment.
- * @returns {{ baseUrl: string | null, discoveryFile: string, timeoutMs: number, defaultWaitSeconds: number }} configuration.
+ * @returns {{ baseUrl: string | null, discoveryFile: string, timeoutMs: number, reviewTimeoutMs: number, defaultWaitSeconds: number }} configuration.
  */
 export function readConfig(env) {
   const configuredUrl = (env.DSH_DELEGATE_BASE_URL ?? '').trim();
@@ -57,7 +57,7 @@ export function readConfig(env) {
     baseUrl = `${parsed.origin}${parsed.pathname.replace(/\/$/u, '')}`;
   }
   const raw = Number(env.DSH_DELEGATE_TIMEOUT_MS);
-  const timeoutMs = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 600_000) : DEFAULT_REQUEST_TIMEOUT_MS;
+  const override = Number.isInteger(raw) && raw > 0 ? Math.min(raw, 600_000) : null;
   const rawWait = (env[DEFAULT_WAIT_SECONDS_ENV_VAR] ?? '').trim();
   const parsedWait = rawWait === '' ? NaN : Number(rawWait);
   const defaultWaitSeconds = Number.isInteger(parsedWait)
@@ -69,7 +69,8 @@ export function readConfig(env) {
     baseUrl,
     discoveryFile: resolveEndpointDiscoveryPath(env),
     ...(env.DSH_DELEGATE_HOST ? { hostType: env.DSH_DELEGATE_HOST } : {}),
-    timeoutMs,
+    timeoutMs: override ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    reviewTimeoutMs: override ?? 600_000,
     defaultWaitSeconds,
   };
 }
@@ -305,7 +306,10 @@ export function createExecutionClient(config, options = {}) {
     const endpointSource = usingOverride ? 'env-override' : 'discovery';
     const isHttps = typeof baseUrl === 'string' && baseUrl.toLowerCase().startsWith('https:');
     const nonIdempotentWrite = NON_IDEMPOTENT_WRITE_ROUTES.has(route);
-    const timeout = AbortSignal.timeout(configValue.timeoutMs);
+    // Promotion and explicit re-verification can both run synchronous checks.
+    const timeout = AbortSignal.timeout((route === 'review' || route === 'reverify')
+      ? configValue.reviewTimeoutMs ?? configValue.timeoutMs
+      : configValue.timeoutMs);
     // `AbortSignal.any` is absent on a host that is older than the runtimes this
     // package supports; the timeout alone then applies, which is the behaviour
     // before this argument existed and still bounds every request.

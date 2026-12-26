@@ -30,41 +30,41 @@ import { normalizeVerificationPlan, validateVerificationPlanPolicy } from '../sr
 import { validSettings } from './helpers/fakes.js';
 
 test('parseWhoamiUserCsv parses account and SID cleanly', () => {
-  const parsed = parseWhoamiUserCsv('"ran\\24615","S-1-5-21-1161946936-2776880189-1865766176-1001"\r\n');
+  const parsed = parseWhoamiUserCsv('"MACHINE\\alice","S-1-5-21-100-1001"\r\n');
   assert.deepEqual(parsed, {
-    account: 'ran\\24615',
-    sid: 'S-1-5-21-1161946936-2776880189-1865766176-1001',
+    account: 'MACHINE\\alice',
+    sid: 'S-1-5-21-100-1001',
   });
   assert.equal(parseWhoamiUserCsv('invalid output'), null);
 });
 
 test('icaclsOutputGrantsWriteOwner distinguishes direct WO/F from Modify, inherit-only, and Deny', () => {
-  const user = { account: 'ran\\24615', sid: 'S-1-5-21-100-1001' };
+  const user = { account: 'MACHINE\\alice', sid: 'S-1-5-21-100-1001' };
 
   const modifyOnly = [
-    'E:\\TaskBridge-Bench\\fixture\\tsumiki-kanban BUILTIN\\Administrators:(I)(F)',
+    'E:\\projects\\fixture\\demo-app BUILTIN\\Administrators:(I)(F)',
     '                                           NT AUTHORITY\\Authenticated Users:(I)(M)',
   ].join('\r\n');
   assert.equal(icaclsOutputGrantsWriteOwner(modifyOnly, user), false);
 
   const directWo = [
-    'E:\\TaskBridge-Bench\\fixture\\tsumiki-kanban ran\\24615:(WO)',
+    'E:\\projects\\fixture\\demo-app MACHINE\\alice:(WO)',
     '                                           NT AUTHORITY\\Authenticated Users:(I)(M)',
   ].join('\r\n');
   assert.equal(icaclsOutputGrantsWriteOwner(directWo, user), true);
 
   const directFull = [
-    'C:\\Users\\24615\\repo ran\\24615:(I)(OI)(CI)(F)',
+    'C:\\Users\\alice\\repo MACHINE\\alice:(I)(OI)(CI)(F)',
   ].join('\r\n');
   assert.equal(icaclsOutputGrantsWriteOwner(directFull, user), true);
 
   const inheritOnlyWo = [
-    'E:\\TaskBridge-Bench\\fixture ran\\24615:(CI)(IO)(WO)',
+    'E:\\projects\\fixture MACHINE\\alice:(CI)(IO)(WO)',
   ].join('\r\n');
   assert.equal(icaclsOutputGrantsWriteOwner(inheritOnlyWo, user), false);
 
   const denyWo = [
-    'E:\\TaskBridge-Bench\\fixture\\repo ran\\24615:(DENY)(WO)',
+    'E:\\projects\\fixture\\repo MACHINE\\alice:(DENY)(WO)',
   ].join('\r\n');
   assert.equal(icaclsOutputGrantsWriteOwner(denyWo, user), false);
 });
@@ -73,12 +73,12 @@ test('isProtectedWindowsRoot blocks drive roots and SystemRoot', () => {
   assert.equal(isProtectedWindowsRoot('E:\\'), true);
   assert.equal(isProtectedWindowsRoot('C:\\Windows'), true);
   assert.equal(isProtectedWindowsRoot('C:\\Windows\\System32'), true);
-  assert.equal(isProtectedWindowsRoot('E:\\TaskBridge-Bench\\fixture\\tsumiki-kanban'), false);
+  assert.equal(isProtectedWindowsRoot('E:\\projects\\fixture\\demo-app'), false);
 });
 
 test('ensureWindowsWorkspaceWriteOwner checks the owner SID before granting only WO and rechecks the ACL on reuse', async () => {
   resetWindowsAclCache();
-  const repo = 'E:\\TaskBridge-Bench\\fixture\\repo [literal]';
+  const repo = 'E:\\projects\\fixture\\repo [literal]';
   const calls = [];
   let granted = false;
   const execFile = async (executable, args, options) => {
@@ -86,7 +86,7 @@ test('ensureWindowsWorkspaceWriteOwner checks the owner SID before granting only
     const cmd = win32.basename(executable);
     calls.push([cmd, ...args.slice(0, cmd === 'powershell.exe' ? 4 : undefined)]);
     if (cmd === 'whoami.exe') {
-      return { stdout: '"ran\\24615","S-1-5-21-100-1001"\r\n' };
+      return { stdout: '"MACHINE\\alice","S-1-5-21-100-1001"\r\n' };
     }
     if (cmd === 'powershell.exe') {
       assert.match(args[4], /GetAccessControl\(\$env:TASKBRIDGE_WORKSPACE_ACL_PATH,/u);
@@ -94,7 +94,7 @@ test('ensureWindowsWorkspaceWriteOwner checks the owner SID before granting only
       return { stdout: 'S-1-5-21-100-1001\r\n' };
     }
     if (cmd === 'icacls.exe' && args.length === 1) {
-      const rule = granted ? 'ran\\24615:(WO)' : 'NT AUTHORITY\\Authenticated Users:(I)(M)';
+      const rule = granted ? 'MACHINE\\alice:(WO)' : 'NT AUTHORITY\\Authenticated Users:(I)(M)';
       return { stdout: `${repo} ${rule}\r\n` };
     }
     if (cmd === 'icacls.exe' && args[1] === '/grant') {
@@ -126,7 +126,7 @@ test('ensureWindowsWorkspaceWriteOwner skips directories owned by another SID ev
   const calls = [];
   const result = await ensureWindowsWorkspaceWriteOwner(repo, {
     platform: 'win32',
-    currentUser: { account: 'ran\\24615', sid: 'S-1-5-21-100-1001' },
+    currentUser: { account: 'MACHINE\\alice', sid: 'S-1-5-21-100-1001' },
     isDirectory: () => true,
     execFile: async (executable, args) => {
       const name = win32.basename(executable);
@@ -144,7 +144,7 @@ test('ensureWindowsWorkspaceWriteOwner fails open when icacls returns Access Den
   const warnings = [];
   const execFile = async (executable, args) => {
     const cmd = win32.basename(executable);
-    if (cmd === 'whoami.exe') return { stdout: '"ran\\24615","S-1-5-21-100-1001"\r\n' };
+    if (cmd === 'whoami.exe') return { stdout: '"MACHINE\\alice","S-1-5-21-100-1001"\r\n' };
     if (cmd === 'powershell.exe') return { stdout: 'S-1-5-21-100-1001\r\n' };
     if (cmd === 'icacls.exe' && args.length === 1) {
       return { stdout: 'E:\\Locked\\repo BUILTIN\\Administrators:(F)\r\n' };
@@ -219,7 +219,7 @@ test('buildWorkerPrompt puts unified [TB] title on line 1 for both shared and is
 });
 
 test('shared workspaces keep native DSH names untouched while isolated workspaces use [TB] <repoName> with conflict disambiguation', async () => {
-  assert.equal(isolatedWorkspaceTitle('E:\\TaskBridge-Bench\\fixture\\croner-s1'), '[TB] croner-s1');
+  assert.equal(isolatedWorkspaceTitle('E:\\projects\\fixture\\example-project'), '[TB] example-project');
   assert.equal(isolatedWorkspaceTitle('/tmp/MyWebsite/'), '[TB] MyWebsite');
   assert.equal(isolatedWorkspaceTitle('E:\\'), null);
 
@@ -227,7 +227,7 @@ test('shared workspaces keep native DSH names untouched while isolated workspace
   const sharedRenames = [];
   const sharedController = {
     create: async ({ path }) => ({
-      workspace: { workspaceId: 'ws-shared-1', path, title: 'croner-s1' },
+      workspace: { workspaceId: 'ws-shared-1', path, title: 'example-project' },
       created: true,
     }),
     rename: async (req) => {
@@ -235,10 +235,10 @@ test('shared workspaces keep native DSH names untouched while isolated workspace
       return { workspace: { workspaceId: req.workspaceId, title: req.title } };
     },
   };
-  const sharedCreated = await ensureWorkspace(sharedController, 'E:\\TaskBridge-Bench\\fixture\\croner-s1', {
+  const sharedCreated = await ensureWorkspace(sharedController, 'E:\\projects\\fixture\\example-project', {
     isolation: 'shared',
   });
-  assert.equal(sharedCreated.workspaceTitle, 'croner-s1');
+  assert.equal(sharedCreated.workspaceTitle, 'example-project');
   assert.equal(sharedRenames.length, 0);
 
   // Isolated mode names newly created workspace `[TB] <repoName>`,
@@ -640,13 +640,13 @@ test('a fresh passing suite supersedes previous failures and refusals', (t) => {
 test('tests run only on temporary copies neither satisfy nor block repository verification', (t) => {
   const { monitor, workspace } = verificationFixture(t);
   observeEdit(monitor, 'edit');
-  const probe = 'node --test --test-isolation=none "$env:TEMP/tsumiki-probe/phase2.test.mjs"';
+  const probe = 'node --test --test-isolation=none "$env:TEMP/demo-probe/phase2.test.mjs"';
   observeShell(monitor, 'probe-failed', probe, '✖ failed probe\nAssertionError: diff\n[exit code: 1]');
   observeShell(monitor, 'probe-passed', probe, PASSING_SUITE);
   assert.equal(monitor.verificationSummary().status, 'untested');
   assert.equal(monitor.verificationSummary().testRuns, 0);
   assert.deepEqual(monitor.observedFailures(), []);
-  const shim = pathToFileURL(join(tmpdir(), 'tsumiki-probe', 'prototype-shim.mjs')).href;
+  const shim = pathToFileURL(join(tmpdir(), 'demo-probe', 'prototype-shim.mjs')).href;
   const shimmedSuite = `node --import "${shim}" --test --test-isolation=none`;
   const scratchHarness = `$p = "${join(tmpdir(), 'extra-probes.test.mjs')}"; Set-Content $p $source; ${shimmedSuite} $p`;
   observeShell(monitor, 'shim-failed', scratchHarness, '✖ temp assertion\nAssertionError: diff\n[exit code: 1]');

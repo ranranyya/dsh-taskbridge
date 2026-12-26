@@ -197,9 +197,10 @@ function readConfiguredServers(mcpManager) {
 }
 
 function listVisibleTools(toolService, agent) {
-  if (!toolService || typeof toolService.getAll !== 'function') return null;
+  const enumerate = toolService?.definitions ?? toolService?.getAll;
+  if (typeof enumerate !== 'function') return null;
   try {
-    const list = agent !== undefined ? toolService.getAll(agent) : toolService.getAll();
+    const list = enumerate.call(toolService, agent);
     return Array.isArray(list) ? list : null;
   } catch {
     return null;
@@ -341,7 +342,9 @@ export async function isolateRecursiveTaskBridgeTools({ agent, agentCtx, deps })
           guidanceText = '';
         }
       }
-      if (/delegate_submit/u.test(guidanceText) && /delegate_permission_decide/u.test(guidanceText)) {
+      const catalog = new Set(guidanceText.match(/(?:\b|(?<=__))delegate_[a-z_]+\b/gu));
+      if (catalog.has('delegate_submit') && (catalog.has('delegate_permission_decide')
+        || (catalog.has('delegate_review') && catalog.has('delegate_preflight') && catalog.has('delegate_wait')))) {
         for (const toolName of buildDenyListForServer(namespace)) denySet.add(toolName);
         if (!matchedServers.some((s) => s.name === namespace)) {
           matchedServers.push({ name: namespace, evidence: 'on-demand-loader-catalog', disabled: false, toolLoading: 'on-demand' });

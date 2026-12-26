@@ -185,8 +185,28 @@ test('redactText is strictly idempotent across repeated passes and preserves tra
   assert.equal(redactText('const password = "hunter2".trim();'), `const password=${MASK}.trim();`);
 });
 
+test('provider keys, JWT and PEM material are masked even outside assignments', () => {
+  for (const secret of ['ghp_' + 'a'.repeat(36), 'github_pat_' + 'aB_'.repeat(27),
+    'AKIA' + 'A'.repeat(16), 'ASIA' + 'B'.repeat(16), 'AIza' + 'x-'.repeat(17) + '_',
+    'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.test_signature']) {
+    const once = redactText('payload ' + secret + ' end');
+    assert.equal(once, 'payload ' + MASK + ' end');
+    assert.equal(redactText(once), once);
+  }
+  for (const kind of ['', 'RSA ', 'EC ', 'OPENSSH ', 'ENCRYPTED ']) {
+    const body = '+-----BEGIN ' + kind + 'PRIVATE KEY-----\r\n+private-material\r\n+-----END ' + kind + 'PRIVATE KEY-----\r\n+safe';
+    const once = redactText(body);
+    assert.equal(once, ['+' + MASK, '+' + MASK, '+' + MASK, '+safe'].join('\r\n'));
+    assert.equal(redactText(once), once);
+  }
+  assert.doesNotMatch(redactText('-----BEGIN PRIVATE KEY-----\nprivate-material'), /private-material/u);
+});
+
 test('redactText leaves harmless code literals and comparison operators readable while still masking real values', () => {
   const harmless = [
+    'const token = req.headers.authorization;',
+    'const apiKey = process.env.API_KEY;',
+    'const secret = this.config?.secret;',
     "let token = '';",
     'let token = "";',
     'const tokens = [];',

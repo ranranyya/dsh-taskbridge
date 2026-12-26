@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.0.2 — 修复长时间签收与复验超时，完善派工防护和敏感文件识别（2026-12-26）
+
+- MCP 签收和复验的单次 HTTP 请求默认最多等待 10 分钟，其他路由仍为 30 秒。显式设置的 `DSH_DELEGATE_TIMEOUT_MS` 继续生效。写入超时时请先核对任务结果，避免重复提交。
+- 修复仅显示按需加载器时可能漏掉的递归派工入口。Desktop 无法注册工具执行前的策略检查时，会在发送任务前停止。
+- 隔离合入允许 `src/credentials/oauth.ts`、`secrets.js` 和 `.env.example` 等常见源码与模板。真实凭证文件仍受保护。补充 GitHub、AWS、Google、JWT 和 PEM 私钥脱敏，保留常见代码引用。
+- 修复 MCP 中文跨块解码和断连后的长等待，移除工具公开 Schema 中的内部字段。断开等待不会取消后台任务。
+- 宿主集成支持解析 Node 可执行文件的软链接，并校验目标。清理示例中的本机账号和 SID。
+
+详见 [2.0.2 更新说明](docs/releases/2.0.2.zh.md)。
+
 ## 2.0.1 — 修复默认 PTC 预设派工死锁与旧版历史记录清理死锁（2026-12-25）
 
 - **修复 DSH 全局默认预设为 `ptc` 时委派任务死锁（[Issue #3](https://github.com/ranranyya/dsh-taskbridge/issues/3)）**：当用户在 DSH Desktop 中将全局默认 Agent 预设设为 `ptc` 时，新建委派会话未显式传入 `agentPreset` 会继承仅含 `run_code` 的 PTC 预设，而 `sandbox.js` 刻意拦截外层 `run_code`（`RUN_PTC_UNSUPPORTED`）导致 Worker 无法调用任何工具。现将实时 `agentPresets` 访问器注入运行依赖，在检测到全局默认预设属于 `ptc` 系列时自动为新建委派会话显式指定 `standard`（若 `standard` 不可用则回退首个可用非 PTC 预设，均不可用则在建会话前快速拒绝 `SESSION_PRESET_UNSUPPORTED`），不影响非 PTC 默认预设或自定义预设；同时在续接历史 PTC 会话时于开跑前快速阻断并提示开启新会话。

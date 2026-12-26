@@ -244,6 +244,18 @@ test('sensitive workspace paths are recognized', () => {
   }
 });
 
+test('source modules and env templates can be promoted without opening credential stores', () => {
+  for (const path of ['src/credentials/oauth.ts', 'packages/ui/src/secrets/view.tsx', 'secrets.js',
+    'lib/credentials/token.py', 'credentials.go', 'config/.env.example', '.env.SAMPLE', '.env.template', '.env.dist']) {
+    assert.equal(isSensitivePath(path), false, path);
+  }
+  for (const path of ['.env.example.local', '.env.production', 'secrets/keys.js', 'credentials/data.txt',
+    'src/credentials/client.json', 'src/credentials/id_rsa', 'src/credentials/client.key',
+    'src/.secrets/auth.js', 'config\\credentials\\token.ts', 'secret-store.json', 'id_ecdsa', 'credentials/.env.example']) {
+    assert.equal(isSensitivePath(path), true, path);
+  }
+});
+
 test('settings persist across a service restart', async () => {
   const dir = await makeTempDir();
   try {

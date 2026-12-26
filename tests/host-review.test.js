@@ -636,13 +636,13 @@ test('the MCP catalog advertises delegate_review with a closed schema, and its r
   assert.deepEqual([...review.inputSchema.properties.decision.enum], ['accepted', 'changes-requested']);
   assert.equal(review.inputSchema.properties.note.maxLength, MAX_REVIEW_NOTE_CHARS);
   assert.equal(MAX_REVIEW_NOTE_CHARS, 8_000);
-  assert.equal(review.inputSchema.properties.note.codePointLength, true, 'the bound is counted in code points');
+  assert.equal(review.inputSchema.properties.note.codePointLength, undefined);
   // The summary is optional, bounded by code points (not UTF-16 units) and counted the same
   // way everywhere: a 2000-code-point Chinese/emoji summary is legal, 2001 is refused.
   assert.equal(review.inputSchema.properties.completionSummary.type, 'string');
   assert.equal(review.inputSchema.properties.completionSummary.maxLength, MAX_TASK_DESCRIPTION_CHARS);
   assert.equal(MAX_TASK_DESCRIPTION_CHARS, 2_000);
-  assert.equal(review.inputSchema.properties.completionSummary.codePointLength, true);
+  assert.equal(review.inputSchema.properties.completionSummary.codePointLength, undefined);
 
   const answer = await server.handle({
     jsonrpc: '2.0', id: 3, method: 'tools/call',

@@ -64,6 +64,7 @@
 // executable is spawned by an arbitrary MCP host, so reaching through the runner
 // made it fail at link time with `ERR_MODULE_NOT_FOUND` before it could report
 // anything at all.
+import { StringDecoder } from 'node:string_decoder';
 import { diagnostic, redactText } from '../config/redact.js';
 import {
   REVIEW_NOTE_MAX_CHARS,
@@ -354,7 +355,6 @@ export const TOOLS = Object.freeze([
           type: 'string',
           maxLength: MAX_TASK_DESCRIPTION_CHARS,
           // The bound is counted in Unicode code points, not in UTF-16 units.
-          codePointLength: true,
           description: 'Goal, <=2000 cp.',
         },
         taskScope: {
@@ -606,13 +606,11 @@ export const TOOLS = Object.freeze([
           type: 'string',
           maxLength: MAX_REVIEW_NOTE_CHARS,
           // The bound is counted in Unicode code points, not in UTF-16 units.
-          codePointLength: true,
           description: 'Review note (<=8000 cp).',
         },
         completionSummary: {
           type: 'string',
           maxLength: MAX_TASK_DESCRIPTION_CHARS,
-          codePointLength: true,
           description: 'Optional summary (<=2000 cp).',
         },
         candidate: { type: 'string', minLength: 64, maxLength: 64, description: 'Digest required after explicit reverify.' },
@@ -753,13 +751,7 @@ function validateArrayItem(tool, key, items, entry, index) {
     const value = entry[field];
     if (declared.type === 'string') {
       if (typeof value !== 'string') throw new McpError('MCP_ARGUMENT_TYPE', `${where}.${field} must be a string`);
-      if (typeof declared.maxLength === 'number' && declared.codePointLength === true) {
-        const points = reviewNoteLength(normalizeReviewNote(value));
-        if (points > declared.maxLength) {
-          throw new McpError('MCP_ARGUMENT_RANGE',
-            `${where}.${field} must be at most ${declared.maxLength} Unicode code points, but it is ${points}`);
-        }
-      } else if (typeof declared.maxLength === 'number' && value.length > declared.maxLength) {
+      if (typeof declared.maxLength === 'number' && value.length > declared.maxLength) {
         throw new McpError('MCP_ARGUMENT_RANGE',
           `${where}.${field} must be at most ${declared.maxLength} characters`);
       }
@@ -858,7 +850,8 @@ function validateArgs(tool, args) {
       // A `maxLength` is a code-point bound (the shared review-note rule), so it is
       // measured the same way every other surface measures it: `.length` would count an
       // emoji twice and refuse a note the plane would have accepted.
-      if (typeof declared.maxLength === 'number' && declared.codePointLength === true) {
+      if (key === TASK_DESCRIPTION_FIELDS.goal || key === TASK_DESCRIPTION_FIELDS.summary
+        || (tool.name === 'delegate_review' && key === 'note')) {
         // Measured on the NORMALIZED text (the shared trim), so surrounding whitespace
         // cannot make this layer refuse a note the plane would have accepted.
         const points = reviewNoteLength(normalizeReviewNote(field));
@@ -2107,7 +2100,7 @@ export function createMcpServer(options) {
         result = await submitAnswer(payload, context);
       } else if (name === 'delegate_result') {
         const { includeDiff, compact, view, ...resultBody } = payload;
-        result = await callExecution(route, resultBody);
+        result = await callExecution(route, resultBody, context);
         const isPagedPatchRead = resultBody.patchPage !== undefined || resultBody.patchPaths !== undefined;
         let effectiveCompact = compact === true;
         let omitPatch = includeDiff === false || (compact === true && includeDiff !== true);
@@ -2192,7 +2185,7 @@ export function createMcpServer(options) {
         result = await answerQuestionCall(payload, context);
       } else if (name === 'delegate_review') {
         const { receiptOnly, ...review } = payload;
-        result = await callExecution(route, review);
+        result = await callExecution(route, review, context);
         if (receiptOnly && result?.ok === true) {
           result = {
             ok: true,
@@ -2202,7 +2195,7 @@ export function createMcpServer(options) {
           };
         }
       } else {
-        result = await callExecution(route, payload);
+        result = await callExecution(route, payload, context);
       }
       // A paged read of the review note or completion summary returns only its slice:
       // it is a different, small ANSWER shape, not a projection of the big one.
@@ -2373,6 +2366,7 @@ export function createMcpServer(options) {
    * @returns {Promise<object>} `{ ok: true, ...answer }`.
    */
   async function waitAnswer(payload, context, options = {}) {
+    context?.onWait?.();
     const waitSeconds = payload.waitSeconds ?? defaultWaitSeconds;
     // The receiver's acknowledgment of an earlier reminder. It is consumed HERE and
     // forwarded to the internal observations; it never reaches the plane as part of
@@ -2527,7 +2521,7 @@ export function createMcpServer(options) {
     });
     let result;
     try {
-      result = await callExecution('question', answerBody);
+      result = await callExecution('question', answerBody, context);
     } catch (error) {
       const code = typeof error?.code === 'string' ? error.code : 'MCP_CALL_FAILED';
       const unconfirmed = UNCONFIRMED_DECISION_CODES.has(code);
@@ -2614,10 +2608,7 @@ export function createMcpServer(options) {
    * Returns `null` for a notification (the protocol forbids a response) so the
    * transport writes nothing.
    *
-   * `context.signal` cancels THIS request only. It is passed down to the one place
-   * a request can be long — the wait loop — so a host that gives up on a wait stops
-   * the observations it is making without touching the worker, the task or any
-   * other request.
+   * `context.signal` cancels only this transport request, never the DSH task.
    * @param {unknown} message - parsed JSON-RPC message.
    * @param {{ signal?: AbortSignal }} [context] - per-request cancellation.
    * @returns {Promise<object | null>} response, or null.
@@ -2770,11 +2761,12 @@ export async function serveStdio(options) {
   const write = (payload) => {
     const line = `${JSON.stringify(payload)}\n`;
     writeChain = writeChain.then(() => new Promise((resolvePromise) => {
+      if (output.destroyed || output.writableEnded || disconnected) return resolvePromise();
       let ok = true;
       try {
         ok = output.write(line) !== false;
       } catch (error) {
-        onError(error);
+        disconnect(error);
         resolvePromise();
         return;
       }
@@ -2782,10 +2774,12 @@ export async function serveStdio(options) {
         resolvePromise();
         return;
       }
-      output.once('drain', resolvePromise);
-      // A stream destroyed while waiting for `drain` never emits it; without this
-      // the writer would wait forever and EOF would hang instead of draining.
-      output.once('close', resolvePromise);
+      resumeWrite = () => {
+        output.off('drain', resumeWrite);
+        resumeWrite = null;
+        resolvePromise();
+      };
+      output.once('drain', resumeWrite);
     }));
     return writeChain;
   };
@@ -2819,6 +2813,17 @@ export async function serveStdio(options) {
     error.code = 'MCP_REQUEST_CANCELLED';
     entry.controller.abort(error);
     return true;
+  };
+
+  let disconnected = false;
+  let resumeWrite = null;
+  const disconnect = (error) => {
+    if (disconnected) return;
+    disconnected = true;
+    if (error) onError(error);
+    for (const { controller } of inflight.values()) controller.abort();
+    resumeWrite?.();
+    input.destroy();
   };
 
   /**
@@ -2863,11 +2868,19 @@ export async function serveStdio(options) {
     }
 
     const controller = new AbortController();
-    inflight.set(key, { controller });
+    const entry = { controller, waiting: method === 'tools/call' && message.params?.name === 'delegate_wait' };
+    inflight.set(key, entry);
     const run = (async () => {
       let response = null;
       try {
-        response = await server.handle(message, { signal: controller.signal });
+        response = await server.handle(message, {
+          signal: controller.signal,
+          // A submit or question answer may enter a wait after stdin has ended.
+          onWait() {
+            entry.waiting = true;
+            if (inputEnded) cancel(id);
+          },
+        });
       } catch (error) {
         onError(error);
         response = errorResponse(message?.id ?? null, RPC_ERRORS.internal, 'the request could not be handled');
@@ -2881,11 +2894,16 @@ export async function serveStdio(options) {
   };
 
   let buffer = '';
+  const decoder = new StringDecoder('utf8');
+  output.once('close', disconnect);
+  output.once('finish', disconnect);
+  output.once('error', disconnect);
+  if (output.destroyed || output.writableEnded) disconnect();
   try {
     for await (const chunk of input) {
-      buffer += chunk.toString('utf8');
+      buffer += decoder.write(chunk);
       let newline = buffer.indexOf('\n');
-      while (newline !== -1) {
+      while (!disconnected && newline !== -1) {
         const line = buffer.slice(0, newline).trim();
         buffer = buffer.slice(newline + 1);
         newline = buffer.indexOf('\n');
@@ -2904,9 +2922,13 @@ export async function serveStdio(options) {
       }
     }
   } catch (error) {
-    onError(error);
+    if (!disconnected) disconnect(error);
   }
   inputEnded = true;
+  // Half-close: finish short requests, stop observations, never cancel the DSH task.
+  for (const entry of inflight.values()) {
+    if (entry.waiting) entry.controller.abort();
+  }
   closed = true;
 
   // Drain: every reply that was already being produced is written before the loop
@@ -2914,6 +2936,9 @@ export async function serveStdio(options) {
   // wait that ends because its host vanished is the host's decision, not a cancel.
   while (pending.size > 0) await Promise.allSettled([...pending]);
   await writeChain;
+  output.off('close', disconnect);
+  output.off('finish', disconnect);
+  output.off('error', disconnect);
   return { inflight: inputEnded, closed, drained: pending.size === 0 };
 }
 

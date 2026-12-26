@@ -809,12 +809,30 @@ test('a harness failure is surfaced with its own code, and a non-JSON answer is 
   }
 });
 
+test('only synchronous review and reverify get the extended budget unless explicitly overridden', async t => {
+  const budgets = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    budgets.push(ms);
+    return timeout(ms);
+  });
+  for (const [override, normal, slow] of [[undefined, 30_000, 600_000], ['30000', 30_000, 30_000],
+    ['1234', 1234, 1234], ['900000', 600_000, 600_000]]) {
+    const client = createExecutionClient(readConfig({
+      DSH_DELEGATE_BASE_URL: 'http://localhost:3210', DSH_DELEGATE_TIMEOUT_MS: override,
+    }), { fetch: async () => Response.json({ ok: true }) });
+    for (const route of ['status', 'review', 'reverify', 'result']) await client(route, {});
+    assert.deepEqual(budgets.splice(0), [normal, slow, slow, normal]);
+  }
+});
+
 test('configuration defaults to live endpoint discovery and ignores legacy token variables', () => {
   const discoveryFile = readConfig({}).discoveryFile;
   assert.deepEqual(readConfig({ DSH_DELEGATE_TOKEN: 'x' }), {
     baseUrl: null,
     discoveryFile,
     timeoutMs: 30_000,
+    reviewTimeoutMs: 600_000,
     defaultWaitSeconds: 3_600,
   });
   assert.equal(readConfig({ DSH_DELEGATE_DEFAULT_WAIT_SECONDS: '150' }).defaultWaitSeconds, 150);
@@ -1117,6 +1135,7 @@ test('the stdio loop answers one message per line and survives a malformed line'
   assert.equal(lines[1].error.code, RPC_ERRORS.parse);
   // The catalog over the wire is the same closed set the module exports: nothing
   // is filtered out of `tools/list` and nothing is added to it.
+  assert.doesNotMatch(JSON.stringify(lines[2].result.tools), /codePointLength/u);
   assert.deepEqual(lines[2].result.tools.map((tool) => tool.name).sort(), EXPECTED_TOOLS);
 });
 

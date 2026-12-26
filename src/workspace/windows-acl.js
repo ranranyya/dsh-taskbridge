@@ -28,7 +28,7 @@ let cachedCurrentUser = null;
 
 /**
  * Parse the single CSV line emitted by `whoami.exe /user /fo csv /nh`.
- * Example: `"ran\24615","S-1-5-21-1161946936-2776880189-1865766176-1001"`.
+ * Example: `"MACHINE\alice","S-1-5-21-100-1001"`.
  * @param {string} stdout - raw stdout text.
  * @returns {{ account: string, sid: string } | null} parsed identity, or null.
  */
@@ -71,7 +71,7 @@ export function icaclsOutputGrantsWriteOwner(stdout, user) {
     const rawPrincipal = aceMatch[1].trim();
     const tokens = [...aceMatch[2].matchAll(/\(([^)]+)\)/gu)].map((m) => m[1].trim().toUpperCase());
     if (tokens.length === 0) continue;
-    // Strip the leading path on line 1 (`E:\foo\bar ran\24615:(WO)` -> `ran\24615`).
+    // Strip the leading path on line 1 (`E:\foo\bar MACHINE\alice:(WO)` -> `MACHINE\alice`).
     const candidates = [rawPrincipal.toLowerCase()];
     const lastSpace = rawPrincipal.lastIndexOf(' ');
     if (lastSpace !== -1) candidates.push(rawPrincipal.slice(lastSpace + 1).trim().toLowerCase());

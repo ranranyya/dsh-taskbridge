@@ -10,6 +10,10 @@ export const MASK = '••••••••';
 const SECRET_KEY_PATTERN = /(api[_-]?key|apikey|secret|token|password|passwd|credential[_-]?value|authorization)/i;
 const BEARER_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi;
 const KEYLIKE_PATTERN = /\b(sk|pk|ak)-[A-Za-z0-9_-]{16,}\b/g;
+const PROVIDER_KEY_PATTERN = /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{35})(?![A-Za-z0-9_-])/gu;
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/gu;
+const PRIVATE_KEY_PATTERN = /-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9-]+ )*PRIVATE KEY-----|$)/gu;
+const CODE_REFERENCE = /^(?:req|request|res|response|ctx|this|config|options|process\.env|import\.meta\.env)(?:\??\.[A-Za-z_$][\w$]*)+[;,)\]}]*$/u;
 const ASSIGNMENT_PATTERN = /\b([A-Za-z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASSWORD)[A-Za-z0-9_]*)\s*(?<![=!<>])=(?![=>])\s*(?!••••••••)("[^"]*"|'[^']*'|\S+)/gi;
 const HARMLESS_ASSIGNMENT_VALUE = /^(?:""|''|``|\[\]|\{\}|null|undefined|None|true|false|True|False|[+-]{2}[A-Za-z_$][A-Za-z0-9_$.]*)[;,)\]}]*$/u;
 /**
@@ -159,10 +163,15 @@ export function maskSecret(value) {
 export function redactText(text) {
   if (typeof text !== 'string' || text === '') return '';
   return text
+    // Preserve diff line boundaries, including for truncated private keys.
+    .replace(PRIVATE_KEY_PATTERN, block => block.replace(/^([+ -]?)[^\r\n]+/gmu, (line, prefix) =>
+      (line.startsWith('-----') ? '' : prefix) + MASK))
     .replace(BEARER_PATTERN, `Bearer ${MASK}`)
     .replace(KEYLIKE_PATTERN, MASK)
+    .replace(PROVIDER_KEY_PATTERN, MASK)
+    .replace(JWT_PATTERN, MASK)
     .replace(ASSIGNMENT_PATTERN, (match, name, value) => (
-      HARMLESS_ASSIGNMENT_VALUE.test(value) ? match : `${name}=${MASK}`
+      HARMLESS_ASSIGNMENT_VALUE.test(value) || CODE_REFERENCE.test(value) ? match : `${name}=${MASK}`
     ))
     // Last, and path-anchored: an ordinary workspace path is shown so an operator can
     // recognise the repository; only a profile key under a temporary root is masked.
@@ -232,8 +241,9 @@ export function diagnostic(value, max = 800) {
 }
 
 const SENSITIVE_SUFFIXES = ['.pem', '.key', '.pfx', '.p12'];
-const SENSITIVE_PREFIXES = ['credentials', 'secret', 'id_rsa', 'id_ed25519'];
-const ENV_BASENAME = '.env';
+const ENV_TEMPLATE = /^\.env\.(?:example|sample|template|dist)$/u;
+const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|cs|php|rb|swift|scala|[ch](?:pp|xx)?|vue|svelte)$/u;
+const SOURCE_DIRS = new Set(['src', 'lib', 'app', 'internal', 'pkg', 'tests', 'test']);
 
 /**
  * Whether a workspace path names credential material whose content must never
@@ -243,11 +253,20 @@ const ENV_BASENAME = '.env';
  * @returns {boolean} true when content must be withheld.
  */
 export function isSensitivePath(relPath) {
-  const segments = String(relPath ?? '').replace(/\\/g, '/').split('/');
-  return segments.some((raw) => {
-    const seg = raw.toLowerCase();
-    if (seg === ENV_BASENAME || seg.startsWith(`${ENV_BASENAME}.`)) return true;
-    if (SENSITIVE_PREFIXES.some((prefix) => seg.startsWith(prefix))) return true;
-    return SENSITIVE_SUFFIXES.some((suffix) => seg.endsWith(suffix));
-  });
+  const segments = String(relPath ?? '').toLowerCase().split(/[\\/]/u);
+  const source = SOURCE_FILE.test(segments.at(-1));
+  let inSource = false;
+  for (const [index, seg] of segments.entries()) {
+    const leaf = index === segments.length - 1;
+    if (seg === '.env' || seg.startsWith('.env.')) {
+      if (!leaf || !ENV_TEMPLATE.test(seg)) return true;
+    }
+    if (/^id_(?:rsa|ed25519|ecdsa|dsa)/u.test(seg) || SENSITIVE_SUFFIXES.some(suffix => seg.endsWith(suffix))) return true;
+    if (/^\.?(?:credentials?|secrets?)/u.test(seg)) {
+      // A credential store remains private even when it contains scripts.
+      if (!source || seg.startsWith('.') || (!leaf && !inSource)) return true;
+    }
+    if (SOURCE_DIRS.has(seg)) inSource = true;
+  }
+  return false;
 }

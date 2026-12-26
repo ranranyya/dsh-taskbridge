@@ -251,6 +251,45 @@ test('T08: pre-policy and pre-prompt race checks abort overlapping runs before r
   }
 });
 
+test('a loader-only catalog identifies current and legacy TaskBridge but preserves unrelated tools', async () => {
+  const { TOOLS } = await import('../src/mcp/server.js');
+  const name = dshPublicMcpToolName('renamed', 'load_tools');
+  for (const [method, text] of [
+    ['definitions', TOOLS.map(t => t.name).join(' ')],
+    ['getAll', () => TOOLS.map(t => dshPublicMcpToolName('renamed', t.name)).join(' ')],
+    ['getAll', 'delegate_submit delegate_permission_decide'],
+  ]) {
+    const tools = { [method]: () => [{ name, guidance: { text } }] };
+    const result = await isolateRecursiveTaskBridgeTools({ agent: {}, agentCtx: { tools }, deps: {} });
+    assert.equal(result.code, SELF_MCP_EXPOSED_CODE);
+  }
+  const tools = { definitions: () => [{ name, guidance: { text: 'delegate_submit delegate_review delegate_wait_other' } }] };
+  const result = await isolateRecursiveTaskBridgeTools({ agent: {}, agentCtx: { tools }, deps: {} });
+  assert.equal(result.status, 'clean');
+  result.dispose();
+});
+
+test('Desktop refuses before prompting if the pre-execute guard cannot register', async t => {
+  const repo = await makeTempDir();
+  t.after(() => cleanup(repo));
+  const services = await policyServicesFor();
+  const ctx = { on(event, listener, opts) {
+    if (event === 'tools/pre-execute') throw new Error('hook unavailable');
+    return services.ctx.on(event, listener, opts);
+  } };
+  const workspaces = fakeWorkspaceController();
+  const sessions = fakeSessionController({ workspaces, respond: { text: 'must not run' } });
+  await assert.rejects(runAgent({
+    agents: fakeAgents(), llm: fakeLlm({ providers: { p: { m: [] } } }),
+    agentPresets: fakeAgentPresets(), workspaces: { current: workspaces },
+    sessionController: { current: sessions }, policyServices: () => ({ ...services, ctx }),
+  }, {
+    prompt: 'test', cwd: repo, sourcePath: repo, taskId: 'guard', delegated: true,
+    sandboxMode: 'workspace-write', selection: { providerId: 'p', providerRoute: 'p', model: 'm', reasoningEffort: null },
+  }), { code: 'RUN_SANDBOX_POLICY_UNAVAILABLE', message: /pre-execute/u });
+  assert.equal([...sessions.agents.values()][0].followups.length, 0);
+});
+
 test('T10 & T11: self-imported TaskBridge MCP tools are isolated across eager, renamed, lazy on-demand, and Agent Teams while preserving third-party MCP, native tools, and submit_delivery_report', async () => {
   const repo = await makeTempDir();
   try {

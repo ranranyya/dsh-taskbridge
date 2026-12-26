@@ -134,6 +134,26 @@ test('T-LATE-SAVE: a save after backup invalidates the old transaction before ap
   assert.equal(await readFile(join(src, 'file.txt'), 'utf8'), 'save 2\n' + body + 'base\n');
 });
 
+test('promotion accepts credential-related source code and env templates byte for byte', async t => {
+  const root = await makeTempDir('tb-public-source-');
+  t.after(() => cleanupDirs(root));
+  const src = join(root, 'source');
+  await initRealRepo(src, { 'app.txt': 'ok\n' });
+  const { placement, task } = await prepareTask(src, join(root, 'slots'));
+  const files = {
+    'src/credentials/oauth.ts': 'const token = req.headers.authorization;\n',
+    'secrets.js': 'export const secret = process.env.SECRET;\n',
+    '.env.example': 'API_KEY=\n',
+  };
+  for (const [path, content] of Object.entries(files)) await writeRepoFile(task.executionPath, path, content);
+  const seal = await placement.seal(task);
+  assert.deepEqual(seal.sensitiveTouched, []);
+  const { promotion, finalizeCleanup } = await placement.promote(task);
+  assert.equal(promotion.applied, true);
+  for (const [path, content] of Object.entries(files)) assert.equal(await readFile(join(src, path), 'utf8'), content);
+  await finalizeCleanup();
+});
+
 test('T-SENSITIVE-ONLY: modifying only a sensitive file (T == B) returns JOB_PROMOTION_SENSITIVE before empty short-circuit', async () => {
   const root = await makeTempDir('tb-sens-only-');
   const sourceDir = join(root, 'source');

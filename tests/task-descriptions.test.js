@@ -1540,7 +1540,7 @@ test('the MCP surface refuses a bad goal and a bad summary without reaching the 
   const listed = await mcp.handle({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const submit = listed.result.tools.find((tool) => tool.name === 'delegate_submit');
   assert.equal(submit.inputSchema.properties.goalDescription.maxLength, 2_000);
-  assert.equal(submit.inputSchema.properties.goalDescription.codePointLength, true);
+  assert.equal(submit.inputSchema.properties.goalDescription.codePointLength, undefined);
   assert.equal(submit.inputSchema.required.includes('goalDescription'), false, 'the goal stays optional');
 
   // A 2000-code-point emoji goal is accepted and forwarded unchanged.

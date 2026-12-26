@@ -1,5 +1,5 @@
 <!-- Generated from integrations/core/05-shared-mode.md — run `npm run build:integrations` after editing layered sources. -->
-<!-- dsh-taskbridge-version: 2.0.1 -->
+<!-- dsh-taskbridge-version: 2.0.2 -->
 
 # TaskBridge · 共享模式（`shared`）按需规则
 

@@ -37,7 +37,7 @@ import { makeTempDir } from './helpers/fakes.js';
 
 const WORKSPACE = 'E:\\deepseek workplace\\dsh-delegate';
 const PACKAGE = 'E:\\deepseek workplace\\dsh-delegate\\node_modules\\dsh-taskbridge';
-const TEMP_PROFILE = 'C:\\Users\\24615\\AppData\\Local\\Temp\\dsh-SoexNz';
+const TEMP_PROFILE = 'C:\\Users\\alice\\AppData\\Local\\Temp\\dsh-SoexNz';
 
 // ---------------------------------------------------------------------------
 // 1. The acceptance paths are not rewritten
@@ -62,7 +62,7 @@ test('R1: a long ordinary path is not a reason to shorten anything', () => {
 
 test('R1: a real temporary profile segment is still masked', () => {
   const masked = redactText(join(TEMP_PROFILE, 'work', 'x.txt'));
-  assert.equal(masked, join(`C:\\Users\\24615\\AppData\\Local\\Temp\\${PATH_MASK_SEGMENT}`, 'work', 'x.txt'));
+  assert.equal(masked, join(`C:\\Users\\alice\\AppData\\Local\\Temp\\${PATH_MASK_SEGMENT}`, 'work', 'x.txt'));
   assert.equal(masked.includes('SoexNz'), false, 'the account-identifying key must not survive');
 });
 
@@ -253,17 +253,17 @@ test('the identity saved for a task keeps the REAL spelling and adds the digests
 });
 
 test('a stored digest lets a SHORTENED path prove the directory it named', () => {
-  const masked = join('C:\\Users\\24615\\AppData\\Local\\Temp', PATH_MASK_SEGMENT, 'work', 'repo');
-  const digest = pathDigest('C:\\Users\\24615\\AppData\\Local\\Temp\\dsh-SoexNz\\work\\repo');
+  const masked = join('C:\\Users\\alice\\AppData\\Local\\Temp', PATH_MASK_SEGMENT, 'work', 'repo');
+  const digest = pathDigest('C:\\Users\\alice\\AppData\\Local\\Temp\\dsh-SoexNz\\work\\repo');
   assert.equal(recordedPathIsMasked(masked), true);
   assert.equal(readPathIdentity(masked, null).digest, null, 'a mask with no digest proves nothing');
   assert.equal(readPathIdentity(masked, digest).digest, digest);
   assert.equal(
-    recordedDirectoryIs({ path: masked, digest }, 'C:\\Users\\24615\\AppData\\Local\\Temp\\dsh-SoexNz\\work\\repo'),
+    recordedDirectoryIs({ path: masked, digest }, 'C:\\Users\\alice\\AppData\\Local\\Temp\\dsh-SoexNz\\work\\repo'),
     true,
   );
   // …and proves a DIFFERENT directory does not match.
-  assert.equal(recordedDirectoryIs({ path: masked, digest }, 'C:\\Users\\24615\\AppData\\Local\\Temp\\dsh-Other\\work\\repo'), false);
+  assert.equal(recordedDirectoryIs({ path: masked, digest }, 'C:\\Users\\alice\\AppData\\Local\\Temp\\dsh-Other\\work\\repo'), false);
 });
 
 test('a mask with no digest and a missing path are refused alike, never read as a match', () => {
@@ -296,7 +296,7 @@ test('two contradictions are refused: a bad digest beside a readable path, and t
 test('a real redacted record keeps a proof: projection shortens the path, the digest survives', () => {
   // End to end through the real projection: the two facts that travel are exactly the
   // digest (unchanged by redaction) and the shortened path.
-  const real = 'C:\\Users\\24615\\AppData\\Local\\Temp\\dsh-SoexNz\\work\\repo';
+  const real = 'C:\\Users\\alice\\AppData\\Local\\Temp\\dsh-SoexNz\\work\\repo';
   const record = redactDeep({ path: real, digest: pathDigest(real) });
   assert.equal(recordedPathIsMasked(record.path), true, 'the path really was shortened');
   assert.equal(record.digest, pathDigest(real), 'the digest is opaque to redaction');

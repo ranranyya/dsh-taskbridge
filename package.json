@@ -1,6 +1,6 @@
 {
   "name": "dsh-taskbridge",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Safe, isolated AI delegation for Codex, Antigravity and Claude Code: DeepSeek Harness codes and tests in reusable isolated workspaces (zero source-repo pollution until you review and three-way merge), cutting host model costs by 76%–85% on medium-to-large projects with zero-polling waits.",
   "license": "MIT",
   "repository": {
@@ -116,7 +116,8 @@
     "docs/releases/1.9.7.zh.md",
     "docs/releases/1.9.8.zh.md",
     "docs/releases/2.0.0.zh.md",
-    "docs/releases/2.0.1.zh.md"
+    "docs/releases/2.0.1.zh.md",
+    "docs/releases/2.0.2.zh.md"
   ],
   "dsh": {
     "manifestVersion": 1,

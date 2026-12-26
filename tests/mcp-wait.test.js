@@ -1301,6 +1301,68 @@ test('concurrency beyond the cap is refused explicitly instead of queued', async
   await harness.done;
 });
 
+test('stdio decodes split UTF-8 and finishes a short request after input EOF', async () => {
+  const h = stdioHarness({ async handle(message, { signal }) {
+    await new Promise(resolve => setImmediate(resolve));
+    return { id: message.id, result: { name: message.method, aborted: signal.aborted } };
+  } });
+  const data = Buffer.from('{"id":1,"method":"核验🐱"}\n');
+  const split = data.indexOf('核') + 1;
+  h.input.push(data.subarray(0, split));
+  await new Promise(resolve => setImmediate(resolve));
+  h.input.push(data.subarray(split));
+  h.input.push(null);
+  await h.done;
+  assert.deepEqual(h.replies(), [{ id: 1, result: { name: '核验🐱', aborted: false } }]);
+});
+
+for (const lostOutput of [false, true]) {
+  test('stdio aborts observations without cancelling the task on ' + (lostOutput ? 'output loss' : 'EOF'), { timeout: 3000 }, async () => {
+    const started = Promise.withResolvers();
+    const calls = [];
+    const server = createMcpServer({ async callExecution(route, payload, { signal }) {
+      calls.push(route);
+      started.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      throw Object.assign(new Error('closed'), { code: 'MCP_REQUEST_CANCELLED' });
+    } });
+    const h = stdioHarness(server);
+    h.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    await h.replyTo(1);
+    h.send({ jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'delegate_wait', arguments: { taskId: 'running' } } });
+    await started.promise;
+    if (lostOutput) h.output.destroy();
+    else h.input.push(null);
+    await h.done;
+    assert.deepEqual(calls, ['observe']);
+    assert.equal(h.output.listenerCount('close'), 0);
+    if (!lostOutput) assert.equal(JSON.parse(h.replies()[1].result.content[0].text).error.code, 'MCP_REQUEST_CANCELLED');
+  });
+}
+
+test('output loss interrupts all pending HTTP requests, including a review', { timeout: 3000 }, async () => {
+  const started = Promise.withResolvers();
+  const pending = new Map();
+  const server = createMcpServer({ async callExecution(route, payload, { signal }) {
+    pending.set(route, signal);
+    if (pending.size === 2) started.resolve();
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    throw Object.assign(new Error('disconnected'), { code: 'MCP_REQUEST_CANCELLED' });
+  } });
+  const h = stdioHarness(server);
+  h.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  await h.replyTo(1);
+  h.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'delegate_status', arguments: {} } });
+  h.send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'delegate_review',
+    arguments: { taskId: 'running', decision: 'accepted', note: 'reviewed' } } });
+  await started.promise;
+  h.output.destroy();
+  await h.done;
+  assert.ok(pending.get('review').aborted && pending.get('status').aborted);
+  assert.equal(h.replies().length, 1);
+});
+
 test('EOF drains outstanding replies instead of truncating them', async () => {
   let release;
   const gate = new Promise((resolvePromise) => { release = resolvePromise; });

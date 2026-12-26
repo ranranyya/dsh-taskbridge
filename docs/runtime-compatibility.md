@@ -4,7 +4,7 @@
 
 The local MCP endpoint runs on a separate authenticated loopback port with per-host credentials. The settings UI stays on the DSH connection service. Status reports the detected Desktop build when available and live approval and sandbox capabilities. Routine tool approval is handled natively by DSH (`danger-full-access` in default isolated mode; native Auto Review in optional shared mode). Legacy `nativeReadApproval` settings have no effect.
 
-Build 2.0.1 (and 2.0.0) retains the loading policy introduced in 1.4.2: **no DSH version whitelist**: it omits `engines.dsh`, declares
+Build 2.0.2 (like 2.0.0 and 2.0.1) retains the loading policy introduced in 1.4.2: **no DSH version whitelist**: it omits `engines.dsh`, declares
 host-provided `@deepseek-ai/dsh-*` peers as `*`, and publishes no DSH engine range
 in the custom plugin index. The plugin uses runtime capability checks rather than
 rejecting a host solely by its version number. Node.js `>=24` is still required.
@@ -198,10 +198,10 @@ Register a compatible test command before submission. For the single-file E driv
 
 ## 5. Upgrading from an older plugin build
 
-1. Download `dsh-taskbridge-2.0.1.tgz` from the GitHub Release (or install `dsh-taskbridge` from npm), or build the package locally (`npm pack`).
+1. Download `dsh-taskbridge-2.0.2.tgz` from the GitHub Release (or install `dsh-taskbridge` from npm), or build the package locally (`npm pack`).
 2. Install it the way your surface requires: the Desktop **Plugins manager** for a
    Desktop profile (npm/CLI operations on that profile are refused), or
-   `dsh plugin --profile <name> add ./dsh-taskbridge-2.0.1.tgz` for a CLI profile you
+   `dsh plugin --profile <name> add ./dsh-taskbridge-2.0.2.tgz` for a CLI profile you
    start yourself.
 3. The settings, the switch value and the task history are preserved
    (`$DSH_HOME/data/dsh-delegate`); nothing is migrated destructively.

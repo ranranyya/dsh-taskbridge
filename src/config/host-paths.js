@@ -8,7 +8,7 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { accessSync, constants, lstatSync, realpathSync } from 'node:fs';
 import { lstat, readFile, readlink, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -73,8 +73,15 @@ export function resolveNodeExecutable({
     const candidate = resolve(value);
     if (isNodeExecutableName(candidate) === false) return { reason: 'not-a-node-binary' };
     try {
-      const info = lstatSync(candidate);
-      if (info.isSymbolicLink()) return { reason: 'link' };
+      let info = lstatSync(candidate);
+      if (info.isSymbolicLink()) {
+        const target = realpathSync(candidate);
+        if (!isNodeExecutableName(target)) return { reason: 'not-a-node-binary' };
+        info = lstatSync(target);
+        if (!info.isFile()) return { reason: 'not-a-regular-file' };
+        accessSync(target, constants.X_OK);
+        return { path: target };
+      }
       if (!info.isFile()) return { reason: 'not-a-regular-file' };
     } catch {
       return { reason: 'missing' };
