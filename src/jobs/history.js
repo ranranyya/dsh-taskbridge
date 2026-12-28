@@ -815,7 +815,7 @@ function projectView(view, maxEntryBytes, options = {}) {
     ...(placementView(view.placement, ctx) === null ? {} : { placement: placementView(view.placement, ctx) }),
     baseline: baselineView(view.baseline, ctx),
     diff: diffView(view.diff, ctx),
-    execution: executionView(view.execution, ctx),
+    execution: executionView(view.execution, ctx, view.permission),
     review: reviewView(view.review, ctx),
     // The per-call permission evidence. Persisted so a restart can show WHY a call
     // was allowed or refused, and so an interrupted wait is visible as history
@@ -1364,12 +1364,18 @@ function outputBudgetView(value) {
   };
 }
 
-function executionView(value, ctx) {
+function executionView(value, ctx, permission = null) {
   if (!isPlainObject(value)) return null;
   const verification = verificationView(value.verification);
   const handoff = normalizeHandoffRecord(value.handoff);
   const observedFailures = normalizeObservedFailures(value.observedFailures);
   const outputBudget = outputBudgetView(value.outputBudget);
+  const nativeReview = isPlainObject(value.nativeReview)
+    ? value.nativeReview
+    : (isPlainObject(permission?.nativeReview) ? permission.nativeReview : null);
+  const policyFailure = isPlainObject(value.policyFailure)
+    ? value.policyFailure
+    : (isPlainObject(permission?.policyFailure) ? permission.policyFailure : null);
   return {
     workspacePath: path(value.workspacePath),
     outcome: label(value.outcome),
@@ -1386,19 +1392,28 @@ function executionView(value, ctx) {
     turnEnd: isPlainObject(value.turnEnd) ? { reason: label(value.turnEnd.reason) } : null,
     conversation: conversationView(value.conversation),
     ...(verification === undefined ? {} : { verification }),
-    ...(isPlainObject(value.nativeReview) ? {
+    ...(nativeReview !== null ? {
       nativeReview: {
-        mode: label(value.nativeReview.mode),
-        preset: label(value.nativeReview.preset),
-        approvalPolicy: label(value.nativeReview.approvalPolicy),
-        autoReview: value.nativeReview.autoReview === true,
-        autoReviewDenied: count(value.nativeReview.autoReviewDenied) ?? 0,
-        autoReviewFailed: count(value.nativeReview.autoReviewFailed) ?? 0,
-        ptcBlockedCount: count(value.nativeReview.ptcBlockedCount) ?? 0,
-        drifted: value.nativeReview.drifted === true,
-        ...(value.nativeReview.driftReason ? { driftReason: label(value.nativeReview.driftReason) } : {}),
-        ...(count(value.nativeReview.durationMs) !== null ? { durationMs: count(value.nativeReview.durationMs) } : {}),
-        reusable: value.nativeReview.reusable !== false,
+        mode: label(nativeReview.mode),
+        preset: label(nativeReview.preset),
+        approvalPolicy: label(nativeReview.approvalPolicy),
+        autoReview: nativeReview.autoReview === true,
+        autoReviewDenied: count(nativeReview.autoReviewDenied) ?? 0,
+        autoReviewFailed: count(nativeReview.autoReviewFailed) ?? 0,
+        ptcBlockedCount: count(nativeReview.ptcBlockedCount) ?? 0,
+        drifted: nativeReview.drifted === true,
+        ...(nativeReview.driftReason ? { driftReason: label(nativeReview.driftReason) } : {}),
+        ...(count(nativeReview.durationMs) !== null ? { durationMs: count(nativeReview.durationMs) } : {}),
+        reusable: nativeReview.reusable !== false,
+      },
+    } : {}),
+    ...(policyFailure !== null ? {
+      policyFailure: {
+        code: label(policyFailure.code),
+        category: label(policyFailure.category),
+        ...(policyFailure.reason ? { reason: label(policyFailure.reason) } : {}),
+        ...(policyFailure.toolName ? { toolName: label(policyFailure.toolName) } : {}),
+        ...(typeof policyFailure.toolExecuted === 'boolean' ? { toolExecuted: policyFailure.toolExecuted } : {}),
       },
     } : {}),
     ...(typeof value.policyErrorCode === 'string' ? { policyErrorCode: label(value.policyErrorCode) } : {}),

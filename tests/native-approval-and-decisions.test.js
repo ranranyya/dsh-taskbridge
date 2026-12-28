@@ -208,7 +208,42 @@ test('P02/P04: missing Auto component refuses startup; AUTO_REVIEW_DENIED counts
   assert.equal(askBlocked.kind, 'deny');
   assert.equal(guard.snapshot().autoReviewDenied, 2);
 
-  // AUTO_REVIEW_FAILED freezes session and signals technical failure instead of falling back.
+  // Transient AUTO_REVIEW_FAILED keeps the call denied without freezing until 3 consecutive failures.
+  const fail1 = await h.ctx.runPreExecute({ agent: h.agent, name: 'bash' }, async () => ({
+    kind: 'deny',
+    reason: 'Unexpected token \'<\', "<｜DSML｜ ca"... is not valid JSON',
+    info: { code: 'AUTO_REVIEW_FAILED' },
+  }));
+  assert.equal(fail1.kind, 'deny');
+  assert.match(fail1.reason, /Transient DSH Auto Review failure \(1\/3 consecutive/u);
+  assert.equal(guard.frozen, false);
+  assert.equal(failures.length, 0);
+
+  const fail2 = await h.ctx.runPreExecute({ agent: h.agent, name: 'bash' }, async () => ({
+    kind: 'deny',
+    reason: 'auto-review: reviewer ended with tool-calls',
+    info: { code: 'AUTO_REVIEW_FAILED' },
+  }));
+  assert.equal(fail2.kind, 'deny');
+  assert.match(fail2.reason, /2\/3 consecutive/u);
+  assert.equal(guard.frozen, false);
+  assert.equal(failures.length, 0);
+
+  // Any valid review outcome resets the consecutive failure counter.
+  const recovered = await h.ctx.runPreExecute({ agent: h.agent, name: 'bash' }, async () => ({ kind: 'allow' }));
+  assert.equal(recovered.kind, 'allow');
+  assert.equal(guard.frozen, false);
+
+  // Three consecutive failures freeze the session and signal technical failure instead of falling back.
+  for (let i = 0; i < 2; i += 1) {
+    const retryable = await h.ctx.runPreExecute({ agent: h.agent, name: 'bash' }, async () => ({
+      kind: 'deny',
+      reason: 'reviewer error',
+      info: { code: 'AUTO_REVIEW_FAILED' },
+    }));
+    assert.equal(retryable.kind, 'deny');
+    assert.equal(guard.frozen, false);
+  }
   const failed = await h.ctx.runPreExecute({ agent: h.agent, name: 'bash' }, async () => ({
     kind: 'deny',
     reason: 'reviewer error',
@@ -218,10 +253,70 @@ test('P02/P04: missing Auto component refuses startup; AUTO_REVIEW_DENIED counts
   assert.equal(guard.frozen, true);
   assert.equal(failures.length, 1);
   assert.equal(failures[0].code, SANDBOX_CODES.autoReviewFailed);
+  assert.equal(failures[0].consecutiveFailures, 3);
+  assert.equal(failures[0].totalFailures, 5);
 
   const snap = guard.dispose();
-  assert.equal(snap.autoReviewFailed, 1);
+  assert.equal(snap.autoReviewFailed, 5);
   assert.equal(snap.reusable, false);
+});
+
+test('P04b: AUTO_REVIEW_FAILED halts on total task cap (6) and immediately on explicit aborted failures', async () => {
+  const hCap = createFakeDshHarness({ autoAvailable: true });
+  const cfgCap = configureDelegatedSession(hCap.agent, hCap.services, { sandboxMode: 'danger-full-access' });
+  const capFailures = [];
+  const capGuard = armDelegatedPolicyGuard({
+    agent: hCap.agent,
+    session: hCap.session,
+    services: hCap.services,
+    configured: cfgCap,
+    ctx: hCap.ctx,
+    onReviewFailure: (info) => capFailures.push(info),
+  });
+  for (let i = 1; i <= 5; i += 1) {
+    const res = await hCap.ctx.runPreExecute({ agent: hCap.agent, name: 'read' }, async () => ({
+      kind: 'deny',
+      reason: `parse error ${i}`,
+      info: { code: 'AUTO_REVIEW_FAILED' },
+    }));
+    assert.equal(res.kind, 'deny');
+    assert.equal(capGuard.frozen, false);
+    const ok = await hCap.ctx.runPreExecute({ agent: hCap.agent, name: 'read' }, async () => ({ kind: 'allow' }));
+    assert.equal(ok.kind, 'allow');
+  }
+  const sixth = await hCap.ctx.runPreExecute({ agent: hCap.agent, name: 'read' }, async () => ({
+    kind: 'deny',
+    reason: 'parse error 6',
+    info: { code: 'AUTO_REVIEW_FAILED' },
+  }));
+  assert.equal(sixth.kind, 'deny');
+  assert.equal(capGuard.frozen, true);
+  assert.equal(capFailures.length, 1);
+  assert.equal(capFailures[0].consecutiveFailures, 1);
+  assert.equal(capFailures[0].totalFailures, 6);
+  capGuard.dispose();
+
+  const hAbort = createFakeDshHarness({ autoAvailable: true });
+  const cfgAbort = configureDelegatedSession(hAbort.agent, hAbort.services, { sandboxMode: 'danger-full-access' });
+  const abortFailures = [];
+  const abortGuard = armDelegatedPolicyGuard({
+    agent: hAbort.agent,
+    session: hAbort.session,
+    services: hAbort.services,
+    configured: cfgAbort,
+    ctx: hAbort.ctx,
+    onReviewFailure: (info) => abortFailures.push(info),
+  });
+  const aborted = await hAbort.ctx.runPreExecute({ agent: hAbort.agent, name: 'bash' }, async () => ({
+    kind: 'deny',
+    reason: 'Auto review of tool "bash" failed; its body was not executed: auto-review: reviewer ended with aborted ABORTED: cancelled',
+    info: { code: 'AUTO_REVIEW_FAILED' },
+  }));
+  assert.equal(aborted.kind, 'deny');
+  assert.equal(abortGuard.frozen, true);
+  assert.equal(abortFailures.length, 1);
+  assert.equal(abortFailures[0].totalFailures, 1);
+  abortGuard.dispose();
 });
 
 test('P03: workspace-write installs workspace-write + never without touching Auto', () => {

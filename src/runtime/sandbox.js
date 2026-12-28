@@ -32,8 +32,10 @@
 //       (and their child subagents).
 //     - Blocks unreviewed outer PTC `run_code` calls, freezes and cancels on
 //       hot-unload or policy drift before any unprotected tool can execute,
-//       counts `AUTO_REVIEW_DENIED` vs aborts on `AUTO_REVIEW_FAILED`, and
-//       fails closed if any downstream gate emits `ask`.
+//       counts `AUTO_REVIEW_DENIED`, tolerates transient `AUTO_REVIEW_FAILED`
+//       decisions up to bounded consecutive/total thresholds while keeping every
+//       unreviewed call denied (aborting immediately on aborted failures or once
+//       the threshold is reached), and fails closed if any downstream gate emits `ask`.
 
 import { sameSessionPath } from './session-placement.js';
 import { FULL_WORKER_SANDBOX_MODE, WORKER_SANDBOX_MODES, WORKSPACE_WRITE_SANDBOX_MODE } from '../config/defaults.js';
@@ -42,6 +44,8 @@ export const AUTO_PRESET = 'auto';
 export const FULL_ACCESS_PRESET = 'danger-full-access';
 export const DELEGATE_SANDBOX_MODE = WORKSPACE_WRITE_SANDBOX_MODE;
 export const DELEGATE_APPROVAL_POLICY = 'never';
+export const AUTO_REVIEW_FAILURE_CONSECUTIVE_LIMIT = 3;
+export const AUTO_REVIEW_FAILURE_TOTAL_LIMIT = 6;
 
 export const REVIEW_POLICIES = Object.freeze({
   restricted: 'restricted',
@@ -474,6 +478,11 @@ export function configureDelegatedSession(agentOrSession, services = {}, options
   };
 }
 
+function isAbortedReviewFailure(reason, category) {
+  if (typeof category === 'string' && /abort/iu.test(category)) return true;
+  return typeof reason === 'string' && /\bended with aborted\b/iu.test(reason);
+}
+
 /**
  * Arm the constant-time runtime policy guard for one delegated worker session
  * (and any child agents spawned under it).
@@ -492,7 +501,15 @@ export function armDelegatedPolicyGuard(params) {
     isAuthStillValid = null,
     onDrift = null,
     onReviewFailure = null,
+    maxConsecutiveReviewFailures = AUTO_REVIEW_FAILURE_CONSECUTIVE_LIMIT,
+    maxTotalReviewFailures = AUTO_REVIEW_FAILURE_TOTAL_LIMIT,
   } = params ?? {};
+  const consecutiveFailureLimit = Number.isInteger(maxConsecutiveReviewFailures) && maxConsecutiveReviewFailures > 0
+    ? maxConsecutiveReviewFailures
+    : AUTO_REVIEW_FAILURE_CONSECUTIVE_LIMIT;
+  const totalFailureLimit = Number.isInteger(maxTotalReviewFailures) && maxTotalReviewFailures > 0
+    ? maxTotalReviewFailures
+    : AUTO_REVIEW_FAILURE_TOTAL_LIMIT;
 
   const permissionPresets = services?.permissionPresets ?? null;
   const sandboxPolicy = services?.sandboxPolicy ?? null;
@@ -513,6 +530,7 @@ export function armDelegatedPolicyGuard(params) {
   let disposed = false;
   let autoCatalogLive = !expectAuto || catalogHasAuto(permissionPresets);
   let reusable = true;
+  let consecutiveReviewFailures = 0;
   const stats = {
     mode: expectedMode,
     reviewPolicy,
@@ -735,11 +753,10 @@ export function armDelegatedPolicyGuard(params) {
       const code = decision?.info?.code;
       if (code === 'AUTO_REVIEW_DENIED') {
         stats.autoReviewDenied += 1;
+        consecutiveReviewFailures = 0;
       } else if (code === 'AUTO_REVIEW_FAILED') {
         stats.autoReviewFailed += 1;
-        frozen = true;
-        reusable = false;
-        stats.reusable = false;
+        consecutiveReviewFailures += 1;
         const nativeReason = typeof decision?.reason === 'string' && decision.reason.trim() !== ''
           ? decision.reason.trim().slice(0, 240)
           : (typeof decision?.info?.message === 'string' && decision.info.message.trim() !== ''
@@ -750,6 +767,19 @@ export function armDelegatedPolicyGuard(params) {
           : (typeof decision?.info?.name === 'string' && decision.info.name.trim() !== ''
             ? decision.info.name.trim().slice(0, 80)
             : 'auto-review-failed');
+        const shouldHalt = isAbortedReviewFailure(nativeReason, nativeCategory)
+          || consecutiveReviewFailures >= consecutiveFailureLimit
+          || stats.autoReviewFailed >= totalFailureLimit;
+        if (!shouldHalt) {
+          const retryNote = `Transient DSH Auto Review failure (${consecutiveReviewFailures}/${consecutiveFailureLimit} consecutive, ${stats.autoReviewFailed}/${totalFailureLimit} total). Tool "${exec?.name ?? 'unknown'}" was NOT executed and was NOT denied by policy; retry this tool call.`;
+          return {
+            ...decision,
+            reason: nativeReason ? `${nativeReason} (${retryNote})` : retryNote,
+          };
+        }
+        frozen = true;
+        reusable = false;
+        stats.reusable = false;
         try {
           onReviewFailure?.({
             code: SANDBOX_CODES.autoReviewFailed,
@@ -757,21 +787,29 @@ export function armDelegatedPolicyGuard(params) {
             category: nativeCategory,
             reason: nativeReason,
             toolExecuted: false,
+            consecutiveFailures: consecutiveReviewFailures,
+            totalFailures: stats.autoReviewFailed,
           });
         } catch {
           // Containment.
         }
+      } else {
+        consecutiveReviewFailures = 0;
       }
       return decision;
     }
     if (decision?.kind === 'ask') {
       // Fail closed: interactive approval must never pop up on Desktop or wake the host.
       stats.autoReviewDenied += 1;
+      consecutiveReviewFailures = 0;
       return {
         kind: 'deny',
         reason: 'interactive approval is disabled for delegated tasks',
         info: { name: 'AutoReviewDeniedError', code: 'AUTO_REVIEW_DENIED' },
       };
+    }
+    if (decision?.kind === 'allow') {
+      consecutiveReviewFailures = 0;
     }
     return decision;
   }, { prepend: true });

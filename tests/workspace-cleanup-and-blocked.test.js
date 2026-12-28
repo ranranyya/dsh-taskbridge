@@ -487,18 +487,25 @@ test('P2-1 regression: policyErrorCode (AUTO_REVIEW_FAILED) takes precedence ove
           agent.ctx.tools = { register() { return () => {}; } };
           agent.followup = (message) => {
             agent.followups.push(message);
+            agent.idle = false;
             const emit = (event) => {
               for (const entry of agent.listeners) {
                 if (entry.event === 'session/event') entry.listener({ id: agent.session.id }, event);
               }
             };
             const hook = preExecuteHooks.at(-1);
-            Promise.resolve(hook?.({ agent, name: 'glob' }, async () => ({
-              kind: 'deny',
-              reason: 'auto-review: reviewer ended with tool-calls',
-              info: { code: 'AUTO_REVIEW_FAILED' },
-            }))).finally(() => {
+            (async () => {
+              for (let i = 0; i < 3; i += 1) {
+                await hook?.({ agent, name: 'glob' }, async () => ({
+                  kind: 'deny',
+                  reason: 'auto-review: reviewer ended with tool-calls',
+                  info: { code: 'AUTO_REVIEW_FAILED' },
+                }));
+              }
+            })().finally(() => {
               emit({ type: 'turn/end', data: { reason: { kind: 'blocked' } } });
+              agent.idle = true;
+              for (const waiter of agent.idleWaiters.splice(0)) waiter();
             });
           };
         }
@@ -537,9 +544,20 @@ test('P2-1 regression: policyErrorCode (AUTO_REVIEW_FAILED) takes precedence ove
     assert.equal(res.error.code, 'AUTO_REVIEW_FAILED');
     assert.notEqual(res.error.code, JOB_CODES.sessionBlocked);
     assert.match(res.error.message, /DSH Auto Review failed/i);
+    assert.match(res.error.message, /3 consecutive \/ 3 total failures/i);
+    assert.equal(res.execution?.nativeReview?.autoReviewFailed, 3);
+    assert.equal(res.execution?.policyFailure?.code, 'AUTO_REVIEW_FAILED');
+    assert.equal(res.execution?.policyFailure?.toolName, 'glob');
     assert.notEqual(res.error.details?.recoveryAction, 'inspect-dsh-session-gate');
     await engine.dispose();
     await sessionStore.dispose();
+    // Verify persisted history preserves nativeReview.autoReviewFailed and execution.policyFailure.
+    const reloadedHistory = new HistoryStore(dataDir);
+    const persistedJobs = await reloadedHistory.load();
+    const persisted = persistedJobs.find((job) => job.taskId === started.taskId);
+    assert.equal(persisted?.execution?.nativeReview?.autoReviewFailed, 3);
+    assert.equal(persisted?.execution?.policyFailure?.code, 'AUTO_REVIEW_FAILED');
+    assert.equal(persisted?.execution?.policyFailure?.toolName, 'glob');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

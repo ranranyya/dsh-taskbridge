@@ -2201,6 +2201,7 @@ export class JobEngine {
           ? { observedFailures: task.execution.observedFailures } : {}),
         cancelCause: task.execution.cancelCause,
         error: task.execution.error,
+        ...(task.execution.nativeReview ? { nativeReview: task.execution.nativeReview } : {}),
         ...(task.execution.policyErrorCode ? { policyErrorCode: task.execution.policyErrorCode } : {}),
         ...(task.execution.policyFailure ? { policyFailure: task.execution.policyFailure } : {}),
         team: task.execution.team ?? null,

@@ -299,7 +299,17 @@ test('A08 & A25: sandbox configures full preset separately from auto, detects re
   assert.equal(failureReport, null);
   assert.equal(autoGuard.snapshot().autoReviewDenied, 1);
 
-  // Reviewer technical failure freezes and propagates sanitized tool/category/reason + toolExecuted: false.
+  // Reviewer technical failure tolerates first 2 attempts (denying without executing) and freezes on 3rd consecutive failure.
+  for (let i = 0; i < 2; i += 1) {
+    const transient = await bus.runPreExecute({ agent, name: 'read' }, async () => ({
+      kind: 'deny',
+      reason: 'reviewer ended with tool-calls',
+      info: { code: 'AUTO_REVIEW_FAILED', name: 'AutoReviewTechnicalError' },
+    }));
+    assert.equal(transient.kind, 'deny');
+    assert.equal(autoGuard.frozen, false);
+    assert.equal(failureReport, null);
+  }
   const failed = await bus.runPreExecute({ agent, name: 'read' }, async () => ({
     kind: 'deny',
     reason: 'reviewer ended with tool-calls',
@@ -313,6 +323,8 @@ test('A08 & A25: sandbox configures full preset separately from auto, detects re
     category: 'AutoReviewTechnicalError',
     reason: 'reviewer ended with tool-calls',
     toolExecuted: false,
+    consecutiveFailures: 3,
+    totalFailures: 3,
   });
   autoGuard.dispose();
 

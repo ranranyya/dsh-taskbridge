@@ -4,7 +4,7 @@
 
 > **当前正式版 `2.0.3` · 一键集成 Codex、Antigravity 与 Claude Code 三宿主。**
 >
-> 本次更新在启动链路正式接入隔离槽位对账与 `store.git` 过期候选回收，修复 DSH 异常崩溃重启后槽位长期报 `WORKSPACE_BUSY` 的隐患；同时为端点发布锁增加死进程自愈（防永久 `MCP_PUBLICATION_BUSY`），并在启动时自动清扫崩溃残留的 `host-<uuid>` 凭据目录。详见 [2.0.3 更新说明](releases/2.0.3.zh.md)。
+> 本次更新为 DSH 自动审查瞬时故障补充了连续 3 次 / 累计 6 次容错重试（Issue #4，容错期间严格保持拒绝、绝不降级放行，并修复复核失败计数与故障详情持久化）；同时在启动链路正式接入隔离槽位对账与 `store.git` 过期候选回收（修复崩溃重启后长期报 `WORKSPACE_BUSY` 的隐患），为端点发布锁增加死进程自愈（防永久 `MCP_PUBLICATION_BUSY`），并在启动时自动清扫崩溃残留的 `host-<uuid>` 凭据目录。详见 [2.0.3 更新说明](releases/2.0.3.zh.md)。
 
 在 **Codex**、**Antigravity** 或 **Claude Code** 中阅读代码、设计接口契约并做最终审查，把大量样板代码编写和反复跑测试排错的工作交给本机 **DeepSeek Harness（DSH）** 执行：
 

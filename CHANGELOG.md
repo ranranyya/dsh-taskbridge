@@ -1,7 +1,8 @@
 # Changelog
 
-## 2.0.3 — 修复重启后隔离槽位未自动回收、端点锁自愈与残留凭据目录清扫（2026-12-26）
+## 2.0.3 — 自动审查瞬时异常容错重试、复核失败记录修复与崩溃启动自愈（2026-12-28）
 
+- **DSH Auto Review 瞬时故障容错重试（[Issue #4](https://github.com/ranranyya/dsh-taskbridge/issues/4)，感谢 [@criticalstop](https://github.com/criticalstop)）**：`AUTO_REVIEW_FAILED` 由单次即终止改为**连续 3 次**（中间任意正常审查决定清零连续计数）或**单任务累计 6 次**才熔断；前 2 次严格保持拒绝（零未审查执行、绝不降级放行）并提示 Worker 重试该工具调用，显式取消（`aborted`）与策略漂移仍第 1 次立即熔断；同步修复实时视图与历史记录遗漏 `execution.nativeReview` / `execution.policyFailure` 导致界面误显「复核失败 0 次」的问题。
 - 在插件启动链路正式接入 `JobEngine.reconcileIsolatedSlots()`，重启后自动对账并释放崩溃遗留的陈旧隔离槽位（保留活进程持有、待宿主复验与未确认停稳的槽位），同步触发 `store.git` 过期候选 GC，避免异常退出后仓库长期报 `WORKSPACE_BUSY`。
 - `withPublicationLock()` 写入持有者 PID 并在确认原进程已退出或无主锁目录超龄时安全自愈，避免发布端点瞬间崩溃导致后续启动永久卡死 `MCP_PUBLICATION_BUSY`；存活持有者的锁绝不被抢占。
 - 发布新端点后根据进程归属清理 `host-<uuid>` 凭据目录。对缺少进程记录的超龄旧目录，先核对本机监听端口。修正 README 中共享端口和清理范围的说明。
