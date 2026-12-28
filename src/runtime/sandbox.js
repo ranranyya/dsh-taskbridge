@@ -33,7 +33,7 @@
 //     - Blocks unreviewed outer PTC `run_code` calls, freezes and cancels on
 //       hot-unload or policy drift before any unprotected tool can execute,
 //       counts `AUTO_REVIEW_DENIED`, tolerates transient `AUTO_REVIEW_FAILED`
-//       decisions up to bounded consecutive/total thresholds while keeping every
+//       decisions up to consecutive/total step limits while keeping every
 //       unreviewed call denied (aborting immediately on aborted failures or once
 //       the threshold is reached), and fails closed if any downstream gate emits `ask`.
 
@@ -530,7 +530,9 @@ export function armDelegatedPolicyGuard(params) {
   let disposed = false;
   let autoCatalogLive = !expectAuto || catalogHasAuto(permissionPresets);
   let reusable = true;
-  let consecutiveReviewFailures = 0;
+  const reviewSteps = new Map();
+  const failureStreaks = new Map();
+  let totalFailedSteps = 0;
   const stats = {
     mode: expectedMode,
     reviewPolicy,
@@ -693,8 +695,48 @@ export function armDelegatedPolicyGuard(params) {
     trackAgentIfOwned(child, payload);
   });
 
-  // 3. Prepend O(1) tools/pre-execute guard ahead of auto-review and tool execution.
+  const haltForReviewFailure = (failure) => {
+    frozen = true;
+    reusable = false;
+    stats.reusable = false;
+    try {
+      onReviewFailure?.({
+        code: SANDBOX_CODES.autoReviewFailed,
+        toolExecuted: false,
+        ...failure,
+      });
+    } catch {
+      // Containment.
+    }
+  };
+
+  // 3. Each session has one open model step. A later verdict in that same
+  // step can still break its streak, so settle only after all tools finish.
   const preExecuteTarget = (ctx && typeof ctx.on === 'function') ? ctx : (agent?.ctx ?? null);
+  if (expectAuto) {
+    register(preExecuteTarget, 'session/event', (source, event) => {
+      if (disposed || frozen || !trackedSessionIds.has(source.id)) return;
+      if (event.type === 'step/start') {
+        const { turn, step } = event.data;
+        reviewSteps.set(source.id, { turn, step, hasVerdict: false, failure: null });
+        return;
+      }
+      if (event.type !== 'step/end') return;
+      const current = reviewSteps.get(source.id);
+      if (!current || current.turn !== event.data.turn || current.step !== event.data.step) return;
+      reviewSteps.delete(source.id);
+      if (!current.hasVerdict && !current.failure) return;
+      const consecutiveFailedSteps = current.hasVerdict ? 0 : (failureStreaks.get(source.id) ?? 0) + 1;
+      failureStreaks.set(source.id, consecutiveFailedSteps);
+      if (!current.failure) return;
+      totalFailedSteps += 1;
+      if (consecutiveFailedSteps >= consecutiveFailureLimit || totalFailedSteps >= totalFailureLimit) {
+        haltForReviewFailure({ ...current.failure, consecutiveFailedSteps, totalFailedSteps });
+      }
+    });
+  }
+
+  // 4. Prepend O(1) tools/pre-execute guard ahead of auto-review and tool execution.
   const preExecuteRegistered = register(preExecuteTarget, 'tools/pre-execute', async (exec, next) => {
     const execAgent = exec?.agent ?? null;
     if (!execAgent || (!trackedAgents.has(execAgent) && !trackAgentIfOwned(execAgent))) {
@@ -725,6 +767,7 @@ export function armDelegatedPolicyGuard(params) {
       triggerDrift(check.reason);
       return { kind: 'cancel' };
     }
+    const reviewStep = reviewSteps.get(targetSession.id);
     const decision = await next();
     if (expectAuto && decision && typeof decision === 'object') {
       const explicitDuration = decision.reviewDurationMs
@@ -753,10 +796,9 @@ export function armDelegatedPolicyGuard(params) {
       const code = decision?.info?.code;
       if (code === 'AUTO_REVIEW_DENIED') {
         stats.autoReviewDenied += 1;
-        consecutiveReviewFailures = 0;
+        if (reviewStep) reviewStep.hasVerdict = true;
       } else if (code === 'AUTO_REVIEW_FAILED') {
         stats.autoReviewFailed += 1;
-        consecutiveReviewFailures += 1;
         const nativeReason = typeof decision?.reason === 'string' && decision.reason.trim() !== ''
           ? decision.reason.trim().slice(0, 240)
           : (typeof decision?.info?.message === 'string' && decision.info.message.trim() !== ''
@@ -767,50 +809,31 @@ export function armDelegatedPolicyGuard(params) {
           : (typeof decision?.info?.name === 'string' && decision.info.name.trim() !== ''
             ? decision.info.name.trim().slice(0, 80)
             : 'auto-review-failed');
-        const shouldHalt = isAbortedReviewFailure(nativeReason, nativeCategory)
-          || consecutiveReviewFailures >= consecutiveFailureLimit
-          || stats.autoReviewFailed >= totalFailureLimit;
-        if (!shouldHalt) {
-          const retryNote = `Transient DSH Auto Review failure (${consecutiveReviewFailures}/${consecutiveFailureLimit} consecutive, ${stats.autoReviewFailed}/${totalFailureLimit} total). Tool "${exec?.name ?? 'unknown'}" was NOT executed and was NOT denied by policy; retry this tool call.`;
-          return {
-            ...decision,
-            reason: nativeReason ? `${nativeReason} (${retryNote})` : retryNote,
-          };
+        const failure = { toolName: exec?.name ?? null, category: nativeCategory, reason: nativeReason };
+        // Without an open step there is no boundary at which to enforce a retry limit.
+        if (!reviewStep || isAbortedReviewFailure(nativeReason, nativeCategory)) {
+          haltForReviewFailure(failure);
+          return decision;
         }
-        frozen = true;
-        reusable = false;
-        stats.reusable = false;
-        try {
-          onReviewFailure?.({
-            code: SANDBOX_CODES.autoReviewFailed,
-            toolName: exec?.name ?? null,
-            category: nativeCategory,
-            reason: nativeReason,
-            toolExecuted: false,
-            consecutiveFailures: consecutiveReviewFailures,
-            totalFailures: stats.autoReviewFailed,
-          });
-        } catch {
-          // Containment.
-        }
-      } else {
-        consecutiveReviewFailures = 0;
+        reviewStep.failure = failure;
+        const retryNote = `DSH Auto Review failed to produce a decision. Tool "${exec?.name ?? 'unknown'}" was NOT executed and was NOT denied by policy. Retry this tool call with the same arguments.`;
+        return {
+          ...decision,
+          reason: nativeReason ? `${nativeReason} (${retryNote})` : retryNote,
+        };
       }
       return decision;
     }
     if (decision?.kind === 'ask') {
       // Fail closed: interactive approval must never pop up on Desktop or wake the host.
       stats.autoReviewDenied += 1;
-      consecutiveReviewFailures = 0;
       return {
         kind: 'deny',
         reason: 'interactive approval is disabled for delegated tasks',
         info: { name: 'AutoReviewDeniedError', code: 'AUTO_REVIEW_DENIED' },
       };
     }
-    if (decision?.kind === 'allow') {
-      consecutiveReviewFailures = 0;
-    }
+    if (reviewStep && decision?.kind === 'allow') reviewStep.hasVerdict = true;
     return decision;
   }, { prepend: true });
 

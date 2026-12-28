@@ -4,7 +4,7 @@
 
 > **Release `2.0.3` · One-click integration for Codex, Antigravity, and Claude Code.**
 >
-> This patch adds bounded retry tolerance for transient DSH Auto Review failures (Issue #4 — halting only after 3 consecutive or 6 total failures while keeping every unreviewed call denied, plus persisting `nativeReview` / `policyFailure` details), wires startup isolated-slot reconciliation and `store.git` expired-candidate GC into plugin activation (preventing stale `WORKSPACE_BUSY` leases after an abrupt DSH crash), adds dead-owner recovery to the endpoint `.publishing` lock, and sweeps stale `host-<uuid>` credential directories on startup. See [2.0.3 Release Notes (ZH)](releases/2.0.3.zh.md).
+> This patch handles DSH Auto Review failures by model step (Issue #4). A task stops if all reviews fail in 3 consecutive reviewed steps in one session or if 6 steps across the task each have at least one review failure. TaskBridge blocks each affected call and saves the individual failure count and error details. This release also wires startup isolated-slot reconciliation and `store.git` expired-candidate GC into plugin activation (preventing stale `WORKSPACE_BUSY` leases after an abrupt DSH crash), adds dead-owner recovery to the endpoint `.publishing` lock, and sweeps stale `host-<uuid>` credential directories on startup. See [2.0.3 Release Notes (ZH)](releases/2.0.3.zh.md).
 
 Stay inside **Codex**, **Antigravity**, or **Claude Code** to explore repositories, define module contracts, and review final diffs — while offloading verbose implementation and iterative test-fixing loops to **DeepSeek Harness (DSH)** on your machine:
 

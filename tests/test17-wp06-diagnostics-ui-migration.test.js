@@ -301,7 +301,7 @@ test('WP06 UI DOM: renders reviewPolicy, trusted full-access grant/revoke + rest
     startedAt: 1_800_000_001_000,
     endedAt: 1_800_000_031_000,
     execution: {
-      nativeReview: { autoReview: true, durationMs: 5_000, autoReviewFailed: 1 },
+      nativeReview: { autoReview: true, durationMs: 5_000, autoReviewFailed: 8 },
       verification: { status: 'failed', checks: [{ command: 'npm test', status: 'failed' }] },
     },
   };
@@ -400,6 +400,7 @@ test('WP06 UI DOM: renders reviewPolicy, trusted full-access grant/revoke + rest
     assert.match(rootEl.querySelector('[data-dshdg-task-stop-recovery]').textContent, /停止未确认/u);
     assert.match(rootEl.querySelector('[data-dshdg-task-stop-recovery]').textContent, /wait_or_inspect_native_stop/u);
     assert.match(rootEl.querySelector('[data-dshdg-policy-failure]').textContent, /AUTO_REVIEW_FAILED/u);
+    assert.match(rootEl.querySelector('[data-dshdg-native-review-summary]').textContent, /复核失败 8 次/u);
     assert.match(rootEl.querySelector('[data-dshdg-task-timing]').textContent, /Worker 执行 30 秒/u);
     assert.match(rootEl.querySelector('[data-dshdg-task-timing]').textContent, /原生审核（执行内子项） 5 秒/u);
   } finally {

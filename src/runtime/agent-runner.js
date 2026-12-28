@@ -1405,12 +1405,12 @@ export async function driveAgent(deps, request, maxTokens = maxTokensFor(request
           const detailSuffix = typeof info?.reason === 'string' && info.reason !== ''
             ? ` (${redactText(info.reason)})`
             : '';
-          const attemptsSuffix = Number.isInteger(info?.totalFailures) && info.totalFailures > 1
-            ? ` after ${Number.isInteger(info?.consecutiveFailures) ? info.consecutiveFailures : info.totalFailures} consecutive / ${info.totalFailures} total failures`
+          const stepsSuffix = info?.totalFailedSteps !== undefined
+            ? ` (${info.consecutiveFailedSteps} consecutive fully failed steps, ${info.totalFailedSteps} steps with failures in total)`
             : '';
           state.policyAbort = {
             code: info?.code ?? RUN_CODES.autoReviewFailed,
-            message: `DSH Auto Review failed while reviewing tool "${info?.toolName ?? 'unknown'}"${attemptsSuffix}${detailSuffix}; execution halted instead of falling back to unprotected full access`,
+            message: `DSH Auto Review failed while reviewing tool "${info?.toolName ?? 'unknown'}"${stepsSuffix}${detailSuffix}; execution halted instead of falling back to unprotected full access`,
             reason: info?.reason ? redactText(info.reason) : 'auto-review-failed',
             category: info?.category ?? 'auto-review-failed',
             toolName: info?.toolName ?? null,

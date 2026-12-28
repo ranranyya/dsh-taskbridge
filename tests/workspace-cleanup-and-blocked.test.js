@@ -464,16 +464,11 @@ test('P2-1 regression: policyErrorCode (AUTO_REVIEW_FAILED) takes precedence ove
     await mkdir(repo, { recursive: true });
     const dataDir = join(dir, 'data');
     const settings = new SettingsService(dataDir);
-    await settings.replace(validSettings());
+    await settings.replace(validSettings({ execution: { sandboxMode: 'danger-full-access' } }));
     const history = new HistoryStore(dataDir);
     const sessionStore = new SessionStore(dataDir);
     const policy = await nativePolicyServices();
-    const preExecuteHooks = [];
-    const origOn = policy.ctx.on.bind(policy.ctx);
-    policy.ctx.on = (event, fn, opts) => {
-      if (event === 'tools/pre-execute') preExecuteHooks.push(fn);
-      return origOn(event, fn, opts);
-    };
+    let simulatedTurn;
     const workspaces = fakeWorkspaceController();
     const sessionControllerBase = fakeSessionController({ workspaces });
     const wrappedAgents = new WeakSet();
@@ -484,28 +479,40 @@ test('P2-1 regression: policyErrorCode (AUTO_REVIEW_FAILED) takes precedence ove
         if (res?.agent && !wrappedAgents.has(res.agent)) {
           wrappedAgents.add(res.agent);
           const agent = res.agent;
+          agent.session.id = agent.id;
+          agent.ctx.on = policy.ctx.on.bind(policy.ctx);
           agent.ctx.tools = { register() { return () => {}; } };
+          agent.whenIdle = async () => simulatedTurn;
           agent.followup = (message) => {
             agent.followups.push(message);
             agent.idle = false;
-            const emit = (event) => {
-              for (const entry of agent.listeners) {
-                if (entry.event === 'session/event') entry.listener({ id: agent.session.id }, event);
+            const emit = (type, data) => policy.ctx.emit('session/event', agent.session, agent.session.append(type, data));
+            simulatedTurn = (async () => {
+              const turn = 1;
+              emit('turn/start', { turn });
+              for (const [index, count] of [6, 1, 1].entries()) {
+                const step = index + 1;
+                emit('step/start', { turn, step });
+                for (let i = 0; i < count; i += 1) {
+                  const callId = `glob-${step}-${i}`;
+                  emit('tool/call', { turn, step, callId, name: 'glob', arguments: '{}' });
+                  const decision = await policy.ctx.waterfall('tools/pre-execute', { agent, name: 'glob', callId }, async () => ({
+                    kind: 'deny',
+                    reason: 'auto-review: reviewer ended with tool-calls',
+                    info: { code: 'AUTO_REVIEW_FAILED' },
+                  }));
+                  assert.equal(decision.kind, 'deny');
+                  assert.equal(decision.info.code, 'AUTO_REVIEW_FAILED');
+                  emit('tool/result', {
+                    turn, step, error: decision.info,
+                    message: { role: 'tool', toolCallId: callId, isError: true, content: [{ type: 'text', text: decision.reason }] },
+                  });
+                }
+                emit('step/end', { turn, step });
               }
-            };
-            const hook = preExecuteHooks.at(-1);
-            (async () => {
-              for (let i = 0; i < 3; i += 1) {
-                await hook?.({ agent, name: 'glob' }, async () => ({
-                  kind: 'deny',
-                  reason: 'auto-review: reviewer ended with tool-calls',
-                  info: { code: 'AUTO_REVIEW_FAILED' },
-                }));
-              }
+              emit('turn/end', { turn, reason: { kind: 'blocked' } });
             })().finally(() => {
-              emit({ type: 'turn/end', data: { reason: { kind: 'blocked' } } });
               agent.idle = true;
-              for (const waiter of agent.idleWaiters.splice(0)) waiter();
             });
           };
         }
@@ -540,12 +547,14 @@ test('P2-1 regression: policyErrorCode (AUTO_REVIEW_FAILED) takes precedence ove
       prompt: 'auto review fails while turnEnd reports blocked',
     });
     const res = await settle(engine, started.taskId);
+    await simulatedTurn;
     assert.equal(res.state, TASK_STATES.failed);
     assert.equal(res.error.code, 'AUTO_REVIEW_FAILED');
     assert.notEqual(res.error.code, JOB_CODES.sessionBlocked);
     assert.match(res.error.message, /DSH Auto Review failed/i);
-    assert.match(res.error.message, /3 consecutive \/ 3 total failures/i);
-    assert.equal(res.execution?.nativeReview?.autoReviewFailed, 3);
+    assert.match(res.error.message, /3 consecutive fully failed steps, 3 steps with failures in total/i);
+    assert.equal(res.execution?.nativeReview?.autoReview, true);
+    assert.equal(res.execution?.nativeReview?.autoReviewFailed, 8);
     assert.equal(res.execution?.policyFailure?.code, 'AUTO_REVIEW_FAILED');
     assert.equal(res.execution?.policyFailure?.toolName, 'glob');
     assert.notEqual(res.error.details?.recoveryAction, 'inspect-dsh-session-gate');
@@ -555,7 +564,7 @@ test('P2-1 regression: policyErrorCode (AUTO_REVIEW_FAILED) takes precedence ove
     const reloadedHistory = new HistoryStore(dataDir);
     const persistedJobs = await reloadedHistory.load();
     const persisted = persistedJobs.find((job) => job.taskId === started.taskId);
-    assert.equal(persisted?.execution?.nativeReview?.autoReviewFailed, 3);
+    assert.equal(persisted?.execution?.nativeReview?.autoReviewFailed, 8);
     assert.equal(persisted?.execution?.policyFailure?.code, 'AUTO_REVIEW_FAILED');
     assert.equal(persisted?.execution?.policyFailure?.toolName, 'glob');
   } finally {

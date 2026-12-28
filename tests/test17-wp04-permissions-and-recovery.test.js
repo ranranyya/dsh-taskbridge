@@ -205,6 +205,9 @@ test('A07: RuntimePolicyStore binds identity strictly, rejects recreated repo / 
 test('A08 & A25: sandbox configures full preset separately from auto, detects revocation drift, and distinguishes AUTO_REVIEW_DENIED vs AUTO_REVIEW_FAILED', async () => {
   const listeners = new Map();
   const bus = {
+    stepEvent(type, step) {
+      for (const fn of listeners.get('session/event')) fn(session, { type, data: { turn: 1, step } });
+    },
     on(ev, fn, opts) {
       let arr = listeners.get(ev);
       if (!arr) { arr = []; listeners.set(ev, arr); }
@@ -290,17 +293,20 @@ test('A08 & A25: sandbox configures full preset separately from auto, detects re
   });
 
   // Reviewer denial does NOT freeze or fire onReviewFailure.
+  bus.stepEvent('step/start', 1);
   const denied = await bus.runPreExecute({ agent, name: 'read' }, async () => ({
     kind: 'deny',
     reason: 'policy denied read',
     info: { code: 'AUTO_REVIEW_DENIED' },
   }));
   assert.equal(denied.kind, 'deny');
+  bus.stepEvent('step/end', 1);
   assert.equal(failureReport, null);
   assert.equal(autoGuard.snapshot().autoReviewDenied, 1);
 
-  // Reviewer technical failure tolerates first 2 attempts (denying without executing) and freezes on 3rd consecutive failure.
-  for (let i = 0; i < 2; i += 1) {
+  // Deny every failure immediately, but wait until the third failed step closes to halt.
+  for (let step = 2; step <= 4; step += 1) {
+    bus.stepEvent('step/start', step);
     const transient = await bus.runPreExecute({ agent, name: 'read' }, async () => ({
       kind: 'deny',
       reason: 'reviewer ended with tool-calls',
@@ -309,13 +315,8 @@ test('A08 & A25: sandbox configures full preset separately from auto, detects re
     assert.equal(transient.kind, 'deny');
     assert.equal(autoGuard.frozen, false);
     assert.equal(failureReport, null);
+    bus.stepEvent('step/end', step);
   }
-  const failed = await bus.runPreExecute({ agent, name: 'read' }, async () => ({
-    kind: 'deny',
-    reason: 'reviewer ended with tool-calls',
-    info: { code: 'AUTO_REVIEW_FAILED', name: 'AutoReviewTechnicalError' },
-  }));
-  assert.equal(failed.kind, 'deny');
   assert.equal(autoGuard.frozen, true);
   assert.deepEqual(failureReport, {
     code: SANDBOX_CODES.autoReviewFailed,
@@ -323,10 +324,11 @@ test('A08 & A25: sandbox configures full preset separately from auto, detects re
     category: 'AutoReviewTechnicalError',
     reason: 'reviewer ended with tool-calls',
     toolExecuted: false,
-    consecutiveFailures: 3,
-    totalFailures: 3,
+    consecutiveFailedSteps: 3,
+    totalFailedSteps: 3,
   });
   autoGuard.dispose();
+  assert.equal(listeners.get('session/event').length, 0);
 
   // 3. Worker prompt reflects actual reviewPolicy and isolation boundary.
   const isoFullPrompt = buildWorkerPrompt({ taskId: 't1', prompt: 'hi', isolation: 'isolated', sandboxMode: 'danger-full-access', reviewPolicy: 'full' });
